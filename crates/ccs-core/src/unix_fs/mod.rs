@@ -2,7 +2,11 @@
 //!
 //! Callers authorize each entry against their plan. The adapter opens and
 //! deletes one component at a time and never performs recursive deletion.
+//!
+//! The ordinary adapter refuses a root process. The separate [`elevated`]
+//! module is the only code that reuses these primitives with root authority.
 
+pub(crate) mod elevated;
 #[allow(unsafe_code)]
 mod sys;
 
@@ -20,6 +24,7 @@ use std::sync::Arc;
 use rustix::fs::{self, AtFlags, FileType};
 use rustix::io::Errno;
 use rustix::process::{geteuid, getuid};
+use serde::{Deserialize, Serialize};
 
 const MAX_DEPTH: usize = 256;
 
@@ -37,6 +42,9 @@ pub enum FsError {
     UnsupportedFilesystem,
     Changed,
     NeedsElevation,
+    /// The containing directory can be changed by the principal, so
+    /// privileged removal would race that principal and is not needed.
+    UnprivilegedParent,
     Io(io::Error),
 }
 
@@ -53,6 +61,9 @@ impl fmt::Display for FsError {
             Self::UnsupportedFilesystem => "safe descriptor-relative opens are unavailable",
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
+            Self::UnprivilegedParent => {
+                "the containing directory is not closed to the principal and needs no elevation"
+            }
             Self::Io(error) => return error.fmt(formatter),
         })
     }
@@ -84,19 +95,22 @@ impl From<io::Error> for FsError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileIdentity {
     device: u64,
     inode: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     File,
     Directory,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntryMetadata {
     pub identity: FileIdentity,
     pub kind: EntryKind,
@@ -227,13 +241,19 @@ impl PinnedDirectory {
     }
 
     fn verify_chain(&self, deleting: bool) -> Result<()> {
+        self.verify_chain_as(deleting, getuid().as_raw())
+    }
+
+    /// Re-resolve every pinned ancestor by name. When deleting, each directory
+    /// must belong to root or to `principal` and must not be shared writable.
+    fn verify_chain_as(&self, deleting: bool, principal: u32) -> Result<()> {
         let mut child = self;
         let mut within_home = true;
         let mut trusted_child_owner = false;
         loop {
             if deleting {
                 let stat = fs::fstat(&child.fd)?;
-                let trusted_owner = stat.st_uid == 0 || stat.st_uid == getuid().as_raw();
+                let trusted_owner = stat.st_uid == 0 || stat.st_uid == principal;
                 let sticky_system_ancestor = !within_home
                     && stat.st_uid == 0
                     && stat.st_mode & 0o1000 != 0
@@ -258,6 +278,26 @@ impl PinnedDirectory {
             child = &parent.directory;
         }
     }
+
+    /// A closed directory can be changed only by `owner`. Privileged removal
+    /// is limited to entries of such directories so the principal cannot
+    /// replace a leaf between its final identity check and `unlinkat`.
+    fn require_closed(&self, owner: u32) -> Result<()> {
+        let stat = fs::fstat(&self.fd)?;
+        if stat.st_uid != owner || stat.st_mode & 0o022 != 0 || sys::has_allow_acl(&self.fd)? {
+            return Err(FsError::UnprivilegedParent);
+        }
+        Ok(())
+    }
+}
+
+/// Who may delete, and which directories count as closed to the principal.
+#[derive(Clone, Copy)]
+struct Authority {
+    principal: u32,
+    /// Required owner of the directory that holds the removed entry. The
+    /// ordinary adapter sets none. The elevated helper sets root.
+    closed_owner: Option<u32>,
 }
 
 pub struct Directory {
@@ -298,22 +338,53 @@ impl Directory {
     pub(crate) fn delete_verified(&self, name: &OsStr, expected: EntryMetadata) -> Result<()> {
         let name = component(name)?;
         ensure_standard_user()?;
-        self.pinned.verify_chain(true)?;
-        let (stat, _leaf) = sys::inspect(&self.pinned.fd, &name).map_err(changed_if_missing)?;
+        let authority = Authority {
+            principal: getuid().as_raw(),
+            closed_owner: None,
+        };
+        self.delete_with(&name, expected, authority)
+    }
+
+    /// Check the whole chain, the closed-parent rule and the leaf. The leaf
+    /// must still have the identity and type that the caller approved.
+    fn verify_delete_target(
+        &self,
+        name: &CStr,
+        expected: EntryMetadata,
+        authority: Authority,
+    ) -> Result<EntryMetadata> {
+        self.pinned.verify_chain_as(true, authority.principal)?;
+        if let Some(owner) = authority.closed_owner {
+            self.pinned.require_closed(owner)?;
+        }
+        let (stat, _leaf) = sys::inspect(&self.pinned.fd, name).map_err(changed_if_missing)?;
         let actual = metadata(&stat)?;
         if actual.identity != expected.identity || actual.kind != expected.kind {
             return Err(FsError::Changed);
         }
-        self.pinned.verify_chain(true)?;
-        let current = self.inspect_component(&name).map_err(changed_if_missing)?;
-        if current.identity != actual.identity || current.kind != actual.kind {
-            return Err(FsError::Changed);
+        // A file with another name is an alias. Privileged removal refuses it.
+        if authority.closed_owner.is_some()
+            && actual.kind == EntryKind::File
+            && link_count(&stat) != 1
+        {
+            return Err(FsError::UnsafeEntry);
         }
-        let flags = match actual.kind {
+        Ok(actual)
+    }
+
+    fn delete_with(
+        &self,
+        name: &CStr,
+        expected: EntryMetadata,
+        authority: Authority,
+    ) -> Result<()> {
+        let actual = self.verify_delete_target(name, expected, authority)?;
+        let current = self.verify_delete_target(name, actual, authority)?;
+        let flags = match current.kind {
             EntryKind::Directory => AtFlags::REMOVEDIR,
             EntryKind::File => AtFlags::empty(),
         };
-        Ok(fs::unlinkat(&self.pinned.fd, &name, flags)?)
+        Ok(fs::unlinkat(&self.pinned.fd, name, flags)?)
     }
 
     /// Stream entries with bounded memory. Links, special entries and mount
@@ -411,6 +482,11 @@ fn changed_if_missing(error: FsError) -> FsError {
         }
         other => other,
     }
+}
+
+#[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
+fn link_count(stat: &fs::Stat) -> u64 {
+    u64::from(stat.st_nlink)
 }
 
 #[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.

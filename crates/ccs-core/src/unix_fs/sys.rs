@@ -213,3 +213,53 @@ pub(super) fn account_home(uid: u32) -> Result<PathBuf> {
         return Ok(std::ffi::OsStr::from_bytes(directory.to_bytes()).into());
     }
 }
+
+/// Effective user ID of the process that connected this stream socket. The
+/// kernel records it when the peer connects, so the peer cannot choose it.
+#[cfg(target_os = "linux")]
+pub(super) fn peer_uid(socket: &impl std::os::fd::AsRawFd) -> Result<u32> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the socket descriptor is live and the output structure is
+    // writable. The reported length describes that structure exactly.
+    let code = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut credentials).cast(),
+            &mut length,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if length as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(FsError::Changed);
+    }
+    Ok(credentials.uid)
+}
+
+/// Effective user ID of the process that connected this stream socket. The
+/// kernel records it when the peer connects, so the peer cannot choose it.
+#[cfg(target_os = "macos")]
+pub(super) fn peer_uid(socket: &impl std::os::fd::AsRawFd) -> Result<u32> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: the socket descriptor is live and both outputs are writable.
+    let code = unsafe { libc::getpeereid(socket.as_raw_fd(), &mut euid, &mut egid) };
+    if code != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(euid)
+}
+
+/// Replace the process file creation mask and return the previous mask.
+pub(super) fn set_umask(mask: libc::mode_t) -> libc::mode_t {
+    // SAFETY: umask only changes this process's creation mask and cannot fail.
+    unsafe { libc::umask(mask) }
+}
