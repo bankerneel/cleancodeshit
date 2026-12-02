@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use ccs_core::{ActionId, Catalog, Platform, Risk};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State, WindowEvent, utils::config::HeaderSource};
+use tauri::{AppHandle, Manager, State, WindowEvent};
 
 mod scan;
 
@@ -206,27 +206,15 @@ async fn open_creator_website() -> Result<(), PreviewError> {
 }
 
 fn main() -> ExitCode {
-    let env_is_one = |name: &str| std::env::var_os(name).is_some_and(|value| value == "1");
-    let mode = if cfg!(target_os = "linux") && env_is_one("CCS_DESKTOP_GATE") {
+    let mode = if cfg!(target_os = "linux")
+        && std::env::var_os("CCS_DESKTOP_GATE").is_some_and(|value| value == "1")
+    {
         PreviewMode::LinuxGate
-    } else if env_is_one("CCS_DESKTOP_DEMO") {
+    } else if std::env::var_os("CCS_DESKTOP_DEMO").is_some_and(|value| value == "1") {
         PreviewMode::Demo
     } else {
         PreviewMode::Live
     };
-    let mut context = tauri::generate_context!();
-    if mode == PreviewMode::LinuxGate && env_is_one("CCS_DESKTOP_ISOLATION_PROBE") {
-        // Use the ordinary own-origin response path for this isolated CI run.
-        let headers = context
-            .config_mut()
-            .app
-            .security
-            .headers
-            .get_or_insert_default();
-        headers.cross_origin_opener_policy = Some(HeaderSource::Inline("same-origin".to_owned()));
-        headers.cross_origin_embedder_policy =
-            Some(HeaderSource::Inline("require-corp".to_owned()));
-    }
     let result = tauri::Builder::default()
         .manage(mode)
         .manage(scan::ScanRuns::default())
@@ -244,7 +232,7 @@ fn main() -> ExitCode {
             finish_linux_gate,
             open_creator_website
         ])
-        .run(context);
+        .run(tauri::generate_context!());
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
