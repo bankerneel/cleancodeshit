@@ -85,6 +85,7 @@ button:not(:disabled):hover { border-color: var(--yellow); }
 
 .items {
   position: relative;
+  contain: strict;
   height: clamp(150px, calc(100vh - 355px), 520px);
   overflow: auto;
   overflow-anchor: none;
@@ -96,8 +97,10 @@ main[data-phase="result"] .items { height: clamp(150px, calc(100vh - 400px), 480
 .spacer { position: relative; }
 .item, .group {
   position: absolute;
+  top: 0;
   inset-inline: 0;
   height: 52px;
+  contain: layout paint;
   padding-inline: 12px;
   display: grid;
   align-items: center;

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { CleanOutcome, ItemInfo, ItemStatus, Risk, RunEvent, Totals } from "./events.ts";
-import { gateCatalog, isPresetItem, needsTypedYes, replayClean, replayScan } from "./mock.ts";
+import { gateCatalog, isPresetItem, replayClean, replayScan } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
 import { VirtualList } from "./virtual-list.ts";
 import { playVortex } from "./vortex.ts";
@@ -46,10 +46,10 @@ function measured(totals: Totals): number {
 }
 
 export class Desktop {
-  readonly list = new VirtualList<Row>(byId("items"), (row, index) => this.createRow(row, index));
+  readonly list = new VirtualList<Row>(byId("items"), () => this.createRow());
   readonly mediaPreference = matchMedia("(prefers-reduced-motion: reduce)");
   private readonly items = new Map<string, Item>();
-  private readonly selected = new Set<string>();
+  private readonly selected = new Set<Item>();
   private readonly danger = byId<HTMLInputElement>("danger");
   private readonly dry = byId<HTMLInputElement>("dry-run");
   private readonly simple = byId<HTMLInputElement>("simple");
@@ -57,6 +57,7 @@ export class Desktop {
   private readonly cancel = byId<HTMLButtonElement>("cancel");
   private readonly canvas = byId<HTMLCanvasElement>("vortex");
   private phase: Phase = "scan";
+  private rowSerial = 0;
   private serial = 0;
   private run?: Run;
   private animation?: AbortController;
@@ -70,7 +71,6 @@ export class Desktop {
   private lastAction: Promise<void> = Promise.resolve();
 
   constructor(private readonly catalog: SampleItem[]) {
-    this.primary.disabled = false;
     byId("subtitle").textContent = "Replay a scan of developer caches.";
     this.primary.addEventListener("click", () => {
       this.lastAction = this.phase === "review" ? this.clean() : this.scan();
@@ -83,6 +83,7 @@ export class Desktop {
     this.dry.addEventListener("change", () => this.updateSelection());
     this.simple.addEventListener("change", () => this.updateMotion());
     this.mediaPreference.addEventListener("change", () => this.updateMotion());
+    this.primary.disabled = false;
   }
 
   settled(): Promise<void> {
@@ -237,7 +238,8 @@ export class Desktop {
       for (const item of this.items.values()) groups[item.info.risk].push(item);
       for (const risk of risks) {
         const group = groups[risk];
-        rows.push({ risk, count: group.length }, ...group);
+        rows.push({ risk, count: group.length });
+        for (const item of group) rows.push(item);
       }
       this.list.setRows(rows);
       this.endRun("Preview cleanup");
@@ -256,19 +258,22 @@ export class Desktop {
     this.selected.clear();
     if (preset !== "clear") {
       for (const item of this.items.values()) {
-        if (item.status === "complete" && isPresetItem(item.info, preset)) this.selected.add(item.info.id);
+        if (item.status === "complete" && isPresetItem(item.info, preset)) this.selected.add(item);
       }
     }
     this.updateSelection();
   }
 
   private updateSelection(): void {
-    const items = [...this.selected].map(id => this.items.get(id)!);
-    this.typedNeeded = needsTypedYes(items.map(item => item.info));
+    this.typedNeeded = false;
+    let estimated = 0;
+    for (const item of this.selected) {
+      if (item.info.risk === "danger") this.typedNeeded = true;
+      estimated += measured(item.totals);
+    }
     this.danger.value = "";
     byId("confirmation").hidden = !this.typedNeeded;
-    const estimated = items.reduce((sum, item) => sum + measured(item.totals), 0);
-    byId("selection").textContent = `${items.length} selected · ${bytes(estimated)} estimated`;
+    byId("selection").textContent = `${this.selected.size} selected · ${bytes(estimated)} estimated`;
     this.updateConfirmation();
     this.list.invalidate();
   }
@@ -280,7 +285,7 @@ export class Desktop {
 
   private async clean(): Promise<void> {
     if (this.run || this.primary.disabled) return;
-    const items = [...this.selected].map(id => this.items.get(id)!);
+    const items = [...this.selected];
     const dryRun = this.dry.checked;
     this.done = 0;
     this.freed = 0;
@@ -317,49 +322,63 @@ export class Desktop {
     this.endRun("Scan again");
   }
 
-  private createRow(row: Row, index: number) {
+  private createRow() {
     const node = document.createElement("div");
-    if ("risk" in row) {
-      node.className = "group";
-      const label = document.createElement("strong");
-      label.className = row.risk;
-      label.textContent = row.risk;
-      const count = document.createElement("span");
-      count.textContent = `${row.count} item${row.count === 1 ? "" : "s"}`;
-      node.append(label, count);
-      return { node, update: () => {} };
-    }
-
-    node.className = "item";
+    node.tabIndex = -1;
+    node.setAttribute("role", "listitem");
+    const risk = document.createElement("strong");
+    const count = document.createElement("span");
     const check = document.createElement("input");
     check.type = "checkbox";
-    check.id = `item-${index}`;
+    check.id = `item-${++this.rowSerial}`;
     const label = document.createElement("label");
     label.htmlFor = check.id;
-    label.textContent = row.info.label;
-    label.title = row.info.label;
     const name = document.createElement("div");
     const status = document.createElement("small");
     name.append(label, status);
     const value = document.createElement("div");
     value.className = "value";
-    node.append(check, name, value);
+    node.append(risk, count, check, name, value);
     name.style.gridColumn = "2";
+    let row: Row | undefined;
+    let phase: Phase | undefined;
+    let totals: Totals | undefined;
+    let outcome: CleanOutcome | undefined;
+    let held: number | undefined;
     check.addEventListener("change", () => {
-      if (check.checked) this.selected.add(row.info.id);
-      else this.selected.delete(row.info.id);
+      if (!row || "risk" in row) return;
+      if (check.checked) this.selected.add(row);
+      else this.selected.delete(row);
       this.updateSelection();
     });
-    let previous: { phase: Phase; totals: Totals; outcome?: CleanOutcome; held?: number } | undefined;
     return {
       node,
       update: (updated: Row) => {
-        if ("risk" in updated) return;
-        const selected = this.selected.has(updated.info.id);
+        const rebound = row !== updated;
+        row = updated;
+        if ("risk" in updated) {
+          if (!rebound) return;
+          node.className = "group";
+          risk.hidden = count.hidden = false;
+          check.hidden = name.hidden = value.hidden = true;
+          risk.className = risk.textContent = updated.risk;
+          count.textContent = `${updated.count} item${updated.count === 1 ? "" : "s"}`;
+          return;
+        }
+        if (rebound) {
+          node.className = "item";
+          risk.hidden = count.hidden = true;
+          name.hidden = value.hidden = false;
+          label.title = label.textContent = updated.info.label;
+        }
+        const selected = this.selected.has(updated);
         if (check.checked !== selected) check.checked = selected;
-        if (previous?.phase === this.phase && previous.totals === updated.totals
-            && previous.outcome === updated.outcome && previous.held === updated.held) return;
-        previous = { phase: this.phase, totals: updated.totals, outcome: updated.outcome, held: updated.held };
+        if (!rebound && phase === this.phase && totals === updated.totals
+            && outcome === updated.outcome && held === updated.held) return;
+        phase = this.phase;
+        totals = updated.totals;
+        outcome = updated.outcome;
+        held = updated.held;
         const hidden = this.phase !== "review";
         const disabled = !updated.info.selectable || updated.status !== "complete";
         if (check.hidden !== hidden) check.hidden = hidden;
@@ -389,16 +408,29 @@ function showAbout(show: boolean): void {
 
 byId("about-open").addEventListener("click", () => showAbout(byId("about").hidden));
 byId("about-back").addEventListener("click", () => showAbout(false));
-byId("creator-site").addEventListener("click", async () => {
+const creatorSite = byId<HTMLButtonElement>("creator-site");
+creatorSite.addEventListener("click", async () => {
   const error = byId("about-error");
   error.hidden = true;
+  creatorSite.disabled = true;
   try {
     await invoke("open_creator_website");
   } catch {
     error.textContent = "Could not open the website.";
     error.hidden = false;
+  } finally {
+    creatorSite.disabled = false;
   }
 });
+
+export function afterRenderOpportunity(): Promise<number> {
+  return new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now())));
+  });
+}
+
+// The first opportunity may arrive while the catalog is still loading.
+const firstRenderOpportunity = afterRenderOpportunity();
 
 async function start(): Promise<void> {
   try {
@@ -406,8 +438,9 @@ async function start(): Promise<void> {
     if (!preview.items.length) throw new Error("empty catalog");
     const desktop = new Desktop(preview.linux_gate ? gateCatalog(preview.items) : preview.items);
     if (preview.linux_gate) {
+      const interactive = performance.now();
       const { runGate } = await import("./linux-gate.ts");
-      await runGate(desktop);
+      await runGate(desktop, await firstRenderOpportunity, interactive);
     }
   } catch {
     byId("subtitle").textContent = "Could not start the desktop preview.";

@@ -4,6 +4,9 @@
 )]
 #![deny(unsafe_code)]
 
+use std::io::{self, Write};
+use std::process::ExitCode;
+
 use ccs_core::{ActionId, Catalog, Platform, Risk};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
@@ -25,6 +28,17 @@ struct Preview {
 
 struct LinuxGate(bool);
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PreviewError {
+    CatalogUnavailable,
+    GateDisabled,
+    GateOutputFailed,
+    InvalidGateReport,
+    WebsiteOpenFailed,
+    WorkerFailed,
+}
+
 fn availability(action: ActionId) -> Option<&'static str> {
     match action {
         ActionId::RemoveEntries | ActionId::RemoveStaleArtifacts => None,
@@ -35,8 +49,16 @@ fn availability(action: ActionId) -> Option<&'static str> {
 }
 
 #[tauri::command]
-fn preview_catalog(gate: State<'_, LinuxGate>) -> Result<Preview, &'static str> {
-    let catalog = Catalog::builtin().map_err(|_| "The sample catalog could not be loaded.")?;
+async fn preview_catalog(gate: State<'_, LinuxGate>) -> Result<Preview, PreviewError> {
+    let linux_gate = gate.0;
+    let items = tauri::async_runtime::spawn_blocking(sample_items)
+        .await
+        .map_err(|_| PreviewError::WorkerFailed)??;
+    Ok(Preview { items, linux_gate })
+}
+
+fn sample_items() -> Result<Vec<SampleItem>, PreviewError> {
+    let catalog = Catalog::builtin().map_err(|_| PreviewError::CatalogUnavailable)?;
     let items = if cfg!(target_os = "windows") {
         catalog
             .windows
@@ -68,10 +90,7 @@ fn preview_catalog(gate: State<'_, LinuxGate>) -> Result<Preview, &'static str> 
             })
             .collect()
     };
-    Ok(Preview {
-        items,
-        linux_gate: gate.0,
-    })
+    Ok(items)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,6 +104,13 @@ struct FrameReport {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct GateReport {
+    first_paint_epoch_ms: Option<f64>,
+    first_contentful_paint_epoch_ms: Option<f64>,
+    first_render_opportunity_epoch_ms: Option<f64>,
+    interactive_epoch_ms: Option<f64>,
+    scan_input_ms: Option<f64>,
+    scroll_input_ms: Option<f64>,
+    clean_input_ms: Option<f64>,
     entries: u32,
     mounted_rows: u32,
     idle: Option<FrameReport>,
@@ -96,36 +122,80 @@ struct GateReport {
     error: Option<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GatePhase {
+    IdleStart,
+    IdleEnd,
+    ScanStart,
+    ScanEnd,
+}
+
+async fn write_gate_line<T: Serialize + Send + 'static>(
+    prefix: &'static str,
+    data: T,
+) -> Result<(), PreviewError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let json = serde_json::to_string(&data).map_err(|_| PreviewError::InvalidGateReport)?;
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{prefix} {json}")
+            .and_then(|()| stdout.flush())
+            .map_err(|_| PreviewError::GateOutputFailed)
+    })
+    .await
+    .map_err(|_| PreviewError::WorkerFailed)?
+}
+
 #[tauri::command]
-fn finish_linux_gate(
+async fn mark_linux_gate_phase(
+    gate: State<'_, LinuxGate>,
+    phase: GatePhase,
+) -> Result<(), PreviewError> {
+    if !gate.0 {
+        return Err(PreviewError::GateDisabled);
+    }
+    write_gate_line("CCS_DESKTOP_PHASE", phase).await
+}
+
+#[tauri::command]
+async fn finish_linux_gate(
     app: AppHandle,
     gate: State<'_, LinuxGate>,
     report: GateReport,
-) -> Result<(), &'static str> {
+) -> Result<(), PreviewError> {
     if !gate.0 {
-        return Err("The Linux gate is disabled.");
+        return Err(PreviewError::GateDisabled);
     }
-    let json = serde_json::to_string(&report).map_err(|_| "Invalid Linux gate report.")?;
-    println!("CCS_DESKTOP_GATE {json}");
+    write_gate_line("CCS_DESKTOP_GATE", report).await?;
     app.exit(0);
     Ok(())
 }
 
 #[tauri::command]
-fn open_creator_website() -> Result<(), &'static str> {
-    open::that_detached("https://neelbanker.com").map_err(|_| "Could not open the website.")
+async fn open_creator_website() -> Result<(), PreviewError> {
+    tauri::async_runtime::spawn_blocking(|| open::that_detached("https://neelbanker.com"))
+        .await
+        .map_err(|_| PreviewError::WorkerFailed)?
+        .map_err(|_| PreviewError::WebsiteOpenFailed)
 }
 
-fn main() {
+fn main() -> ExitCode {
     let linux_gate = cfg!(target_os = "linux")
         && std::env::var_os("CCS_DESKTOP_GATE").is_some_and(|value| value == "1");
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .manage(LinuxGate(linux_gate))
         .invoke_handler(tauri::generate_handler![
             preview_catalog,
+            mark_linux_gate_phase,
             finish_linux_gate,
             open_creator_website
         ])
-        .run(tauri::generate_context!())
-        .expect("could not start the desktop preview");
+        .run(tauri::generate_context!());
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Could not start the desktop preview: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

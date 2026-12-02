@@ -67,7 +67,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy --no-self-update
           rustup target add --toolchain "$TOOLCHAIN" "$CCS_TARGET"
           rustup override set "$TOOLCHAIN"
           cargo --version
@@ -86,6 +86,7 @@ jobs:
           npm ci
           npm test
       - name: Bundle preview with local Tauri CLI
+        id: package
         working-directory: apps/desktop
         shell: bash
         run: |
@@ -117,8 +118,25 @@ jobs:
           path: ${{ matrix.artifact }}
           if-no-files-found: error
           retention-days: 14
+      - name: Report app and installer sizes
+        shell: bash
+        run: |
+          set -eu
+          release="target/$CCS_TARGET/release"
+          executable="$release/cleancodeshit-desktop"
+          case "$RUNNER_OS" in
+            Windows) files=("$release/bundle/nsis/"*.exe); executable+=.exe ;;
+            macOS) files=("$release/bundle/macos/Clean Code Shit.app" "$release/bundle/dmg/"*.dmg) ;;
+            Linux) files=("$release/bundle/appimage/"*.AppImage "$release/bundle/deb/"*.deb) ;;
+          esac
+          node apps/desktop/scripts/package-sizes.mjs "$CCS_TARGET" "$executable" "${files[@]}"
+      - name: Lint enabled desktop runtime
+        shell: bash
+        run: |
+          cargo clippy --locked --release --all-targets -p ccs-desktop \
+            --features desktop-runtime --target "$CCS_TARGET" -- -D warnings
       - name: Run installed Linux preview under X11 and Wayland
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && steps.package.outcome == 'success' && !cancelled()
         shell: bash
         run: |
           set -eu
