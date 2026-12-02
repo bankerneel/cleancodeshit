@@ -7,6 +7,8 @@ use crate::run::{
 };
 use crate::{ActionId, Catalog, Platform, Target, WindowsStatus};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
 #[cfg(windows)]
 mod windows;
 
@@ -64,6 +66,29 @@ fn scan_items(
     }
     #[cfg(windows)]
     let backend = windows::Backend::open(request.workers)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let backend = unix::Backend::open(platform, request.workers)?;
+
+    scan_candidates(request, candidates, events, cancel, |candidate, report| {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            backend.probe(candidate, cancel, report)
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (candidate.roots, report);
+            Probe::unavailable("native filesystem adapter pending")
+        }
+    })
+}
+
+fn scan_candidates(
+    request: &ScanRequest,
+    candidates: Vec<Candidate<'_>>,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+    mut probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
+) -> Result<ScanSnapshot, RunError> {
     events(Event::ScanStarted {
         run_id: request.run_id.clone(),
         items: candidates.iter().map(|item| item.info.clone()).collect(),
@@ -84,20 +109,11 @@ fn scan_items(
         };
         let mut probe = match candidate.availability {
             Some(reason) => Probe::unavailable(reason),
-            None => {
-                #[cfg(windows)]
-                {
-                    backend.probe(&candidate, cancel, &mut report)
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = candidate.roots;
-                    Probe::unavailable("native filesystem adapter pending")
-                }
-            }
+            None => probe_candidate(&candidate, &mut report),
         };
         cancel.check()?;
         report(probe.totals);
+        cancel.check()?;
         if probe.status != ItemStatus::Complete && probe.totals.entries == 0 {
             probe.totals.allocated_bytes = None;
         }

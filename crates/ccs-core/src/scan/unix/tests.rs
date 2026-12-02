@@ -1,0 +1,140 @@
+use std::fs;
+use std::os::unix::fs::symlink;
+
+use super::*;
+use crate::Catalog;
+use crate::run::{Event, Operation, ScanRequest, complete_run};
+use crate::scan::{candidates, scan_candidates};
+
+fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
+    let space = tempfile::tempdir().unwrap();
+    let home = space.path().canonicalize().unwrap().join("home");
+    fs::create_dir(&home).unwrap();
+    let backend = Backend {
+        home: UnixHome::open(&home).unwrap(),
+        platform: Platform::Linux,
+        workers: 2,
+    };
+    (space, home, backend)
+}
+
+#[test]
+fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
+    let (space, home, backend) = fixture();
+    let cache = home.join(".bun/install/cache");
+    fs::create_dir_all(cache.join(".git")).unwrap();
+    fs::write(cache.join(".git/ignored"), [0; 23]).unwrap();
+    let sparse = fs::File::create(cache.join("sparse")).unwrap();
+    sparse.set_len(1024 * 1024).unwrap();
+    let outside = space.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("sentinel"), [0; 31]).unwrap();
+    symlink(&outside, cache.join("outside-link")).unwrap();
+    symlink(&cache, home.join(".codex")).unwrap();
+    let pip = home.join(".cache/pip");
+    fs::create_dir_all(pip.join("wheels")).unwrap();
+    fs::write(pip.join("wheels/package.whl"), b"wheel").unwrap();
+    fs::write(pip.join("ignored"), b"not a cache leaf").unwrap();
+
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Linux);
+    let probe = |id: &str, configured: fn(&str) -> bool| {
+        let item = candidates.iter().find(|item| item.info.id == id).unwrap();
+        backend.probe_with(item, &CancellationToken::default(), &mut |_| {}, configured)
+    };
+    let bun = probe("bun", |_| false);
+    assert_eq!(bun.status, ItemStatus::Incomplete);
+    assert!(bun.detail.unwrap().contains("symlink"));
+    assert_eq!(bun.totals.entries, 1);
+    assert_eq!(bun.totals.logical_bytes, 1024 * 1024);
+    assert!(bun.totals.allocated_bytes.unwrap() < bun.totals.logical_bytes);
+    let codex = probe("codex_logs", |_| false);
+    assert_eq!(codex.status, ItemStatus::Incomplete);
+    assert_eq!(codex.totals.entries, 0);
+    assert_eq!(probe("cargo", |_| false).status, ItemStatus::Missing);
+    let pip = probe("pip", |_| false);
+    assert_eq!(pip.status, ItemStatus::Complete);
+    assert_eq!(pip.totals.logical_bytes, 5);
+    assert_eq!(
+        probe("pip", |name| name == "XDG_CACHE_HOME").status,
+        ItemStatus::Unavailable
+    );
+    assert_eq!(
+        probe("codex_history", |_| false).status,
+        ItemStatus::Unavailable
+    );
+    assert_eq!(fs::read(outside.join("sentinel")).unwrap(), [0; 31]);
+}
+
+#[test]
+fn respects_target_platforms_and_refuses_unbounded_roots() {
+    let catalog = Catalog::builtin().unwrap();
+    for (platform, prefix) in [
+        (Platform::Linux, ".config/Code"),
+        (Platform::Macos, "Library/Application Support/Code"),
+    ] {
+        let candidates = candidates(&catalog, platform);
+        let code = candidates
+            .iter()
+            .find(|item| item.info.id == "vscode")
+            .unwrap();
+        let paths = paths(code, platform, |_| false).unwrap();
+        assert_eq!(paths.len(), 4);
+        assert!(paths.iter().all(|path| path.starts_with(prefix)));
+    }
+    let item = candidates(&catalog, Platform::Linux)
+        .into_iter()
+        .find(|item| item.info.id == "bun")
+        .unwrap();
+    for path in ["", ".", "a/../b", "/tmp", "a/.GIT/b", "a/*"] {
+        let mut roots = item.roots.to_vec();
+        roots[0].path = path.to_owned();
+        let candidate = Candidate {
+            info: item.info.clone(),
+            roots: &roots,
+            availability: None,
+        };
+        assert!(paths(&candidate, Platform::Linux, |_| false).is_err());
+    }
+}
+
+#[test]
+fn cancellation_during_fake_home_scan_emits_one_terminal_event() {
+    let (_space, home, backend) = fixture();
+    let cache = home.join(".bun/install/cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("entry"), b"fixture").unwrap();
+    let request = ScanRequest {
+        run_id: "fixture".to_owned(),
+        item_ids: Vec::new(),
+        workers: Some(2),
+    };
+    let catalog = Catalog::builtin().unwrap();
+    let items = candidates(&catalog, Platform::Linux)
+        .into_iter()
+        .filter(|item| item.info.id == "bun")
+        .collect();
+    let cancel = CancellationToken::default();
+    let mut events = Vec::new();
+    let mut sink = |event| {
+        if matches!(event, Event::ItemProgress { .. }) {
+            cancel.cancel();
+        }
+        events.push(event);
+    };
+    let result = scan_candidates(&request, items, &mut sink, &cancel, |item, progress| {
+        backend.probe_with(item, &cancel, progress, |_| false)
+    });
+    assert_eq!(
+        complete_run(request.run_id, Operation::Scan, &mut sink, result).unwrap_err(),
+        RunError::Cancelled
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Event::ScanStarted { .. },
+            Event::ItemProgress { .. },
+            Event::Cancelled { .. }
+        ]
+    ));
+}

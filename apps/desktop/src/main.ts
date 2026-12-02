@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { CleanOutcome, ItemInfo, ItemStatus, Risk, RunEvent, Totals } from "./events.ts";
+import { liveRunId, scanLive } from "./live.ts";
 import { gateCatalog, isPresetItem, replayClean, replayScan } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
 import { VirtualList } from "./virtual-list.ts";
@@ -26,6 +27,10 @@ const outcomeLabels: Record<CleanOutcome, string> = {
   cleaned: "Simulated cleanup", needs_elevation: "Needs admin", skipped: "Skipped",
   failed: "Failed", cancelled: "Cancelled", dry_run: "Would be cleaned",
 };
+const scanStatusLabels: Record<Item["status"], string> = {
+  waiting: "Waiting", scanning: "Scanning", complete: "Complete", missing: "Not found",
+  unavailable: "Unavailable", incomplete: "Incomplete",
+};
 const units = ["B", "KiB", "MiB", "GiB", "TiB"];
 const sizeFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 
@@ -43,6 +48,10 @@ function bytes(value: number | null | undefined): string {
 
 function measured(totals: Totals): number {
   return totals.allocated_bytes ?? totals.logical_bytes;
+}
+
+function hasMeasurement(item: Item): boolean {
+  return item.status === "complete" || item.totals.entries !== 0;
 }
 
 export class Desktop {
@@ -70,10 +79,21 @@ export class Desktop {
   private typedNeeded = false;
   private lastAction: Promise<void> = Promise.resolve();
 
-  constructor(private readonly catalog: SampleItem[]) {
-    byId("subtitle").textContent = "Replay a scan of developer caches.";
+  constructor(private readonly catalog: SampleItem[] | null) {
+    if (catalog) {
+      byId("preview-label").textContent = "Simulation preview. Uses sample data and leaves your files untouched.";
+      byId("title").textContent = "Scan sample caches";
+      byId("subtitle").textContent = "Replay a scan of developer caches.";
+      this.primary.textContent = "Start sample scan";
+    } else {
+      byId("preview-label").textContent = "Read-only preview. Cleanup and admin actions are disabled.";
+      byId("subtitle").textContent = "Check supported cache and log locations in your home.";
+      for (const step of document.querySelectorAll<HTMLElement>("[data-step=clean], [data-step=result]")) {
+        step.hidden = true;
+      }
+    }
     this.primary.addEventListener("click", () => {
-      this.lastAction = this.phase === "review" ? this.clean() : this.scan();
+      this.lastAction = this.catalog && this.phase === "review" ? this.clean() : this.scan();
     });
     this.cancel.addEventListener("click", () => this.run?.control.abort());
     byId("safe").addEventListener("click", () => this.preset("safe"));
@@ -111,17 +131,18 @@ export class Desktop {
       if (step.dataset.step === phase) step.setAttribute("aria-current", "step");
       else step.removeAttribute("aria-current");
     });
-    for (const screen of ["review", "clean", "result"]) byId(screen).hidden = phase !== screen;
+    for (const screen of ["review", "clean", "result"]) byId(screen).hidden = !this.catalog || phase !== screen;
     this.list.viewport.hidden = phase === "clean";
     this.list.viewport.setAttribute("aria-label", `${phase} items`);
-    byId("selection").hidden = phase !== "review";
-    byId("confirmation").hidden = phase !== "review" || !this.typedNeeded;
+    byId("selection").hidden = !this.catalog || phase !== "review";
+    byId("confirmation").hidden = !this.catalog || phase !== "review" || !this.typedNeeded;
     byId("metric").hidden = phase === "clean";
   }
 
   private startRun(operation: "scan" | "clean"): Run {
     this.showError();
-    const run = { id: `${operation}-${++this.serial}`, control: new AbortController() };
+    const id = this.catalog ? `${operation}-${++this.serial}` : liveRunId();
+    const run = { id, control: new AbortController() };
     this.run = run;
     this.cancel.disabled = false;
     this.cancel.hidden = false;
@@ -142,6 +163,22 @@ export class Desktop {
     byId("amount-label").textContent = label;
   }
 
+  private setLiveMetric(): void {
+    let allocated: number | null = null;
+    let unknown = false;
+    for (const item of this.items.values()) {
+      if (!hasMeasurement(item)) continue;
+      if (item.totals.allocated_bytes === null) unknown = true;
+      else allocated = (allocated ?? 0) + item.totals.allocated_bytes;
+    }
+    this.setMetric(this.scanBytes, `Logical size / ${this.scanned}/${this.items.size} checked`);
+    const amount = byId("allocated-amount");
+    amount.textContent = unknown && allocated !== null
+      ? `Allocated size ${bytes(allocated)} (partial)`
+      : `Allocated size ${bytes(allocated)}`;
+    amount.hidden = false;
+  }
+
   private readonly receive = (events: RunEvent[]): void => {
     if (!this.run) return;
     let lastCleanProgress: Extract<RunEvent, { type: "clean_progress" }> | undefined;
@@ -160,7 +197,8 @@ export class Desktop {
         case "item_done": {
           const item = this.items.get(event.item_id);
           if (!item) break;
-          this.scanBytes += measured(event) - measured(item.totals);
+          this.scanBytes += this.catalog ? measured(event) - measured(item.totals)
+            : event.logical_bytes - item.totals.logical_bytes;
           item.totals = event;
           if (event.type === "item_done") {
             this.scanned++;
@@ -203,7 +241,8 @@ export class Desktop {
       }
     }
     if (this.phase === "scan") {
-      this.setMetric(this.scanBytes, `${this.scanned}/${this.items.size} sample items checked`);
+      if (this.catalog) this.setMetric(this.scanBytes, `${this.scanned}/${this.items.size} sample items checked`);
+      else this.setLiveMetric();
       this.list.invalidate();
     } else {
       if (lastCleanProgress) {
@@ -227,12 +266,21 @@ export class Desktop {
     this.scanBytes = 0;
     this.diskBefore = null;
     this.diskAfter = null;
-    this.setPhase("scan", "Scanning sample caches", "Sample sizes update as items are checked.");
+    const sample = this.catalog !== null;
+    this.setPhase("scan", sample ? "Scanning sample caches" : "Scanning developer caches",
+      sample ? "Sample sizes update as items are checked." : "Checking supported locations in your home.");
+    if (!sample) {
+      this.list.setRows([]);
+      this.setLiveMetric();
+    }
     const run = this.startRun("scan");
-    await replayScan(run.id, this.catalog, this.receive, run.control.signal);
+    if (this.catalog) await replayScan(run.id, this.catalog, this.receive, run.control.signal);
+    else await scanLive(run.id, this.receive, run.control.signal);
     const terminal = run.terminal;
     if (terminal?.type === "done") {
-      this.setPhase("review", "Review sample items", "All selects available safe and caution items. Select danger items individually.");
+      this.setPhase("review", sample ? "Review sample items" : "Review scan results",
+        sample ? "All selects available safe and caution items. Select danger items individually."
+          : "Sizes cover measured entries in the supported locations.");
       const rows: Row[] = [];
       const groups: Record<Risk, Item[]> = { safe: [], caution: [], danger: [] };
       for (const item of this.items.values()) groups[item.info.risk].push(item);
@@ -242,14 +290,16 @@ export class Desktop {
         for (const item of group) rows.push(item);
       }
       this.list.setRows(rows);
-      this.endRun("Preview cleanup");
-      this.preset("safe");
+      this.endRun(sample ? "Preview cleanup" : "Scan again");
+      if (sample) this.preset("safe");
     } else {
-      this.setPhase("scan", "Scan sample caches", terminal?.type === "cancelled" ? "Scan cancelled." : "Replay a scan of developer caches.");
+      this.setPhase("scan", sample ? "Scan sample caches" : "Scan developer caches",
+        terminal?.type === "cancelled" ? "Scan cancelled."
+          : sample ? "Replay a scan of developer caches." : "Check supported cache and log locations in your home.");
       this.list.setRows([]);
       this.list.viewport.hidden = true;
       byId("metric").hidden = true;
-      this.endRun("Start sample scan");
+      this.endRun(sample ? "Start sample scan" : "Start scan");
       if (terminal?.type === "error") this.showError(terminal.message);
     }
   }
@@ -284,7 +334,7 @@ export class Desktop {
   }
 
   private async clean(): Promise<void> {
-    if (this.run || this.primary.disabled) return;
+    if (!this.catalog || this.run || this.primary.disabled) return;
     const items = [...this.selected];
     const dryRun = this.dry.checked;
     this.done = 0;
@@ -338,6 +388,9 @@ export class Desktop {
     name.append(label, status);
     const value = document.createElement("div");
     value.className = "value";
+    const logical = document.createElement("div");
+    const allocated = document.createElement("small");
+    if (!this.catalog) value.append(logical, allocated);
     node.append(risk, count, check, name, value);
     name.style.gridColumn = "2";
     let row: Row | undefined;
@@ -379,12 +432,18 @@ export class Desktop {
         totals = updated.totals;
         outcome = updated.outcome;
         held = updated.held;
-        const hidden = this.phase !== "review";
+        const hidden = !this.catalog || this.phase !== "review";
         const disabled = !updated.info.selectable || updated.status !== "complete";
         if (check.hidden !== hidden) check.hidden = hidden;
         if (check.disabled !== disabled) check.disabled = disabled;
         status.classList.toggle("held", updated.held !== undefined);
-        if (this.phase === "result") {
+        if (!this.catalog) {
+          const label = updated.status === "complete" ? updated.info.group : scanStatusLabels[updated.status];
+          status.title = status.textContent = updated.detail ? `${label} - ${updated.detail}` : label;
+          const measured = hasMeasurement(updated);
+          logical.textContent = measured ? `${bytes(updated.totals.logical_bytes)} logical` : "";
+          allocated.textContent = measured ? `${bytes(updated.totals.allocated_bytes)} allocated` : "";
+        } else if (this.phase === "result") {
           status.textContent = updated.held !== undefined ? `Needs admin · ${bytes(updated.held)} held`
             : updated.outcome ? outcomeLabels[updated.outcome] : "Pending when stopped";
           value.textContent = updated.outcome === "dry_run" ? bytes(measured(updated.totals)) + " est."
@@ -434,10 +493,11 @@ const firstRenderOpportunity = afterRenderOpportunity();
 
 async function start(): Promise<void> {
   try {
-    const preview = await invoke<{ items: SampleItem[]; linux_gate: boolean }>("preview_catalog");
-    if (!preview.items.length) throw new Error("empty catalog");
-    const desktop = new Desktop(preview.linux_gate ? gateCatalog(preview.items) : preview.items);
-    if (preview.linux_gate) {
+    const preview = await invoke<{ items: SampleItem[]; mode: "live" | "demo" | "linux_gate" }>("preview_catalog");
+    if (preview.mode !== "live" && !preview.items.length) throw new Error("empty catalog");
+    const desktop = new Desktop(preview.mode === "live" ? null
+      : preview.mode === "linux_gate" ? gateCatalog(preview.items) : preview.items);
+    if (preview.mode === "linux_gate") {
       const interactive = performance.now();
       const { runGate } = await import("./linux-gate.ts");
       await runGate(desktop, await firstRenderOpportunity, interactive);

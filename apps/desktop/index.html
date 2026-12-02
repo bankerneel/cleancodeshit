@@ -22,8 +22,8 @@
       <button type="button" id="about-back">Back to preview</button>
     </section>
     <main id="preview-view">
-      <div class="preview">Simulation preview. Uses sample data and leaves your files untouched.</div>
-      <ol class="steps" aria-label="Cleanup steps">
+      <div id="preview-label" class="preview">Read-only preview.</div>
+      <ol class="steps" aria-label="Preview steps">
         <li data-step="scan" aria-current="step">Scan</li>
         <li data-step="review">Review</li>
         <li data-step="clean">Clean</li>
@@ -31,10 +31,13 @@
       </ol>
       <div class="heading">
         <div>
-          <h1 id="title" tabindex="-1">Scan sample caches</h1>
-          <p id="subtitle" role="status">Loading sample catalog…</p>
+          <h1 id="title" tabindex="-1">Scan developer caches</h1>
+          <p id="subtitle" role="status">Loading preview...</p>
         </div>
-        <div id="metric" class="metric" hidden><strong id="amount"></strong><span id="amount-label"></span></div>
+        <div id="metric" class="metric" hidden>
+          <strong id="amount"></strong><span id="amount-label"></span>
+          <span id="allocated-amount" hidden></span>
+        </div>
       </div>
       <p id="error" class="error" role="alert" hidden></p>
       <section id="review" aria-label="Cleanup selection" hidden>
@@ -62,7 +65,7 @@
           <div><button type="button" aria-describedby="admin-note" disabled>Use admin rights</button><p id="admin-note">Available after native approval is integrated.</p></div>
         </div>
       </section>
-      <div id="items" class="items" tabindex="0" role="list" aria-label="Sample scan items" hidden></div>
+      <div id="items" class="items" tabindex="0" role="list" aria-label="Scan items" hidden></div>
       <footer>
         <p id="selection" hidden></p>
         <div id="confirmation" class="confirmation" hidden>
@@ -71,7 +74,7 @@
         </div>
         <div class="actions">
           <button type="button" id="cancel" hidden>Cancel</button>
-          <button type="button" id="primary" class="primary" disabled>Start sample scan</button>
+          <button type="button" id="primary" class="primary" disabled>Start scan</button>
         </div>
       </footer>
     </main>

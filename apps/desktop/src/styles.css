@@ -75,6 +75,7 @@ h1 { font-size: clamp(22px, 4vw, 38px); }
 .metric { text-align: right; min-width: max-content; }
 .metric strong { display: block; color: var(--yellow); font: 400 clamp(20px, 3.7vw, 34px) / 1 var(--display); }
 .metric span { color: var(--soft); font-size: 11px; }
+#allocated-amount { display: block; }
 
 button { padding: 6px 12px; color: var(--paper); background: var(--ink2); border: 1px solid var(--line2); border-radius: 4px; }
 button:not(:disabled):hover { border-color: var(--yellow); }
@@ -120,6 +121,7 @@ main[data-phase="result"] .items { height: clamp(150px, calc(100vh - 400px), 480
 .group span, .item small { color: var(--soft); font-size: 11px; }
 .item label, .item small { display: block; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .item .value { text-align: right; }
+.item .value small { text-overflow: clip; }
 .item .held { color: var(--yellow); }
 
 #clean p { margin-bottom: 6px; }

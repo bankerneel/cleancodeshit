@@ -11,7 +11,7 @@ pub mod run;
 mod scan;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix_fs;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod walker;
 #[cfg(windows)]
 pub mod windows_fs;

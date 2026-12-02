@@ -9,7 +9,9 @@ use std::process::ExitCode;
 
 use ccs_core::{ActionId, Catalog, Platform, Risk};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State, WindowEvent};
+
+mod scan;
 
 #[derive(Serialize)]
 struct SampleItem {
@@ -23,10 +25,16 @@ struct SampleItem {
 #[derive(Serialize)]
 struct Preview {
     items: Vec<SampleItem>,
-    linux_gate: bool,
+    mode: PreviewMode,
 }
 
-struct LinuxGate(bool);
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PreviewMode {
+    Live,
+    Demo,
+    LinuxGate,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,12 +57,16 @@ fn availability(action: ActionId) -> Option<&'static str> {
 }
 
 #[tauri::command]
-async fn preview_catalog(gate: State<'_, LinuxGate>) -> Result<Preview, PreviewError> {
-    let linux_gate = gate.0;
-    let items = tauri::async_runtime::spawn_blocking(sample_items)
-        .await
-        .map_err(|_| PreviewError::WorkerFailed)??;
-    Ok(Preview { items, linux_gate })
+async fn preview_catalog(mode: State<'_, PreviewMode>) -> Result<Preview, PreviewError> {
+    let mode = *mode.inner();
+    let items = if mode == PreviewMode::Live {
+        Vec::new()
+    } else {
+        tauri::async_runtime::spawn_blocking(sample_items)
+            .await
+            .map_err(|_| PreviewError::WorkerFailed)??
+    };
+    Ok(Preview { items, mode })
 }
 
 fn sample_items() -> Result<Vec<SampleItem>, PreviewError> {
@@ -148,10 +160,10 @@ async fn write_gate_line<T: Serialize + Send + 'static>(
 
 #[tauri::command]
 async fn mark_linux_gate_phase(
-    gate: State<'_, LinuxGate>,
+    mode: State<'_, PreviewMode>,
     phase: GatePhase,
 ) -> Result<(), PreviewError> {
-    if !gate.0 {
+    if *mode.inner() != PreviewMode::LinuxGate {
         return Err(PreviewError::GateDisabled);
     }
     write_gate_line("CCS_DESKTOP_PHASE", phase).await
@@ -160,10 +172,10 @@ async fn mark_linux_gate_phase(
 #[tauri::command]
 async fn finish_linux_gate(
     app: AppHandle,
-    gate: State<'_, LinuxGate>,
+    mode: State<'_, PreviewMode>,
     report: GateReport,
 ) -> Result<(), PreviewError> {
-    if !gate.0 {
+    if *mode.inner() != PreviewMode::LinuxGate {
         return Err(PreviewError::GateDisabled);
     }
     write_gate_line("CCS_DESKTOP_GATE", report).await?;
@@ -180,12 +192,28 @@ async fn open_creator_website() -> Result<(), PreviewError> {
 }
 
 fn main() -> ExitCode {
-    let linux_gate = cfg!(target_os = "linux")
-        && std::env::var_os("CCS_DESKTOP_GATE").is_some_and(|value| value == "1");
+    let mode = if cfg!(target_os = "linux")
+        && std::env::var_os("CCS_DESKTOP_GATE").is_some_and(|value| value == "1")
+    {
+        PreviewMode::LinuxGate
+    } else if std::env::var_os("CCS_DESKTOP_DEMO").is_some_and(|value| value == "1") {
+        PreviewMode::Demo
+    } else {
+        PreviewMode::Live
+    };
     let result = tauri::Builder::default()
-        .manage(LinuxGate(linux_gate))
+        .manage(mode)
+        .manage(scan::ScanRuns::default())
+        .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                window.state::<scan::ScanRuns>().cancel_active();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             preview_catalog,
+            scan::start_scan,
+            scan::cancel_scan,
+            scan::ack_scan_batch,
             mark_linux_gate_phase,
             finish_linux_gate,
             open_creator_website
