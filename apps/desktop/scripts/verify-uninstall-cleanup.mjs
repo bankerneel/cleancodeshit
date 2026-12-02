@@ -22,7 +22,6 @@ const tauriDir = join(root, "apps/desktop/src-tauri");
 const conf = JSON.parse(readFileSync(join(tauriDir, "tauri.conf.json"), "utf8"));
 const OWNED = "app.cleancodeshit.desktop";
 const REG_KEY = "HKCU\\Software\\cleancodeshit\\Clean Code Shit";
-const REG_PARENT_KEY = "HKCU\\Software\\cleancodeshit";
 
 const REQUIRED_LANG_STRINGS = [
   "addOrReinstall",
@@ -190,9 +189,10 @@ function verifyFixture(installer) {
   const sibling = join(local, `${OWNED}.keep`);
   const ownedRoaming = join(roaming, OWNED);
   for (const path of [base, owned, sibling, ownedRoaming]) need(!probe(path), `${path} already exists on this runner`);
+  need(!regExists(REG_KEY), `${REG_KEY} already exists on this runner`);
   mkdirSync(base);
 
-  let skipped = [];
+  const skipped = [];
   const created = [];
 
   function seed(name, { targetIsJunction = false } = {}) {
@@ -245,6 +245,8 @@ function verifyFixture(installer) {
     const absent = Boolean(seedOptions?.absent);
     const targetIsJunction = Boolean(seedOptions?.targetIsJunction);
     const outside = absent ? null : seed(name, seedOptions);
+    const optionalLinks = absent || targetIsJunction ? [] : ["symlink-dir", "symlink-file"]
+      .filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
     run(join(installDir, "uninstall.exe"), [...flags, `_?=${installDir}`], `${name}: uninstall`);
     need(!existsSync(exe), `${name}: the uninstaller did not run to its end`);
     need(
@@ -262,12 +264,14 @@ function verifyFixture(installer) {
       need(probe(join(owned, "EBWebView", "junction-out"))?.isSymbolicLink(), `${name}: junction-out was removed`);
       need(probe(join(owned, "EBWebView", "Default", "junction-deep"))?.isSymbolicLink(), `${name}: junction-deep was removed`);
       need(probe(join(owned, "dangling"))?.isSymbolicLink(), `${name}: dangling junction was removed`);
+      for (const entry of optionalLinks) {
+        need(probe(join(owned, entry))?.isSymbolicLink(), `${name}: ${entry} was removed`);
+      }
     }
     if (outside) outsideIntact(outside);
     if (!absent) untouchedNeighbours();
     console.log(`ok ${name} (${flags.join(" ")})`);
-    // Reset for the next scenario. Links go first so nothing is followed.
-    for (const link of ["EBWebView/junction-out", "EBWebView/Default/junction-deep", "dangling", "symlink-dir", "symlink-file"]) removeTree(join(owned, link));
+    // Start at each fixture root so removeTree can check it before descending.
     for (const path of [owned, ...created, installDir]) removeTree(path);
     created.length = 0;
   }
@@ -283,7 +287,7 @@ function verifyFixture(installer) {
     scenario("target-absent", ["/S"], { seedOptions: { absent: true }, expectRegistryKept: true });
     console.log(`Uninstall safety fixture ok${skipped.length ? `; skipped ${[...new Set(skipped)].join(", ")}` : ""}`);
   } finally {
-    spawnSync("reg.exe", ["delete", REG_PARENT_KEY, "/f"], { windowsHide: true });
+    spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
     for (const path of [owned, sibling, ownedRoaming, ...created, installDir, base]) {
       try { removeTree(path); } catch (error) { console.log(`cleanup of ${path} failed: ${error.message}`); }
     }
