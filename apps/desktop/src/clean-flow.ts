@@ -131,6 +131,10 @@ export interface ResultSummary {
   freedBytes: number;
   freedExact: boolean;
   freedText: string;
+  /** The words before the big number, or the whole message when nothing was freed. */
+  lead: string;
+  /** The size to show large, or null when nothing was freed. */
+  figure: string | null;
   headline: string;
   removed: ResultRow[];
   leftInPlace: ResultRow[];
@@ -164,12 +168,15 @@ export function summarize(report: CleanReport): ResultSummary {
   }
   const cancelled = report.status === "cancelled";
   const freedText = formatSize(report.freed_bytes);
-  const headline = report.freed_bytes === 0
+  const none = report.freed_bytes === 0;
+  const lead = none
     ? (cancelled ? "Cancelled. Nothing was freed" : "Nothing was freed")
-    : `${cancelled ? "Cancelled. " : ""}Freed ${report.freed_exact ? "" : "at least "}${freedText}`;
+    : `${cancelled ? "Cancelled. " : ""}Freed${report.freed_exact ? "" : " at least"}`;
+  const figure = none ? null : freedText;
+  const headline = figure === null ? lead : `${lead} ${figure}`;
   const heldBytes = admin.reduce((sum, row) => sum + row.heldBytes, 0);
   return {
-    cancelled, freedBytes: report.freed_bytes, freedExact: report.freed_exact, freedText, headline,
+    cancelled, freedBytes: report.freed_bytes, freedExact: report.freed_exact, freedText, lead, figure, headline,
     removed, leftInPlace,
     needsAdmin: {
       rows: admin, count: admin.length, heldBytes,
@@ -295,4 +302,38 @@ export function rowStatusText(row: ProgressRow): string {
     case "failed": return "Some entries left in place";
     default: return "Left in place";
   }
+}
+
+export interface ButtonInput {
+  plan: CleanPlan | null;
+  failure: string | null;
+  expired: boolean;
+  selected: readonly CleanCandidate[];
+}
+
+export interface ButtonState { label: string; disabled: boolean; note: string }
+
+// The Clean button never errors on an unsupported OS. It says what is true.
+export function buttonState(input: ButtonInput): ButtonState {
+  const { plan, failure, expired, selected } = input;
+  if (failure !== null) return { label: "Clean", disabled: true, note: failure };
+  if (plan === null) return { label: "Clean", disabled: true, note: "" };
+  if (!plan.supported) {
+    return {
+      label: "Clean (coming soon on this OS)", disabled: true,
+      note: "Scanning works here. Cleanup is not available on this operating system yet.",
+    };
+  }
+  if (expired) {
+    return { label: "Scan again to clean", disabled: true, note: "This scan is too old to authorize cleanup." };
+  }
+  if (!plan.items.some(item => item.cleanable)) {
+    return { label: "Clean", disabled: true, note: "Nothing in this scan can be cleaned right now." };
+  }
+  if (selected.length === 0) return { label: "Clean", disabled: true, note: "Select items to clean." };
+  const bytes = selected.reduce((sum, row) => sum + row.bytes, 0);
+  return {
+    label: `Clean ${selected.length} item${selected.length === 1 ? "" : "s"}, ${formatSize(bytes)}`,
+    disabled: false, note: "",
+  };
 }

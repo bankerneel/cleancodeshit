@@ -3,7 +3,7 @@ import test from "node:test";
 import { CleanController } from "../src/clean-controller.ts";
 import type { CleanApi } from "../src/clean-controller.ts";
 import {
-  buildConfirm, consentFor, consentReady, countUpValue, failureFrom, formatSize, progressLabel,
+  buildConfirm, buttonState, consentFor, consentReady, countUpValue, failureFrom, formatSize, progressLabel,
   reduce, rowStatusText, summarize,
 } from "../src/clean-flow.ts";
 import type {
@@ -352,4 +352,48 @@ test("sizes round to one decimal and count-up settles on the exact value", () =>
     assert(value >= last);
     last = value;
   }
+});
+
+const supportedPlan: CleanPlan = {
+  supported: true, reason: null, expires_in_secs: 1740,
+  items: [{ id: "bun", cleanable: true, reason: null }, { id: "npm", cleanable: false, reason: "tool-driven action" }],
+};
+
+test("the Clean button reads coming soon on an unsupported OS and is disabled, not an error", () => {
+  const plan: CleanPlan = { supported: false, reason: "coming soon", expires_in_secs: null, items: [] };
+  const state = buttonState({ plan, failure: null, expired: false, selected: [bun] });
+  assert.equal(state.label, "Clean (coming soon on this OS)");
+  assert.equal(state.disabled, true);
+  assert.match(state.note, /not available on this operating system yet/);
+  assert.doesNotMatch(state.note, /error|failed/i);
+});
+
+test("the Clean button tracks the selection, the scan's age and plan failures", () => {
+  const base = { plan: supportedPlan, failure: null, expired: false };
+  assert.deepEqual(buttonState({ ...base, selected: [] }), { label: "Clean", disabled: true, note: "Select items to clean." });
+  const one = buttonState({ ...base, selected: [bun] });
+  assert.equal(one.label, "Clean 1 item, 300 MiB");
+  assert.equal(one.disabled, false);
+  assert.equal(buttonState({ ...base, selected: [bun, npx] }).label, "Clean 2 items, 1.2 GiB");
+  const old = buttonState({ ...base, expired: true, selected: [bun] });
+  assert.equal(old.disabled, true);
+  assert.equal(old.label, "Scan again to clean");
+  const none = buttonState({ ...base, plan: { ...supportedPlan, items: [{ id: "npm", cleanable: false, reason: "x" }] }, selected: [] });
+  assert.equal(none.disabled, true);
+  assert.match(none.note, /Nothing in this scan can be cleaned/);
+  const failed = buttonState({ plan: null, failure: "This scan is no longer available.", expired: false, selected: [bun] });
+  assert.equal(failed.disabled, true);
+  assert.equal(failed.note, "This scan is no longer available.");
+  assert.equal(buttonState({ plan: null, failure: null, expired: false, selected: [] }).disabled, true);
+});
+
+test("the freed headline splits into words and a figure for the big number", () => {
+  const exact = summarize(report([item("bun", { freed_bytes: 5 * GiB })]));
+  assert.deepEqual([exact.lead, exact.figure], ["Freed", "5 GiB"]);
+  const atLeast = summarize(report([item("bun", { freed_bytes: 5 * GiB })], { freed_exact: false }));
+  assert.deepEqual([atLeast.lead, atLeast.figure], ["Freed at least", "5 GiB"]);
+  const stopped = summarize(report([item("bun", { freed_bytes: MiB })], { status: "cancelled" }));
+  assert.deepEqual([stopped.lead, stopped.figure], ["Cancelled. Freed", "1 MiB"]);
+  const nothing = summarize(report([item("bun", { outcome: "skipped", freed_bytes: null })]));
+  assert.deepEqual([nothing.lead, nothing.figure], ["Nothing was freed", null]);
 });
