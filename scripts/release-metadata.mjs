@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { bumpSiteVersions, checkSiteVersions, cliVersion, siteSources, stableVersion } from './site-version.mjs';
+import { checkLlmsFull } from './llms-content.mjs';
 import { renderReadmeShot } from '../tools/readme-shot/render.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
 
 const [operation, argument, notesFile] = process.argv.slice(2);
 const read = (file) => readFileSync(file, 'utf8');
@@ -38,8 +42,9 @@ function verify(version, cli, changelog, sources) {
     && hasNotes(latest.notes), `CHANGELOG.md must have a dated ${version} section with release notes`);
   assert.equal(read('cleancodeshit.sha256'), checksum(cli), 'The CLI checksum is stale');
   checkSiteVersions(sources, version);
+  checkLlmsFull(root, version);
   writeFileSync(notesFile, latest.notes + '\n');
-  console.log(`Verified ${argument}, its release notes, CLI checksum, and site version.`);
+  console.log(`Verified ${argument}, its release notes, CLI checksum, and site versions.`);
 }
 
 async function bump(current, cli, changelog, sources) {

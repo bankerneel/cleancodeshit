@@ -13,15 +13,21 @@ export function cliVersion(cli) {
   return version;
 }
 
+// Generated from source documents that intentionally cite older versions.
+// Its own version and drift checks live in llms-content.mjs.
+const generatedFiles = new Set(['llms-full.txt']);
+
 export function siteSources(directory) {
   const sources = new Map();
   for (const entry of readdirSync(directory, { recursive: true, withFileTypes: true })) {
     if (!entry.isFile()) continue;
     const file = join(entry.parentPath, entry.name);
+    const name = relative(directory, file);
+    if (generatedFiles.has(name)) continue;
     const bytes = readFileSync(file);
     if (bytes.includes(0)) continue;
     try {
-      sources.set(relative(directory, file), new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+      sources.set(name, new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
     } catch {
       // Binary assets do not contain text version references.
     }

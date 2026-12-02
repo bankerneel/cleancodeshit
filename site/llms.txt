@@ -1,0 +1,37 @@
+# Clean Code Shit
+
+> Clean Code Shit is a local command that cleans the residue AI coding agents leave behind: package caches, browser downloads, model weights, Docker layers, and agent logs. It scans, shows the size and risk of each item, and removes only what you confirm. Free and MIT licensed, for macOS and Linux today, with Windows planned for 2.0. Current version 1.2.1.
+
+Base URL: https://cleancodeshit.app/
+
+This is a short guide for agents. The full documentation is available as plain markdown at [llms-full.txt](llms-full.txt), which combines the project README and the item reference. The project source and issue tracker are on [GitHub](https://github.com/bankerneel/cleancodeshit).
+
+## Install
+
+- [Homebrew](https://github.com/bankerneel/cleancodeshit#homebrew): `brew install bankerneel/tap/cleancodeshit`, the shortest install on macOS and Linux.
+- [Manual install with checksum](https://github.com/bankerneel/cleancodeshit#manual-install): download `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh` from the v1.2.1 release, verify with `shasum -a 256 -c` on macOS or `sha256sum -c` on Linux, then run `bash install.sh` into `~/.local/bin`.
+- [Arch Linux PKGBUILD](https://github.com/bankerneel/cleancodeshit#arch-linux-aur): with `base-devel` installed, download and review the release `PKGBUILD`, then run `makepkg -si` as a normal user.
+- [Releases](https://github.com/bankerneel/cleancodeshit/releases/latest): published assets and notes; current stable version is 1.2.1.
+
+## Safety model
+
+Every item carries a risk badge. `safe` caches rebuild on demand, `caution` items are slow or large to re-download or remove old versions, and `danger` items can lose data and require the full word `yes` typed at the prompt.
+
+- [README safety rules](https://github.com/bankerneel/cleancodeshit#safety): `--list` and `--dry-run` change nothing, presets exclude danger and stale items, and `--yes` refuses danger.
+- [README paths and home rule](https://github.com/bankerneel/cleancodeshit#paths): every filesystem path stays inside the home of the user running it, with no traversal or symlink components, and the cleaner refuses to run as root.
+- [Item reference](https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md): the exact path, action, risk, and official source for every item.
+- [Site safety explainer](https://cleancodeshit.app/#safety): the same rules shown on the project site.
+
+## Docs
+
+- [README](https://github.com/bankerneel/cleancodeshit#readme): install, usage, flags, risk levels, safety, and FAQ.
+- [docs/items.md](https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md): the plain markdown item reference with paths, actions, risks, and official sources.
+- [llms-full.txt](llms-full.txt): the full site documentation as plain markdown, generated from the README and item reference.
+- [CHANGELOG](https://github.com/bankerneel/cleancodeshit/blob/main/CHANGELOG.md): release history and notes.
+- [All releases](https://github.com/bankerneel/cleancodeshit/releases): every published version and its assets.
+
+## Optional
+
+- [Contributing](https://github.com/bankerneel/cleancodeshit/blob/main/CONTRIBUTING.md): how to build, test, and propose changes safely.
+- [Security policy](https://github.com/bankerneel/cleancodeshit/blob/main/SECURITY.md): how to report a vulnerability privately.
+- [2.0 Rust core design](https://github.com/bankerneel/cleancodeshit/blob/main/docs/design/2.0-rust-core.md): the Rust migration and planned Windows support.

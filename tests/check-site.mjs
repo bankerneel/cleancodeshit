@@ -5,8 +5,10 @@ import { createServer } from 'node:http';
 import { extname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkSiteVersions, cliVersion, siteSources } from '../scripts/site-version.mjs';
+import { checkLlmsFull } from '../scripts/llms-content.mjs';
 import { openChrome } from '../tools/chrome.mjs';
 
+const root = fileURLToPath(new URL('../', import.meta.url));
 const site = fileURLToPath(new URL('../site/', import.meta.url));
 const canonical = 'https://cleancodeshit.app/';
 const contents = (file) => readFile(join(site, file), 'utf8');
@@ -29,7 +31,9 @@ async function checkSources() {
     contents('index.html'), contents('404.html'), contents('assets/app.css'), contents('assets/app.js'),
     contents('site.webmanifest').then(JSON.parse), readFile(new URL('../cleancodeshit', import.meta.url), 'utf8'),
   ]);
-  checkSiteVersions(siteSources(site), cliVersion(cli));
+  const version = cliVersion(cli);
+  checkSiteVersions(siteSources(site), version);
+  checkLlmsFull(root, version);
   assert(html.includes('<link rel="canonical" href="' + canonical + '">'));
   for (const attr of ['property="og:image"', 'name="twitter:image"']) {
     assert(html.includes(attr + ' content="' + canonical + 'og.png"'));
@@ -165,17 +169,20 @@ async function checkHeaders(origin) {
   assert.equal(root.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
   assert.equal(root.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
   assert.equal(root.headers.get('x-frame-options'), 'DENY');
-  for (const [file, expectedStatus, cache] of [
-    ['/', 200, 'public, max-age=0, must-revalidate'],
-    ['/assets/app.css', 200, 'public, max-age=0, must-revalidate'],
-    ['/assets/app.js', 200, 'public, max-age=0, must-revalidate'],
-    ['/assets/brand/logo-dark.svg', 200, 'public, max-age=31536000, immutable'],
-    ['/assets/fonts/archivo-black-latin-400-normal.woff2', 200, 'public, max-age=31536000, immutable'],
-    ['/missing/nested/path', 404, 'public, max-age=0, must-revalidate'],
+  for (const [file, expectedStatus, cache, type] of [
+    ['/', 200, 'public, max-age=0, must-revalidate', 'text/html; charset=utf-8'],
+    ['/assets/app.css', 200, 'public, max-age=0, must-revalidate', 'text/css; charset=utf-8'],
+    ['/assets/app.js', 200, 'public, max-age=0, must-revalidate', 'text/javascript; charset=utf-8'],
+    ['/assets/brand/logo-dark.svg', 200, 'public, max-age=31536000, immutable', 'image/svg+xml'],
+    ['/assets/fonts/archivo-black-latin-400-normal.woff2', 200, 'public, max-age=31536000, immutable', 'font/woff2'],
+    ['/llms.txt', 200, 'public, max-age=0, must-revalidate', 'text/plain; charset=utf-8'],
+    ['/llms-full.txt', 200, 'public, max-age=0, must-revalidate', 'text/plain; charset=utf-8'],
+    ['/missing/nested/path', 404, 'public, max-age=0, must-revalidate', 'text/html; charset=utf-8'],
   ]) {
     const response = await fetch(origin + file);
     assert.equal(response.status, expectedStatus, file);
     assert.equal(response.headers.get('cache-control'), cache, file);
+    assert.equal(response.headers.get('content-type'), type, file);
     assert.equal(response.headers.get('content-security-policy'), policy, file);
     if (expectedStatus === 404) assert((await response.text()).includes('href="/">Back to home</a>'));
     else await response.body.cancel();
@@ -245,8 +252,10 @@ if (process.argv[2] === '--serve') {
   }
 } else if (process.argv[2] === '--version-only') {
   const cli = await readFile(new URL('../cleancodeshit', import.meta.url), 'utf8');
-  checkSiteVersions(siteSources(site), cliVersion(cli));
-  console.log('All site versions match the CLI.');
+  const version = cliVersion(cli);
+  checkSiteVersions(siteSources(site), version);
+  checkLlmsFull(root, version);
+  console.log('All site versions match the CLI, and llms-full.txt is current.');
 } else {
   const items = await checkSources();
   const { server, origin } = await serve();
