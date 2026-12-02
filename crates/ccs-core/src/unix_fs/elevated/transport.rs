@@ -146,7 +146,9 @@ fn verify_run_directory() -> HelperResult<OwnedFd> {
 }
 
 fn bind_with_open_mode(path: &Path) -> io::Result<UnixListener> {
-    let _guard = UMASK_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let _guard = UMASK_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     let previous = sys::set_umask(0);
     let bound = UnixListener::bind(path);
     sys::set_umask(previous);
@@ -174,7 +176,10 @@ fn serve_with_dir<T>(
     mut handler: impl FnMut(&mut Connection, Instant) -> HelperResult<T>,
 ) -> HelperResult<(Connection, T)> {
     let listener = bind_with_open_mode(path)?;
-    let _guard = SocketGuard { dir_fd: run_dir, name };
+    let _guard = SocketGuard {
+        dir_fd: run_dir,
+        name,
+    };
     listener.set_nonblocking(true)?;
 
     let deadline = Instant::now() + timeout;
@@ -296,7 +301,11 @@ fn try_connect_verified(
 
 /// Send the manifest and wait for the helper's receipt. Once the message is
 /// written, the helper may proceed even when the receipt never arrives.
-pub(super) fn deliver(stream: &mut UnixStream, bytes: &[u8], timeout: Duration) -> HelperResult<()> {
+pub(super) fn deliver(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    timeout: Duration,
+) -> HelperResult<()> {
     let length = u32::try_from(bytes.len())
         .ok()
         .filter(|length| (1..=MAX_MANIFEST_BYTES as u32).contains(length))
