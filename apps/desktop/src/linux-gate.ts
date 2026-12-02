@@ -176,12 +176,72 @@ function checked(id: string, value: boolean): void {
   input.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
+function checkLayoutAndBrand(): void {
+  assert(document.title === "Clean Code Shit", "Window title is not Clean Code Shit.");
+  const credit = "Created by Neel Banker, based on real-life usage.";
+  assert(document.querySelector(".credit")?.textContent?.includes(credit), "Rail credit line is missing.");
+  assert(byId("about").textContent?.includes(credit), "About credit line is missing.");
+
+  const face = document.querySelector(".dual__in")?.getBoundingClientRect();
+  const safeRect = byId("safe").getBoundingClientRect();
+  const allRect = byId("all").getBoundingClientRect();
+  const divider = document.querySelector(".dual__divider")?.getBoundingClientRect();
+  assert(face && divider && face.width > 0 && divider.width >= 1, "SAFE | ALL control geometry is missing.");
+  assert(Math.abs(safeRect.width - allRect.width) <= 1, "SAFE and ALL halves are not equal.");
+  const faceCenter = face.left + face.width / 2;
+  const dividerCenter = divider.left + divider.width / 2;
+  assert(Math.abs(dividerCenter - faceCenter) <= 1, "SAFE | ALL divider is not centered on the face.");
+
+  const band = byId("band").getBoundingClientRect();
+  assert(band.width > 0 && band.height > 0, "Pile band has no visible area.");
+  const selectors = innerWidth > 760 ? [".top", "#preview-view", ".rail", ".stage", ".term"] : [".top", "#preview-view"];
+  for (const selector of selectors) {
+    const box = document.querySelector(selector)?.getBoundingClientRect();
+    assert(box && band.top >= box.bottom - 0.5, `Pile band overlaps ${selector}.`);
+  }
+}
+
+function checkPostScanUi(desktop: Desktop): number {
+  const band = byId("band").getBoundingClientRect();
+  assert(desktop.pile.visibleCount > 0, "The pile did not populate after the scan.");
+  for (const rect of desktop.pile.rectangles()) {
+    assert(
+      rect.x >= -0.5 && rect.y >= -0.5 && rect.x + rect.w <= band.width + 0.5 && rect.y + rect.h <= band.height + 0.5,
+      `Pile piece ${rect.id} escaped the protected band.`,
+    );
+  }
+  assert(byId("disk-used").textContent?.startsWith("Sample disk:"), "Disk meter did not label sample data.");
+  assert(byId("disk-reclaim").textContent !== "", "Reclaimable disk share was not reported.");
+  const junkWidth = parseFloat(byId("seg-junk").style.width || "0");
+  assert(junkWidth > 0, "Reclaimable hazard bar has zero width after scan.");
+
+  const termLog = byId("term-log");
+  assert(termLog.childElementCount > 0 && termLog.childElementCount <= 200, "Terminal log count is out of bounds.");
+  assert(!byId("term-summary").hidden, "Terminal summary stayed hidden after scan.");
+
+  const toggle = byId("details-toggle");
+  assert(toggle.getAttribute("aria-expanded") === "true" && !desktop.list.viewport.hidden, "Details view did not start open for the gate.");
+  toggle.click();
+  assert(toggle.getAttribute("aria-expanded") === "false" && desktop.list.viewport.hidden, "Details toggle did not close the list.");
+  toggle.click();
+  assert(toggle.getAttribute("aria-expanded") === "true" && !desktop.list.viewport.hidden, "Details toggle did not reopen the list.");
+
+  const cautionChip = document.querySelector<HTMLButtonElement>('.legend [data-kind="caution"]');
+  assert(cautionChip, "Caution filter chip is missing.");
+  cautionChip.click();
+  assert(cautionChip.getAttribute("aria-pressed") === "false", "Risk filter chip did not toggle off.");
+  cautionChip.click();
+  assert(cautionChip.getAttribute("aria-pressed") === "true", "Risk filter chip did not toggle back on.");
+  return junkWidth;
+}
+
 async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promise<void> {
   const primary = byId<HTMLButtonElement>("primary");
   primary.click();
   await desktop.settled();
   assert(!byId("review").hidden && !desktop.list.viewport.hidden, "The review list did not open.");
   checked("simple", simpleRendering);
+  assert(!desktop.pile.animating && desktop.pile.visibleCount > 0, "The static fallback kept animating or emptied the pile.");
   checked("dry-run", false);
   byId("clear").click();
 
@@ -208,9 +268,9 @@ async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promis
   input.dispatchEvent(new Event("input"));
   assert(!primary.disabled, "Danger confirmation rejected the exact text.");
   primary.click();
-  assert(!byId("clean").hidden && !desktop.flushing, "The fallback started the vortex or skipped the progress screen.");
+  assert(!byId("clean").hidden && !desktop.flushing && !desktop.pile.animating, "The fallback started the vortex or skipped the progress screen.");
   await desktop.settled();
-  assert(!byId("result").hidden && !desktop.flushing, "The fallback did not reach the results without a vortex.");
+  assert(!byId("result").hidden && !desktop.flushing && !desktop.pile.animating, "The fallback did not reach the results without a vortex.");
   const progress = byId<HTMLProgressElement>("progress");
   assert(progress.value > 0 && progress.value === progress.max, "The fallback did not report completed progress.");
 }
@@ -228,6 +288,7 @@ export async function runGate(desktop: Desktop, firstRenderOpportunity: number, 
   try {
     await document.fonts.ready;
     await afterRenderOpportunity();
+    checkLayoutAndBrand();
     report.prefers_reduced_motion = desktop.mediaPreference.matches;
     if (report.prefers_reduced_motion) {
       await checkFallback(desktop, false);
@@ -284,6 +345,7 @@ export async function runGate(desktop: Desktop, firstRenderOpportunity: number, 
         if (count === 0) scrollOrigin = now;
         list.viewport.scrollTop = Math.round((now - scrollOrigin) * 2.64);
       });
+      const junkBefore = checkPostScanUi(desktop);
       byId("all").click();
       checked("dry-run", false);
       let cleanInput: Promise<InputTiming> | undefined;
@@ -297,6 +359,7 @@ export async function runGate(desktop: Desktop, firstRenderOpportunity: number, 
       report.clean_input_ms = clean.total;
       report.clean_handler_ms = clean.handler;
       assert(!byId("result").hidden && !desktop.flushing, "The vortex did not finish at the results screen.");
+      assert(parseFloat(byId("seg-junk").style.width || "0") < junkBefore, "Disk reclaimable share did not shrink after simulated cleanup.");
       assert(!desktop.mediaPreference.matches, "The system reduced-motion preference changed during the performance run.");
       await checkFallback(desktop, true);
       report.simple_rendering = true;

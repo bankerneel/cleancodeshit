@@ -120,7 +120,6 @@ export class Desktop {
   private hover: Preset | null = null;
   private lastAction: Promise<void> = Promise.resolve();
   private recountTimer = 0;
-  private pileDirty = false;
   private pileIds = new Set<string>();
   private bandWidth = 0;
   private lastCap = 0;
@@ -128,6 +127,7 @@ export class Desktop {
   private largest: Item | undefined;
   private diskTotal: number | null = null;
   private diskFree: number | null = null;
+  private cleanBaseFree = sampleDiskFree;
   private lineCredit = lineBudget;
   private lineOverflow = 0;
 
@@ -167,6 +167,7 @@ export class Desktop {
       this.staleBox.disabled = true;
       byId("stale-note").textContent = "Stale folders need an explicit project scan and a native folder picker. Neither is in this build.";
     }
+    this.bandWidth = byId("band").clientWidth || window.innerWidth;
     this.primary.addEventListener("click", () => {
       this.lastAction = this.catalog && this.phase === "review" ? this.clean() : this.scan();
     });
@@ -223,9 +224,14 @@ export class Desktop {
   }
 
   private bindPlanButton(button: HTMLButtonElement, preset: "safe" | "all"): void {
+    let pressedTimer = 0;
     button.addEventListener("click", () => {
       button.classList.add("pressed");
-      setTimeout(() => button.classList.remove("pressed"), 260);
+      if (pressedTimer) clearTimeout(pressedTimer);
+      pressedTimer = window.setTimeout(() => {
+        pressedTimer = 0;
+        button.classList.remove("pressed");
+      }, 260);
       this.preset(preset);
     });
     const hover = (on: boolean) => {
@@ -294,7 +300,7 @@ export class Desktop {
     this.list.viewport.setAttribute("aria-label", `${phase} items`);
     byId("selection").hidden = phase !== "review";
     byId("confirmation").hidden = phase !== "review" || !this.typedNeeded;
-    byId("metric").hidden = phase === "clean";
+    byId("metric").hidden = phase === "clean" && this.dry.checked;
     const ready = phase === "review";
     this.safeButton.disabled = !ready;
     this.allButton.disabled = !ready;
@@ -452,11 +458,7 @@ export class Desktop {
   }
 
   private refreshPile(): void {
-    if (this.pile.flushing) {
-      this.pileDirty = true;
-      return;
-    }
-    this.pileDirty = false;
+    if (this.pile.flushing) return;
     const cap = this.pileCap();
     this.lastCap = cap;
     const ranking = rankPile(this.pileSources(), kind => this.filter.has(kind), cap);
@@ -568,7 +570,11 @@ export class Desktop {
           this.account(item, -1);
           this.scanBytes += this.detailed ? event.logical_bytes - item.totals.logical_bytes
             : measured(event) - measured(item.totals);
-          item.totals = event;
+          item.totals = {
+            logical_bytes: event.logical_bytes,
+            allocated_bytes: event.allocated_bytes,
+            entries: event.entries,
+          };
           if (event.type === "item_done") {
             this.scanned++;
             item.status = event.status;
@@ -598,14 +604,17 @@ export class Desktop {
             this.freed += event.freed_bytes ?? 0;
             item.freed = event.freed_bytes;
             item.outcome = event.outcome;
-            if (event.outcome === "cleaned") item.cleaned = true;
+            if (event.outcome === "cleaned") {
+              item.cleaned = true;
+              if (this.catalog && !this.dry.checked) this.diskFree = this.cleanBaseFree + this.freed;
+            }
             if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatBytes(measured(item.totals))}`), "mute");
             else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, `freed ${formatBytes(event.freed_bytes)}`), "ok");
           }
           break;
         }
         case "done":
-          if (event.disk_free_before !== null && event.operation === "scan" && this.catalog) this.diskFree = event.disk_free_before;
+          if (event.disk_free_before !== null && event.operation === "scan") this.diskFree = event.disk_free_before;
           if (event.disk_free_after !== null && event.operation === "clean") this.diskFree = event.disk_free_after;
           if (event.operation === "clean" && event.freed_bytes !== null) this.freed = event.freed_bytes;
           this.run.terminal = event;
@@ -634,6 +643,7 @@ export class Desktop {
         const entries = entries_total === null ? `${entries_done}` : `${entries_done}/${entries_total}`;
         byId("clean-status").textContent = `${name} · ${entries} entries`;
       }
+      if (!this.dry.checked) this.setMetric(this.freed, "Simulated space freed");
       byId<HTMLProgressElement>("progress").value = this.done;
     }
     this.scheduleRecount();
@@ -663,6 +673,7 @@ export class Desktop {
     this.scanned = 0;
     this.scanBytes = 0;
     this.missing = 0;
+    this.hover = null;
     this.allocatedSum = this.allocatedKnown = this.allocatedUnknown = 0;
     this.terminal.clear();
     this.recount();
@@ -670,10 +681,8 @@ export class Desktop {
     const sample = this.catalog !== null;
     this.setPhase("scan", sample ? "Scanning sample caches" : "Scanning developer caches",
       sample ? "Sample sizes update as items are checked." : "Checking supported locations in your home.");
-    if (this.detailed) {
-      this.list.setRows([]);
-      this.setLiveMetric();
-    }
+    this.list.setRows([]);
+    if (this.detailed) this.setLiveMetric();
     const run = this.startRun("scan");
     this.renderSummary();
     if (this.catalog) await replayScan(run.id, this.catalog, this.receive, run.control.signal);
@@ -759,7 +768,12 @@ export class Desktop {
     const dryRun = this.dry.checked;
     this.done = 0;
     this.freed = 0;
+    this.cleanBaseFree = this.diskFree ?? sampleDiskFree;
     this.setPhase("clean", dryRun ? "Building dry run" : "Simulating cleanup", "Working through the selected sample items.");
+    if (!dryRun) {
+      byId("allocated-amount").hidden = true;
+      this.setMetric(0, "Simulated space freed");
+    }
     byId("clean-status").textContent = "Preparing sample items…";
     const progress = byId<HTMLProgressElement>("progress");
     progress.max = items.length;
@@ -771,7 +785,7 @@ export class Desktop {
     // The replay validates synchronously. A refused run must not pull anything into the vortex.
     const cleaning = replayClean(run.id, items, dryRun, this.danger.value, this.receive, control.signal);
     const ids = new Set(items.map(item => item.info.id));
-    const hidden = items.some(item => !this.pileIds.has(item.info.id));
+    const hidden = items.some(item => this.filter.has(item.kind) && !this.pileIds.has(item.info.id));
     const vortex = dryRun || run.terminal ? Promise.resolve() : this.pile.flush(ids, hidden);
     await cleaning;
     await vortex;
@@ -808,25 +822,32 @@ export class Desktop {
     const label = document.createElement("label");
     label.htmlFor = check.id;
     const tag = document.createElement("span");
-    const head = document.createElement("div");
-    head.className = "head";
-    head.append(label, tag);
     const name = document.createElement("div");
+    name.className = "item__name";
     const status = document.createElement("small");
-    name.append(head, status);
+    name.append(label, status);
     const value = document.createElement("div");
     value.className = "value";
     const logical = document.createElement("div");
     const allocated = document.createElement("small");
     value.append(logical, allocated);
-    node.append(risk, count, check, name, value);
-    name.style.gridColumn = "2";
+    node.append(risk, count, check, name, tag, value);
     let row: Row | undefined;
+    let isGroup: boolean | undefined;
     let phase: Phase | undefined;
     let totals: Totals | undefined;
     let outcome: CleanOutcome | undefined;
     let held: number | undefined;
     let stale: boolean | undefined;
+    let lastKind: Kind | undefined;
+    let lastLabel = "";
+    let lastStatus = "";
+    let lastStatusTitle = "";
+    let lastLogical = "";
+    let lastAllocated = "";
+    let lastHeld = false;
+    let lastCheckHidden: boolean | undefined;
+    let lastCheckDisabled: boolean | undefined;
     check.addEventListener("change", () => {
       if (!row || "risk" in row) return;
       if (check.checked) this.selected.add(row);
@@ -839,22 +860,35 @@ export class Desktop {
         const rebound = row !== updated;
         row = updated;
         if ("risk" in updated) {
+          if (isGroup !== true) {
+            isGroup = true;
+            node.className = "group";
+            risk.hidden = count.hidden = false;
+            check.hidden = name.hidden = tag.hidden = value.hidden = true;
+            lastCheckHidden = true;
+          }
           if (!rebound) return;
-          node.className = "group";
-          risk.hidden = count.hidden = false;
-          check.hidden = name.hidden = value.hidden = true;
           risk.className = updated.risk === "stale" ? "stale-kind" : updated.risk;
           risk.textContent = kindLabels[updated.risk];
           count.textContent = plural(updated.count, "item");
           return;
         }
-        if (rebound) {
+        if (isGroup !== false) {
+          isGroup = false;
           node.className = "item";
           risk.hidden = count.hidden = true;
-          name.hidden = value.hidden = false;
-          label.title = label.textContent = updated.info.label;
-          tag.className = `tag ${updated.kind === "stale" ? "stale-kind" : updated.kind}`;
-          tag.textContent = kindLabels[updated.kind];
+          name.hidden = tag.hidden = value.hidden = false;
+        }
+        if (rebound) {
+          if (lastLabel !== updated.info.label) {
+            lastLabel = updated.info.label;
+            label.title = label.textContent = updated.info.label;
+          }
+          if (lastKind !== updated.kind) {
+            lastKind = updated.kind;
+            tag.className = `tag ${updated.kind === "stale" ? "stale-kind" : updated.kind}`;
+            tag.textContent = kindLabels[updated.kind];
+          }
         }
         const selected = this.selected.has(updated);
         if (check.checked !== selected) check.checked = selected;
@@ -868,27 +902,56 @@ export class Desktop {
         const hidden = this.phase !== "review";
         const disabled = (this.catalog !== null && !updated.info.selectable) || updated.status !== "complete"
           || (updated.kind === "stale" && !this.includeStale);
-        if (check.hidden !== hidden) check.hidden = hidden;
-        if (check.disabled !== disabled) check.disabled = disabled;
-        status.classList.toggle("held", updated.held !== undefined);
+        if (lastCheckHidden !== hidden) {
+          lastCheckHidden = hidden;
+          check.hidden = hidden;
+        }
+        if (lastCheckDisabled !== disabled) {
+          lastCheckDisabled = disabled;
+          check.disabled = disabled;
+        }
+        const isHeld = updated.held !== undefined;
+        if (lastHeld !== isHeld) {
+          lastHeld = isHeld;
+          status.classList.toggle("held", isHeld);
+        }
+        let statusText = "";
+        let statusTitle = "";
+        let logicalText = "";
+        let allocatedText = "";
         if (this.detailed && this.phase !== "result") {
           const where = updated.path ?? updated.info.group;
           const text = updated.status === "complete" ? where : scanStatusLabels[updated.status];
-          status.title = status.textContent = updated.detail ? `${text} - ${updated.detail}` : text;
-          const measuredNow = hasMeasurement(updated);
-          logical.textContent = measuredNow ? `${formatBytes(updated.totals.logical_bytes)} logical` : "";
-          allocated.textContent = measuredNow ? `${formatBytes(updated.totals.allocated_bytes)} allocated` : "";
+          statusText = statusTitle = updated.detail ? `${text} - ${updated.detail}` : text;
+          if (hasMeasurement(updated)) {
+            logicalText = `${formatBytes(updated.totals.logical_bytes)} logical`;
+            allocatedText = `${formatBytes(updated.totals.allocated_bytes)} allocated`;
+          }
         } else if (this.phase === "result") {
-          status.textContent = updated.held !== undefined ? `Needs admin · ${formatBytes(updated.held)} held`
+          statusText = updated.held !== undefined ? `Needs admin · ${formatBytes(updated.held)} held`
             : updated.outcome ? outcomeLabels[updated.outcome] : "Pending when stopped";
-          logical.textContent = updated.outcome === "dry_run" ? formatBytes(measured(updated.totals)) + " est."
+          logicalText = updated.outcome === "dry_run" ? formatBytes(measured(updated.totals)) + " est."
             : updated.outcome ? formatBytes(updated.freed) : "…";
-          allocated.textContent = "";
         } else {
-          status.title = status.textContent = updated.detail ?? (updated.status === "waiting" ? "Waiting" : updated.status === "scanning"
+          statusText = statusTitle = updated.detail ?? (updated.status === "waiting" ? "Waiting" : updated.status === "scanning"
             ? "Scanning" : updated.status === "complete" ? (updated.path ?? updated.info.group) : updated.status);
-          logical.textContent = updated.status === "waiting" ? "…" : updated.status === "unavailable" ? "" : formatBytes(measured(updated.totals));
-          allocated.textContent = "";
+          logicalText = updated.status === "waiting" ? "…" : updated.status === "unavailable" ? "" : formatBytes(measured(updated.totals));
+        }
+        if (lastStatus !== statusText) {
+          lastStatus = statusText;
+          status.textContent = statusText;
+        }
+        if (lastStatusTitle !== statusTitle) {
+          lastStatusTitle = statusTitle;
+          status.title = statusTitle;
+        }
+        if (lastLogical !== logicalText) {
+          lastLogical = logicalText;
+          logical.textContent = logicalText;
+        }
+        if (lastAllocated !== allocatedText) {
+          lastAllocated = allocatedText;
+          allocated.textContent = allocatedText;
         }
       },
     };

@@ -12,6 +12,10 @@ export function liveRunId(): string {
 }
 
 export async function scanLive(runId: string, emit: EventSink, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    emit([{ type: "cancelled", run_id: runId, operation: "scan" }]);
+    return;
+  }
   function cancel(): void {
     void invoke("cancel_scan", { runId }).catch(() => {});
   }

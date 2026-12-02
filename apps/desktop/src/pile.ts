@@ -101,7 +101,7 @@ export class Pile {
   private labelText = "";
 
   constructor(readonly canvas: HTMLCanvasElement) {
-    this.ctx = canvas.getContext("2d");
+    this.ctx = canvas.getContext("2d", { alpha: false }) ?? canvas.getContext("2d");
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) this.stopLoop();
       else this.kick();
@@ -130,8 +130,13 @@ export class Pile {
     this.reduced = reduced;
     if (!reduced) return;
     this.stopLoop();
+    const hadVortex = this.vortexT >= 0;
     this.vortexT = -1;
     this.dustCount = 0;
+    if (hadVortex) {
+      this.pieces = this.pieces.filter(piece => !piece.flying);
+      this.layout(false);
+    }
     for (const piece of this.pieces) {
       piece.flying = false;
       this.snap(piece);
@@ -154,7 +159,8 @@ export class Pile {
     this.canvas.width = Math.max(1, Math.round(w * scale));
     this.canvas.height = Math.max(1, Math.round(h * scale));
     this.ctx?.setTransform(scale, 0, 0, scale, 0, 0);
-    this.packer.configure(w, h, w < 640 ? 6 : 8);
+    // Keep 8 px headroom so rotated chips near the top of the band never clip.
+    this.packer.configure(w, Math.max(0, h - 8), w < 640 ? 6 : 8);
     this.sprites.clear();
     this.widths.clear();
     this.vortexT = -1;
@@ -278,12 +284,12 @@ export class Pile {
     let h: number;
     let text = label;
     if (big) {
-      w = Math.round(clamp(this.width * (narrow ? .6 : .34), 220, 400));
+      w = Math.round(Math.min(Math.max(80, this.width - 16), clamp(this.width * (narrow ? .6 : .34), 220, 400)));
       h = Math.round(clamp(this.height * .44, 66, 100));
     } else {
       h = Math.round(22 + 12 * scale) - (narrow ? 4 : 0);
       text = entry ? `${label}  ${size}` : label;
-      const extra = kind === "danger" ? (narrow ? 59 : 96) : entry ? 0 : 8;
+      const extra = kind === "danger" ? (narrow ? 68 : 96) : kind === "stale" && entry ? (narrow ? 42 : 48) : 0;
       const room = Math.max(80, this.width - 24);
       w = Math.round(clamp(this.textWidth(text, FONT) + 20 + extra, narrow ? 60 : 66, Math.min(room, 360)));
       text = this.fitText(text, w - 20 - extra, FONT);
@@ -326,14 +332,27 @@ export class Pile {
       g.fill();
     }
     g.restore();
-    const room = w - 56 - 10;
+    const danger = entry.kind === "danger";
+    const room = w - 56 - (danger ? 70 : 10);
     g.fillStyle = INK;
     g.font = FONT;
     g.fillText(this.fitText(label, room, FONT), 56, h * .24);
     g.font = `400 ${Math.round(h * .36)}px "Archivo Black", Impact, sans-serif`;
-    g.fillText(formatBytes(entry.bytes), 56, h * .52);
+    g.fillText(formatBytes(entry.bytes), 56, h * .52, w - 56 - 10);
     g.font = MICRO;
-    g.fillText(this.fitText(entry.path || entry.label, room, MICRO), 56, h * .82);
+    g.fillText(this.fitText(entry.path || entry.label, w - 56 - 10, MICRO), 56, h * .82);
+    if (danger) {
+      g.fillStyle = INK;
+      roundRect(g, w - 64, 8, 56, 16, 3);
+      g.fill();
+      g.fillStyle = RED;
+      g.font = MICRO;
+      g.fillText("needs yes", w - 58, 16);
+      g.strokeStyle = RED;
+      g.lineWidth = 2;
+      roundRect(g, 1, 1, w - 2, h - 2, 8);
+      g.stroke();
+    }
   }
 
   private drawChip(g: CanvasRenderingContext2D, kind: Kind, text: string, w: number, h: number, more: boolean): void {
@@ -662,12 +681,16 @@ export class Pile {
   private draw(): void {
     const ctx = this.ctx;
     if (!ctx || !this.width || !this.height) return;
-    ctx.clearRect(0, 0, this.width, this.height);
+    ctx.fillStyle = INK;
+    ctx.fillRect(0, 0, this.width, this.height);
     for (let i = 0; i < this.pieces.length; i++) {
       const piece = this.pieces[i];
       if (piece.flying && this.vortexT >= 0) continue;
       const x = piece.falling ? piece.fx : piece.x;
-      this.blit(ctx, piece, x, piece.y, piece.angle, 1, this.alpha(piece), this.mark !== null && !piece.more && this.mark(piece.id));
+      const marked = this.mark !== null && !piece.more && this.mark(piece.id);
+      const alpha = this.mark ? (piece.more ? this.markDim : marked ? 1 : this.markDim)
+        : piece.big || piece.kind === "danger" ? .95 : piece.kind === "caution" ? .82 : .78;
+      this.blit(ctx, piece, x, piece.y, piece.angle, 1, alpha, marked);
     }
     if (this.dustCount) {
       ctx.fillStyle = PORCELAIN;
@@ -684,11 +707,6 @@ export class Pile {
       if (!piece.flying || piece.k >= 1) continue;
       this.blit(ctx, piece, piece.fx, piece.fy, piece.fAngle, piece.fScale, piece.fAlpha, false);
     }
-  }
-
-  private alpha(piece: Piece): number {
-    if (this.mark) return piece.more ? this.markDim : this.mark(piece.id) ? 1 : this.markDim;
-    return piece.big || piece.kind === "danger" ? .95 : piece.kind === "caution" ? .82 : .78;
   }
 
   private blit(

@@ -126,3 +126,18 @@ test("packed chips stay inside the band, never overlap and report what did not f
   assert.equal(unitHash("same"), unitHash("same"));
   assert(unitHash("a") >= 0 && unitHash("a") < 1);
 });
+
+test("shrinking reclaimable and used space updates disk shares monotonically", () => {
+  const before = diskShares(256, 177, 40);
+  const after = diskShares(256, 147, 10);
+  assert(after.reclaimable < before.reclaimable);
+  assert(after.system + after.reclaimable < before.system + before.reclaimable);
+});
+
+test("packer respects reduced cap margin so rotated chips stay inside the band", () => {
+  const packer = new Packer();
+  packer.configure(640, 150 - 8, 8);
+  assert(packer.place(200, 30, 120, 2));
+  assert(packer.base + 30 <= 142);
+  assert.equal(packer.place(200, 143, 0, 2), false);
+});

@@ -36,6 +36,7 @@ export class Terminal {
   }
 
   clear(): void {
+    this.pinned = true;
     this.log.replaceChildren();
     this.summary.replaceChildren();
     this.summary.hidden = true;
