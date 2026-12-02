@@ -240,10 +240,14 @@ pub struct CleanResult {
     pub disk_free_after: Option<u64>,
 }
 
+const BUSY_MESSAGE: &str = "another cleanup is already running for this home; nothing was cleaned";
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RunError {
     Cancelled,
     Refused(String),
+    /// Another cleanup already holds this home. Nothing was touched.
+    Busy,
 }
 
 impl fmt::Display for RunError {
@@ -251,6 +255,7 @@ impl fmt::Display for RunError {
         match self {
             Self::Cancelled => f.write_str("run cancelled"),
             Self::Refused(message) => f.write_str(message),
+            Self::Busy => f.write_str(BUSY_MESSAGE),
         }
     }
 }
@@ -365,6 +370,11 @@ pub(crate) fn complete_run<T>(
             run_id,
             operation,
             message: message.clone(),
+        },
+        Err(RunError::Busy) => Event::Error {
+            run_id,
+            operation,
+            message: BUSY_MESSAGE.to_owned(),
         },
     });
     result

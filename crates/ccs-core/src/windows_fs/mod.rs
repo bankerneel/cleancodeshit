@@ -2,6 +2,15 @@
 //!
 //! This adapter handles one entry at a time. The planner must authorize each
 //! name and retain its identity before requesting deletion.
+//!
+//! Every removal is made through one handle that was opened relative to a
+//! pinned, re-verified parent and whose own file ID was compared with the
+//! identity the planner retained. A file is disposed on the handle that proved
+//! its identity. A directory is listed, emptied and disposed through a single
+//! handle, so it is never reopened by name between verification and
+//! disposition. The attributes are read again on that handle immediately
+//! before the disposition, which is the plain delete disposition with no
+//! flags. No removal entry point is visible outside the crate.
 
 mod entries;
 pub(crate) mod helper;
@@ -14,6 +23,8 @@ mod tests_clean;
 mod tests_handles;
 #[cfg(test)]
 mod tests_policy;
+#[cfg(test)]
+mod tests_removal;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -23,11 +34,11 @@ use std::os::windows::io::OwnedHandle;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
 };
 
 pub use entries::Entries;
@@ -49,8 +60,14 @@ pub enum FsError {
     UnsafeEntry,
     Changed,
     InvalidDirectoryRecord,
-    /// The file carries the read-only attribute. It is never cleared here.
+    /// The entry carries the read-only attribute. It is never cleared here.
     ReadOnly,
+    /// The entry carries the system attribute. It is never cleared here.
+    SystemEntry,
+    /// The caller asked to stop before the next step. Nothing was disposed.
+    Cancelled,
+    /// Another cleanup already holds this profile.
+    Busy,
     /// Windows refused the delete disposition, for example for a mapped image.
     CannotDelete,
     /// A handle elsewhere keeps an earlier deletion pending.
@@ -71,7 +88,10 @@ impl fmt::Display for FsError {
             }
             Self::Changed => "the opened entry no longer matches its recorded identity",
             Self::InvalidDirectoryRecord => "Windows returned an invalid directory record",
-            Self::ReadOnly => "the file has the read-only attribute",
+            Self::ReadOnly => "the entry has the read-only attribute",
+            Self::SystemEntry => "the entry has the system attribute",
+            Self::Cancelled => "the operation was cancelled before the entry was disposed",
+            Self::Busy => "another cleanup is already running for this profile",
             Self::CannotDelete => "Windows refused to delete the entry while it is in use",
             Self::DeletePending => "the entry is already pending deletion",
             Self::Io(error) => return error.fmt(formatter),
@@ -136,6 +156,16 @@ pub struct DirectoryEntry {
     pub allocated_bytes: Option<u64>,
 }
 
+impl DirectoryEntry {
+    /// The identity and kind an enumeration verified for this entry.
+    pub(crate) fn metadata(&self) -> EntryMetadata {
+        EntryMetadata {
+            identity: self.identity,
+            kind: self.kind,
+        }
+    }
+}
+
 pub fn ensure_standard_user() -> Result<()> {
     sys::standard_user()
 }
@@ -197,7 +227,10 @@ impl WindowsHome {
         }
         current.verify_chain()?;
         Ok(Self {
-            root: Directory { pinned: current },
+            root: Directory {
+                pinned: current,
+                removable: false,
+            },
             profile,
         })
     }
@@ -230,8 +263,32 @@ impl WindowsHome {
         &self.root
     }
 
+    /// Take the exclusive cleanup lock for this home without waiting. It is
+    /// keyed by the identity of the pinned home directory, so every path that
+    /// reaches the same profile contends for the same lock, and it is held
+    /// until the guard drops. [`FsError::Busy`] means another run holds it.
+    pub(crate) fn lock_cleanup(&self) -> Result<CleanLock> {
+        let identity = self.root.identity();
+        let id: String = identity
+            .id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let name = format!("Global\\ccs-clean-{:016x}-{id}", identity.volume);
+        sys::try_lock(&name)?.map(CleanLock).ok_or(FsError::Busy)
+    }
+
     pub fn root_mut(&mut self) -> &mut Directory {
         &mut self.root
+    }
+}
+
+/// The per-home cleanup lock. Dropping it lets the next run start.
+pub(crate) struct CleanLock(OwnedHandle);
+
+impl Drop for CleanLock {
+    fn drop(&mut self) {
+        sys::unlock(&self.0);
     }
 }
 
@@ -308,6 +365,9 @@ impl PinnedDirectory {
 /// A directory handle which keeps its ancestors open without delete sharing.
 pub struct Directory {
     pinned: Arc<PinnedDirectory>,
+    /// Opened with delete access, so this same handle can be disposed once the
+    /// directory is empty.
+    removable: bool,
 }
 
 impl Directory {
@@ -320,7 +380,10 @@ impl Directory {
         ensure_standard_user()?;
         self.pinned.verify_chain()?;
         let pinned = PinnedDirectory::open(&self.pinned, &name, false)?;
-        Ok(Self { pinned })
+        Ok(Self {
+            pinned,
+            removable: false,
+        })
     }
 
     pub fn inspect(&self, name: &OsStr) -> Result<EntryMetadata> {
@@ -340,47 +403,189 @@ impl Directory {
 
     /// Mark the verified child handle for deletion. The OS decides when its
     /// filesystem disposition takes effect and refuses a nonempty directory.
-    /// A read-only file is refused and never modified. Windows does not honor
-    /// the attribute on directories, so it does not block removing one.
-    pub fn delete_verified(&self, name: &OsStr, expected: FileIdentity) -> Result<()> {
+    /// A read-only or system entry is refused and never modified.
+    #[cfg(test)]
+    pub(crate) fn delete_verified(&self, name: &OsStr, expected: FileIdentity) -> Result<()> {
         let name = filename(name)?;
         ensure_standard_user()?;
         self.delete_component(&name, expected, None)
     }
 
-    fn delete_component(
+    /// Delete one entry through a handle opened here, for the scoped elevated
+    /// helper. The caller binds the identity, the kind and the stored name.
+    pub(crate) fn delete_component(
         &self,
         name: &[u16],
         expected: FileIdentity,
         exact_kind: Option<EntryKind>,
     ) -> Result<()> {
         // Privileged requests bind both the entry kind and the stored name.
-        let exact = exact_kind.is_some();
+        self.dispose_entry(name, expected, exact_kind, exact_kind.is_some(), &|| false)
+            .map(drop)
+    }
+
+    /// Remove one file the planner enumerated, then confirm it is gone.
+    ///
+    /// The handle that carries the DELETE access is opened relative to this
+    /// pinned directory by the stored name, and its own file ID and kind must
+    /// equal `expected` before anything else happens. The disposition is set
+    /// on that handle and no other. `stop` is asked once more immediately
+    /// before the disposition, and a true answer leaves the entry untouched.
+    pub(crate) fn remove_file(
+        &self,
+        name: &OsStr,
+        expected: EntryMetadata,
+        exact: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Removed> {
+        if expected.kind != EntryKind::File {
+            return Err(FsError::Changed);
+        }
+        let name = filename(name)?;
+        ensure_standard_user()?;
+        self.dispose_entry(&name, expected.identity, Some(expected.kind), exact, stop)
+    }
+
+    /// Open a directory that can later remove itself. The caller retains
+    /// `expected`. The returned handle lists the directory and, once it is
+    /// empty, receives the disposition itself. When delete access alone is
+    /// refused, listing still works, so the caller can empty the directory and
+    /// then report why it stays. That reason is kept in [`Opened::blocked`].
+    pub(crate) fn open_removable(
+        &self,
+        name: &OsStr,
+        expected: EntryMetadata,
+        exact: bool,
+    ) -> Result<Opened> {
+        let name = filename(name)?;
+        ensure_standard_user()?;
+        if expected.kind != EntryKind::Directory {
+            return Err(FsError::Changed);
+        }
+        self.pinned.verify_chain()?;
+        if self.pinned.lookup(&name, exact)? != expected {
+            return Err(FsError::Changed);
+        }
+        let attempt =
+            self.pinned
+                .open_verified(&name, sys::Open::RemovableDirectory, expected, exact);
+        let (handle, blocked) = match attempt {
+            Ok(handle) => (handle, None),
+            Err(error) if refuses_delete_access(&error) => {
+                // Fall back to a list-only open of the same verified entry and
+                // keep the original reason.
+                let listing =
+                    self.pinned
+                        .open_verified(&name, sys::Open::Directory, expected, exact)?;
+                (listing, Some(error))
+            }
+            Err(error) => return Err(error),
+        };
+        // The attributes are read on the handle that will be disposed.
+        let attributes = checked_attributes(&handle)?;
+        refuse_protected(attributes)?;
+        let removable = blocked.is_none();
+        let pinned = Arc::new(PinnedDirectory {
+            handle,
+            identity: expected.identity,
+            parent: Some(Parent {
+                directory: Arc::clone(&self.pinned),
+                child_name: name.into(),
+                exact,
+            }),
+        });
+        Ok(Opened {
+            directory: Directory { pinned, removable },
+            blocked,
+        })
+    }
+
+    /// Remove this directory through the handle that listed it. The directory
+    /// must be empty. The ancestors and this handle's own identity are verified
+    /// again, its attributes are read on this handle, and `stop` is asked
+    /// immediately before the disposition.
+    pub(crate) fn remove_self(self, stop: &dyn Fn() -> bool) -> Result<Removed> {
+        if !self.removable {
+            return Err(FsError::CannotDelete);
+        }
+        ensure_standard_user()?;
+        let pinned = self.pinned;
+        pinned.verify_chain()?;
+        let attributes = checked_attributes(&pinned.handle)?;
+        refuse_protected(attributes)?;
+        if stop() {
+            return Err(FsError::Cancelled);
+        }
+        sys::disposition(&pinned.handle)?;
+        if !sys::standard_info(&pinned.handle)?.delete_pending {
+            return Err(FsError::CannotDelete);
+        }
+        let Some(parent) = &pinned.parent else {
+            return Err(FsError::CannotDelete);
+        };
+        let (anchor, name, exact) = (
+            Arc::clone(&parent.directory),
+            parent.child_name.clone(),
+            parent.exact,
+        );
+        // Close the handle that carried the disposition, then confirm.
+        drop(pinned);
+        confirm_gone(&anchor, &name, exact, Some(0))
+    }
+
+    fn dispose_entry(
+        &self,
+        name: &[u16],
+        expected: FileIdentity,
+        kind: Option<EntryKind>,
+        exact: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Removed> {
         self.pinned.verify_chain()?;
         let preflight = self.pinned.lookup(name, exact)?;
-        if preflight.identity != expected || exact_kind.is_some_and(|kind| kind != preflight.kind) {
+        if preflight.identity != expected || kind.is_some_and(|kind| kind != preflight.kind) {
             return Err(FsError::Changed);
         }
         let handle = self
             .pinned
             .open_verified(name, sys::Open::Delete, preflight, exact)
             .map_err(|error| self.explain_refusal(name, preflight, exact, error))?;
+        // The retained identity is compared with the handle itself, not only
+        // with the directory record that led to it.
+        if sys::identity(&handle)? != expected {
+            return Err(FsError::Changed);
+        }
         self.pinned.verify_chain()?;
         if self.pinned.lookup(name, exact)? != preflight {
             return Err(FsError::Changed);
         }
-        // Attributes can change without a new file ID. Check again on the
+        // Size the entry on the verified handle. Another hard link keeps the
+        // data alive, so deleting one name then releases nothing.
+        let standard = sys::standard_info(&handle)?;
+        let freed = match preflight.kind {
+            EntryKind::Directory => Some(0),
+            EntryKind::File if standard.links > 1 => Some(0),
+            EntryKind::File => standard.allocated_bytes,
+        };
+        // Attributes can change without a new file ID. Read them again on the
         // verified handle immediately before setting its disposition.
         let attributes = checked_attributes(&handle)?;
-        if attributes & FILE_ATTRIBUTE_READONLY != 0 && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(FsError::ReadOnly);
+        refuse_protected(attributes)?;
+        if stop() {
+            return Err(FsError::Cancelled);
         }
-        sys::disposition(&handle)
+        sys::disposition(&handle)?;
+        if !sys::standard_info(&handle)?.delete_pending {
+            return Err(FsError::CannotDelete);
+        }
+        // Close the handle that carried the disposition, then confirm.
+        drop(handle);
+        confirm_gone(&self.pinned, name, exact, freed)
     }
 
-    /// A read-only entry can report access denied when opened for deletion.
-    /// An attributes-only open of the same verified entry tells the two cases
-    /// apart without needing delete access.
+    /// A read-only or system entry can report access denied when opened for
+    /// deletion. An attributes-only open of the same verified entry tells
+    /// those cases apart without needing delete access.
     fn explain_refusal(
         &self,
         name: &[u16],
@@ -388,21 +593,15 @@ impl Directory {
         exact: bool,
         error: FsError,
     ) -> FsError {
-        let denied = matches!(
-            &error,
-            FsError::Io(io) if io.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-        );
-        if !denied {
+        if !refuses_delete_access(&error) {
             return error;
         }
         match self.inspect_component(name, exact) {
-            Ok((metadata, handle))
-                if metadata == expected
-                    && metadata.kind == EntryKind::File
-                    && sys::attributes(&handle)
-                        .is_ok_and(|attributes| attributes & FILE_ATTRIBUTE_READONLY != 0) =>
-            {
-                FsError::ReadOnly
+            Ok((metadata, handle)) if metadata == expected => {
+                match sys::attributes(&handle).map(refuse_protected) {
+                    Ok(Err(reason)) => reason,
+                    _ => error,
+                }
             }
             _ => error,
         }
@@ -436,6 +635,64 @@ impl Directory {
         };
         Ok((metadata, logical_bytes, allocated_bytes))
     }
+}
+
+/// What one verified removal released.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Removed {
+    /// Allocation read from the handle that was disposed. It is zero while
+    /// another hard link keeps the data alive and `None` when Windows gave no
+    /// usable size.
+    pub freed_bytes: Option<u64>,
+}
+
+/// A directory opened for removal.
+pub(crate) struct Opened {
+    pub directory: Directory,
+    /// Why delete access was refused. A list-only handle can still be
+    /// emptied, but it is never disposed.
+    pub blocked: Option<FsError>,
+}
+
+/// Confirm, after the disposing handle closed, that the name no longer
+/// resolves. A name that is still listed is held open elsewhere.
+fn confirm_gone(
+    parent: &PinnedDirectory,
+    name: &[u16],
+    exact: bool,
+    freed_bytes: Option<u64>,
+) -> Result<Removed> {
+    match parent.lookup(name, exact) {
+        Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(Removed { freed_bytes })
+        }
+        Ok(_) | Err(FsError::UnsafeEntry) => Err(FsError::DeletePending),
+        Err(error) => Err(error),
+    }
+}
+
+/// Windows answers a missing delete right with access denied, and a handle
+/// elsewhere that does not share delete with a sharing violation.
+fn refuses_delete_access(error: &FsError) -> bool {
+    matches!(
+        error,
+        FsError::Io(io) if matches!(
+            io.raw_os_error().and_then(|code| u32::try_from(code).ok()),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
+    )
+}
+
+/// Read-only and system entries are protected for files and directories
+/// alike. Nothing here clears an attribute to get past one.
+fn refuse_protected(attributes: u32) -> Result<()> {
+    if attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        return Err(FsError::ReadOnly);
+    }
+    if attributes & FILE_ATTRIBUTE_SYSTEM != 0 {
+        return Err(FsError::SystemEntry);
+    }
+    Ok(())
 }
 
 fn read_metadata(handle: &OwnedHandle) -> Result<EntryMetadata> {

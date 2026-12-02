@@ -20,13 +20,17 @@ struct Candidate<'a> {
     info: ItemInfo,
     roots: &'a [Target],
     availability: Option<&'static str>,
+    // Only the Windows adapter binds target identities so far.
+    #[cfg_attr(not(windows), allow(dead_code))]
     action: ActionId,
+    #[cfg_attr(not(windows), allow(dead_code))]
     must_close: &'a [String],
 }
 
 impl Candidate<'_> {
     /// Whether live cleanup may remove this item directly. A scan only binds
     /// target identities for items that pass.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn direct_deletion(&self) -> bool {
         live::skip_reason(&self.info.id, self.action, self.must_close).is_none()
     }

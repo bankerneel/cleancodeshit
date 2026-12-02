@@ -117,6 +117,28 @@ $standardTests = @(
     'windows_fs::tests_clean::cancellation_between_items_and_before_start_touch_nothing_more'
     'windows_fs::tests_clean::incomplete_scan_cannot_authorize_deletion'
     'windows_fs::tests_clean::evidence_from_another_home_is_refused'
+    'windows_fs::tests_clean::acl_denied_entries_are_reported_as_needing_admin_and_never_counted_as_freed'
+    'windows_fs::tests_clean::hard_link_to_an_outside_file_removes_only_the_link_name'
+    'windows_fs::tests_clean::read_only_and_system_entries_are_refused_and_left_unchanged'
+    'windows_fs::tests_clean::junctions_inside_the_target_are_never_followed_or_deleted'
+    'windows_fs::tests_clean::symlinks_inside_the_target_are_never_followed_or_deleted'
+    'windows_fs::tests_clean::a_directory_replaced_after_enumeration_is_refused_and_the_replacement_is_untouched'
+    'windows_fs::tests_clean::a_directory_held_open_elsewhere_is_emptied_but_never_disposed'
+    'windows_fs::tests_clean::cancellation_inside_a_nested_directory_reports_the_exact_partial_result'
+    'windows_fs::tests_clean::a_second_run_on_the_same_home_is_refused_while_the_first_holds_it'
+    'windows_fs::tests_removal::file_removal_sizes_the_disposed_handle_and_confirms_the_name_is_gone'
+    'windows_fs::tests_removal::removing_a_hard_link_frees_nothing_and_keeps_the_other_name'
+    'windows_fs::tests_removal::a_replaced_file_is_refused_by_identity_and_never_deleted'
+    'windows_fs::tests_removal::a_replaced_directory_is_refused_by_identity_and_never_opened_for_removal'
+    'windows_fs::tests_removal::a_kind_mismatch_is_refused_in_both_directions'
+    'windows_fs::tests_removal::read_only_and_system_entries_are_refused_for_files_and_directories'
+    'windows_fs::tests_removal::an_entry_that_turns_protected_after_enumeration_is_refused'
+    'windows_fs::tests_removal::cancellation_is_asked_immediately_before_a_file_disposition'
+    'windows_fs::tests_removal::a_removable_directory_is_removed_through_the_handle_that_listed_it'
+    'windows_fs::tests_removal::a_nonempty_removable_directory_is_refused_and_keeps_its_contents'
+    'windows_fs::tests_removal::a_directory_that_refuses_delete_access_can_still_be_listed_but_is_never_disposed'
+    'windows_fs::tests_removal::enumeration_asks_for_cancellation_for_every_record_including_skipped_ones'
+    'windows_fs::tests_removal::the_per_home_cleanup_lock_is_exclusive_and_released_on_drop'
 )
 $helperServer = 'windows_fs::helper::tests::hosted_server'
 $helperClient = 'windows_fs::helper::tests::hosted_client'
@@ -127,6 +149,15 @@ $accountSid = Join-Path $stage 'account.sid'
 $links = Join-Path $stage 'ccs-ci-links'
 $target = Join-Path $links 'target.txt'
 $link = Join-Path $links 'link.txt'
+# A fake home with symbolic links inside a cleanup target. An administrator
+# creates the links, because a standard account cannot, and the standard
+# account then cleans the cache that holds them.
+$cleanLinks = Join-Path $stage 'ccs-ci-clean-links'
+$cleanHome = Join-Path $cleanLinks 'fake-home'
+$cleanCache = Join-Path $cleanHome '.bun\install\cache'
+$cleanOutside = Join-Path $cleanLinks 'outside'
+$cleanFileLink = Join-Path $cleanCache 'file-link.txt'
+$cleanDirLink = Join-Path $cleanCache 'dir-link'
 $name = 'ccs-ci-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $password = ConvertTo-SecureString ('Cc1!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
 $account = $null
@@ -147,11 +178,25 @@ try {
     Set-Content -LiteralPath $target -Value 'symlink target'
     New-Item -ItemType SymbolicLink -Path $link -Target $target | Out-Null
 
+    New-Item -ItemType Directory -Path $cleanCache -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $cleanOutside 'dir') -Force | Out-Null
+    [System.IO.File]::WriteAllBytes((Join-Path $cleanCache 'plain.bin'), [byte[]]::new(8192))
+    [System.IO.File]::WriteAllText((Join-Path $cleanOutside 'sentinel.txt'), 'outside-the-approved-home')
+    [System.IO.File]::WriteAllText((Join-Path $cleanOutside 'dir\inner.txt'), 'outside-dir')
+    New-Item -ItemType SymbolicLink -Path $cleanFileLink -Target (Join-Path $cleanOutside 'sentinel.txt') | Out-Null
+    New-Item -ItemType SymbolicLink -Path $cleanDirLink -Target (Join-Path $cleanOutside 'dir') | Out-Null
+
     # The test account can read the staged harness and link fixture. Its own
     # loaded profile provides writable temporary directories for all mutations.
     & icacls.exe $stage /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' "*$($account.SID):(OI)(CI)(RX)"
     if ($LASTEXITCODE -ne 0) {
         throw 'Could not set the ACL on the disposable test staging directory.'
+    }
+    # The account may modify the fake home, so a cleanup that wrongly followed
+    # or removed a link would have the permission to do it.
+    & icacls.exe $cleanHome /grant "*$($account.SID):(OI)(CI)(M)"
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not grant the disposable account the cleanup fixture.'
     }
 
     Invoke-LibTest -Executable $executable -Arguments @('windows_fs::', '--include-ignored', '--skip', $elevatedTest, '--skip', 'windows_fs::helper::tests::hosted_') -ExpectedTest $standardTests -Credential $credential
@@ -208,6 +253,16 @@ finally {
     finally {
         if ($account) {
             Remove-LocalUser -SID $account.SID
+        }
+        if ([System.IO.Directory]::Exists($cleanLinks)) {
+            # Remove each link itself first, so nothing is ever followed.
+            if (Test-Path -LiteralPath $cleanFileLink) {
+                [System.IO.File]::Delete($cleanFileLink)
+            }
+            if (Test-Path -LiteralPath $cleanDirLink) {
+                [System.IO.Directory]::Delete($cleanDirLink)
+            }
+            Remove-Item -LiteralPath $cleanLinks -Recurse -Force
         }
         if ([System.IO.Directory]::Exists($links)) {
             [System.IO.File]::Delete($link)

@@ -3,17 +3,40 @@
 //! A scan binds, for each direct-deletion item, the home-relative name and the
 //! file identity of every component of each root it resolved. Cleanup reopens
 //! that chain handle by handle, refuses anything whose identity differs, and
-//! removes entries one at a time with [`Directory::delete_verified`]. That call
-//! rechecks the pinned parent chain and the entry's identity and attributes
-//! before it sets a delete disposition on the verified handle. There is no
-//! path-based deletion anywhere in this module and no fallback to one.
+//! removes entries one at a time. Each removal is made through one handle that
+//! was opened relative to the pinned parent and whose file ID was compared
+//! with the identity retained for that entry. A file is disposed on the handle
+//! that proved its identity. A directory is listed, emptied and disposed
+//! through a single handle, so nothing is reopened by name between
+//! verification and disposition. There is no path-based deletion anywhere in
+//! this module and no fallback to one.
 //!
-//! Entries the adapter does not enumerate are never touched. They are reparse
-//! points (links, junctions, mounts), cloud placeholders and offline data,
-//! `.vhdx` disk images and names Windows would reinterpret. The tree also
-//! keeps every `.git` entry. A directory that still holds one of these cannot
-//! be deleted, so the root stays and the item reports a partial result. A
-//! read-only entry is left as it is: this module never clears an attribute.
+//! The attributes are read again on the open handle immediately before every
+//! disposition. Read-only and system entries, in any form, are refused and
+//! never changed, and the disposition is the plain one with no flag that
+//! overrides a protection. Reparse points (links, junctions, mounts), cloud
+//! placeholders and offline data are opened without being followed and are
+//! never enumerated. `.vhdx` disk images and names Windows would reinterpret
+//! are left alone too, and the tree keeps every `.git` entry. A directory that
+//! still holds one of these cannot be deleted, so the root stays and the item
+//! reports a partial result.
+//!
+//! The bytes an item frees are summed from the allocation read on each handle
+//! that was disposed and whose name was then confirmed gone. A name that
+//! another hard link keeps alive frees nothing. Entries Windows refused for
+//! permission are never counted as freed. They are reported as needing
+//! elevation together with the bytes they still hold. Those bytes are the
+//! allocation the handle layer measured for each denied file. A directory
+//! Windows will not let this account list has no measured contents, so it adds
+//! its path and no bytes.
+//!
+//! Cancellation is asked inside every directory enumeration, before every
+//! entry and immediately before every disposition. An item cancelled part way
+//! reports what was verified removed so far.
+//!
+//! One run at a time may hold a home. [`Windows`] takes an exclusive lock keyed
+//! by the identity of the pinned home directory and keeps it until the run
+//! ends, so a second run on the same home is refused with [`RunError::Busy`].
 //!
 //! Residual cases that keep live deletion disabled are decided by
 //! [`super::skip_reason`]: tool-driven actions, items that need an
@@ -33,8 +56,8 @@ use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
 use crate::walker;
 use crate::windows_fs::{
-    Directory, DirectoryEntry, Entries, EntryKind, FileIdentity, FsError, Principal, WindowsHome,
-    current_principal,
+    CleanLock, Directory, DirectoryEntry, Entries, EntryKind, EntryMetadata, FileIdentity, FsError,
+    Opened, Principal, Removed, WindowsHome, current_principal,
 };
 
 /// A direct-deletion item binds at most this many roots.
@@ -155,9 +178,11 @@ fn is_git(name: &OsStr) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
 }
 
-/// The Windows adapter: the current account's home, pinned again at cleanup.
+/// The Windows adapter: the current account's home, pinned again at cleanup,
+/// and the exclusive lock that keeps a second run off that home.
 pub(crate) struct Windows {
     home: WindowsHome,
+    _lock: CleanLock,
 }
 
 impl Windows {
@@ -179,7 +204,11 @@ impl Windows {
                 "the home directory changed since the scan".to_owned(),
             ));
         }
-        Ok(Self { home })
+        let lock = home.lock_cleanup().map_err(|error| match error {
+            FsError::Busy => RunError::Busy,
+            other => RunError::Refused(other.to_string()),
+        })?;
+        Ok(Self { home, _lock: lock })
     }
 
     /// Bind a fixture home. Tests only: production always pins the account's
@@ -263,6 +292,9 @@ impl Windows {
             return;
         };
 
+        // The root is measured once before anything is removed. It proves the
+        // tree is still the complete, unchanged tree the scan saw and gives the
+        // progress total. It does not decide how many bytes are freed.
         let before = match measure(parent, leaf, root, identity, control.cancel()) {
             Measured::Present(totals) => totals,
             Measured::Gone => {
@@ -288,40 +320,17 @@ impl Windows {
 
         let total = before.entries + u64::from(root.kind == EntryKind::Directory);
         let mut ctx = Ctx::new(control, root.display(), Some(total));
-        let removable = match root.kind {
-            EntryKind::File => true,
-            EntryKind::Directory => match parent.open_dir(leaf) {
-                Ok(mut directory) if directory.identity() == identity => {
-                    let emptied = clear_dir(&mut directory, 0, &mut ctx);
-                    drop(directory);
-                    emptied
-                }
-                Ok(_) => {
-                    ctx.tally.changed += 1;
-                    false
-                }
-                Err(error) => {
-                    ctx.refused(&error, None, 0);
-                    false
-                }
-            },
+        let expected = EntryMetadata {
+            identity,
+            kind: root.kind,
         };
-        if removable && !ctx.halted() {
-            ctx.delete_root(parent, leaf, identity, before.logical_bytes);
-        }
+        let held = match root.kind {
+            EntryKind::File => before.allocated_bytes.unwrap_or(before.logical_bytes),
+            EntryKind::Directory => 0,
+        };
+        ctx.clean_root_entry(parent, leaf, expected, held);
         let summary = ctx.finish();
         state.absorb(&summary);
-        if summary.cancelled {
-            state.cancelled = true;
-            return;
-        }
-
-        match measure(parent, leaf, root, identity, control.cancel()) {
-            Measured::Gone => state.removed_root(delta(&before, None)),
-            Measured::Present(rest) => state.remaining_root(delta(&before, Some(&rest))),
-            Measured::Changed | Measured::Incomplete(_) => state.remaining_root(None),
-            Measured::Cancelled => state.cancelled = true,
-        }
     }
 
     /// Reopen every directory above the leaf by handle and require the
@@ -397,12 +406,6 @@ fn measure(
     }
 }
 
-/// The verified drop in allocated bytes. Both measurements must report it.
-fn delta(before: &Totals, after: Option<&Totals>) -> Option<u64> {
-    let after = after.map_or(Some(0), |after| after.allocated_bytes)?;
-    Some(before.allocated_bytes?.saturating_sub(after))
-}
-
 /// How the adapter classifies a refusal from the verified handle layer.
 #[derive(Debug, Eq, PartialEq)]
 enum Refusal {
@@ -413,6 +416,7 @@ enum Refusal {
     Protected,
     NotEmpty,
     Changed,
+    Cancelled,
     Other,
 }
 
@@ -420,11 +424,15 @@ fn classify(error: &FsError) -> Refusal {
     match error {
         FsError::ReadOnly => Refusal::ReadOnly,
         FsError::CannotDelete | FsError::DeletePending => Refusal::InUse,
-        FsError::UnsafeEntry | FsError::InvalidName | FsError::UnsupportedFilesystem => {
-            Refusal::Protected
-        }
+        FsError::UnsafeEntry
+        | FsError::SystemEntry
+        | FsError::InvalidName
+        | FsError::UnsupportedFilesystem => Refusal::Protected,
         FsError::Changed | FsError::InvalidDirectoryRecord => Refusal::Changed,
-        FsError::Elevated | FsError::Impersonating | FsError::InvalidProfile => Refusal::Other,
+        FsError::Cancelled => Refusal::Cancelled,
+        FsError::Elevated | FsError::Impersonating | FsError::InvalidProfile | FsError::Busy => {
+            Refusal::Other
+        }
         FsError::Io(error) if error.kind() == io::ErrorKind::NotFound => Refusal::Gone,
         FsError::Io(error) => match error
             .raw_os_error()
@@ -449,14 +457,41 @@ struct Tally {
     other: u64,
 }
 
+/// What happened to one disposed name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Disposal {
+    /// This run set the disposition and the name is confirmed gone.
+    Removed,
+    /// Someone else removed it first.
+    Gone,
+    /// It is still there, for the reason the tally records.
+    Kept,
+}
+
+impl Disposal {
+    /// Whether the name no longer blocks its parent from being emptied.
+    fn is_gone(self) -> bool {
+        self != Self::Kept
+    }
+}
+
 /// What one root's removal pass observed.
 struct Summary {
     removed: u64,
+    freed: u64,
+    freed_unverified: bool,
+    root: Disposal,
     tally: Tally,
     denied_bytes: u64,
     denied_paths: Vec<String>,
     problem: Option<String>,
     cancelled: bool,
+}
+
+/// Bytes an entry still holds: its allocation when the handle layer measured
+/// one, otherwise its length.
+fn held_bytes(entry: &DirectoryEntry) -> u64 {
+    entry.allocated_bytes.unwrap_or(entry.logical_bytes)
 }
 
 /// Mutable state for removing one root: the cancellation hook, the path being
@@ -467,6 +502,9 @@ struct Ctx<'a, 'c> {
     stack: Vec<OsString>,
     total: Option<u64>,
     removed: u64,
+    freed: u64,
+    freed_unverified: bool,
+    root: Disposal,
     tally: Tally,
     denied_bytes: u64,
     denied_paths: Vec<String>,
@@ -482,6 +520,9 @@ impl<'a, 'c> Ctx<'a, 'c> {
             stack: Vec::new(),
             total,
             removed: 0,
+            freed: 0,
+            freed_unverified: false,
+            root: Disposal::Kept,
             tally: Tally::default(),
             denied_bytes: 0,
             denied_paths: Vec::new(),
@@ -516,8 +557,8 @@ impl<'a, 'c> Ctx<'a, 'c> {
         join_display(parts)
     }
 
-    /// Record why an entry stayed. `bytes` is the logical size the handle
-    /// verified for a denied entry.
+    /// Record why an entry stayed. `bytes` is what the handle layer verified
+    /// the denied entry still holds.
     fn refused(&mut self, error: &FsError, name: Option<&OsStr>, bytes: u64) {
         match classify(error) {
             Refusal::Gone => {}
@@ -525,6 +566,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
             Refusal::ReadOnly => self.tally.read_only += 1,
             Refusal::Protected | Refusal::NotEmpty => self.tally.protected += 1,
             Refusal::Changed => self.tally.changed += 1,
+            Refusal::Cancelled => self.cancelled = true,
             Refusal::Denied => {
                 self.tally.denied += 1;
                 self.denied_bytes = self.denied_bytes.saturating_add(bytes);
@@ -540,40 +582,100 @@ impl<'a, 'c> Ctx<'a, 'c> {
         }
     }
 
-    /// Delete one enumerated entry. `true` when it is gone.
-    fn delete(&mut self, entries: &Entries<'_>, entry: &DirectoryEntry) -> bool {
-        match entries.delete_verified(entry) {
-            Ok(()) => {
-                self.removed += 1;
-                self.control.progress(self.removed, self.total);
-                true
+    /// Count one confirmed removal. Only these bytes are ever called freed.
+    fn record(&mut self, removed: Removed) {
+        self.removed += 1;
+        match removed.freed_bytes {
+            Some(bytes) => self.freed = self.freed.saturating_add(bytes),
+            None => self.freed_unverified = true,
+        }
+        self.control.progress(self.removed, self.total);
+    }
+
+    fn settle(
+        &mut self,
+        result: Result<Removed, FsError>,
+        name: Option<&OsStr>,
+        bytes: u64,
+    ) -> Disposal {
+        match result {
+            Ok(removed) => {
+                self.record(removed);
+                Disposal::Removed
             }
             Err(error) => {
-                self.refused(&error, Some(&entry.name), entry.logical_bytes);
-                classify(&error) == Refusal::Gone
+                self.refused(&error, name, bytes);
+                if classify(&error) == Refusal::Gone {
+                    Disposal::Gone
+                } else {
+                    Disposal::Kept
+                }
             }
         }
     }
 
-    fn delete_root(
+    /// Remove one enumerated file. `stop` is asked again immediately before
+    /// the disposition.
+    fn remove_file(&mut self, entries: &Entries<'_>, entry: &DirectoryEntry) -> bool {
+        let result = entries.remove_file(entry, &|| self.control.cancelled());
+        self.settle(result, Some(&entry.name), held_bytes(entry))
+            .is_gone()
+    }
+
+    /// Dispose an emptied directory through the handle that listed it.
+    fn dispose_dir(
+        &mut self,
+        dir: Directory,
+        blocked: Option<FsError>,
+        name: Option<&OsStr>,
+    ) -> Disposal {
+        if let Some(error) = blocked {
+            drop(dir);
+            self.refused(&error, name, 0);
+            return Disposal::Kept;
+        }
+        let result = dir.remove_self(&|| self.control.cancelled());
+        self.settle(result, name, 0)
+    }
+
+    /// Clear and remove the bound root. `held` is what a denied file root
+    /// would still hold.
+    fn clean_root_entry(
         &mut self,
         parent: &Directory,
         leaf: &OsStr,
-        identity: FileIdentity,
-        bytes: u64,
+        expected: EntryMetadata,
+        held: u64,
     ) {
-        match parent.delete_verified(leaf, identity) {
-            Ok(()) => {
-                self.removed += 1;
-                self.control.progress(self.removed, self.total);
+        self.root = match expected.kind {
+            EntryKind::File => {
+                let result =
+                    parent.remove_file(leaf, expected, false, &|| self.control.cancelled());
+                self.settle(result, None, held)
             }
-            Err(error) => self.refused(&error, None, bytes),
-        }
+            EntryKind::Directory => match parent.open_removable(leaf, expected, false) {
+                Ok(Opened {
+                    directory: mut dir,
+                    blocked,
+                }) => {
+                    if clear_dir(&mut dir, 0, self) {
+                        self.dispose_dir(dir, blocked, None)
+                    } else {
+                        drop(dir);
+                        Disposal::Kept
+                    }
+                }
+                Err(error) => self.settle(Err(error), None, 0),
+            },
+        };
     }
 
     fn finish(self) -> Summary {
         Summary {
             removed: self.removed,
+            freed: self.freed,
+            freed_unverified: self.freed_unverified,
+            root: self.root,
             tally: self.tally,
             denied_bytes: self.denied_bytes,
             denied_paths: self.denied_paths,
@@ -610,7 +712,8 @@ fn clear_dir(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> bool {
 }
 
 /// One enumeration pass. Each entry is visited once, so every refusal is
-/// counted once.
+/// counted once. Cancellation is asked before every directory record the
+/// enumeration reads, not only between entries.
 fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
     // NTFS compares names with its own case table. The identity of the entry
     // that answers to ".git" also protects any spelling this check misses.
@@ -636,7 +739,7 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
                 finished: false,
             };
         }
-        let entry = match entries.next() {
+        let entry = match entries.next_checked(&|| ctx.control.cancelled()) {
             None => {
                 return Sweep {
                     left,
@@ -658,20 +761,23 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
             continue;
         }
         let gone = match entry.kind {
-            EntryKind::File => ctx.delete(&entries, &entry),
-            EntryKind::Directory => match entries.open_verified_dir(&entry) {
-                Ok(mut child) => {
+            EntryKind::File => ctx.remove_file(&entries, &entry),
+            EntryKind::Directory => match entries.open_removable_dir(&entry) {
+                Ok(Opened {
+                    directory: mut child,
+                    blocked,
+                }) => {
                     ctx.stack.push(entry.name.clone());
                     let emptied = clear_dir(&mut child, depth + 1, ctx);
                     ctx.stack.pop();
-                    // Release the handle first: it does not share delete access.
-                    drop(child);
-                    emptied && ctx.delete(&entries, &entry)
+                    if emptied {
+                        ctx.dispose_dir(child, blocked, Some(&entry.name)).is_gone()
+                    } else {
+                        drop(child);
+                        false
+                    }
                 }
-                Err(error) => {
-                    ctx.refused(&error, Some(&entry.name), 0);
-                    classify(&error) == Refusal::Gone
-                }
+                Err(error) => ctx.settle(Err(error), Some(&entry.name), 0).is_gone(),
             },
         };
         if !gone {
@@ -706,6 +812,8 @@ impl ItemState {
 
     fn absorb(&mut self, summary: &Summary) {
         self.removed = self.removed.saturating_add(summary.removed);
+        self.freed_total = self.freed_total.saturating_add(summary.freed);
+        self.freed_unverified |= summary.freed_unverified;
         self.tally.in_use += summary.tally.in_use;
         self.tally.read_only += summary.tally.read_only;
         self.tally.protected += summary.tally.protected;
@@ -721,33 +829,34 @@ impl ItemState {
         if self.problem.is_none() {
             self.problem.clone_from(&summary.problem);
         }
-    }
-
-    fn count_freed(&mut self, freed: Option<u64>) {
-        match freed {
-            Some(bytes) => self.freed_total = self.freed_total.saturating_add(bytes),
-            None => self.freed_unverified = true,
+        match summary.root {
+            Disposal::Removed => self.removed_roots += 1,
+            Disposal::Kept => self.remaining_roots += 1,
+            Disposal::Gone => self.gone += 1,
         }
+        self.cancelled |= summary.cancelled;
     }
 
-    fn removed_root(&mut self, freed: Option<u64>) {
-        self.removed_roots += 1;
-        self.count_freed(freed);
-    }
-
-    fn remaining_root(&mut self, freed: Option<u64>) {
-        self.remaining_roots += 1;
-        self.count_freed(freed);
+    /// The bytes verified freed by removals this run confirmed, or `None`
+    /// when any removal could not be sized.
+    fn freed(&self) -> Option<u64> {
+        (!self.freed_unverified).then_some(self.freed_total)
     }
 
     fn report(self) -> ItemReport {
         if self.cancelled {
+            let freed = self.freed();
             return ItemReport {
                 outcome: CleanOutcome::Cancelled,
-                freed_bytes: None,
+                freed_bytes: freed,
                 detail: Some(format!(
-                    "cancelled after removing {}; the remaining size was not re-verified",
-                    count_entries(self.removed)
+                    "cancelled after removing {}; {}",
+                    count_entries(self.removed),
+                    match freed {
+                        Some(bytes) =>
+                            format!("{bytes} bytes were verified freed before it stopped"),
+                        None => "the bytes freed so far were not verified".to_owned(),
+                    }
                 )),
                 elevation: None,
             };
@@ -766,12 +875,12 @@ impl ItemState {
             );
         }
 
-        let freed = (!self.freed_unverified).then_some(self.freed_total);
+        let freed = self.freed();
         let left_in_place = [
             ("in use", self.tally.in_use),
             ("read-only", self.tally.read_only),
             (
-                "protected (links, placeholders, .git or disk images)",
+                "protected (links, placeholders, system entries, .git or disk images)",
                 self.tally.protected,
             ),
             ("changed during cleanup", self.tally.changed),
@@ -795,6 +904,15 @@ impl ItemState {
         } else if self.remaining_roots > 0 {
             parts.push("a root is still present after cleanup".to_owned());
         }
+        if self.tally.denied > 0 {
+            parts.push(format!(
+                "needs admin: {} still held",
+                match self.denied_bytes {
+                    1 => "1 byte".to_owned(),
+                    bytes => format!("{bytes} bytes"),
+                }
+            ));
+        }
         if let Some(reason) = self.skipped.first() {
             parts.push(format!(
                 "{} target(s) skipped, first: {reason}",
@@ -802,7 +920,7 @@ impl ItemState {
             ));
         }
         parts.push(match freed {
-            Some(bytes) => format!("allocated size reduced by {bytes} bytes"),
+            Some(bytes) => format!("{bytes} allocated bytes freed by the removals confirmed"),
             None => "reduction in allocated size not verified".to_owned(),
         });
         if let Some(problem) = &self.problem {
@@ -875,12 +993,26 @@ mod tests {
         assert_eq!(classify(&FsError::Elevated), Refusal::Other);
     }
 
+    fn summary(root: Disposal) -> Summary {
+        Summary {
+            removed: 0,
+            freed: 0,
+            freed_unverified: false,
+            root,
+            tally: Tally::default(),
+            denied_bytes: 0,
+            denied_paths: Vec::new(),
+            problem: None,
+            cancelled: false,
+        }
+    }
+
     #[test]
     fn permission_denial_reports_verified_held_bytes_and_bounded_paths() {
         let mut progress = |_: u64, _: Option<u64>| {};
         let cancel = CancellationToken::default();
         let mut control = Control::new(&cancel, &mut progress);
-        let mut ctx = Ctx::new(&mut control, ".bun\\cache".to_owned(), Some(10));
+        let mut ctx = Ctx::new(&mut control, r".bun\cache".to_owned(), Some(10));
         ctx.stack.push(OsString::from("a"));
         for index in 0..(MAX_DISPLAY_PATHS + 4) {
             ctx.refused(
@@ -890,41 +1022,48 @@ mod tests {
             );
         }
         ctx.refused(&FsError::ReadOnly, Some(OsStr::new("ro")), 5_000);
+        ctx.refused(&FsError::SystemEntry, Some(OsStr::new("sys")), 5_000);
         ctx.refused(
             &identity_error(ERROR_SHARING_VIOLATION),
             Some(OsStr::new("busy")),
             5_000,
         );
+        // One verified removal frees its own bytes and nothing else.
+        ctx.record(Removed {
+            freed_bytes: Some(4096),
+        });
         let summary = ctx.finish();
         assert_eq!(summary.tally.denied, MAX_DISPLAY_PATHS as u64 + 4);
         assert_eq!(summary.denied_bytes, 100 * (MAX_DISPLAY_PATHS as u64 + 4));
         assert_eq!(summary.denied_paths.len(), MAX_DISPLAY_PATHS);
-        assert_eq!(summary.denied_paths[0], ".bun\\cache\\a\\f0");
+        assert_eq!(summary.denied_paths[0], r".bun\cache\a\f0");
         assert_eq!((summary.tally.read_only, summary.tally.in_use), (1, 1));
+        assert_eq!(summary.tally.protected, 1, "a system entry is protected");
+        assert_eq!(summary.freed, 4096, "denied and refused bytes never count");
 
         let mut state = ItemState::default();
-        state.absorb(&summary);
-        state.remaining_root(Some(4096));
+        state.absorb(&Summary {
+            root: Disposal::Kept,
+            ..summary
+        });
         let report = state.report();
         assert_eq!(report.outcome, CleanOutcome::NeedsElevation);
         assert_eq!(report.freed_bytes, Some(4096));
         let elevation = report.elevation.expect("held bytes are reported");
         assert_eq!(elevation.bytes, 100 * (MAX_DISPLAY_PATHS as u64 + 4));
-        assert!(
-            report
-                .detail
-                .unwrap()
-                .starts_with("partial: removed 0 entries")
-        );
+        let detail = report.detail.unwrap();
+        assert!(detail.starts_with("partial: removed 1 entry"), "{detail}");
+        assert!(detail.contains("needs admin"), "{detail}");
     }
 
     #[test]
     fn item_results_distinguish_clean_partial_unknown_skipped_and_cancelled() {
-        let mut clean = ItemState {
+        let mut clean = ItemState::default();
+        clean.absorb(&Summary {
             removed: 7,
-            ..ItemState::default()
-        };
-        clean.removed_root(Some(8192));
+            freed: 8192,
+            ..summary(Disposal::Removed)
+        });
         let report = clean.report();
         assert_eq!(report.outcome, CleanOutcome::Cleaned);
         assert_eq!(report.freed_bytes, Some(8192));
@@ -932,20 +1071,27 @@ mod tests {
         assert!(report.detail.unwrap().starts_with("removed 7 entries"));
 
         let mut unknown = ItemState::default();
-        unknown.removed_root(None);
-        unknown.removed_root(Some(1));
+        unknown.absorb(&Summary {
+            freed_unverified: true,
+            ..summary(Disposal::Removed)
+        });
+        unknown.absorb(&Summary {
+            freed: 1,
+            ..summary(Disposal::Removed)
+        });
         let report = unknown.report();
         assert_eq!(report.outcome, CleanOutcome::Cleaned);
         assert_eq!(
             report.freed_bytes, None,
-            "one unverified root voids the sum"
+            "one unsized removal voids the sum"
         );
         assert!(report.detail.unwrap().contains("not verified"));
 
         let mut partial = ItemState::default();
-        partial.tally.in_use = 2;
-        partial.tally.protected = 1;
-        partial.remaining_root(Some(0));
+        let mut left = summary(Disposal::Kept);
+        left.tally.in_use = 2;
+        left.tally.protected = 1;
+        partial.absorb(&left);
         let report = partial.report();
         assert_eq!(report.outcome, CleanOutcome::Failed);
         assert_eq!(report.freed_bytes, Some(0));
@@ -956,7 +1102,10 @@ mod tests {
         );
 
         let mut mixed = ItemState::default();
-        mixed.removed_root(Some(4096));
+        mixed.absorb(&Summary {
+            freed: 4096,
+            ..summary(Disposal::Removed)
+        });
         mixed.skip("second root changed since the scan".to_owned());
         let report = mixed.report();
         assert_eq!(report.outcome, CleanOutcome::Failed);
@@ -968,44 +1117,42 @@ mod tests {
         assert_eq!(report.outcome, CleanOutcome::Skipped);
         assert_eq!(report.freed_bytes, None);
 
-        let mut cancelled = ItemState {
+        // A cancelled item reports what was verified removed before it stopped.
+        let mut cancelled = ItemState::default();
+        cancelled.absorb(&Summary {
             removed: 3,
+            freed: 12_288,
             cancelled: true,
-            ..ItemState::default()
-        };
-        cancelled.removed_root(Some(1));
+            ..summary(Disposal::Kept)
+        });
         let report = cancelled.report();
         assert_eq!(report.outcome, CleanOutcome::Cancelled);
-        assert_eq!(report.freed_bytes, None, "a partial run is not re-measured");
-        assert!(report.detail.unwrap().contains("after removing 3 entries"));
+        assert_eq!(report.freed_bytes, Some(12_288));
+        let detail = report.detail.unwrap();
+        assert!(detail.contains("after removing 3 entries"), "{detail}");
+        assert!(
+            detail.contains("12288 bytes were verified freed"),
+            "{detail}"
+        );
 
-        let gone = ItemState {
-            gone: 1,
-            ..ItemState::default()
-        };
+        let mut gone = ItemState::default();
+        gone.absorb(&summary(Disposal::Gone));
         let report = gone.report();
         assert_eq!(report.outcome, CleanOutcome::Skipped);
     }
 
     #[test]
-    fn freed_bytes_never_exceed_what_both_measurements_prove() {
-        let totals = |allocated| Totals {
-            logical_bytes: 0,
-            allocated_bytes: allocated,
-            entries: 1,
-        };
-        assert_eq!(delta(&totals(Some(10_000)), None), Some(10_000));
-        assert_eq!(
-            delta(&totals(Some(10_000)), Some(&totals(Some(4_000)))),
-            Some(6_000)
-        );
-        assert_eq!(
-            delta(&totals(Some(1_000)), Some(&totals(Some(4_000)))),
-            Some(0),
-            "growth is never negative freed space"
-        );
-        assert_eq!(delta(&totals(None), None), None);
-        assert_eq!(delta(&totals(Some(1)), Some(&totals(None))), None);
+    fn typed_filesystem_refusals_map_to_distinct_outcomes() {
+        assert_eq!(classify(&FsError::SystemEntry), Refusal::Protected);
+        assert_eq!(classify(&FsError::Cancelled), Refusal::Cancelled);
+        assert_eq!(classify(&FsError::Busy), Refusal::Other);
+        let mut progress = |_: u64, _: Option<u64>| {};
+        let cancel = CancellationToken::default();
+        let mut control = Control::new(&cancel, &mut progress);
+        let mut ctx = Ctx::new(&mut control, "root".to_owned(), None);
+        ctx.refused(&FsError::Cancelled, None, 0);
+        assert!(ctx.halted(), "a cancelled disposition stops the item");
+        assert_eq!(ctx.removed, 0, "a refused disposition removes nothing");
     }
 
     #[test]

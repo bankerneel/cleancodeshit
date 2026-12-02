@@ -9,6 +9,7 @@
 //! The sentinel directory `outside` is a sibling of the fake home, so any
 //! escape across the approved-home boundary is observable.
 
+use std::cell::Cell;
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use crate::run::{
 const SENTINEL: &[u8] = b"outside-the-approved-home";
 
 struct Fixture {
-    _temp: TempDir,
+    _temp: Option<TempDir>,
     home: PathBuf,
     outside: PathBuf,
 }
@@ -39,7 +40,16 @@ impl Fixture {
         fs::create_dir(&outside).expect("create sentinel directory");
         fs::write(outside.join("sentinel.txt"), SENTINEL).expect("write sentinel");
         Self {
-            _temp: temp,
+            _temp: Some(temp),
+            home,
+            outside,
+        }
+    }
+
+    /// A fixture the CI harness staged, with links an administrator created.
+    fn staged(home: PathBuf, outside: PathBuf) -> Self {
+        Self {
+            _temp: None,
             home,
             outside,
         }
@@ -129,6 +139,79 @@ fn attrib(path: &Path, flag: &str) {
         "attrib {flag} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Set or clear attributes on a file or a directory itself.
+fn attrib_all(path: &Path, flags: &[&str]) {
+    let output = Command::new("attrib.exe")
+        .args(flags)
+        .arg("/D")
+        .arg(path)
+        .output()
+        .expect("spawn attrib.exe");
+    assert!(
+        output.status.success(),
+        "attrib {flags:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Clear the protections a test set so the temporary tree can be removed.
+struct Protections(Vec<PathBuf>);
+
+impl Drop for Protections {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = Command::new("attrib.exe")
+                .args(["-R", "-S", "/D"])
+                .arg(path)
+                .output();
+        }
+    }
+}
+
+/// Deny rights to Everyone on a path and take the denial back on drop, so the
+/// owner can still remove the temporary tree.
+#[derive(Default)]
+struct Denials(Vec<PathBuf>);
+
+impl Denials {
+    fn deny(&mut self, path: PathBuf, right: &str) {
+        let output = Command::new("icacls.exe")
+            .arg(&path)
+            .arg("/deny")
+            .arg(format!("*S-1-1-0:({right})"))
+            .output()
+            .expect("spawn icacls.exe");
+        assert!(
+            output.status.success(),
+            "icacls deny {right} failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        self.0.push(path);
+    }
+}
+
+impl Drop for Denials {
+    fn drop(&mut self) {
+        for path in self.0.iter().rev() {
+            let _ = Command::new("icacls.exe")
+                .arg(path)
+                .args(["/remove:d", "*S-1-1-0"])
+                .output();
+        }
+    }
+}
+
+/// Hold a directory open without sharing delete, as another program might.
+fn hold_directory(path: &Path) -> fs::File {
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .expect("hold the directory open")
 }
 
 /// Prefix an absolute path for fixture construction through `std::fs` only.
@@ -593,13 +676,15 @@ fn cancellation_inside_an_item_keeps_partial_progress_and_stops_later_items() {
 
     let (outcome, freed, detail) = item_event(&run.events, "bun");
     assert_eq!(outcome, CleanOutcome::Cancelled, "{detail}");
-    assert_eq!(freed, None, "a cancelled item is not re-measured");
     assert!(detail.contains("cancelled after removing"), "{detail}");
     let left = fs::read_dir(f.path(".bun/install/cache")).unwrap().count();
     assert!(
         left > 0 && left < 300,
         "removal stopped part way, {left} entries remain"
     );
+    // The partial result is exact: every removed 4096-byte file is counted
+    // once and nothing that stayed is.
+    assert_eq!(freed, Some(4096 * (300 - left as u64)), "{detail}");
 
     let (outcome, _, detail) = item_event(&run.events, "opencode_logs");
     assert_eq!(outcome, CleanOutcome::Cancelled, "{detail}");
@@ -694,4 +779,378 @@ fn evidence_from_another_home_is_refused() {
     assert!(!has_item_event(&run.events, "bun"));
     scanned_home.assert_intact(".bun/install/cache/one.bin", &[1; 4096]);
     other_home.assert_intact(".bun/install/cache/two.bin", &[2; 4096]);
+}
+
+fn needs_elevation(events: &[Event], id: &str) -> (Vec<String>, u64) {
+    let mut found = events.iter().filter_map(|event| match event {
+        Event::NeedsElevation {
+            item_id,
+            paths,
+            bytes,
+            ..
+        } if item_id == id => Some((paths.clone(), *bytes)),
+        _ => None,
+    });
+    let first = found
+        .next()
+        .unwrap_or_else(|| panic!("no NeedsElevation event for {id}: {events:?}"));
+    assert!(found.next().is_none(), "{id} asked for elevation twice");
+    first
+}
+
+#[test]
+fn acl_denied_entries_are_reported_as_needing_admin_and_never_counted_as_freed() {
+    let f = Fixture::new();
+    f.write(".bun/install/cache/a.bin", &[1; 8192]);
+    f.write(".bun/install/cache/nested/b.bin", &[2; 8192]);
+    f.write(".bun/install/cache/locked/denied.bin", &[3; 8192]);
+    let snapshot = scan(&f, &["bun"]);
+    let total = scanned(&snapshot, "bun")
+        .totals
+        .allocated_bytes
+        .expect("the scan sized the cache");
+
+    // The account may read the entry but not delete it, whether through the
+    // file's own ACL or through the directory that holds it.
+    let mut denials = Denials::default();
+    denials.deny(f.path(".bun/install/cache/locked/denied.bin"), "DE");
+    denials.deny(f.path(".bun/install/cache/locked"), "DC");
+
+    let run = confirmed(&f, &snapshot, ids(&["bun"]));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+
+    let (outcome, freed, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::NeedsElevation, "{detail}");
+    assert!(detail.contains("1 denied by permissions"), "{detail}");
+    assert!(detail.contains("needs admin"), "{detail}");
+
+    let (paths, held) = needs_elevation(&run.events, "bun");
+    assert_eq!(paths, [r".bun\install\cache\locked\denied.bin"]);
+    assert!(
+        held >= 8192,
+        "the denied file still holds its bytes: {held}"
+    );
+
+    // What was freed plus what is still held is exactly what the scan saw:
+    // the denied entry never counts as freed and nothing is counted twice.
+    let freed = freed.expect("both removed files were sized");
+    assert!(freed >= 2 * 8192, "{freed}");
+    assert_eq!(freed + held, total);
+
+    f.assert_gone(".bun/install/cache/a.bin");
+    f.assert_gone(".bun/install/cache/nested");
+    f.assert_intact(".bun/install/cache/locked/denied.bin", &[3; 8192]);
+    f.assert_present(".bun/install/cache");
+    f.assert_sentinel();
+}
+
+#[test]
+fn hard_link_to_an_outside_file_removes_only_the_link_name() {
+    let f = Fixture::new();
+    f.write(".bun/install/cache/plain.bin", &[1; 8192]);
+    let shared = f.outside.join("shared.bin");
+    fs::write(&shared, [9u8; 8192]).expect("write the outside file");
+    fs::hard_link(&shared, f.path(".bun/install/cache/link.bin"))
+        .expect("hard link the outside file into the cache");
+    let snapshot = scan(&f, &["bun"]);
+    let total = scanned(&snapshot, "bun")
+        .totals
+        .allocated_bytes
+        .expect("the scan sized the cache");
+
+    let run = confirmed(&f, &snapshot, ids(&["bun"]));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, freed, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Cleaned, "{detail}");
+
+    f.assert_gone(".bun/install/cache");
+    assert_eq!(fs::read(&shared).unwrap(), [9u8; 8192]);
+    f.assert_sentinel();
+    // The link name released nothing: the data is still referenced.
+    assert_eq!(freed, Some(total / 2), "{detail}");
+}
+
+#[test]
+fn read_only_and_system_entries_are_refused_and_left_unchanged() {
+    let f = Fixture::new();
+    f.write(".codex/log/ok.log", &[8; 8192]);
+    f.write(".codex/log/ro.log", b"readonly-file");
+    f.write(".codex/log/sys.log", b"system-file");
+    f.write(".codex/log/ro-dir/inner.log", b"inside-readonly-dir");
+    f.write(".codex/log/sys-dir/inner.log", b"inside-system-dir");
+    f.write(".codex/auth.json", b"{\"token\":\"fixture\"}");
+    let snapshot = scan(&f, &["codex_logs"]);
+
+    let protected = Protections(
+        ["ro.log", "sys.log", "ro-dir", "sys-dir"]
+            .iter()
+            .map(|name| f.path(&format!(".codex/log/{name}")))
+            .collect(),
+    );
+    attrib_all(&f.path(".codex/log/ro.log"), &["+R"]);
+    attrib_all(&f.path(".codex/log/sys.log"), &["+S"]);
+    attrib_all(&f.path(".codex/log/ro-dir"), &["+R"]);
+    attrib_all(&f.path(".codex/log/sys-dir"), &["+S"]);
+
+    let run = confirmed(&f, &snapshot, ids(&["codex_logs"]));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, freed, detail) = item_event(&run.events, "codex_logs");
+    assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+    assert!(detail.contains("2 read-only"), "{detail}");
+    assert!(detail.contains("2 protected"), "{detail}");
+    assert!(
+        !run.events
+            .iter()
+            .any(|event| matches!(event, Event::NeedsElevation { .. })),
+        "protection is not a permission problem"
+    );
+    assert_eq!(freed, Some(8192), "only the ordinary file was removed");
+
+    f.assert_gone(".codex/log/ok.log");
+    f.assert_intact(".codex/log/ro.log", b"readonly-file");
+    f.assert_intact(".codex/log/sys.log", b"system-file");
+    f.assert_intact(".codex/log/ro-dir/inner.log", b"inside-readonly-dir");
+    f.assert_intact(".codex/log/sys-dir/inner.log", b"inside-system-dir");
+    f.assert_intact(".codex/auth.json", b"{\"token\":\"fixture\"}");
+
+    // The attributes themselves were never cleared to get past them.
+    use std::os::windows::fs::MetadataExt;
+    let attributes = |relative: &str| {
+        fs::metadata(f.path(relative))
+            .expect("protected entry survives")
+            .file_attributes()
+    };
+    assert_ne!(attributes(".codex/log/ro.log") & 0x1, 0);
+    assert_ne!(attributes(".codex/log/sys.log") & 0x4, 0);
+    assert_ne!(attributes(".codex/log/ro-dir") & 0x1, 0);
+    assert_ne!(attributes(".codex/log/sys-dir") & 0x4, 0);
+    drop(protected);
+}
+
+#[test]
+fn junctions_inside_the_target_are_never_followed_or_deleted() {
+    let f = Fixture::new();
+    f.write(".bun/install/cache/plain.bin", &[1; 8192]);
+    f.write(".bun/install/cache/sub/inner.bin", &[2; 8192]);
+    fs::create_dir_all(f.outside.join("deep")).unwrap();
+    fs::write(f.outside.join("deep").join("inner.txt"), b"outside-deep").unwrap();
+    let top = f.path(".bun/install/cache/to-outside");
+    let nested = f.path(".bun/install/cache/sub/to-deep");
+    let _top = JunctionLink(top.clone());
+    let _nested = JunctionLink(nested.clone());
+    mk_junction(&top, &f.outside);
+    mk_junction(&nested, &f.outside.join("deep"));
+    let snapshot = scan(&f, &["bun"]);
+    assert_eq!(scanned(&snapshot, "bun").status, ItemStatus::Complete);
+
+    let run = confirmed(&f, &snapshot, ids(&["bun"]));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+    assert!(detail.contains("protected"), "{detail}");
+
+    f.assert_gone(".bun/install/cache/plain.bin");
+    f.assert_gone(".bun/install/cache/sub/inner.bin");
+    // The junctions themselves stay, and nothing behind them was touched.
+    f.assert_present(".bun/install/cache/to-outside");
+    f.assert_present(".bun/install/cache/sub/to-deep");
+    f.assert_sentinel();
+    assert_eq!(
+        fs::read(f.outside.join("deep").join("inner.txt")).unwrap(),
+        b"outside-deep"
+    );
+}
+
+/// The CI harness stages a fake home whose links an administrator created,
+/// because a standard account cannot create symbolic links. Locally the test
+/// needs Windows Developer Mode.
+#[test]
+#[ignore = "requires the staged CI symlinks or local Windows Developer Mode"]
+fn symlinks_inside_the_target_are_never_followed_or_deleted() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let executable = std::env::current_exe().expect("locate the test executable");
+    let staged = executable.with_file_name("ccs-ci-clean-links");
+    let f = if staged.is_dir() {
+        Fixture::staged(staged.join("fake-home"), staged.join("outside"))
+    } else {
+        let f = Fixture::new();
+        f.write(".bun/install/cache/plain.bin", &[1; 8192]);
+        fs::create_dir_all(f.outside.join("dir")).unwrap();
+        fs::write(f.outside.join("dir").join("inner.txt"), b"outside-dir").unwrap();
+        symlink_file(
+            f.outside.join("sentinel.txt"),
+            f.path(".bun/install/cache/file-link.txt"),
+        )
+        .expect("create a file symlink with Windows Developer Mode");
+        symlink_dir(f.outside.join("dir"), f.path(".bun/install/cache/dir-link"))
+            .expect("create a directory symlink with Windows Developer Mode");
+        f
+    };
+    let snapshot = scan(&f, &["bun"]);
+    assert_eq!(scanned(&snapshot, "bun").status, ItemStatus::Complete);
+    for link in ["file-link.txt", "dir-link"] {
+        assert!(
+            fs::symlink_metadata(f.path(&format!(".bun/install/cache/{link}")))
+                .unwrap()
+                .is_symlink(),
+            "{link} must be a symbolic link"
+        );
+    }
+
+    let run = confirmed(&f, &snapshot, ids(&["bun"]));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+    assert!(detail.contains("protected"), "{detail}");
+
+    f.assert_gone(".bun/install/cache/plain.bin");
+    for link in ["file-link.txt", "dir-link"] {
+        assert!(
+            fs::symlink_metadata(f.path(&format!(".bun/install/cache/{link}")))
+                .unwrap()
+                .is_symlink(),
+            "{link} was removed or replaced"
+        );
+    }
+    f.assert_sentinel();
+    assert_eq!(
+        fs::read(f.outside.join("dir").join("inner.txt")).unwrap(),
+        b"outside-dir"
+    );
+}
+
+#[test]
+fn a_directory_replaced_after_enumeration_is_refused_and_the_replacement_is_untouched() {
+    let f = Fixture::new();
+    for index in 0..40 {
+        f.write(&format!(".bun/install/cache/a-{index:02}.bin"), &[1; 4096]);
+    }
+    f.write(".bun/install/cache/zz/old.bin", &[2; 4096]);
+    let snapshot = scan(&f, &["bun"]);
+
+    // After the first removal, the listing already holds the record for `zz`.
+    // Swap it for a different directory under the same name.
+    let swapped = Cell::new(false);
+    let run = clean(
+        &f,
+        &snapshot,
+        ids(&["bun"]),
+        Confirmation::Confirmed,
+        &CancellationToken::default(),
+        |event| {
+            if matches!(event, Event::CleanProgress { .. }) && !swapped.replace(true) {
+                fs::rename(
+                    f.path(".bun/install/cache/zz"),
+                    f.path(".bun/install/cache/zz-moved"),
+                )
+                .expect("move the enumerated directory aside");
+                f.write(".bun/install/cache/zz/new.bin", &[3; 4096]);
+            }
+        },
+    );
+    assert!(swapped.get(), "the swap ran");
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+    assert!(detail.contains("1 changed during cleanup"), "{detail}");
+
+    // The replacement and the original it replaced are both untouched.
+    f.assert_intact(".bun/install/cache/zz/new.bin", &[3; 4096]);
+    f.assert_intact(".bun/install/cache/zz-moved/old.bin", &[2; 4096]);
+    f.assert_present(".bun/install/cache");
+    f.assert_sentinel();
+}
+
+#[test]
+fn a_directory_held_open_elsewhere_is_emptied_but_never_disposed() {
+    let f = Fixture::new();
+    f.write(".bun/install/cache/busy/entry.bin", &[1; 8192]);
+    f.write(".bun/install/cache/other.bin", &[2; 8192]);
+    let snapshot = scan(&f, &["bun"]);
+
+    let held = hold_directory(&f.path(".bun/install/cache/busy"));
+    let run = confirmed(&f, &snapshot, ids(&["bun"]));
+    drop(held);
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, freed, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+    assert!(detail.contains("1 in use"), "{detail}");
+    assert_eq!(freed, Some(2 * 8192), "{detail}");
+    f.assert_gone(".bun/install/cache/busy/entry.bin");
+    f.assert_gone(".bun/install/cache/other.bin");
+    f.assert_present(".bun/install/cache/busy");
+}
+
+#[test]
+fn cancellation_inside_a_nested_directory_reports_the_exact_partial_result() {
+    let f = Fixture::new();
+    for index in 0..120 {
+        f.write(
+            &format!(".bun/install/cache/outer/inner/blob-{index:03}.bin"),
+            &[1; 4096],
+        );
+    }
+    let snapshot = scan(&f, &["bun"]);
+    let cancel = CancellationToken::default();
+    let run = clean(
+        &f,
+        &snapshot,
+        ids(&["bun"]),
+        Confirmation::Confirmed,
+        &cancel,
+        |event| {
+            if matches!(event, Event::CleanProgress { .. }) {
+                cancel.cancel();
+            }
+        },
+    );
+    assert_eq!(run.result.as_ref().unwrap_err(), &RunError::Cancelled);
+    let (outcome, freed, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Cancelled, "{detail}");
+
+    // Cancellation was seen two directories deep. Not one more entry went
+    // after it, and the result counts exactly the entry that was removed.
+    let left = fs::read_dir(f.path(".bun/install/cache/outer/inner"))
+        .unwrap()
+        .count();
+    assert_eq!(left, 119, "{detail}");
+    assert_eq!(freed, Some(4096), "{detail}");
+    assert!(detail.contains("after removing 1 entry"), "{detail}");
+    f.assert_present(".bun/install/cache/outer/inner");
+}
+
+#[test]
+fn a_second_run_on_the_same_home_is_refused_while_the_first_holds_it() {
+    let f = Fixture::new();
+    f.write(".bun/install/cache/one.bin", &[1; 4096]);
+    let snapshot = scan(&f, &["bun"]);
+
+    let mut nested: Option<Run> = None;
+    let run = clean(
+        &f,
+        &snapshot,
+        ids(&["bun"]),
+        Confirmation::Confirmed,
+        &CancellationToken::default(),
+        |event| {
+            if matches!(event, Event::CleanProgress { .. }) && nested.is_none() {
+                nested = Some(confirmed(&f, &snapshot, ids(&["bun"])));
+            }
+        },
+    );
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert_eq!(item_event(&run.events, "bun").0, CleanOutcome::Cleaned);
+
+    let nested = nested.expect("the second run started during the first");
+    assert_eq!(nested.result.as_ref().unwrap_err(), &RunError::Busy);
+    assert!(!has_item_event(&nested.events, "bun"), "it touched nothing");
+    assert!(matches!(
+        nested.events.as_slice(),
+        [Event::Error { message, .. }] if message.contains("already running")
+    ));
+
+    // The lock is gone with the first run.
+    let after = confirmed(&f, &snapshot, ids(&["bun"]));
+    assert!(after.result.is_ok(), "{:?}", after.result);
 }

@@ -16,22 +16,29 @@
 //!
 //! Each selected item ends in exactly one `ItemCleaned` event:
 //!
-//! - `Cleaned`: every bound root was removed and a fresh measurement confirms
-//!   that it is gone.
+//! - `Cleaned`: every bound root was removed and each removed name was
+//!   confirmed gone after its handle closed.
 //! - `Skipped`: nothing was touched. The detail names the reason.
 //! - `NeedsElevation`: Windows denied permission for at least one entry. The
-//!   `NeedsElevation` event lists display paths and the verified bytes held.
+//!   `NeedsElevation` event lists display paths and the verified bytes those
+//!   entries still hold. They are never counted as freed.
 //! - `Failed`: some entries remain, because they are in use, read only,
-//!   protected (links, placeholders, `.git`, disk images) or changed during the
-//!   run. Everything else under the root was still removed.
-//! - `Cancelled`: cancellation was observed inside the item or before it began.
-//!   Entries already removed stay removed.
+//!   system, protected (links, placeholders, `.git`, disk images) or changed
+//!   during the run. Everything else under the root was still removed.
+//! - `Cancelled`: cancellation was observed inside the item or before it began,
+//!   including inside a directory enumeration and immediately before a
+//!   disposition. Entries already removed stay removed and are reported.
 //!
-//! `freed_bytes` is the drop in allocated bytes between a measurement taken
-//! before cleanup and another taken after it, and only when both measurements
-//! completed. Otherwise it is null and the detail says why. It is not a change
-//! in free disk space: hard links, compression and deletions that other
-//! handles keep pending can all make the two differ.
+//! `freed_bytes` is the sum of the allocation read from each handle that was
+//! disposed and whose name was then confirmed gone. A name that another hard
+//! link keeps alive adds nothing. It is null when any removal could not be
+//! sized. It is not a change in free disk space: compression and deletions
+//! that other handles keep pending can make the two differ.
+//!
+//! The mutation surface stays inside the crate. The only way to delete is
+//! [`clean`], which takes a snapshot sealed by a scan plus consent. One run at
+//! a time may hold a home: a second run on the same home is refused with
+//! [`RunError::Busy`] and touches nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

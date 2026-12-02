@@ -16,7 +16,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{
     ERROR_NO_TOKEN, HANDLE, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, STATUS_CANNOT_DELETE,
     STATUS_DELETE_PENDING, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
-    STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
+    STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, GetLengthSid, GetTokenInformation, IsValidSid,
@@ -28,7 +28,8 @@ use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    CreateSemaphoreW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    ReleaseSemaphore, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 use windows_sys::Win32::UI::Shell::{
@@ -290,6 +291,9 @@ pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
 #[derive(Clone, Copy)]
 pub(super) enum Open {
     Directory,
+    /// A directory that is listed, emptied and then disposed through this one
+    /// handle, so the object that was verified is the object that is deleted.
+    RemovableDirectory,
     Inspect,
     Launch,
     Delete,
@@ -312,6 +316,10 @@ pub(super) fn open_child(
     let (access, sharing) = match usage {
         Open::Directory => (
             FILE_TRAVERSE | FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        ),
+        Open::RemovableDirectory => (
+            DELETE | FILE_TRAVERSE | FILE_LIST_DIRECTORY,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         ),
         Open::Inspect => (0, FILE_SHARE_READ | FILE_SHARE_WRITE),
@@ -394,7 +402,16 @@ pub(super) fn identity(handle: &OwnedHandle) -> Result<FileIdentity> {
     })
 }
 
-pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
+/// What `FileStandardInfo` reports for an open handle.
+pub(super) struct Standard {
+    pub logical_bytes: u64,
+    /// `None` when Windows reports an unusable allocation size.
+    pub allocated_bytes: Option<u64>,
+    pub links: u32,
+    pub delete_pending: bool,
+}
+
+pub(super) fn standard_info(handle: &OwnedHandle) -> Result<Standard> {
     let mut output = FILE_STANDARD_INFO::default();
     // SAFETY: The information class matches the live writable output structure.
     if unsafe {
@@ -408,9 +425,19 @@ pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
     {
         return Err(io::Error::last_os_error().into());
     }
-    let logical = u64::try_from(output.EndOfFile)
+    let logical_bytes = u64::try_from(output.EndOfFile)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid file length"))?;
-    Ok((logical, u64::try_from(output.AllocationSize).ok()))
+    Ok(Standard {
+        logical_bytes,
+        allocated_bytes: u64::try_from(output.AllocationSize).ok(),
+        links: output.NumberOfLinks,
+        delete_pending: output.DeletePending,
+    })
+}
+
+pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
+    let standard = standard_info(handle)?;
+    Ok((standard.logical_bytes, standard.allocated_bytes))
 }
 
 pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
@@ -433,6 +460,11 @@ pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
     Ok(OsString::from_wide(&buffer[..length]))
 }
 
+/// Set the delete disposition on a handle the caller has already verified.
+///
+/// This is the plain, non-extended disposition. It carries no flags, so it
+/// never ignores the read-only attribute, never asks for POSIX semantics and
+/// never touches anything but the object this handle was opened on.
 pub(super) fn disposition(handle: &OwnedHandle) -> Result<()> {
     let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
     let mut status_block = IO_STATUS_BLOCK::default();
@@ -527,6 +559,30 @@ fn unicode_string(name: &[u16]) -> UNICODE_STRING {
         // UNICODE_STRING uses a mutable pointer even for input-only names.
         Buffer: name.as_ptr().cast_mut(),
     }
+}
+
+/// Take a named, process-independent lock without waiting. `Ok(None)` means
+/// another run holds it. The lock is a one-count semaphore, so it carries no
+/// thread affinity and a crashed holder cannot leave it taken: the kernel
+/// object goes away with its last handle.
+pub(super) fn try_lock(name: &str) -> Result<Option<OwnedHandle>> {
+    let name = wide_nul(OsStr::new(name));
+    // SAFETY: name is NUL-terminated and live. Null security attributes give
+    // the object the creator's default DACL.
+    let handle = owned(unsafe { CreateSemaphoreW(null(), 1, 1, name.as_ptr()) })?;
+    // SAFETY: handle is a live semaphore handle. A zero timeout never blocks.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => Ok(Some(handle)),
+        WAIT_TIMEOUT => Ok(None),
+        _ => Err(io::Error::last_os_error().into()),
+    }
+}
+
+/// Give a lock taken with [`try_lock`] back.
+pub(super) fn unlock(handle: &OwnedHandle) {
+    // SAFETY: handle is a live semaphore handle that this process took. A
+    // failed release only means the count was already restored.
+    unsafe { ReleaseSemaphore(handle.as_raw_handle(), 1, null_mut()) };
 }
 
 pub(super) fn owned(handle: HANDLE) -> Result<OwnedHandle> {

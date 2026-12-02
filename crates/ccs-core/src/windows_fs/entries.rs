@@ -4,8 +4,8 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::OwnedHandle;
 
 use super::{
-    Directory, DirectoryEntry, EntryMetadata, FileIdentity, FsError, Result, ensure_standard_user,
-    entry_kind, is_git_component, is_unsafe_attributes, sys, validate_name,
+    Directory, DirectoryEntry, EntryMetadata, FileIdentity, FsError, Opened, Removed, Result,
+    ensure_standard_user, entry_kind, is_git_component, is_unsafe_attributes, sys, validate_name,
 };
 
 const BATCH_SIZE: usize = 32 * 1024;
@@ -32,8 +32,29 @@ impl<'a> Entries<'a> {
         }
     }
 
-    fn next_entry(&mut self) -> Result<Option<DirectoryEntry>> {
+    /// The next entry, asking `stop` before every directory record and before
+    /// every refill of the enumeration buffer. A true answer ends the
+    /// enumeration with [`FsError::Cancelled`], so a directory full of
+    /// skipped entries cannot keep cancellation waiting.
+    pub(crate) fn next_checked(
+        &mut self,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Result<DirectoryEntry>> {
+        if self.finished {
+            return None;
+        }
+        let result = ensure_standard_user()
+            .and_then(|()| self.directory.pinned.verify_chain())
+            .and_then(|()| self.next_entry(stop));
+        self.finished = !matches!(result, Ok(Some(_)));
+        result.transpose()
+    }
+
+    fn next_entry(&mut self, stop: &dyn Fn() -> bool) -> Result<Option<DirectoryEntry>> {
         loop {
+            if stop() {
+                return Err(FsError::Cancelled);
+            }
             let offset = match self.offset {
                 Some(offset) => offset,
                 None => {
@@ -90,11 +111,24 @@ impl Entries<'_> {
         Ok(dir)
     }
 
-    /// Mark one entry this enumeration returned for deletion. The identity the
-    /// enumeration recorded must still match, and the directory refuses an
-    /// entry that is nonempty, read-only, in use or no longer verifiable.
-    pub fn delete_verified(&self, entry: &DirectoryEntry) -> Result<()> {
-        self.directory.delete_verified(&entry.name, entry.identity)
+    /// Open a directory this enumeration returned so that the same handle can
+    /// list it, empty it and receive its disposition. The identity and kind
+    /// the enumeration recorded must still match.
+    pub(crate) fn open_removable_dir(&self, entry: &DirectoryEntry) -> Result<Opened> {
+        self.directory
+            .open_removable(&entry.name, entry.metadata(), true)
+    }
+
+    /// Remove one file this enumeration returned. The identity and kind the
+    /// enumeration recorded must match the handle the disposition is set on.
+    /// `stop` is asked immediately before the disposition.
+    pub(crate) fn remove_file(
+        &self,
+        entry: &DirectoryEntry,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Removed> {
+        self.directory
+            .remove_file(&entry.name, entry.metadata(), true, stop)
     }
 }
 
@@ -105,11 +139,7 @@ impl Iterator for Entries<'_> {
         if self.finished {
             return None;
         }
-        let result = ensure_standard_user()
-            .and_then(|()| self.directory.pinned.verify_chain())
-            .and_then(|()| self.next_entry());
-        self.finished = !matches!(result, Ok(Some(_)));
-        result.transpose()
+        self.next_checked(&|| false)
     }
 }
 
