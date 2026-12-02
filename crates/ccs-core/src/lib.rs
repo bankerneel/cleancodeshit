@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 pub mod catalog;
+pub mod run;
 #[cfg(windows)]
 pub mod windows_fs;
 

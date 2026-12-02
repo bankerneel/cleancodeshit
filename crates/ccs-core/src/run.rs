@@ -1,0 +1,314 @@
+//! Synchronous core API shared by the CLI and desktop.
+//!
+//! Events serialize as JSON objects tagged with a snake_case "type". Sizes
+//! are raw bytes, with null for an unknown measurement. Paths in events are
+//! display text and cannot authorize an action. The caller identifies each
+//! run with a unique ID and can batch events for display or IPC.
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::Risk;
+
+pub const EVENT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Scan,
+    Clean,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Totals {
+    pub logical_bytes: u64,
+    pub allocated_bytes: Option<u64>,
+    pub entries: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemInfo {
+    pub id: String,
+    pub group: String,
+    pub label: String,
+    pub risk: Risk,
+    pub selectable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    Complete,
+    Missing,
+    Unavailable,
+    Incomplete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanOutcome {
+    Cleaned,
+    Skipped,
+    NeedsElevation,
+    Failed,
+    Cancelled,
+    DryRun,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    ScanStarted {
+        run_id: String,
+        items: Vec<ItemInfo>,
+    },
+    ItemProgress {
+        run_id: String,
+        item_id: String,
+        #[serde(flatten)]
+        totals: Totals,
+    },
+    ItemDone {
+        run_id: String,
+        item_id: String,
+        #[serde(flatten)]
+        totals: Totals,
+        status: ItemStatus,
+        detail: Option<String>,
+    },
+    CleanProgress {
+        run_id: String,
+        item_id: String,
+        entries_done: u64,
+        entries_total: Option<u64>,
+    },
+    ItemCleaned {
+        run_id: String,
+        item_id: String,
+        freed_bytes: Option<u64>,
+        outcome: CleanOutcome,
+        detail: Option<String>,
+    },
+    NeedsElevation {
+        run_id: String,
+        item_id: String,
+        paths: Vec<String>,
+        bytes: u64,
+    },
+    Done {
+        run_id: String,
+        operation: Operation,
+        disk_free_before: Option<u64>,
+        disk_free_after: Option<u64>,
+        freed_bytes: Option<u64>,
+    },
+    Cancelled {
+        run_id: String,
+        operation: Operation,
+    },
+    Error {
+        run_id: String,
+        operation: Operation,
+        message: String,
+    },
+}
+
+pub type EventSink<'a> = dyn FnMut(Event) + 'a;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanRequest {
+    pub run_id: String,
+    /// Empty means all catalog items for the current platform.
+    #[serde(default)]
+    pub item_ids: Vec<String>,
+    /// The core caps the worker count. Null uses the platform default.
+    #[serde(default)]
+    pub workers: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScannedItem {
+    pub info: ItemInfo,
+    pub totals: Totals,
+    pub status: ItemStatus,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct ScanSnapshot {
+    run_id: String,
+    items: Vec<ScannedItem>,
+}
+
+impl ScanSnapshot {
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub fn items(&self) -> &[ScannedItem] {
+        &self.items
+    }
+}
+
+#[derive(Debug)]
+pub enum Selection {
+    Safe,
+    All,
+    Ids(Vec<String>),
+}
+
+#[derive(Debug)]
+pub enum Confirmation {
+    Unconfirmed,
+    Confirmed,
+    Typed(String),
+}
+
+/// An in-process request tied to a scan held by the trusted caller.
+pub struct CleanRequest<'a> {
+    pub run_id: String,
+    pub snapshot: &'a ScanSnapshot,
+    pub selection: Selection,
+    pub confirmation: Confirmation,
+    pub dry_run: bool,
+}
+
+#[derive(Debug)]
+pub struct CleanedItem {
+    pub item_id: String,
+    pub freed_bytes: Option<u64>,
+    pub outcome: CleanOutcome,
+}
+
+#[derive(Debug)]
+pub struct CleanResult {
+    pub items: Vec<CleanedItem>,
+    pub disk_free_before: Option<u64>,
+    pub disk_free_after: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunError {
+    Cancelled,
+    Refused(String),
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("run cancelled"),
+            Self::Refused(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
+
+/// Scan the current user's supported catalog roots.
+pub fn scan(
+    request: ScanRequest,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<ScanSnapshot, RunError> {
+    refuse_unavailable(request.run_id, Operation::Scan, events, cancel)
+}
+
+/// Execute a selection against a trusted snapshot.
+pub fn clean(
+    request: CleanRequest<'_>,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<CleanResult, RunError> {
+    refuse_unavailable(request.run_id, Operation::Clean, events, cancel)
+}
+
+fn refuse_unavailable<T>(
+    run_id: String,
+    operation: Operation,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<T, RunError> {
+    if cancel.is_cancelled() {
+        events(Event::Cancelled { run_id, operation });
+        return Err(RunError::Cancelled);
+    }
+    let message = "this operation is unavailable in this build".to_owned();
+    events(Event::Error {
+        run_id,
+        operation,
+        message: message.clone(),
+    });
+    Err(RunError::Refused(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_json_uses_flat_raw_byte_totals() {
+        let event = Event::ItemProgress {
+            run_id: "scan-1".to_owned(),
+            item_id: "npm".to_owned(),
+            totals: Totals {
+                logical_bytes: 4096,
+                allocated_bytes: None,
+                entries: 2,
+            },
+        };
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "item_progress",
+                "run_id": "scan-1",
+                "item_id": "npm",
+                "logical_bytes": 4096,
+                "allocated_bytes": null,
+                "entries": 2
+            })
+        );
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), event);
+    }
+
+    #[test]
+    fn pre_cancelled_scan_emits_a_single_terminal_event() {
+        let cancel = CancellationToken::default();
+        cancel.clone().cancel();
+        let mut events = Vec::new();
+        let result = scan(
+            ScanRequest {
+                run_id: "scan-1".to_owned(),
+                item_ids: Vec::new(),
+                workers: None,
+            },
+            &mut |event| events.push(event),
+            &cancel,
+        );
+        assert!(matches!(result, Err(RunError::Cancelled)));
+        assert_eq!(
+            events,
+            [Event::Cancelled {
+                run_id: "scan-1".to_owned(),
+                operation: Operation::Scan,
+            }]
+        );
+    }
+}
