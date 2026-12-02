@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# shellcheck source=_log.sh
+. "$(dirname -- "$0")/_log.sh"
+ccs_shim_log sudo "$@"
+# This shim always runs as the test user. Only opted-in fixture cases may remove
+# anything, and only with the exact shell invocation captured from the cleaner.
+case "${CCS_SUDO_CASE:-}" in success|auth-failure|auth-symlink|parent-swap|early-symlink|late-symlink|mount) ;; *) exit 97 ;; esac
+[ "$HOME" = "${BATS_TEST_TMPDIR:?}/home" ] || exit 97
+if [ "$#" -eq 1 ] && [ "$1" = -v ]; then
+  case "$CCS_SUDO_CASE" in
+    auth-failure) exit 1 ;;
+    auth-symlink)
+      mv -- "$HOME/.npm/_cacache" "$HOME/.npm/original" || exit 97
+      ln -s -- "$BATS_TEST_TMPDIR/outside" "$HOME/.npm/_cacache" || exit 97 ;;
+  esac
+  exit 0
+fi
+[ "$#" -eq 13 ] && [ "$1" = -n ] && [ "$2" = -u ] && [ "$3" = root ] && [ "$4" = -- ] || exit 97
+shift 4
+[ "$1" = /bin/sh ] && [ "$2" = -c ] && [ "$4" = ccs-admin ] || exit 97
+parent=$5 base=$6
+physical=$(CDPATH='' cd -P -- "$parent" && pwd -P) || exit 97
+case "$physical" in "$HOME"|"$HOME/"*) ;; *) exit 97 ;; esac
+case "$base" in ''|.|..|*/*) exit 97 ;; esac
+target=$parent/$base
+case "$CCS_SUDO_CASE" in
+  success)
+    chmod -R u+rwx "$target" || exit 97 ;;
+  parent-swap)
+    mv -- "$parent" "$parent.original" || exit 97
+    mkdir -p -- "$target" || exit 97
+    printf 'replacement\n' > "$target/package" || exit 97 ;;
+  early-symlink)
+    mv -- "$target" "$target.original" || exit 97
+    ln -s -- "$BATS_TEST_TMPDIR/outside" "$target" || exit 97 ;;
+  late-symlink)
+    # Run the script verbatim and inject a link after its final check, just
+    # before the real rm. Native /bin/sh is used for the other fixtures.
+    shift 2
+    script=$1; shift
+    # shellcheck disable=SC2016
+    exec bash -c '
+      script=$1; shift
+      swap_leaf() {
+        case "$1" in
+          "exec /bin/rm "*)
+            mv -- "$leaf" "$leaf.original" && ln -s -- "$BATS_TEST_TMPDIR/outside" "$leaf" || exit 97 ;;
+        esac
+      }
+      trap '\''swap_leaf "$BASH_COMMAND"'\'' DEBUG
+      eval "$script"
+    ' "$1" "$script" "${@:2}" ;;
+  mount)
+    # Try the mount only inside an isolated user and private mount namespace.
+    # shellcheck disable=SC2016
+    exec unshare --user --map-root-user --mount --propagation private /bin/sh -c '
+      target=$1; shift
+      mount -t tmpfs -o size=1m tmpfs "$target" || exit 77
+      printf "mounted fixture\n" > "$target/package" || exit 77
+      "$@"; rc=$?
+      [ -f "$target/package" ] || exit 98
+      exit "$rc"
+    ' ccs-mount "$target" "$@" ;;
+esac
+exec "$@"

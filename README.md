@@ -102,6 +102,23 @@ Forced pruning targets unused entries. It bypasses uv's in-use check and can dis
 
 Other flags: `--no-color` (also `NO_COLOR=1`), `--ascii` (also `CLEANCODESHIT_ASCII=1`), `-h` / `--help`, and `-V` / `--version`.
 
+### Files owned by root
+
+If a selected cache still holds entries owned by another user or blocked by directory permissions, the result shows `needs admin` and the size still held. `>=` marks the bytes that could be measured in a partially readable cache. The private run log names the affected catalog paths.
+
+After confirmed interactive cleanup, the Bash CLI can offer to delete the listed paths in full with admin rights. The prompt defaults to No. If you accept, it runs `sudo -v` once, rechecks the selected paths as your user, and invokes a fixed removal command for each eligible path. A successful retry is marked `[admin]` in the results. `--yes` and `--dry-run` skip the retry. `--no-sudo` skips the retry and the manual recovery hint while keeping the `needs admin` report.
+
+The elevated shell enters the physical parent directory, checks its path and device/inode identity, and removes only the relative leaf. It refuses an observed leaf symlink or a leaf on a different device. The removal command uses filesystem boundaries and never follows symlinks, so a link substituted after inspection can be unlinked without touching its target. A shell check cannot guarantee confinement if a mount changes after inspection or another writer moves the pinned parent directory.
+
+For the default npm cache, check the reported path first. If `~/.npm` is your own npm cache and it contains files left by a past `sudo npm` run, npm recommends restoring your ownership, then running cleanup again as your regular user.
+
+```sh
+sudo chown -R "$(id -u):$(id -g)" ~/.npm
+cleancodeshit --select npm
+```
+
+On macOS, you can enable Touch ID for your own `sudo` commands. If `/etc/pam.d/sudo_local` is absent, copy `/etc/pam.d/sudo_local.template` to that path with admin rights. Then use `sudoedit /etc/pam.d/sudo_local` to uncomment `auth sufficient pam_tid.so`.
+
 ## Items
 
 Every ID, exact path, action, and official source is listed in [docs/items.md](docs/items.md).
