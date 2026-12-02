@@ -36,7 +36,7 @@ jobs:
     # state survives the job. The Windows fixture user below is created and
     # removed entirely inside this single job.
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.advisory == true }}
+    continue-on-error: ${{ matrix.advisory }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -45,9 +45,11 @@ jobs:
           - os: ubuntu-24.04
             toolchain: '1.100.0'
             host: x86_64-unknown-linux-gnu
+            advisory: false
           - os: macos-15-intel
             toolchain: '1.100.0'
             host: x86_64-apple-darwin
+            advisory: false
           # Keep native ARM Rust tests visible even when hosted capacity is unavailable.
           - os: macos-15
             toolchain: '1.100.0'
@@ -56,11 +58,13 @@ jobs:
           - os: windows-2025
             toolchain: '1.100.0'
             host: x86_64-pc-windows-msvc
+            advisory: false
           # Native ARM64: name the host triple in the toolchain itself and
           # assert rustc's host below. This is execution, not cross-compiling.
           - os: windows-11-arm
             toolchain: '1.100.0-aarch64-pc-windows-msvc'
             host: aarch64-pc-windows-msvc
+            advisory: false
     env:
       TOOLCHAIN: ${{ matrix.toolchain }}
       EXPECTED_HOST: ${{ matrix.host }}
