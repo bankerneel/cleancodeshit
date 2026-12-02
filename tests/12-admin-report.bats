@@ -121,7 +121,7 @@ no_sudo_called() {
 }
 
 admin_fixture() {
-  export CCS_SUDO_CASE="$1"
+  export CCS_SUDO_CASE="$1" CCS_TEST_STDOUT_TTY=1
   case "$CCS_REAL_UNAME" in
     Linux) ADMIN_LOG_DIR="$XDG_STATE_HOME/cleancodeshit" ;;
     Darwin) ADMIN_LOG_DIR="$HOME/Library/Logs/cleancodeshit" ;;
@@ -132,6 +132,17 @@ admin_fixture() {
   fixture "$CASE_ROOT/outside/package"
   restrict_dir "$HOME/.npm/_cacache/private" 555
   export CCS_NPM_CLEAN_ERROR="$RESTRICTED_DIR/package"
+}
+
+@test "interactive stdin with redirected stdout never offers or runs sudo" {
+  admin_fixture success
+  unset CCS_TEST_STDOUT_TTY
+  run ccs_confirm $'y\ny' --select npm
+  [ "$status" -eq 1 ]
+  has "Rerun interactively"
+  lacks "Remove them with admin rights?"
+  [ -f "$RESTRICTED_DIR/package" ]
+  no_sudo_called
 }
 
 @test "approved retries authenticate once and remove only selected paths with the fixed shell" {

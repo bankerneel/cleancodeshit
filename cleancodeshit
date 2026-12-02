@@ -1936,7 +1936,7 @@ admin_remove() {
       Darwin) stat_flag=-f ;;
       *) exit 69 ;;
     esac
-    cd -P "$parent" || exit 65
+    CDPATH="" cd -P -- "$parent" || exit 65
     physical=$(pwd -P && printf .) || exit 65
     [ "$physical" = "$parent
 ." ] || exit 65
@@ -1955,9 +1955,11 @@ admin_remove() {
 }
 
 retry_admin() {
-  local answer j i path parent rc offered=()
-  [ "$DRY_RUN" = 0 ] && [ "$ASSUME_YES" = 0 ] && [ "$NO_SUDO" = 0 ] && [ -t 0 ] && have sudo || return 0
+  local answer j i path parent rc reason offered=()
+  [ "$DRY_RUN" = 0 ] && [ "$ASSUME_YES" = 0 ] && [ "$NO_SUDO" = 0 ] &&
+    [ -t 0 ] && [ -t 1 ] && have sudo || return 0
   for j in "${!ADMIN_TARGETS[@]}"; do
+    [[ "${TARGET_PATHS[j]%/*}" == "$HOME_PHYSICAL/"* ]] || continue
     [ -n "${TARGET_PARENTS[j]:-}" ] || continue
     admin_action_allowed "$j" || continue
     offered[${#offered[@]}]="$j"
@@ -1974,6 +1976,9 @@ retry_admin() {
     *) printf 'admin retry declined\n' >>"$LOG"; return 0 ;;
   esac
 
+  if [ "$OS" = Darwin ] && ! grep -Eq '^[[:space:]]*auth[[:space:]]+[^#]*pam_tid[.]so' /etc/pam.d/sudo_local 2>/dev/null; then
+    note "See 'Files owned by root' in the README for the optional Touch ID setup."
+  fi
   sudo -v; rc=$?
   printf 'admin authentication exit %s\n' "$rc" >>"$LOG"
   [ "$rc" -eq 0 ] || return 0
@@ -1983,6 +1988,7 @@ retry_admin() {
     if ! home_path "$path" || [ "$VALID_PATH" != "$path" ] ||
        [ "$(target_identity "$parent")" != "${TARGET_PARENTS[j]}" ] ||
        [ "$(target_identity "$path")" != "${TARGET_IDENTITIES[j]}" ] ||
+       { [ -d "$path" ] && ! same_file_system "$path" "$parent"; } ||
        ! catalog_needs_admin "$path" || ! admin_action_allowed "$j"; then
       printf 'admin retry skipped changed or ineligible path: %q\n' "$path" >>"$LOG"
       rc=1
@@ -1991,6 +1997,16 @@ retry_admin() {
       admin_remove "$parent" "${path##*/}" "${TARGET_PARENTS[j]}" "${TARGET_IDENTITIES[j]}" "$OS" >>"$LOG" 2>&1
       rc=$?
       printf 'admin retry exit %s for %q\n' "$rc" "$path" >>"$LOG"
+      case "$rc" in
+        64) reason="invalid target" ;;
+        65) reason="parent directory changed or could not be opened" ;;
+        66) reason="target became a symlink" ;;
+        67) reason="target changed or could not be inspected" ;;
+        68) reason="target is on another filesystem" ;;
+        69) reason="unsupported operating system" ;;
+        *) reason="" ;;
+      esac
+      [ -z "$reason" ] || warn "Admin retry refused: $reason."
     fi
     if [ "$rc" -ne 0 ] || [ -z "${ADMIN_RC[i]:-}" ]; then ADMIN_RC[i]=$rc; fi
   done
@@ -2098,7 +2114,13 @@ report() {
   [ "$failed" -gt 0 ] && warn "$failed item(s) failed. Details are in the log."
   if [ "$admins" -gt 0 ]; then
     warn "$(measured_size "$held" "$held_partial") in $admins item(s) needs admin rights (directory permissions or files owned by root, often from sudo npm)."
-    [ "$NO_SUDO" = 1 ] || note "See 'Files owned by root' in the README for manual recovery."
+    if [ "$NO_SUDO" = 0 ]; then
+      if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ] || [ ! -t 1 ]; then
+        note "Rerun interactively to review an admin retry, or see 'Files owned by root' in the README."
+      else
+        note "See 'Files owned by root' in the README for manual recovery."
+      fi
+    fi
   fi
   [ -z "$UV_FORCE_RESULT" ] || note "$UV_FORCE_RESULT"
   note "Log: $LOG"
