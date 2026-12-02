@@ -13,7 +13,7 @@ make_hermetic_path() {
     real_cmd=$(command -v "$cmd") || return 1
     escaped=${real_cmd//\'/\'\\\'\'}
     printf '#!/bin/sh\nexec '\''%s'\'' "$@"\n' "$escaped" > "$HERMETIC_BIN/$cmd"
-    chmod +x -- "$HERMETIC_BIN/$cmd"
+    chmod +x "$HERMETIC_BIN/$cmd"
   done
   if real_cmd=$(command -v sha256sum 2>/dev/null); then
     cmd=sha256sum
@@ -24,7 +24,7 @@ make_hermetic_path() {
   fi
   escaped=${real_cmd//\'/\'\\\'\'}
   printf '#!/bin/sh\nexec '\''%s'\'' "$@"\n' "$escaped" > "$HERMETIC_BIN/$cmd"
-  chmod +x -- "$HERMETIC_BIN/$cmd"
+  chmod +x "$HERMETIC_BIN/$cmd"
 }
 
 # Fake release directory with the three files install.sh needs.
@@ -53,7 +53,7 @@ make_ln_stub() {
   local dir="$CASE_ROOT/stubs"
   mkdir -p -- "$dir"
   cat > "$dir/ln"
-  chmod +x -- "$dir/ln"
+  chmod +x "$dir/ln"
   STUB_LN_DIR="$dir"
 }
 
