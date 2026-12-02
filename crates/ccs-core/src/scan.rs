@@ -18,7 +18,7 @@ pub(crate) use windows::{assert_native_fixture, scan_in_fixture};
 #[cfg(windows)]
 type Native = windows::Backend;
 #[cfg(not(windows))]
-type Native = ();
+struct Native;
 
 struct Candidate<'a> {
     info: ItemInfo,
@@ -75,7 +75,7 @@ fn scan_items(
     #[cfg(windows)]
     let open = || windows::Backend::open(request.workers);
     #[cfg(not(windows))]
-    let open = || Ok(());
+    let open = || Ok(Native);
     scan_with(request, events, cancel, open)
 }
 

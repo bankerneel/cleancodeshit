@@ -71,7 +71,10 @@ impl Fixture {
 
     fn assert_gone(&self, relative: &str) {
         assert!(
-            fs::symlink_metadata(self.path(relative)).is_err(),
+            matches!(
+                fs::symlink_metadata(self.path(relative)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ),
             "{relative} should have been removed"
         );
     }
@@ -448,11 +451,14 @@ fn refusals_happen_before_any_mutation() {
     assert!(refusal(&run).contains("no verified target evidence"));
     intact();
 
-    // Tool-driven and unverified items are skipped and never touched.
-    let run = confirmed(
+    // Tool-driven and unverified items are skipped after confirmation.
+    let run = clean(
         &f,
         &snapshot,
         ids(&["npm", "pnpm", "uv", "go", "nuget_http", "dk_all"]),
+        Confirmation::Typed("yes".to_owned()),
+        &CancellationToken::default(),
+        |_| {},
     );
     assert!(run.result.is_ok(), "{:?}", run.result);
     for id in ["npm", "pnpm", "uv", "go", "nuget_http", "dk_all"] {
