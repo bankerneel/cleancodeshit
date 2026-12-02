@@ -2,6 +2,12 @@
 
 All notable changes to Clean Code Shit are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- A short command name, `ccsh`, alongside `cleancodeshit`. Homebrew and the Arch package install it as a link, and `install.sh` adds it to `~/.local/bin`. The installer never replaces an existing `ccsh` in `~/.local/bin` or elsewhere on PATH, including dangling links. It skips the link and prints how to add an alias. Help and usage show the name you typed, and `--version` still prints `cleancodeshit`.
+
 ## [1.3.0] - 2026-12-02
 
 ### Added

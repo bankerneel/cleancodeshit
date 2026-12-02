@@ -42,7 +42,7 @@ Clean Code Shit does the boring part for you:
 brew install bankerneel/tap/cleancodeshit
 ```
 
-Upgrade with `brew upgrade cleancodeshit`; uninstall with `brew uninstall cleancodeshit`.
+Releases that include the short name `ccsh` install it alongside `cleancodeshit`. Upgrade with `brew upgrade cleancodeshit`; uninstall with `brew uninstall cleancodeshit`, which removes every command the formula installed.
 
 ### Manual install
 
@@ -62,7 +62,7 @@ Both should print `cleancodeshit: OK`. Then install:
 bash install.sh
 ```
 
-The installer puts `cleancodeshit` in `~/.local/bin`. Add that directory to your PATH if it is not there already:
+The installer puts `cleancodeshit` in `~/.local/bin`. When the downloaded release includes the short-name step, it also links `ccsh` to `cleancodeshit` unless a file, directory, or link named `ccsh` already exists in `~/.local/bin` or elsewhere on your PATH; if one does, it skips the link and prints one line on how to add your own alias. Add `~/.local/bin` to your PATH if it is not there already:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -70,7 +70,21 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Requirements: macOS or Linux, bash 3.2 or newer (the stock macOS bash is fine), and no root. The command refuses to run as root because it cleans the caches of the user who runs it. Tools that are not installed are simply skipped, so there is nothing else to set up.
 
-To uninstall a manual installation, remove `~/.local/bin/cleancodeshit` and delete the run logs if you no longer need them. [Homebrew tap publishing and uninstall](https://github.com/bankerneel/cleancodeshit/blob/main/packaging/homebrew/README.md).
+To uninstall a manual installation, remove `~/.local/bin/cleancodeshit`, remove the `ccsh` link if it points to your installed `cleancodeshit`, and delete the run logs if you no longer need them. Check the link first, so a `ccsh` file, directory, or foreign link is left alone:
+
+```sh
+rm ~/.local/bin/cleancodeshit
+if [ -L ~/.local/bin/ccsh ]; then
+  target=$(readlink -- ~/.local/bin/ccsh)
+  real_bin=$(CDPATH='' cd -P -- ~/.local/bin 2>/dev/null && pwd -P)
+  case "$target" in
+    cleancodeshit|"$HOME/.local/bin/cleancodeshit") rm -- ~/.local/bin/ccsh ;;
+    *) if [ -n "$real_bin" ] && [ "$target" = "$real_bin/cleancodeshit" ]; then rm -- ~/.local/bin/ccsh; fi ;;
+  esac
+fi
+```
+
+[Homebrew tap publishing and uninstall](https://github.com/bankerneel/cleancodeshit/blob/main/packaging/homebrew/README.md).
 
 ### Arch Linux (AUR)
 
@@ -82,9 +96,11 @@ curl -fsSL -o PKGBUILD \
 makepkg -si
 ```
 
-The AUR package is coming. `yay -S cleancodeshit` and `paru -S cleancodeshit` will be available once it is published.
+Packages built from releases that include it also install the short name `ccsh`. The AUR package is coming. `yay -S cleancodeshit` and `paru -S cleancodeshit` will be available once it is published.
 
 ## Usage
+
+When `ccsh` is installed alongside `cleancodeshit` (or aliased to it), every command works under that short name too: `ccsh --help` shows `ccsh` in its usage text, while `--version` always prints `cleancodeshit` with the version.
 
 ```sh
 cleancodeshit                          # scan, choose, confirm, clean, report
@@ -94,6 +110,7 @@ cleancodeshit --select "npm uv dk_build"
 cleancodeshit --select safe --yes      # unattended, safe items only
 cleancodeshit --select uv --force-uv   # start uv pruning without waiting for its lock
 cleancodeshit --in ~/Projects --older-than 45
+ccsh --list                            # the same command when ccsh is installed
 ```
 
 Pick items by number, range (`5-7`), name (`npm,uv,dk_build`), or preset. Separate tokens with spaces or commas. Presets are `safe` (every safe item) and `all` (every safe and caution item). Type `q` at the picker to quit. Danger items and stale folders are never in a preset.

@@ -13,6 +13,8 @@
 # preset. Runs that clean write a private log in the user's log directory.
 #
 # Works with the bash 3.2 that ships with macOS. Run `cleancodeshit --help` for options.
+# The installers also provide the short name `ccsh`, a link to this file. Help and
+# usage show the name it was started as; --version always says cleancodeshit.
 # The item table dispatches probes and cleanup functions by name.
 # shellcheck disable=SC2329
 
@@ -102,7 +104,7 @@ while [ $# -gt 0 ]; do
     --no-color) USE_COLOR=0 ;;
     --ascii) ASCII_ONLY=1 ;;
     -h|--help) usage; exit 0 ;;
-    -V|--version) echo "$PROG $VERSION"; exit 0 ;;
+    -V|--version) echo "cleancodeshit $VERSION"; exit 0 ;;
     *) echo "$PROG: unknown option '$1' (try --help)" >&2; exit 2 ;;
   esac
   shift

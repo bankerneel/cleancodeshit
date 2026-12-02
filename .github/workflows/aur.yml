@@ -57,10 +57,16 @@ jobs:
           pacman -Qql cleancodeshit
           installed_version=$(runuser -u builder -- /usr/bin/cleancodeshit --version)
           grep -Fx "cleancodeshit $version" <<< "$installed_version"
+          test "$(readlink /usr/bin/ccsh)" = cleancodeshit
+          short_version=$(runuser -u builder -- /usr/bin/ccsh --version)
+          grep -Fx "cleancodeshit $version" <<< "$short_version"
           help=$(runuser -u builder -- /usr/bin/cleancodeshit --help)
           grep -Fx 'Usage:' <<< "$help"
+          short_help=$(runuser -u builder -- /usr/bin/ccsh --help)
+          grep -Fx '  ccsh --list                scan and show usage only; change nothing' <<< "$short_help"
           for file in /usr/share/licenses/cleancodeshit/LICENSE /usr/share/doc/cleancodeshit/{README.md,items.md}; do
             if [ ! -s "$file" ]; then printf 'Missing installed file: %s\n' "$file" >&2; exit 1; fi
           done
           pacman -R --noconfirm cleancodeshit
           test ! -e /usr/bin/cleancodeshit
+          test ! -L /usr/bin/ccsh

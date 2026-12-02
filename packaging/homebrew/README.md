@@ -7,4 +7,4 @@ The tap is live at [bankerneel/homebrew-tap](https://github.com/bankerneel/homeb
 3. In `bankerneel/homebrew-tap`, copy the template to `Formula/cleancodeshit.rb`, replace `@TARBALL_SHA256@` with the tag archive checksum, and push the formula update.
 4. Install and test the formula with `brew install bankerneel/tap/cleancodeshit` and `brew test bankerneel/tap/cleancodeshit`.
 
-Users can uninstall the formula with `brew uninstall cleancodeshit`. To remove the tap too, run `brew untap bankerneel/tap`.
+From this template onward, the formula installs `cleancodeshit` and a `ccsh` link to it, and its test runs `--version` through both names. Users can uninstall the formula with `brew uninstall cleancodeshit`. To remove the tap too, run `brew untap bankerneel/tap`.

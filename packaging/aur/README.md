@@ -1,10 +1,10 @@
 # Arch Linux packaging
 
-`PKGBUILD.in` defines the `cleancodeshit` package. It installs the command, license, README, and item reference. The release job fills in `pkgver` and the SHA-256 of the exact GitHub tag archive, then runs `makepkg --printsrcinfo`. GitHub releases attach `PKGBUILD` and `SRCINFO`. GitHub strips leading periods from asset filenames, so rename downloaded `SRCINFO` to `.SRCINFO` if you need it locally.
+`PKGBUILD.in` defines the `cleancodeshit` package. Releases rendered from this template install the command, a `ccsh` link to it, the license, the README, and the item reference. The release job fills in `pkgver` and the SHA-256 of the exact GitHub tag archive, then runs `makepkg --printsrcinfo`. GitHub releases attach `PKGBUILD` and `SRCINFO`. GitHub strips leading periods from asset filenames, so rename downloaded `SRCINFO` to `.SRCINFO` if you need it locally.
 
 The runtime depends on Bash, coreutils (`du`, `df`, `stat`, and file operations), findutils (`find`), gawk (`awk`), grep and sed (text processing), procps-ng (`ps`), and ncurses (`tput`). Git is optional and lets the stale scan inspect tracked files. The other optional tools enable their respective audit or cleanup features.
 
-The Arch CI job renders the same template against a `git archive` of the checkout. It uses a local archive with the expected filename and verifies the package with `makepkg`, `namcap`, and an install, CLI smoke test, and uninstall through `pacman`.
+The Arch CI job renders the same template against a `git archive` of the checkout. It uses a local archive with the expected filename and verifies the package with `makepkg`, `namcap`, and an install, CLI smoke test through both names, and uninstall through `pacman`.
 
 ## One-time AUR setup
 

@@ -37,16 +37,92 @@ destination="$home_dir/.local/bin"
 [ ! -L "$home_dir/.local" ] && [ ! -L "$destination" ] || die 'The destination contains a symbolic link.'
 mkdir -p -- "$destination"
 [ "$(CDPATH='' cd -P -- "$destination" && pwd -P)" = "$destination" ] || die 'The destination changed.'
-staged=$(mktemp "$destination/.cleancodeshit.XXXXXX")
-trap 'rm -f -- "$staged"' EXIT
+staged=''
+alias_stage=''
+cleanup() {
+  [ -z "$staged" ] || rm -f -- "$staged"
+  if [ -n "$alias_stage" ]; then
+    rm -f -- "$alias_stage/ccsh"
+    rmdir -- "$alias_stage" 2>/dev/null || :
+  fi
+}
+trap cleanup EXIT
 trap 'exit 130' INT TERM
+
+staged=$(mktemp "$destination/.cleancodeshit.XXXXXX")
 install -m 755 -- "$source_file" "$staged"
 actual=$(sha256 "$staged")
 [ "${actual%%[[:blank:]]*}" = "$expected" ] || die 'The release file changed while copying.'
 [ ! -d "$destination/cleancodeshit" ] && [ ! -L "$destination/cleancodeshit" ] || die 'Destination is a symbolic link or an existing directory.'
 mv -f -- "$staged" "$destination/cleancodeshit"
+staged=''
 printf 'Installed %s\n' "$destination/cleancodeshit"
+
+# The short name is a relative link to cleancodeshit. It never replaces anything:
+# a file, directory or link (even a dangling one) named ccsh in the destination
+# or anywhere else on PATH is left alone unless it is our own link.
+link="$destination/ccsh"
+alias_state=failed
+alias_blocker=
+points_here() {
+  local target
+  target=$(readlink -- "$1" 2>/dev/null) || return 1
+  [ "$target" = cleancodeshit ] || [ "$target" = "$destination/cleancodeshit" ]
+}
+if [ -L "$link" ] || [ -e "$link" ]; then
+  if [ -L "$link" ] && points_here "$link"; then
+    alias_state=present
+  else
+    alias_state=skip
+    alias_blocker=$link
+  fi
+else
+  if [ -n "${PATH:-}" ]; then
+    rest=$PATH:
+    while [ -n "$rest" ]; do
+      entry=${rest%%:*}
+      rest=${rest#*:}
+      dir=${entry:-.}
+      real=$(CDPATH='' cd -P -- "$dir" 2>/dev/null && pwd -P) || continue
+      [ "$real" != "$destination" ] || continue
+      candidate="${real%/}/ccsh"
+      if [ -L "$candidate" ] || [ -e "$candidate" ]; then
+        alias_state=skip
+        alias_blocker=$candidate
+        break
+      fi
+    done
+  fi
+  if [ "$alias_state" != skip ]; then
+    # Stage in a private directory on the same filesystem, then hard-link by
+    # basename in destination so ln -P rejects any existing entry (including a
+    # directory) with EEXIST and never nests or replaces.
+    if alias_stage=$(mktemp -d "$destination/.ccsh.XXXXXX" 2>/dev/null) &&
+       ln -s -- cleancodeshit "$alias_stage/ccsh" 2>/dev/null &&
+       (CDPATH='' cd -P -- "$destination" && ln -P -- "$alias_stage/ccsh") 2>/dev/null; then
+      alias_state=created
+    elif [ -L "$link" ] || [ -e "$link" ]; then
+      if [ -L "$link" ] && points_here "$link"; then
+        alias_state=present
+      else
+        alias_state=skip
+        alias_blocker=$link
+      fi
+    fi
+  fi
+fi
+case "$alias_state" in
+  created) printf 'Installed %s (a link to cleancodeshit)\n' "$link" ;;
+  present) printf 'Kept %s (already a link to cleancodeshit)\n' "$link" ;;
+  skip) printf "Skipped ccsh: %s already exists and is not this installer's link. To use that name for cleancodeshit anyway, add: alias ccsh=cleancodeshit\n" "$alias_blocker" ;;
+  *) printf 'Could not create %s (a link to cleancodeshit). To use that name anyway, add: alias ccsh=cleancodeshit\n' "$link" ;;
+esac
+
+names=cleancodeshit
+case "$alias_state" in
+  created|present) names='cleancodeshit or ccsh' ;;
+esac
 case ":$PATH:" in
   *":$destination:"*) ;;
-  *) printf 'Add %s to your PATH to run cleancodeshit by name.\n' "$destination" ;;
+  *) printf 'Add %s to your PATH to run %s by name.\n' "$destination" "$names" ;;
 esac
