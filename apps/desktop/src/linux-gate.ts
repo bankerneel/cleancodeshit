@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { afterRenderOpportunity, byId } from "./main.ts";
 import type { Desktop } from "./main.ts";
+import { horizontalGap, insideCircle, intersection, isOpaqueColor, keepOutViolations } from "./geometry.ts";
+import type { Box } from "./geometry.ts";
 
 interface Frames {
   frames: number;
@@ -192,6 +194,36 @@ function checkLayoutAndBrand(): void {
   const dividerCenter = divider.left + divider.width / 2;
   assert(Math.abs(dividerCenter - faceCenter) <= 1, "SAFE | ALL divider is not centered on the face.");
 
+  const faceBox = face as Box;
+  const circle = document.querySelector(".dual")?.getBoundingClientRect();
+  assert(circle, "The SAFE | ALL dial is missing.");
+  const circleCenter = circle.left + circle.width / 2;
+  assert(Math.abs(circleCenter - dividerCenter) <= 1, "SAFE | ALL divider is not centered on the dial.");
+  const cx = faceBox.left + (faceBox.right - faceBox.left) / 2;
+  const cy = faceBox.top + (faceBox.bottom - faceBox.top) / 2;
+  const radius = (faceBox.right - faceBox.left) / 2;
+  const dividerBox: Box = divider;
+  for (const id of ["safe", "all"]) {
+    for (const part of byId(id).querySelectorAll<HTMLElement>(".dual__word, small")) {
+      const label = part.getBoundingClientRect();
+      assert(horizontalGap(label, dividerBox) >= 8, `The ${id} label touches the divider.`);
+      assert(insideCircle(label, cx, cy, radius, 2), `The ${id} label touches the edge of the dial.`);
+    }
+  }
+  const safeWord = byId("safe").querySelector(".dual__word")?.getBoundingClientRect();
+  const allWord = byId("all").querySelector(".dual__word")?.getBoundingClientRect();
+  assert(safeWord && allWord, "SAFE | ALL labels are missing.");
+  const safeShift = (safeWord.left + safeWord.right) / 2 - (safeRect.left + safeRect.right) / 2;
+  const allShift = (allWord.left + allWord.right) / 2 - (allRect.left + allRect.right) / 2;
+  assert(Math.abs(safeShift + allShift) <= 1, "SAFE and ALL labels are not mirrored about the divider.");
+
+  // Summary chips, filters and the stale row are opaque, so a label can never show through them.
+  for (const selector of [".stats li", ".legend .lg", ".stale", ".preview", ".term"]) {
+    for (const element of document.querySelectorAll(selector)) {
+      assert(isOpaqueColor(getComputedStyle(element).backgroundColor), `${selector} has a see-through background.`);
+    }
+  }
+
   const band = byId("band").getBoundingClientRect();
   assert(band.width > 0 && band.height > 0, "Pile band has no visible area.");
   const selectors = innerWidth > 760 ? [".top", "#preview-view", ".rail", ".stage", ".term"] : [".top", "#preview-view"];
@@ -199,6 +231,16 @@ function checkLayoutAndBrand(): void {
     const box = document.querySelector(selector)?.getBoundingClientRect();
     assert(box && band.top >= box.bottom - 0.5, `Pile band overlaps ${selector}.`);
   }
+  // Keep-out zone: every visible control, chip, checkbox and summary stays outside the pile band.
+  const shell = byId("preview-view").getBoundingClientRect();
+  const zones = ["button", "input", ".stats li", ".dual", ".stale", ".preview", ".note", ".metric"]
+    .flatMap(selector => [...document.querySelectorAll(selector)])
+    .filter(element => !element.closest("[hidden]"))
+    .map(element => intersection(element.getBoundingClientRect(), shell))
+    .filter((box): box is Box => box !== null);
+  assert(zones.length > 8, "The keep-out check found too few controls.");
+  const bandBox: Box = band;
+  assert(keepOutViolations([bandBox], zones, 0).length === 0, "A control, chip, checkbox or summary overlaps the pile band.");
 }
 
 function checkPostScanUi(desktop: Desktop): number {

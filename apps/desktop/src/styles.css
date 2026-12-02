@@ -22,15 +22,17 @@
   --ink3: #26272e;
   --paper: #f3f5f8;
   --soft: #c9ccd3;
-  --dim: #8e919b;
+  --dim: #989ba5;
   --yellow: #ffc83d;
-  --red: #e5383b;
+  --red: #ff5a5c;
   --line: rgb(243 245 248 / 7.5%);
   --line2: rgb(243 245 248 / 16%);
   --display: "Archivo Black", Impact, "Arial Black", sans-serif;
   --mono: "Plex Mono", ui-monospace, Menlo, Consolas, monospace;
   --band: clamp(150px, 28vh, 250px);
   --dual: 232px;
+  --dual-inner: 10px;
+  --dual-outer: 16px;
   background: var(--ink);
   color: var(--paper);
   font: 14px / 1.5 var(--mono);
@@ -51,7 +53,7 @@ button { cursor: pointer; }
 button:disabled { cursor: default; opacity: .56; }
 :focus-visible { outline: 3px solid var(--yellow); outline-offset: 3px; }
 ::selection { background: var(--yellow); color: var(--ink); }
-input[type="checkbox"] { accent-color: var(--yellow); width: 16px; height: 16px; margin: 0; }
+input[type="checkbox"] { accent-color: var(--yellow); width: 18px; height: 18px; margin: 0; flex: none; }
 h1, h2, p, dl, dd, ul, ol { margin: 0; }
 h1, h2 { font: 400 22px / 1.05 var(--display); text-transform: uppercase; }
 
@@ -151,7 +153,8 @@ button:not(:disabled):hover { border-color: var(--yellow); }
 .steps [aria-current] { border-color: var(--yellow); color: var(--paper); font-weight: 700; }
 .note { color: var(--dim); font-size: 11px; text-align: center; background: var(--ink); }
 
-/* SAFE | ALL: two equal halves, a divider track centered on the face. */
+/* SAFE | ALL: two equal halves with the divider track on the exact center of the face.
+   Each label keeps a mirrored inner gap, so neither can touch the divider. */
 .dual {
   position: relative;
   flex: none;
@@ -173,7 +176,7 @@ button:not(:disabled):hover { border-color: var(--yellow); }
   background: #7e828b;
   box-shadow: inset 0 3px 8px rgb(0 0 0 / 35%);
 }
-.dual__divider { background: #5e626b; }
+.dual__divider { background: #5e626b; width: 2px; }
 .dual button {
   display: flex;
   flex-direction: column;
@@ -191,9 +194,9 @@ button:not(:disabled):hover { border-color: var(--yellow); }
   background: linear-gradient(180deg, #f7f8fa, #dadee4);
   transition: transform .12s, background .2s;
 }
-#safe { padding-left: 14px; padding-right: 8px; }
-#all { padding-left: 8px; padding-right: 14px; }
-.dual__word { font: 400 calc(var(--dual) * .095) / 1 var(--display); text-transform: uppercase; }
+#safe { padding-left: var(--dual-outer); padding-right: var(--dual-inner); }
+#all { padding-left: var(--dual-inner); padding-right: var(--dual-outer); }
+.dual__word { font: 400 calc(var(--dual) * .09) / 1 var(--display); text-transform: uppercase; white-space: nowrap; }
 .dual small {
   max-width: 100%;
   overflow: hidden;
@@ -209,7 +212,7 @@ button:not(:disabled):hover { border-color: var(--yellow); }
   box-shadow: inset 0 4px 10px rgb(0 0 0 / 25%);
 }
 .dual button:disabled { opacity: 1; filter: grayscale(1) brightness(.82); }
-.dual button:focus-visible { outline: 3px solid var(--ink); outline-offset: -7px; }
+.dual button:focus-visible { outline: 3px solid var(--ink); outline-offset: -7px; position: relative; z-index: 1; }
 
 /* Risk chips are opaque filters. */
 .legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
@@ -244,14 +247,15 @@ button:not(:disabled):hover { border-color: var(--yellow); }
   display: grid;
   place-items: center;
   background: var(--red);
-  color: var(--paper);
+  color: var(--ink);
   border-radius: 2px;
   font: 700 10px / 1 var(--mono);
 }
 .lg-stale { border: 1px dashed var(--dim); color: var(--soft); background: var(--ink3); }
 .lg:not([aria-pressed="false"]):hover { filter: brightness(1.1); }
 
-.stale { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 10px; padding: 8px; background: var(--ink2); border: 1px solid var(--line2); border-radius: 4px; font-size: 12px; }
+.stale { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 10px; padding: 4px 8px 8px; background-color: var(--ink2); border: 1px solid var(--line2); border-radius: 4px; font-size: 12px; }
+.stale .toggle { min-height: 44px; }
 .stale .note { flex: 1 1 100%; background: transparent; }
 .stale button { min-height: 28px; padding: 3px 10px; font-size: 12px; }
 
@@ -276,7 +280,7 @@ h1 { font-size: clamp(22px, 3vw, 34px); }
   white-space: nowrap;
   color: var(--paper);
   font-size: 12px;
-  background: var(--ink3);
+  background-color: var(--ink3);
   border: 1px solid var(--line2);
   border-radius: 4px;
 }
@@ -369,7 +373,7 @@ footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; mar
 
 /* The dump pile gets its own full-width row, so it cannot sit under a control or a summary. */
 .band { position: relative; min-height: 0; overflow: hidden; background: var(--ink); border-top: 1px solid var(--line2); }
-#pile { display: block; width: 100%; height: 100%; }
+#pile { display: block; width: 100%; height: 100%; pointer-events: none; }
 
 body.simple .dual button { transition: none !important; animation: none !important; }
 body.simple .dual button.pressed { transform: none; }

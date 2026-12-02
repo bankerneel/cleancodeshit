@@ -48,8 +48,8 @@ interface Piece {
 const INK = "#111216";
 const PORCELAIN = "#F3F5F8";
 const YELLOW = "#FFC83D";
-const DIM = "#8E919B";
-const RED = "#E5383B";
+const DIM = "#989BA5";
+const RED = "#FF5A5C";
 const FONT = '700 12px "Plex Mono", ui-monospace, monospace';
 const MICRO = '700 8px "Plex Mono", ui-monospace, monospace';
 const MORE_ID = "~more";
