@@ -1,5 +1,5 @@
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
@@ -101,6 +101,7 @@ pub(crate) fn walk<D: WalkDirectory>(
     cancel: &CancellationToken,
     mut progress: impl FnMut(Totals),
 ) -> Report {
+    let workers = workers.clamp(1, 8);
     let (send, receive) = bounded(workers * 2);
     let (finished, completion) = bounded(1);
     let walker = Walker {
@@ -110,33 +111,65 @@ pub(crate) fn walk<D: WalkDirectory>(
         cancel,
         finished,
     };
-    assert!(
-        walker
-            .queue
-            .try_send(Work {
-                dir: root,
-                depth: 0
-            })
-            .is_ok()
-    );
+    if walker
+        .queue
+        .try_send(Work {
+            dir: root,
+            depth: 0,
+        })
+        .is_err()
+    {
+        let mut report = Report::default();
+        report.note("could not queue the verified root");
+        return report;
+    }
     std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
-            scope.spawn(|| walker.consume(&receive));
+            match std::thread::Builder::new().spawn_scoped(scope, || walker.consume(&receive)) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => walker.report().note(error),
+            }
         }
-        while !cancel.is_cancelled() {
+        while !cancel.is_cancelled() && handles.iter().any(|handle| !handle.is_finished()) {
             match completion.recv_timeout(POLL) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
-                    let totals = walker.report.lock().unwrap().totals;
+                    let totals = walker.report().totals;
                     progress(totals);
                 }
             }
         }
+        for handle in handles {
+            if handle.join().is_err() {
+                walker
+                    .report()
+                    .note("a filesystem worker stopped unexpectedly");
+            }
+        }
     });
-    walker.report.into_inner().unwrap()
+    match walker.report.into_inner() {
+        Ok(report) => report,
+        Err(poisoned) => {
+            let mut report = poisoned.into_inner();
+            report.note("a filesystem worker stopped while reporting results");
+            report
+        }
+    }
 }
 
 impl<D: WalkDirectory> Walker<'_, D> {
+    fn report(&self) -> MutexGuard<'_, Report> {
+        match self.report.lock() {
+            Ok(report) => report,
+            Err(poisoned) => {
+                let mut report = poisoned.into_inner();
+                report.note("a filesystem worker stopped while reporting results");
+                report
+            }
+        }
+    }
+
     fn consume(&self, queue: &Receiver<Work<D>>) {
         while !self.cancel.is_cancelled() && self.pending.load(Ordering::Acquire) != 0 {
             match queue.recv_timeout(POLL) {
@@ -158,7 +191,7 @@ impl<D: WalkDirectory> Walker<'_, D> {
         let mut entries = match dir.entries() {
             Ok(entries) => entries,
             Err(error) => {
-                self.report.lock().unwrap().note(error);
+                self.report().note(error);
                 return;
             }
         };
@@ -169,7 +202,7 @@ impl<D: WalkDirectory> Walker<'_, D> {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    self.report.lock().unwrap().note(error);
+                    self.report().note(error);
                     continue;
                 }
             };
@@ -181,17 +214,14 @@ impl<D: WalkDirectory> Walker<'_, D> {
                     allocated_bytes,
                 } => (logical_bytes, allocated_bytes),
             };
-            self.report.lock().unwrap().add(Totals {
+            self.report().add(Totals {
                 logical_bytes,
                 allocated_bytes,
                 entries: 1,
             });
             if let Kind::Directory = kind {
                 if depth == MAX_DEPTH {
-                    self.report
-                        .lock()
-                        .unwrap()
-                        .note("directory depth limit reached");
+                    self.report().note("directory depth limit reached");
                     continue;
                 }
                 match entries.open_dir(&entry) {
@@ -199,7 +229,7 @@ impl<D: WalkDirectory> Walker<'_, D> {
                         dir,
                         depth: depth + 1,
                     }),
-                    Err(error) => self.report.lock().unwrap().note(error),
+                    Err(error) => self.report().note(error),
                 }
             }
         }
@@ -215,7 +245,7 @@ impl<D: WalkDirectory> Walker<'_, D> {
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.pending.fetch_sub(1, Ordering::Relaxed);
-                self.report.lock().unwrap().note("walker queue closed");
+                self.report().note("walker queue closed");
             }
         }
     }

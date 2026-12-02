@@ -55,6 +55,7 @@ pub(super) fn standard_user() -> Result<()> {
     if error.raw_os_error() != Some(ERROR_NO_TOKEN as i32) {
         return Err(error.into());
     }
+    // SAFETY: The process pseudo-handle is valid and token is a writable output.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -101,6 +102,8 @@ pub(super) fn standard_user() -> Result<()> {
     {
         return Err(io::Error::last_os_error().into());
     }
+    // SAFETY: The successful TokenUser query initialized an aligned TOKEN_USER
+    // and its SID remains in the live user buffer for this call.
     if unsafe {
         IsWellKnownSid(
             (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid,
