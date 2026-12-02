@@ -78,6 +78,7 @@ fn preview_catalog(gate: State<'_, LinuxGate>) -> Result<Preview, &'static str> 
 #[serde(deny_unknown_fields)]
 struct FrameReport {
     frames: u32,
+    p50_ms: f64,
     p95_ms: f64,
 }
 
@@ -86,8 +87,10 @@ struct FrameReport {
 struct GateReport {
     entries: u32,
     mounted_rows: u32,
+    idle: Option<FrameReport>,
     scan_and_scroll: Option<FrameReport>,
     vortex: Option<FrameReport>,
+    prefers_reduced_motion: Option<bool>,
     reduced_motion: bool,
     simple_rendering: bool,
     error: Option<String>,

@@ -47,12 +47,19 @@ export class VirtualList<T> {
     const visible = Math.floor(this.viewport.scrollTop / rowHeight);
     const first = Math.max(0, visible - overscan);
     const end = Math.min(this.rows.length, visible + Math.ceil(this.viewport.clientHeight / rowHeight) + overscan + 1);
+    const focus = document.activeElement;
+    let next: HTMLElement | null = null;
     for (const [index, view] of this.mounted) {
-      if (index >= first && index < end || view.node.contains(document.activeElement)) continue;
+      if (index >= first && index < end) continue;
+      if (view.node.contains(focus)) {
+        if (index >= end) next = view.node;
+        continue;
+      }
       view.node.remove();
       this.mounted.delete(index);
     }
-    for (let index = first; index < end; index++) {
+    // Walk backward so a newly mounted row can use the next row as its insertion point.
+    for (let index = end - 1; index >= first; index--) {
       let view = this.mounted.get(index);
       if (!view) {
         view = this.createRow(this.rows[index], index);
@@ -62,16 +69,11 @@ export class VirtualList<T> {
         view.node.setAttribute("role", "listitem");
         view.node.setAttribute("aria-posinset", String(index + 1));
         view.node.setAttribute("aria-setsize", String(this.rows.length));
-        let next: Element | null = null;
-        for (const child of this.spacer.children) {
-          if (Number((child as HTMLElement).dataset.index) <= index) continue;
-          next = child;
-          break;
-        }
         this.spacer.insertBefore(view.node, next);
         this.mounted.set(index, view);
       }
       view.update(this.rows[index]);
+      next = view.node;
     }
   }
 

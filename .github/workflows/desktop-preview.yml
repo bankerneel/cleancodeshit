@@ -71,13 +71,13 @@ jobs:
           rustup target add --toolchain "$TOOLCHAIN" "$CCS_TARGET"
           rustup override set "$TOOLCHAIN"
           cargo --version
-      - name: Install Linux package and display dependencies
+      - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
-            libfuse2t64 xvfb xauth weston dbus-x11
+            libfuse2t64
       - name: Install local frontend dependencies and test replay
         working-directory: apps/desktop
         shell: bash
@@ -124,7 +124,8 @@ jobs:
           set -eu
           debs=("$PWD/target/$CCS_TARGET/release/bundle/deb/"*.deb)
           test "${#debs[@]}" -eq 1
-          sudo apt-get install -y "${debs[0]}"
+          sudo apt-get install -y --no-install-recommends "${debs[0]}" \
+            xvfb xauth weston dbus-x11 libglib2.0-bin gsettings-desktop-schemas
           mkdir -p "$RUNNER_TEMP/ccs-desktop-gate"
           status=0
           for session in x11 wayland; do
