@@ -1,0 +1,192 @@
+use std::ffi::CStr;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::ptr;
+
+use rustix::fs::{self, Mode, OFlags};
+
+use super::{FsError, Result};
+
+pub(super) fn anchor() -> Result<OwnedFd> {
+    Ok(fs::open("/", directory_flags(), Mode::empty())?)
+}
+
+#[cfg(target_os = "linux")]
+fn directory_flags() -> OFlags {
+    OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+#[cfg(target_os = "macos")]
+fn directory_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+pub(super) fn directory(parent: &OwnedFd, name: &CStr, within_home: bool) -> Result<OwnedFd> {
+    open_child(parent, name, directory_flags(), within_home)
+}
+
+#[cfg(target_os = "linux")]
+fn open_child(parent: &OwnedFd, name: &CStr, flags: OFlags, within_home: bool) -> Result<OwnedFd> {
+    use fs::ResolveFlags;
+
+    let mut resolve =
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
+    if within_home {
+        resolve |= ResolveFlags::NO_XDEV;
+    }
+    match fs::openat2(parent, name, flags, Mode::empty(), resolve) {
+        Err(rustix::io::Errno::NOSYS) => Err(FsError::UnsupportedFilesystem),
+        result => Ok(result?),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_child(parent: &OwnedFd, name: &CStr, flags: OFlags, within_home: bool) -> Result<OwnedFd> {
+    let child = fs::openat(parent, name, flags, Mode::empty())?;
+    if within_home {
+        let parent_mount = fs::fstatfs(parent)?;
+        let child_mount = fs::fstatfs(&child)?;
+        if fs::fstat(parent)?.st_dev != fs::fstat(&child)?.st_dev
+            || parent_mount.f_fsid != child_mount.f_fsid
+            || parent_mount.f_mntonname != child_mount.f_mntonname
+        {
+            return Err(FsError::MountBoundary);
+        }
+    }
+    Ok(child)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option<OwnedFd>)> {
+    let child = open_child(parent, name, OFlags::PATH | OFlags::CLOEXEC, true)?;
+    Ok((fs::fstat(&child)?, Some(child)))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option<OwnedFd>)> {
+    let stat = fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    if stat.st_dev != fs::fstat(parent)?.st_dev {
+        return Err(FsError::MountBoundary);
+    }
+    if fs::FileType::from_raw_mode(stat.st_mode.into()) == fs::FileType::Directory {
+        let opened = directory(parent, name, true)?;
+        let current = fs::fstat(&opened)?;
+        if current.st_dev != stat.st_dev || current.st_ino != stat.st_ino {
+            return Err(FsError::Changed);
+        }
+        return Ok((current, Some(opened)));
+    }
+    // Darwin has no O_PATH. A no-follow stat avoids opening a device or FIFO
+    // if it was substituted for a regular file during inspection.
+    Ok((stat, None))
+}
+
+pub(super) fn entries(directory: &OwnedFd) -> Result<fs::Dir> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let readable = open_child(directory, c".", flags, true)?;
+    Ok(fs::Dir::new(readable)?)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn has_allow_acl(_directory: &OwnedFd) -> Result<bool> {
+    // The group mode bits include the effective POSIX ACL mask on Linux.
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn has_allow_acl(directory: &OwnedFd) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_int = 2;
+
+    // SAFETY: These declarations match Darwin's ACL functions in <sys/acl.h>.
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_entry(
+            acl: *mut libc::c_void,
+            id: libc::c_int,
+            entry: *mut *mut libc::c_void,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_int) -> libc::c_int;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+
+    // SAFETY: this is a live directory descriptor. A non-null ACL is owned
+    // by this function and stays live for every lookup below.
+    let acl = unsafe { acl_get_fd_np(directory.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(false)
+        } else {
+            Err(error.into())
+        };
+    }
+    let mut index = ACL_FIRST_ENTRY;
+    let result = loop {
+        let mut entry = ptr::null_mut();
+        // SAFETY: acl owns each returned entry. The out-pointer is writable.
+        if unsafe { acl_get_entry(acl, index, &mut entry) } != 0 {
+            let error = io::Error::last_os_error();
+            break if error.raw_os_error() == Some(libc::EINVAL) {
+                Ok(false)
+            } else {
+                Err(error.into())
+            };
+        }
+        let mut tag = 0;
+        // SAFETY: a successful lookup returned an entry within the live ACL.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+            break Err(io::Error::last_os_error().into());
+        }
+        if tag != ACL_EXTENDED_DENY {
+            break Ok(true);
+        }
+        index = ACL_NEXT_ENTRY;
+    };
+    // SAFETY: the ACL is owned and no entry is used after freeing it.
+    unsafe { acl_free(acl) };
+    result
+}
+
+pub(super) fn account_home(uid: u32) -> Result<PathBuf> {
+    let mut user = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut storage = vec![0_u8; 1024];
+    let mut found = ptr::null_mut();
+    loop {
+        // SAFETY: getpwuid_r writes to user and found, with string storage in
+        // the live buffer. Neither output is read before a successful lookup.
+        let code = unsafe {
+            libc::getpwuid_r(
+                uid,
+                user.as_mut_ptr(),
+                storage.as_mut_ptr().cast(),
+                storage.len(),
+                &mut found,
+            )
+        };
+        if code == libc::ERANGE && storage.len() < 1 << 20 {
+            storage.resize(storage.len() * 2, 0);
+            continue;
+        }
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code).into());
+        }
+        if found.is_null() {
+            return Err(FsError::InvalidHome);
+        }
+        // SAFETY: success with a non-null result initializes the record.
+        let user = unsafe { user.assume_init() };
+        if user.pw_uid != uid || user.pw_dir.is_null() {
+            return Err(FsError::InvalidHome);
+        }
+        // SAFETY: pw_dir is NUL-terminated and its backing storage is live.
+        let directory = unsafe { CStr::from_ptr(user.pw_dir) };
+        return Ok(std::ffi::OsStr::from_bytes(directory.to_bytes()).into());
+    }
+}

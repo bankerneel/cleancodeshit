@@ -283,6 +283,8 @@ name = "ccs-core"
 version = "2.0.0-alpha.1"
 dependencies = [
  "crossbeam-channel",
+ "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

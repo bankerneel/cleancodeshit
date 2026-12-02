@@ -1,0 +1,270 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use super::{EntryKind, FsError, UnixHome};
+
+fn fixture() -> (tempfile::TempDir, PathBuf, UnixHome) {
+    let space = tempfile::tempdir().unwrap();
+    let path = space.path().canonicalize().unwrap().join("home");
+    fs::create_dir(&path).unwrap();
+    let home = UnixHome::open(&path).unwrap();
+    (space, path, home)
+}
+
+#[test]
+fn refuses_invalid_names_and_symlink_escape() {
+    let (space, path, home) = fixture();
+    let outside = space.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), b"outside").unwrap();
+    symlink(&outside, path.join("link")).unwrap();
+    fs::create_dir(path.join(".git")).unwrap();
+    let root = home.root();
+    for name in ["", ".", "..", "a/../b", "/etc", "a\0b", ".git", ".GIT"] {
+        assert!(matches!(
+            root.inspect(name.as_ref()),
+            Err(FsError::InvalidName)
+        ));
+    }
+    assert!(matches!(
+        root.inspect("link".as_ref()),
+        Err(FsError::UnsafeEntry)
+    ));
+    assert!(root.open_dir("link".as_ref()).is_err());
+    assert!(root.entries().unwrap().next().is_none());
+    assert!(UnixHome::open(&path.join("link")).is_err());
+    assert_eq!(fs::read(outside.join("keep")).unwrap(), b"outside");
+}
+
+#[test]
+fn enumerates_native_names_and_verifies_sizes() {
+    let (_space, path, home) = fixture();
+    let name = OsStr::from_bytes(b"file-\xff");
+    if cfg!(target_os = "macos") {
+        // APFS requires valid UTF-8 names, while the Unix adapter uses OsStr.
+        fs::write(path.join("file-\u{2603}"), b"data").unwrap();
+    } else {
+        fs::write(path.join(name), b"data").unwrap();
+    }
+    let entries = home
+        .root()
+        .entries()
+        .unwrap()
+        .collect::<super::Result<Vec<_>>>()
+        .unwrap();
+    let [entry] = entries.as_slice() else {
+        panic!("expected a single file")
+    };
+    assert_eq!(
+        entry.name,
+        if cfg!(target_os = "macos") {
+            OsStr::new("file-\u{2603}")
+        } else {
+            name
+        },
+    );
+    assert_eq!(entry.metadata.kind, EntryKind::File);
+    assert_eq!(entry.metadata.logical_bytes, 4);
+    assert_eq!(entry.metadata.allocated_bytes.unwrap() % 512, 0);
+    assert_eq!(entry.metadata, home.root().inspect(&entry.name).unwrap());
+}
+
+#[test]
+fn verifies_a_sparse_files_logical_and_allocated_bytes() {
+    let (_space, path, home) = fixture();
+    let file = fs::File::create(path.join("sparse")).unwrap();
+    file.set_len(32 * 1024 * 1024).unwrap();
+    let metadata = home.root().inspect("sparse".as_ref()).unwrap();
+    assert_eq!(metadata.logical_bytes, 32 * 1024 * 1024);
+    assert!(metadata.allocated_bytes.unwrap() < metadata.logical_bytes);
+}
+
+#[test]
+fn refuses_leaf_replacement_without_touching_either_file() {
+    let (_space, path, home) = fixture();
+    let root = home.root();
+    fs::write(path.join("cache"), b"original").unwrap();
+    let approved = root.inspect("cache".as_ref()).unwrap();
+    fs::rename(path.join("cache"), path.join("original")).unwrap();
+    fs::write(path.join("cache"), b"replacement").unwrap();
+    assert!(matches!(
+        root.delete_verified("cache".as_ref(), approved),
+        Err(FsError::Changed)
+    ));
+    assert_eq!(fs::read(path.join("original")).unwrap(), b"original");
+    assert_eq!(fs::read(path.join("cache")).unwrap(), b"replacement");
+}
+
+#[test]
+fn refuses_parent_moved_outside_home_even_with_a_pinned_descriptor() {
+    let (space, path, home) = fixture();
+    let candidate = path.join("parent");
+    fs::create_dir(&candidate).unwrap();
+    fs::write(candidate.join("file"), b"original").unwrap();
+    let pinned = home.root().open_dir("parent".as_ref()).unwrap();
+    let approved = pinned.inspect("file".as_ref()).unwrap();
+    let moved = space.path().join("outside-home");
+    fs::rename(&candidate, &moved).unwrap();
+    fs::create_dir(&candidate).unwrap();
+    fs::write(candidate.join("file"), b"replacement").unwrap();
+    assert!(matches!(
+        pinned.delete_verified("file".as_ref(), approved),
+        Err(FsError::Changed)
+    ));
+    assert_eq!(fs::read(moved.join("file")).unwrap(), b"original");
+    assert_eq!(fs::read(candidate.join("file")).unwrap(), b"replacement");
+}
+
+#[test]
+fn refuses_shared_writable_parent() {
+    let (_space, path, home) = fixture();
+    fs::create_dir(path.join("shared")).unwrap();
+    let directory = home.root().open_dir("shared".as_ref()).unwrap();
+    let file = path.join("shared/file");
+    fs::write(&file, b"data").unwrap();
+    let approved = directory.inspect("file".as_ref()).unwrap();
+    fs::set_permissions(path.join("shared"), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        directory.delete_verified("file".as_ref(), approved),
+        Err(FsError::SharedWritableDirectory)
+    ));
+    assert!(file.exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn refuses_darwin_allow_acl_on_delete_parent() {
+    let (_space, path, home) = fixture();
+    let cache = path.join("cache");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("file"), b"keep").unwrap();
+    let directory = home.root().open_dir("cache".as_ref()).unwrap();
+    let approved = directory.inspect("file".as_ref()).unwrap();
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone allow add_file,delete_child"])
+        .arg(&cache)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(matches!(
+        directory.delete_verified("file".as_ref(), approved),
+        Err(FsError::SharedWritableDirectory)
+    ));
+    assert_eq!(fs::read(cache.join("file")).unwrap(), b"keep");
+}
+
+#[test]
+fn reports_bytes_still_held_on_permission_denial() {
+    let (_space, path, home) = fixture();
+    fs::create_dir(path.join("cache")).unwrap();
+    fs::write(path.join("cache/file"), b"data").unwrap();
+    let directory = home.root().open_dir("cache".as_ref()).unwrap();
+    let approved = directory.inspect("file".as_ref()).unwrap();
+    fs::set_permissions(path.join("cache"), fs::Permissions::from_mode(0o500)).unwrap();
+    let result = directory.delete_verified("file".as_ref(), approved);
+    fs::set_permissions(path.join("cache"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(result, Err(FsError::NeedsElevation)));
+    assert_eq!(directory.inspect("file".as_ref()).unwrap().logical_bytes, 4);
+}
+
+#[test]
+fn removes_only_verified_empty_directories_and_files_at_long_paths() {
+    let (_space, mut path, home) = fixture();
+    let mut directory = None;
+    for index in 0..18 {
+        let name = format!("{index:02}-{}", "a".repeat(235));
+        let parent = directory.as_ref().unwrap_or_else(|| home.root());
+        rustix::fs::mkdirat(&parent.pinned.fd, name.as_str(), rustix::fs::Mode::RWXU).unwrap();
+        directory = Some(parent.open_dir(OsStr::new(&name)).unwrap());
+        path.push(name);
+    }
+    assert!(path.as_os_str().len() > 4096);
+    let directory = directory.unwrap();
+    rustix::fs::mkdirat(&directory.pinned.fd, "keep", rustix::fs::Mode::RWXU).unwrap();
+    let child = directory.open_dir("keep".as_ref()).unwrap();
+    let file = rustix::fs::openat(
+        &child.pinned.fd,
+        "file",
+        rustix::fs::OFlags::CREATE | rustix::fs::OFlags::WRONLY,
+        rustix::fs::Mode::RUSR,
+    )
+    .unwrap();
+    drop(file);
+    let approved = directory.inspect("keep".as_ref()).unwrap();
+    assert!(
+        directory
+            .delete_verified("keep".as_ref(), approved)
+            .is_err()
+    );
+    let approved_file = child.inspect("file".as_ref()).unwrap();
+    child
+        .delete_verified("file".as_ref(), approved_file)
+        .unwrap();
+    directory
+        .delete_verified("keep".as_ref(), approved)
+        .unwrap();
+    assert!(directory.entries().unwrap().next().is_none());
+    // Remove the over-PATH_MAX fixture from its pinned parent descriptors.
+    let mut current = &directory.pinned;
+    for _ in 0..18 {
+        let parent = current.parent.as_ref().unwrap();
+        parent.directory.verify_chain(false).unwrap();
+        rustix::fs::unlinkat(
+            &parent.directory.fd,
+            parent.name.as_c_str(),
+            rustix::fs::AtFlags::REMOVEDIR,
+        )
+        .unwrap();
+        current = &parent.directory;
+    }
+}
+
+fn hosted_fixture() -> UnixHome {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
+    let anchor = std::env::var_os("CCS_UNIX_FIXTURE_HOME").expect("CI fixture home is required");
+    UnixHome::open(Path::new(&anchor)).unwrap()
+}
+
+#[test]
+#[ignore = "requires native GitHub-hosted Unix mount and ownership fixtures"]
+fn hosted_mount_and_root_owned_fixtures() {
+    let home = hosted_fixture();
+    let root = home.root();
+    assert!(matches!(
+        root.open_dir("mounted".as_ref()),
+        Err(FsError::MountBoundary)
+    ));
+    assert!(matches!(
+        root.inspect("mounted".as_ref()),
+        Err(FsError::MountBoundary)
+    ));
+
+    let owned = root.open_dir("root-owned".as_ref()).unwrap();
+    let data = owned.inspect("file".as_ref()).unwrap();
+    assert!(matches!(
+        owned.delete_verified("file".as_ref(), data),
+        Err(FsError::NeedsElevation)
+    ));
+    assert_eq!(owned.inspect("file".as_ref()).unwrap().logical_bytes, 4);
+}
+
+#[test]
+#[ignore = "requires native GitHub-hosted immutable-file support"]
+fn hosted_immutable_file_is_refused() {
+    assert_eq!(std::env::var("CCS_UNIX_IMMUTABLE").as_deref(), Ok("1"));
+    let home = hosted_fixture();
+    let root = home.root();
+    let immutable = root.inspect("immutable".as_ref()).unwrap();
+    assert!(matches!(
+        root.delete_verified("immutable".as_ref(), immutable),
+        Err(FsError::NeedsElevation)
+    ));
+    assert_eq!(root.inspect("immutable".as_ref()).unwrap().logical_bytes, 4);
+}

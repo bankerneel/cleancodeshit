@@ -9,6 +9,8 @@
 pub mod catalog;
 pub mod run;
 mod scan;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod unix_fs;
 #[cfg(any(windows, test))]
 mod walker;
 #[cfg(windows)]
