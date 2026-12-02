@@ -36,7 +36,6 @@ jobs:
     # state survives the job. The Windows fixture user below is created and
     # removed entirely inside this single job.
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.advisory }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -45,26 +44,17 @@ jobs:
           - os: ubuntu-24.04
             toolchain: '1.100.0'
             host: x86_64-unknown-linux-gnu
-            advisory: false
           - os: macos-15-intel
             toolchain: '1.100.0'
             host: x86_64-apple-darwin
-            advisory: false
-          # Keep native ARM Rust tests visible even when hosted capacity is unavailable.
-          - os: macos-15
-            toolchain: '1.100.0'
-            host: aarch64-apple-darwin
-            advisory: true
           - os: windows-2025
             toolchain: '1.100.0'
             host: x86_64-pc-windows-msvc
-            advisory: false
           # Native ARM64: name the host triple in the toolchain itself and
           # assert rustc's host below. This is execution, not cross-compiling.
           - os: windows-11-arm
             toolchain: '1.100.0-aarch64-pc-windows-msvc'
             host: aarch64-pc-windows-msvc
-            advisory: false
     env:
       TOOLCHAIN: ${{ matrix.toolchain }}
       EXPECTED_HOST: ${{ matrix.host }}
@@ -159,6 +149,25 @@ jobs:
           set -eu
           rustup component add clippy --toolchain "$TOOLCHAIN"
           cargo +"$TOOLCHAIN" clippy --workspace --all-targets --locked -- -D warnings -D clippy::undocumented_unsafe_blocks
+
+  macos-arm:
+    name: Rust 1.100.0 tests on macos-15 (advisory)
+    runs-on: macos-15
+    # The required native filesystem fixtures run on the Intel macOS lane.
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Test the locked workspace on native ARM64
+        shell: bash
+        run: |
+          set -eu
+          toolchain=1.100.0-aarch64-apple-darwin
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          cargo +"$toolchain" test --workspace --all-targets --locked
 
   msrv:
     name: MSRV check with Rust 1.85.0
