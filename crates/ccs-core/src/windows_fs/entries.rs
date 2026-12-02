@@ -5,7 +5,7 @@ use std::os::windows::io::OwnedHandle;
 
 use super::{
     Directory, DirectoryEntry, EntryMetadata, FileIdentity, FsError, Result, ensure_standard_user,
-    entry_kind, is_unsafe_attributes, sys, validate_name,
+    entry_kind, is_git_component, is_unsafe_attributes, sys, validate_name,
 };
 
 const BATCH_SIZE: usize = 32 * 1024;
@@ -47,21 +47,22 @@ impl<'a> Entries<'a> {
                     0
                 }
             };
-            let record = Record::parse(&self.buffer.0[offset..self.written])?;
+            let batch = self
+                .buffer
+                .0
+                .get(offset..self.written)
+                .ok_or(FsError::InvalidDirectoryRecord)?;
+            let record = Record::parse(batch)?;
             self.offset = record.next.map(|next| offset + next);
             let Some(expected) = record.metadata(self.directory.identity().volume) else {
                 continue;
             };
-            let name: Vec<_> = record
-                .name
-                .chunks_exact(2)
-                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-                .collect();
+            let name: Vec<_> = record.name_units().collect();
             if validate_name(&name).is_err() {
                 continue;
             }
             let (actual, logical_bytes, allocated_bytes) =
-                match self.directory.measure_component(&name) {
+                match self.directory.measure_component(&name, true) {
                     Ok(measured) => measured,
                     Err(FsError::UnsafeEntry) => continue,
                     Err(error) => return Err(error),
@@ -109,13 +110,28 @@ impl std::iter::FusedIterator for Entries<'_> {}
 
 /// Recall-on-open is visible in directory records, including exact-name
 /// queries. This lookup leaves the sequential enumeration cursor untouched.
-pub(super) fn lookup(parent: &OwnedHandle, name: &[u16], volume: u64) -> Result<EntryMetadata> {
+pub(super) fn lookup(
+    parent: &OwnedHandle,
+    name: &[u16],
+    volume: u64,
+    exact: bool,
+) -> Result<EntryMetadata> {
     let mut buffer = sys::DirectoryBuffer([0; 1024]);
     let length = sys::lookup(parent, &mut buffer, name)?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    let record = Record::parse(&buffer.0[..length])?;
+    let data = buffer
+        .0
+        .get(..length)
+        .ok_or(FsError::InvalidDirectoryRecord)?;
+    let record = Record::parse(data)?;
     if record.next.is_some() {
         return Err(FsError::InvalidDirectoryRecord);
+    }
+    if exact && name.iter().copied().ne(record.name_units()) {
+        return Err(FsError::Changed);
+    }
+    if is_git_component(record.name_units()) {
+        return Err(FsError::UnsafeEntry);
     }
     record.metadata(volume).ok_or(FsError::UnsafeEntry)
 }
@@ -128,6 +144,13 @@ struct Record<'a> {
 }
 
 impl<'a> Record<'a> {
+    fn name_units(&self) -> impl Iterator<Item = u16> + '_ {
+        self.name.chunks_exact(2).filter_map(|pair| {
+            let [low, high] = pair else { return None };
+            Some(u16::from_le_bytes([*low, *high]))
+        })
+    }
+
     fn metadata(&self, volume: u64) -> Option<EntryMetadata> {
         if is_unsafe_attributes(self.attributes) {
             return None;

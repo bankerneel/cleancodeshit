@@ -120,9 +120,10 @@ fn allows_standard_process() {
 fn fixture_rejects_dangerous_component_names() {
     let temp = tempfile::tempdir().expect("isolated fixture tempdir");
     std::fs::create_dir(temp.path().join("child")).expect("create child directory");
+    std::fs::create_dir(temp.path().join(".git")).expect("create protected directory");
     std::fs::write(temp.path().join("target.txt"), b"data").expect("create target file");
 
-    let home = expect_ok(WindowsHome::open_fixture(temp.path()), "open_fixture");
+    let mut home = expect_ok(WindowsHome::open_fixture(temp.path()), "open_fixture");
     let root = home.root();
 
     // Relative components, UNC/device paths, drive-relative paths and ADS.
@@ -130,6 +131,8 @@ fn fixture_rejects_dangerous_component_names() {
         "",
         ".",
         "..",
+        ".git",
+        ".GiT",
         "./child",
         ".\\child",
         "../child",
@@ -159,6 +162,13 @@ fn fixture_rejects_dangerous_component_names() {
             &format!("inspect({name:?})"),
         );
     }
+    let names: HashSet<_> = home
+        .root_mut()
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().name)
+        .collect();
+    assert_eq!(names, HashSet::from(["child".into(), "target.txt".into()]));
 }
 
 #[test]

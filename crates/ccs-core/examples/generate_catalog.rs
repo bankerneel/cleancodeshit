@@ -14,10 +14,12 @@
 //!     `<!-- ccs-catalog:start:KEY -->` / `<!-- ccs-catalog:end:KEY -->` markers.
 //!   * `site/assets/app.js` - only the `  var CLI_ITEMS = [ ... ];` block.
 //!
+#![deny(unsafe_code)]
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 const CLI_ITEMS_START: &str = "  var CLI_ITEMS = [";
@@ -34,10 +36,10 @@ struct Legacy {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let check = match args.as_slice() {
-        [] => false,
-        [only] if only == "--check" => true,
+    let mut args = env::args_os().skip(1);
+    let check = match (args.next(), args.next()) {
+        (None, _) => false,
+        (Some(only), None) if only == "--check" => true,
         _ => {
             eprintln!("usage: generate_catalog [--check]");
             return ExitCode::from(2);
@@ -54,7 +56,7 @@ fn main() -> ExitCode {
 }
 
 fn generate(check: bool) -> Result<(), String> {
-    let root = workspace_root();
+    let root = workspace_root()?;
     let docs_path = root.join("docs").join("items.md");
     let site_path = root.join("site").join("assets").join("app.js");
     let bash_path = root.join("cleancodeshit");
@@ -120,12 +122,11 @@ fn generate(check: bool) -> Result<(), String> {
 
 /// `CARGO_MANIFEST_DIR` is `<workspace>/crates/ccs-core`; use native paths so
 /// the same code resolves the repository root on Windows too.
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn workspace_root() -> Result<&'static Path, &'static str> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
-        .expect("ccs-core must be two levels below the workspace root")
-        .to_path_buf()
+        .ok_or("ccs-core must be two levels below the workspace root")
 }
 
 fn read_file(path: &Path) -> Result<String, String> {
@@ -427,8 +428,9 @@ fn render_site(source: &str, catalog: &ccs_core::Catalog) -> Result<String, Stri
         ];
         let rendered = cells
             .iter()
-            .map(|cell| serde_json::to_string(cell).expect("string escaping cannot fail"))
-            .collect::<Vec<_>>()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("serializing catalog item {}: {error}", item.id))?
             .join(", ");
         block.push_str("    [");
         block.push_str(&rendered);

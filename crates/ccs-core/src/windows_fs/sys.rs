@@ -246,16 +246,22 @@ pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
 pub(super) enum Open {
     Directory,
     Inspect,
+    Launch,
     Delete,
 }
 
-pub(super) fn open_child(parent: &OwnedHandle, name: &[u16], usage: Open) -> Result<OwnedHandle> {
+pub(super) fn open_child(
+    parent: &OwnedHandle,
+    name: &[u16],
+    usage: Open,
+    exact: bool,
+) -> Result<OwnedHandle> {
     let name = unicode_string(name);
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: parent.as_raw_handle(),
         ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        Attributes: OBJ_DONT_REPARSE | if exact { 0 } else { OBJ_CASE_INSENSITIVE },
         ..Default::default()
     };
     let (access, sharing) = match usage {
@@ -264,6 +270,7 @@ pub(super) fn open_child(parent: &OwnedHandle, name: &[u16], usage: Open) -> Res
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         ),
         Open::Inspect => (0, FILE_SHARE_READ | FILE_SHARE_WRITE),
+        Open::Launch => (FILE_EXECUTE, FILE_SHARE_READ),
         Open::Delete => (DELETE, FILE_SHARE_READ),
     };
     let mut result = null_mut();
@@ -296,9 +303,8 @@ fn check_status(status: i32) -> Result<()> {
     }
     if status < 0 {
         // SAFETY: RtlNtStatusToDosError accepts any NTSTATUS value.
-        return Err(
-            io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32).into(),
-        );
+        let error = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(error as i32).into());
     }
     Ok(())
 }
@@ -357,6 +363,26 @@ pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
     let logical = u64::try_from(output.EndOfFile)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid file length"))?;
     Ok((logical, u64::try_from(output.AllocationSize).ok()))
+}
+
+pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: The live handle and writable buffer remain valid for this query.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            handle.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            VOLUME_NAME_GUID | FILE_NAME_NORMALIZED,
+        )
+    } as usize;
+    if length == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if length >= buffer.len() {
+        return Err(FsError::InvalidProfile);
+    }
+    Ok(OsString::from_wide(&buffer[..length]))
 }
 
 pub(super) fn disposition(handle: &OwnedHandle) -> Result<()> {
@@ -451,7 +477,7 @@ fn unicode_string(name: &[u16]) -> UNICODE_STRING {
     }
 }
 
-fn owned(handle: HANDLE) -> Result<OwnedHandle> {
+pub(super) fn owned(handle: HANDLE) -> Result<OwnedHandle> {
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error().into());
     }

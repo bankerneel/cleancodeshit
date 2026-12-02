@@ -4,6 +4,7 @@
 //! name and retain its identity before requesting deletion.
 
 mod entries;
+pub(crate) mod helper;
 #[allow(unsafe_code)]
 mod sys;
 
@@ -81,19 +82,22 @@ impl From<io::Error> for FsError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileIdentity {
     volume: u64,
     id: [u8; 16],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     File,
     Directory,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntryMetadata {
     pub identity: FileIdentity,
     pub kind: EntryKind,
@@ -155,7 +159,7 @@ impl WindowsHome {
             parent: None,
         });
         for component in components {
-            current = PinnedDirectory::open(&current, component)?;
+            current = PinnedDirectory::open(&current, component, false)?;
         }
         current.verify_chain()?;
         Ok(Self {
@@ -200,27 +204,29 @@ struct PinnedDirectory {
 struct Parent {
     directory: Arc<PinnedDirectory>,
     child_name: Box<[u16]>,
+    exact: bool,
 }
 
 impl PinnedDirectory {
-    fn open(parent: &Arc<Self>, name: &[u16]) -> Result<Arc<Self>> {
-        let expected = parent.lookup(name)?;
+    fn open(parent: &Arc<Self>, name: &[u16], exact: bool) -> Result<Arc<Self>> {
+        let expected = parent.lookup(name, exact)?;
         if expected.kind != EntryKind::Directory {
             return Err(FsError::Changed);
         }
-        let handle = parent.open_verified(name, sys::Open::Directory, expected)?;
+        let handle = parent.open_verified(name, sys::Open::Directory, expected, exact)?;
         Ok(Arc::new(Self {
             handle,
             identity: expected.identity,
             parent: Some(Parent {
                 directory: Arc::clone(parent),
                 child_name: name.into(),
+                exact,
             }),
         }))
     }
 
-    fn lookup(&self, name: &[u16]) -> Result<EntryMetadata> {
-        entries::lookup(&self.handle, name, self.identity.volume)
+    fn lookup(&self, name: &[u16], exact: bool) -> Result<EntryMetadata> {
+        entries::lookup(&self.handle, name, self.identity.volume, exact)
     }
 
     fn open_verified(
@@ -228,8 +234,9 @@ impl PinnedDirectory {
         name: &[u16],
         access: sys::Open,
         expected: EntryMetadata,
+        exact: bool,
     ) -> Result<OwnedHandle> {
-        let handle = sys::open_child(&self.handle, name, access)?;
+        let handle = sys::open_child(&self.handle, name, access, exact)?;
         if read_metadata_on_volume(&handle, self.identity.volume)? != expected {
             return Err(FsError::Changed);
         }
@@ -244,15 +251,15 @@ impl PinnedDirectory {
             if actual.identity != directory.identity || actual.kind != EntryKind::Directory {
                 return Err(FsError::Changed);
             }
-            if let Some((name, expected)) = child {
-                if directory.lookup(name)? != expected {
+            if let Some((name, expected, exact)) = child {
+                if directory.lookup(name, exact)? != expected {
                     return Err(FsError::Changed);
                 }
             }
             let Some(parent) = &directory.parent else {
                 return Ok(());
             };
-            child = Some((parent.child_name.as_ref(), actual));
+            child = Some((parent.child_name.as_ref(), actual, parent.exact));
             directory = &parent.directory;
         }
     }
@@ -272,7 +279,7 @@ impl Directory {
         let name = filename(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain()?;
-        let pinned = PinnedDirectory::open(&self.pinned, &name)?;
+        let pinned = PinnedDirectory::open(&self.pinned, &name, false)?;
         Ok(Self { pinned })
     }
 
@@ -280,14 +287,15 @@ impl Directory {
         let name = filename(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain()?;
-        self.inspect_component(&name).map(|(metadata, _)| metadata)
+        self.inspect_component(&name, false)
+            .map(|(metadata, _)| metadata)
     }
 
     pub(crate) fn inspect_sized(&self, name: &OsStr) -> Result<(EntryMetadata, u64, Option<u64>)> {
         let name = filename(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain()?;
-        self.measure_component(&name)
+        self.measure_component(&name, false)
     }
 
     /// Mark the verified child handle for deletion. The OS decides when its
@@ -295,16 +303,27 @@ impl Directory {
     pub fn delete_verified(&self, name: &OsStr, expected: FileIdentity) -> Result<()> {
         let name = filename(name)?;
         ensure_standard_user()?;
+        self.delete_component(&name, expected, None)
+    }
+
+    fn delete_component(
+        &self,
+        name: &[u16],
+        expected: FileIdentity,
+        exact_kind: Option<EntryKind>,
+    ) -> Result<()> {
+        // Privileged requests bind both the entry kind and the stored name.
+        let exact = exact_kind.is_some();
         self.pinned.verify_chain()?;
-        let preflight = self.pinned.lookup(&name)?;
-        if preflight.identity != expected {
+        let preflight = self.pinned.lookup(name, exact)?;
+        if preflight.identity != expected || exact_kind.is_some_and(|kind| kind != preflight.kind) {
             return Err(FsError::Changed);
         }
         let handle = self
             .pinned
-            .open_verified(&name, sys::Open::Delete, preflight)?;
+            .open_verified(name, sys::Open::Delete, preflight, exact)?;
         self.pinned.verify_chain()?;
-        if self.pinned.lookup(&name)? != preflight {
+        if self.pinned.lookup(name, exact)? != preflight {
             return Err(FsError::Changed);
         }
         // Attributes can change without a new file ID. Check again on the
@@ -321,16 +340,20 @@ impl Directory {
         Ok(Entries::new(self))
     }
 
-    fn inspect_component(&self, name: &[u16]) -> Result<(EntryMetadata, OwnedHandle)> {
-        let expected = self.pinned.lookup(name)?;
+    fn inspect_component(&self, name: &[u16], exact: bool) -> Result<(EntryMetadata, OwnedHandle)> {
+        let expected = self.pinned.lookup(name, exact)?;
         let handle = self
             .pinned
-            .open_verified(name, sys::Open::Inspect, expected)?;
+            .open_verified(name, sys::Open::Inspect, expected, exact)?;
         Ok((expected, handle))
     }
 
-    fn measure_component(&self, name: &[u16]) -> Result<(EntryMetadata, u64, Option<u64>)> {
-        let (metadata, handle) = self.inspect_component(name)?;
+    fn measure_component(
+        &self,
+        name: &[u16],
+        exact: bool,
+    ) -> Result<(EntryMetadata, u64, Option<u64>)> {
+        let (metadata, handle) = self.inspect_component(name, exact)?;
         let (logical_bytes, allocated_bytes) = match metadata.kind {
             EntryKind::Directory => (0, Some(0)),
             EntryKind::File => sys::file_sizes(&handle)?,
@@ -397,6 +420,7 @@ fn validate_name(name: &[u16]) -> Result<()> {
     if name.is_empty()
         || name.len() > 255
         || matches!(name.last(), Some(&SPACE | &DOT))
+        || is_git_component(name.iter().copied())
         || name.iter().any(|&unit| {
             unit < SPACE || u8::try_from(unit).is_ok_and(|byte| b"\"*/:<>?\\|".contains(&byte))
         })
@@ -405,6 +429,15 @@ fn validate_name(name: &[u16]) -> Result<()> {
         return Err(FsError::InvalidName);
     }
     Ok(())
+}
+
+fn is_git_component(mut name: impl Iterator<Item = u16>) -> bool {
+    let mut expected = b".git".iter();
+    name.all(|unit| {
+        expected.next().is_some_and(|byte| {
+            u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(byte))
+        })
+    }) && expected.next().is_none()
 }
 
 fn is_dos_device(name: &[u16]) -> bool {
