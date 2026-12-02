@@ -1,0 +1,142 @@
+name: Desktop preview
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - 'assets/brand/**'
+      - 'site/assets/fonts/**'
+      - 'crates/ccs-core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'LICENSE'
+      - '.github/workflows/desktop-preview.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    name: Package ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            label: windows-x64
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            artifact: 'target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe'
+          - os: macos-15
+            label: macos-arm64
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+            artifact: 'target/aarch64-apple-darwin/release/bundle/dmg/*.dmg'
+          - os: macos-15
+            label: macos-x64
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+            artifact: 'target/x86_64-apple-darwin/release/bundle/dmg/*.dmg'
+          - os: ubuntu-24.04
+            label: linux-x64
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+            artifact: |
+              target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+              target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+    env:
+      TOOLCHAIN: '1.100.0'
+      CCS_TARGET: ${{ matrix.target }}
+      CCS_BUNDLES: ${{ matrix.bundles }}
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install pinned Rust toolchain and target
+        shell: bash
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add --toolchain "$TOOLCHAIN" "$CCS_TARGET"
+          rustup override set "$TOOLCHAIN"
+          cargo --version
+      - name: Install Linux package and display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            libfuse2t64 xvfb xauth weston dbus-x11
+      - name: Install local frontend dependencies and test replay
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -eu
+          npm ci
+          npm test
+      - name: Bundle preview with local Tauri CLI
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -eu
+          if [ "$RUNNER_OS" = Linux ]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi
+          npm run tauri -- build --ci --target "$CCS_TARGET" --bundles "$CCS_BUNDLES" -- --locked
+      - name: Verify macOS signature and target architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          bundle="target/$CCS_TARGET/release/bundle/macos/Clean Code Shit.app"
+          codesign --verify --deep --strict "$bundle"
+          codesign -d --verbose=4 "$bundle" 2>&1 | grep -q '^Signature=adhoc$'
+          expected=x86_64
+          if [ "$CCS_TARGET" = aarch64-apple-darwin ]; then expected=arm64; fi
+          test "$(lipo -archs "$bundle/Contents/MacOS/cleancodeshit-desktop")" = "$expected"
+      - name: Verify Linux installer files
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          ls "target/$CCS_TARGET/release/bundle/appimage/"*.AppImage
+          ls "target/$CCS_TARGET/release/bundle/deb/"*.deb
+      - name: Upload preview installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-preview-${{ matrix.label }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Run installed Linux preview under X11 and Wayland
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          debs=("$PWD/target/$CCS_TARGET/release/bundle/deb/"*.deb)
+          test "${#debs[@]}" -eq 1
+          sudo apt-get install -y "${debs[0]}"
+          mkdir -p "$RUNNER_TEMP/ccs-desktop-gate"
+          status=0
+          for session in x11 wayland; do
+            dbus-run-session -- bash apps/desktop/scripts/linux-gate.sh \
+              "$session" /usr/bin/cleancodeshit-desktop "$RUNNER_TEMP/ccs-desktop-gate" || status=1
+          done
+          exit "$status"
+      - name: Upload Linux gate logs
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-preview-linux-gate
+          path: ${{ runner.temp }}/ccs-desktop-gate/
+          if-no-files-found: ignore
+          retention-days: 14
