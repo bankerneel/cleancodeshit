@@ -8,9 +8,9 @@ This is a short guide for agents. The full documentation is available as plain m
 
 ## Install
 
-- [Homebrew](https://github.com/bankerneel/cleancodeshit#homebrew): `brew install bankerneel/tap/cleancodeshit`, the shortest install on macOS and Linux. It provides `cleancodeshit` and the short name `ccsh`.
-- [Manual install with checksum](https://github.com/bankerneel/cleancodeshit#manual-install): download `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh` from the v1.3.0 release, verify with `shasum -a 256 -c` on macOS or `sha256sum -c` on Linux, then run `bash install.sh` into `~/.local/bin`. The installer also links the short name `ccsh` unless another `ccsh` already exists.
-- [Arch Linux PKGBUILD](https://github.com/bankerneel/cleancodeshit#arch-linux-aur): with `base-devel` installed, download and review the release `PKGBUILD`, then run `makepkg -si` as a normal user. The package installs `cleancodeshit` and `ccsh`.
+- [Homebrew](https://github.com/bankerneel/cleancodeshit#homebrew): `brew install bankerneel/tap/cleancodeshit`, the shortest install on macOS and Linux. Releases that include the short name also link `ccsh`.
+- [Manual install with checksum](https://github.com/bankerneel/cleancodeshit#manual-install): download `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh` from the v1.3.0 release, verify with `shasum -a 256 -c` on macOS or `sha256sum -c` on Linux, then run `bash install.sh` into `~/.local/bin`. When included in the release, the installer also links `ccsh` if no `ccsh` already exists.
+- [Arch Linux PKGBUILD](https://github.com/bankerneel/cleancodeshit#arch-linux-aur): with `base-devel` installed, download and review the release `PKGBUILD`, then run `makepkg -si` as a normal user. Packages built from releases with the short-name step also install `ccsh`.
 - [Releases](https://github.com/bankerneel/cleancodeshit/releases/latest): published assets and notes; current stable version is 1.3.0.
 
 ## Safety model
