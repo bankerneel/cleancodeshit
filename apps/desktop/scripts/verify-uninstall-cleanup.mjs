@@ -1,0 +1,300 @@
+// Checks for the fail-closed Windows uninstall behavior in src-tauri/windows/.
+//
+//   node verify-uninstall-cleanup.mjs static
+//       Reads the config, hook source, and language file only. Runs anywhere.
+//   node verify-uninstall-cleanup.mjs fixture <installer.exe>
+//       Installs and uninstalls the built installer on a GitHub-hosted, disposable Windows
+//       runner. It refuses to run anywhere else.
+//
+// In fail-closed mode, Tauri's bundled RmDir /r delete-app-data block and /DELETEAPPDATA
+// directory deletes are disabled, the checkbox text accurately describes registry-only
+// cleanup, and %LOCALAPPDATA%\app.cleancodeshit.desktop, %APPDATA%\app.cleancodeshit.desktop,
+// sibling folders, and junctions/symlinks are preserved across all uninstall modes and /UPDATE.
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const tauriDir = join(root, "apps/desktop/src-tauri");
+const conf = JSON.parse(readFileSync(join(tauriDir, "tauri.conf.json"), "utf8"));
+const OWNED = "app.cleancodeshit.desktop";
+const REG_KEY = "HKCU\\Software\\cleancodeshit\\Clean Code Shit";
+
+const REQUIRED_LANG_STRINGS = [
+  "addOrReinstall",
+  "alreadyInstalled",
+  "alreadyInstalledLong",
+  "appRunning",
+  "noPermissionToCloseApp",
+  "appRunningOkKill",
+  "chooseMaintenanceOption",
+  "chooseHowToInstall",
+  "createDesktop",
+  "dontUninstall",
+  "dontUninstallDowngrade",
+  "failedToKillApp",
+  "installingWebview2",
+  "newerVersionInstalled",
+  "older",
+  "olderOrUnknownVersionInstalled",
+  "silentDowngrades",
+  "unableToUninstall",
+  "uninstallApp",
+  "uninstallBeforeInstalling",
+  "unknown",
+  "webview2AbortError",
+  "webview2DownloadError",
+  "webview2DownloadSuccess",
+  "webview2Downloading",
+  "webview2InstallError",
+  "webview2InstallSuccess",
+  "deleteAppData",
+];
+
+function need(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function verifyStatic() {
+  need(conf.identifier === OWNED, `Bundle identifier is ${conf.identifier}, expected ${OWNED}`);
+  const nsis = conf.bundle?.windows?.nsis;
+  need(nsis, "bundle.windows.nsis is missing");
+  need(nsis.installMode === "currentUser", "NSIS install mode is not currentUser");
+  need(nsis.installerHooks === "./windows/hooks.nsh", "bundle.windows.nsis.installerHooks is not ./windows/hooks.nsh");
+  need(
+    Array.isArray(nsis.languages) && nsis.languages.length === 1 && nsis.languages[0] === "English",
+    "bundle.windows.nsis.languages must be [\"English\"]",
+  );
+  need(
+    nsis.customLanguageFiles?.English === "./windows/english.nsh",
+    "bundle.windows.nsis.customLanguageFiles.English is not ./windows/english.nsh",
+  );
+  need(!("template" in nsis), "A custom NSIS template would bypass the hooks check; use the bundled one");
+
+  const hooksPath = join(tauriDir, "windows/hooks.nsh");
+  need(existsSync(hooksPath), "windows/hooks.nsh is missing");
+  const hooksSource = readFileSync(hooksPath, "utf8");
+  need(/^[\x09\x0a\x0d\x20-\x7e]*$/.test(hooksSource), "hooks.nsh must be plain ASCII");
+  const code = hooksSource
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith(";"))
+    .join("\n");
+
+  // Nothing that removes files/directories, clears attributes, spawns a process, or names profile folders.
+  for (const [pattern, why] of [
+    [/\bRMDir\b/i, "RMDir"],
+    [/(^|\s)Delete\s/i, "Delete (file delete)"],
+    [/\bSetFileAttributes/i, "SetFileAttributes"],
+    [/\bRemoveDirectory/i, "RemoveDirectory"],
+    [/\bDeleteFile/i, "DeleteFile"],
+    [/\bnsExec\b|\bExec(Wait|Shell|ShellWait|Cmd)?\b/i, "process execution"],
+    [/\bcmd(\.exe)?\b|powershell|\brd\s|\brmdir\b|\bdel\s/i, "shell commands"],
+    [/\$APPDATA\b|\$LOCALAPPDATA\b|\$PROFILE\b|\$DOCUMENTS\b|\$DESKTOP\b|\$TEMP\b/i, "a user folder variable"],
+    [/\$INSTDIR\b/i, "INSTDIR"],
+  ]) need(!pattern.test(code), `hooks.nsh uses ${why}`);
+
+  const at = (text, from = 0) => {
+    const index = code.indexOf(text, from);
+    need(index >= 0, `hooks.nsh lacks: ${text}`);
+    return index;
+  };
+  need(code.includes(`!define CCS_DATA_DIR "${OWNED}"`), "CCS_DATA_DIR is not the bundle identifier");
+
+  // Hooks: switch off Tauri's bundled delete block for all modes and guard registry cleanup by UpdateMode.
+  const pre = at("!macro NSIS_HOOK_PREUNINSTALL");
+  const preEnd = at("!macroend", pre);
+  const preBody = code.slice(pre, preEnd);
+  need(preBody.includes('!if "${BUNDLEID}" != "${CCS_DATA_DIR}"'), "PREUNINSTALL lacks the identifier assertion");
+  need(preBody.includes("StrCpy $DeleteAppDataCheckboxState 0"), "PREUNINSTALL does not clear $DeleteAppDataCheckboxState");
+
+  const post = at("!macro NSIS_HOOK_POSTUNINSTALL");
+  const postEnd = at("!macroend", post);
+  const postBody = code.slice(post, postEnd);
+  need(postBody.includes("${If} $UpdateMode <> 1"), "POSTUNINSTALL lacks $UpdateMode <> 1 guard");
+
+  const langPath = join(tauriDir, "windows/english.nsh");
+  need(existsSync(langPath), "windows/english.nsh is missing");
+  const langSource = readFileSync(langPath, "utf8");
+  need(/^[\x09\x0a\x0d\x20-\x7e]*$/.test(langSource), "english.nsh must be plain ASCII");
+  need(!langSource.includes("{{") && !langSource.includes("}}"), "english.nsh must not contain unexpanded template braces");
+  for (const key of REQUIRED_LANG_STRINGS) {
+    need(
+      new RegExp(`^LangString\\s+${key}\\s+\\$\\{LANG_ENGLISH\\}\\s+"[^"]+"`, "m").test(langSource),
+      `english.nsh lacks LangString ${key}`,
+    );
+  }
+  const deleteLine = langSource
+    .split(/\r?\n/)
+    .find((line) => /^LangString\s+deleteAppData\s+\$\{LANG_ENGLISH\}\s+/.test(line));
+  need(deleteLine, "english.nsh lacks deleteAppData");
+  need(!deleteLine.includes("Delete the application data"), "english.nsh still uses misleading deleteAppData wording");
+  need(deleteLine.includes("cache is preserved"), "english.nsh deleteAppData must state that cache is preserved");
+
+  console.log("Uninstall safety source ok: fail-closed hooks, reworded checkbox, no RmDir, no process, no folder variables");
+}
+
+// Fixture helpers. Walks with lstat and never follows a link.
+const probe = (path) => lstatSync(path, { throwIfNoEntry: false });
+const isLink = (stat) => stat.isSymbolicLink();
+
+function removeTree(path) {
+  const stat = probe(path);
+  if (!stat) return;
+  if (isLink(stat)) {
+    // A junction or link is removed itself. Its target is never read.
+    try { unlinkSync(path); } catch { rmdirSync(path); }
+    return;
+  }
+  if (stat.isDirectory()) {
+    for (const name of readdirSync(path)) removeTree(join(path, name));
+    rmdirSync(path);
+  } else {
+    chmodSync(path, 0o666);
+    unlinkSync(path);
+  }
+}
+
+function put(path, text) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text);
+}
+
+function run(program, args, label, timeout = 180000) {
+  const result = spawnSync(program, args, { encoding: "utf8", timeout, windowsHide: true });
+  need(result.status === 0, `${label} failed (status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}): ${result.stdout ?? ""}${result.stderr ?? ""}`);
+}
+
+function regExists(key) {
+  const result = spawnSync("reg.exe", ["query", key], { encoding: "utf8", windowsHide: true });
+  return result.status === 0;
+}
+
+function verifyFixture(installer) {
+  // Never touch a developer machine. This must be a GitHub-hosted Windows runner.
+  need(
+    process.platform === "win32" && process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_OS === "Windows" &&
+      process.env.RUNNER_ENVIRONMENT === "github-hosted" && process.env.USERNAME === "runneradmin" &&
+      process.env.CCS_HOSTED_DISPOSABLE_FIXTURE === "1",
+    "Refusing to run: the uninstall fixture only runs on a GitHub-hosted disposable Windows runner",
+  );
+  const { RUNNER_TEMP: temp, LOCALAPPDATA: local, APPDATA: roaming } = process.env;
+  need(temp && local && roaming && existsSync(installer), "RUNNER_TEMP, LOCALAPPDATA, APPDATA and the installer must exist");
+  const base = join(temp, "ccs-uninstall-fixture");
+  const installDir = join(base, "install");
+  need(![base, installDir].some((path) => /\s/.test(path)), "Fixture paths must not contain spaces because /D= and _?= are unquoted");
+  const owned = join(local, OWNED);
+  const sibling = join(local, `${OWNED}.keep`);
+  const ownedRoaming = join(roaming, OWNED);
+  for (const path of [base, owned, sibling, ownedRoaming]) need(!probe(path), `${path} already exists on this runner`);
+  need(!regExists(REG_KEY), `${REG_KEY} already exists on this runner`);
+  mkdirSync(base);
+
+  const skipped = [];
+  const created = [];
+
+  function seed(name, { targetIsJunction = false } = {}) {
+    const outside = join(base, `outside-${name}`);
+    put(join(outside, "sentinel.txt"), "outside sentinel");
+    put(join(outside, "deep", "sentinel2.txt"), "outside deep sentinel");
+    created.push(outside);
+    put(join(sibling, "sentinel.txt"), "sibling sentinel");
+    put(join(ownedRoaming, "sentinel.txt"), "roaming sentinel");
+    created.push(sibling, ownedRoaming);
+    if (targetIsJunction) {
+      symlinkSync(outside, owned, "junction");
+      return outside;
+    }
+    put(join(owned, "EBWebView", "Default", "Cache", "data.bin"), "cache");
+    put(join(owned, "EBWebView", "Default", "readonly.bin"), "readonly");
+    chmodSync(join(owned, "EBWebView", "Default", "readonly.bin"), 0o444);
+    put(join(owned, "top.txt"), "top");
+    symlinkSync(outside, join(owned, "EBWebView", "junction-out"), "junction");
+    symlinkSync(join(outside, "deep"), join(owned, "EBWebView", "Default", "junction-deep"), "junction");
+    const gone = join(base, `gone-${name}`);
+    mkdirSync(gone);
+    symlinkSync(gone, join(owned, "dangling"), "junction");
+    removeTree(gone);
+    for (const [target, link, type] of [
+      [outside, join(owned, "symlink-dir"), "dir"],
+      [join(outside, "sentinel.txt"), join(owned, "symlink-file"), "file"],
+    ]) {
+      try { symlinkSync(target, link, type); } catch (error) { skipped.push(`${type} symlink (${error.code})`); }
+    }
+    return outside;
+  }
+
+  function outsideIntact(outside) {
+    need(readFileSync(join(outside, "sentinel.txt"), "utf8") === "outside sentinel", "Outside sentinel was changed or removed");
+    need(readFileSync(join(outside, "deep", "sentinel2.txt"), "utf8") === "outside deep sentinel", "Outside nested sentinel was changed or removed");
+  }
+
+  function untouchedNeighbours() {
+    need(readFileSync(join(sibling, "sentinel.txt"), "utf8") === "sibling sentinel", "Sibling folder with a longer name was touched");
+    need(readFileSync(join(ownedRoaming, "sentinel.txt"), "utf8") === "roaming sentinel", "Roaming folder was touched");
+  }
+
+  function scenario(name, flags, { seedOptions, expectRegistryKept = true } = {}) {
+    removeTree(installDir);
+    run(installer, ["/S", "/NS", `/D=${installDir}`], `${name}: install`);
+    const exe = join(installDir, "cleancodeshit-desktop.exe");
+    need(existsSync(exe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install`);
+    need(regExists(REG_KEY), `${name}: installer did not write ${REG_KEY}`);
+    const absent = Boolean(seedOptions?.absent);
+    const targetIsJunction = Boolean(seedOptions?.targetIsJunction);
+    const outside = absent ? null : seed(name, seedOptions);
+    const optionalLinks = absent || targetIsJunction ? [] : ["symlink-dir", "symlink-file"]
+      .filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
+    run(join(installDir, "uninstall.exe"), [...flags, `_?=${installDir}`], `${name}: uninstall`);
+    need(!existsSync(exe), `${name}: the uninstaller did not run to its end`);
+    need(
+      regExists(REG_KEY) === expectRegistryKept,
+      `${name}: expected ${REG_KEY} to be ${expectRegistryKept ? "kept" : "removed"}`,
+    );
+    if (absent) {
+      need(!probe(owned), `${name}: ${owned} should stay absent`);
+    } else if (targetIsJunction) {
+      need(probe(owned)?.isSymbolicLink(), `${name}: target junction ${owned} was removed or replaced`);
+    } else {
+      need(readFileSync(join(owned, "EBWebView", "Default", "Cache", "data.bin"), "utf8") === "cache", `${name}: cache was changed or removed`);
+      need(readFileSync(join(owned, "EBWebView", "Default", "readonly.bin"), "utf8") === "readonly", `${name}: readonly cache file was changed or removed`);
+      need(readFileSync(join(owned, "top.txt"), "utf8") === "top", `${name}: top.txt was changed or removed`);
+      need(probe(join(owned, "EBWebView", "junction-out"))?.isSymbolicLink(), `${name}: junction-out was removed`);
+      need(probe(join(owned, "EBWebView", "Default", "junction-deep"))?.isSymbolicLink(), `${name}: junction-deep was removed`);
+      need(probe(join(owned, "dangling"))?.isSymbolicLink(), `${name}: dangling junction was removed`);
+      for (const entry of optionalLinks) {
+        need(probe(join(owned, entry))?.isSymbolicLink(), `${name}: ${entry} was removed`);
+      }
+    }
+    if (outside) outsideIntact(outside);
+    if (!absent) untouchedNeighbours();
+    console.log(`ok ${name} (${flags.join(" ")})`);
+    // Start at each fixture root so removeTree can check it before descending.
+    for (const path of [owned, ...created, installDir]) removeTree(path);
+    created.length = 0;
+  }
+
+  try {
+    scenario("silent", ["/S"], { expectRegistryKept: true });
+    scenario("silent-deleteappdata", ["/S", "/DELETEAPPDATA"], { expectRegistryKept: false });
+    scenario("passive", ["/P"], { expectRegistryKept: true });
+    scenario("passive-deleteappdata", ["/P", "/DELETEAPPDATA"], { expectRegistryKept: false });
+    scenario("update", ["/S", "/UPDATE"], { expectRegistryKept: true });
+    scenario("update-deleteappdata", ["/S", "/UPDATE", "/DELETEAPPDATA"], { expectRegistryKept: true });
+    scenario("target-is-junction", ["/S"], { seedOptions: { targetIsJunction: true }, expectRegistryKept: true });
+    scenario("target-absent", ["/S"], { seedOptions: { absent: true }, expectRegistryKept: true });
+    console.log(`Uninstall safety fixture ok${skipped.length ? `; skipped ${[...new Set(skipped)].join(", ")}` : ""}`);
+  } finally {
+    spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
+    for (const path of [owned, sibling, ownedRoaming, ...created, installDir, base]) {
+      try { removeTree(path); } catch (error) { console.log(`cleanup of ${path} failed: ${error.message}`); }
+    }
+  }
+}
+
+const [mode, ...args] = process.argv.slice(2);
+if (mode === "static" && args.length === 0) verifyStatic();
+else if (mode === "fixture" && args.length === 1) verifyFixture(resolve(args[0]));
+else throw new Error("Use: static | fixture <installer.exe>");

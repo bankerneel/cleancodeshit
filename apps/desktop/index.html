@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Clean Code Shit</title>
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">Clean Code <span>Shit</span></div>
+      <div class="top-actions">
+        <label class="toggle"><input id="simple" type="checkbox"> Simple rendering</label>
+        <button type="button" id="about-open" class="quiet" aria-expanded="false" aria-controls="about">About</button>
+      </div>
+    </header>
+    <section id="about" aria-labelledby="about-title" hidden>
+      <h1 id="about-title" tabindex="-1">About Clean Code Shit</h1>
+      <p>Created by Neel Banker, based on real-life usage.</p>
+      <p><button type="button" id="creator-site" class="link" role="link">https://neelbanker.com</button></p>
+      <p id="about-error" role="alert" hidden></p>
+      <button type="button" id="about-back">Back to preview</button>
+    </section>
+    <main id="preview-view">
+      <div id="preview-label" class="preview">Read-only preview.</div>
+      <ol class="steps" aria-label="Preview steps">
+        <li data-step="scan" aria-current="step">Scan</li>
+        <li data-step="review">Review</li>
+        <li data-step="clean">Clean</li>
+        <li data-step="result">Result</li>
+      </ol>
+      <div class="heading">
+        <div>
+          <h1 id="title" tabindex="-1">Scan developer caches</h1>
+          <p id="subtitle" role="status">Loading preview...</p>
+        </div>
+        <div id="metric" class="metric" hidden>
+          <strong id="amount"></strong><span id="amount-label"></span>
+          <span id="allocated-amount" hidden></span>
+        </div>
+      </div>
+      <p id="error" class="error" role="alert" hidden></p>
+      <section id="review" aria-label="Cleanup selection" hidden>
+        <div class="toolbar">
+          <div class="presets" aria-label="Selection presets">
+            <button type="button" id="safe">Safe</button>
+            <button type="button" id="all" title="Select available safe and caution items, excluding stale projects">All</button>
+            <button type="button" id="clear">Clear</button>
+          </div>
+          <label class="toggle"><input id="dry-run" type="checkbox" checked> Dry run</label>
+        </div>
+      </section>
+      <section id="clean" aria-label="Simulation progress" hidden>
+        <p id="clean-status"></p>
+        <progress id="progress" value="0" max="1" aria-label="Items completed"></progress>
+        <canvas id="vortex" aria-hidden="true" hidden></canvas>
+      </section>
+      <section id="result" aria-label="Cleanup summary" hidden>
+        <dl class="disk">
+          <div><dt>Sample disk free before</dt><dd id="disk-before"></dd></div>
+          <div><dt>Sample disk free after</dt><dd id="disk-after"></dd></div>
+        </dl>
+        <div id="admin" class="admin" hidden>
+          <div><h2>Needs admin</h2><p id="admin-held"></p></div>
+          <div><button type="button" aria-describedby="admin-note" disabled>Use admin rights</button><p id="admin-note">Available after native approval is integrated.</p></div>
+        </div>
+      </section>
+      <div id="items" class="items" tabindex="0" role="list" aria-label="Scan items" hidden></div>
+      <footer>
+        <p id="selection" hidden></p>
+        <div id="confirmation" class="confirmation" hidden>
+          <label for="danger">Type <strong>yes</strong> to confirm danger items</label>
+          <input id="danger" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div class="actions">
+          <button type="button" id="cancel" hidden>Cancel</button>
+          <button type="button" id="primary" class="primary" disabled>Start scan</button>
+        </div>
+      </footer>
+    </main>
+    <p class="credit">Created by Neel Banker, based on real-life usage.</p>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -26,7 +26,7 @@ impl Backend {
         &self,
         candidate: &Candidate<'_>,
         cancel: &CancellationToken,
-        progress: &mut impl FnMut(Totals),
+        progress: &mut dyn FnMut(Totals),
     ) -> Probe {
         let paths = match self.paths(candidate) {
             Ok(paths) => paths,

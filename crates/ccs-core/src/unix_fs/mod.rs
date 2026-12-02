@@ -303,12 +303,23 @@ impl Directory {
     /// Stream entries with bounded memory. Links, special entries and mount
     /// points are omitted. Any error marks the listing incomplete.
     pub fn entries(&self) -> Result<Entries<'_>> {
+        self.entries_with_policy(false)
+    }
+
+    /// Report filesystem exclusions individually so the scan can flag partial
+    /// totals and check for cancellation between entries.
+    pub(crate) fn scan_entries(&self) -> Result<Entries<'_>> {
+        self.entries_with_policy(true)
+    }
+
+    fn entries_with_policy(&self, report_skipped: bool) -> Result<Entries<'_>> {
         ensure_standard_user()?;
         self.pinned.verify_chain(false)?;
         Ok(Entries {
             directory: self,
             stream: sys::entries(&self.pinned.fd)?,
             finished: false,
+            report_skipped,
         })
     }
 
@@ -322,6 +333,7 @@ pub struct Entries<'a> {
     directory: &'a Directory,
     stream: fs::Dir,
     finished: bool,
+    report_skipped: bool,
 }
 
 impl Iterator for Entries<'_> {
@@ -353,7 +365,9 @@ impl Iterator for Entries<'_> {
                         metadata,
                     }));
                 }
-                Err(FsError::UnsafeEntry | FsError::MountBoundary) => continue,
+                Err(FsError::UnsafeEntry | FsError::MountBoundary) if !self.report_skipped => {
+                    continue;
+                }
                 Ok(_) => return Some(Err(FsError::Changed)),
                 Err(error) => return Some(Err(changed_if_missing(error))),
             }

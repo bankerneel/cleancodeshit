@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ccs-core", "crates/cleancodeshit"]
+members = ["apps/desktop/src-tauri", "crates/ccs-core", "crates/cleancodeshit"]
 
 [workspace.package]
 version = "2.0.0-alpha.1"

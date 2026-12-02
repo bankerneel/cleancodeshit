@@ -7,6 +7,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
+      - 'apps/desktop/src-tauri/**'
       - 'cleancodeshit'
       - 'docs/items.md'
       - 'site/assets/app.js'
@@ -19,6 +20,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'crates/**'
+      - 'apps/desktop/src-tauri/**'
       - 'cleancodeshit'
       - 'docs/items.md'
       - 'site/assets/app.js'
@@ -187,4 +189,5 @@ jobs:
           cargo +1.85.0 --version
       - name: Check the locked workspace with the MSRV
         shell: bash
-        run: cargo +1.85.0 check --workspace --all-targets --locked
+        # Tauri 2.13 requires Rust 1.92. The core and CLI retain the 1.85 MSRV.
+        run: cargo +1.85.0 check --workspace --exclude ccs-desktop --all-targets --locked
