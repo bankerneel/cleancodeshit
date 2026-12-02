@@ -89,6 +89,13 @@ impl Entries<'_> {
         }
         Ok(dir)
     }
+
+    /// Mark one entry this enumeration returned for deletion. The identity the
+    /// enumeration recorded must still match, and the directory refuses an
+    /// entry that is nonempty, read-only, in use or no longer verifiable.
+    pub fn delete_verified(&self, entry: &DirectoryEntry) -> Result<()> {
+        self.directory.delete_verified(&entry.name, entry.identity)
+    }
 }
 
 impl Iterator for Entries<'_> {

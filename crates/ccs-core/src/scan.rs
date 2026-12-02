@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use crate::live;
 use crate::run::{
     CancellationToken, Event, EventSink, ItemInfo, ItemStatus, Operation, RunError, ScanRequest,
     ScanSnapshot, ScannedItem, Totals, complete_run,
@@ -11,18 +12,38 @@ use crate::{ActionId, Catalog, Platform, Target, WindowsStatus};
 mod windows;
 
 #[cfg(all(windows, test))]
-pub(crate) use windows::assert_native_fixture;
+pub(crate) use windows::{assert_native_fixture, scan_in_fixture};
+
+/// The adapter a scan runs against: the pinned Windows home, or nothing yet.
+#[cfg(windows)]
+type Native = windows::Backend;
+#[cfg(not(windows))]
+type Native = ();
 
 struct Candidate<'a> {
     info: ItemInfo,
     roots: &'a [Target],
     availability: Option<&'static str>,
+    action: ActionId,
+    must_close: &'a [String],
+}
+
+impl Candidate<'_> {
+    /// Whether live cleanup may remove this item directly. A scan only binds
+    /// target identities for items that pass.
+    fn direct_deletion(&self) -> bool {
+        live::skip_reason(&self.info.id, self.action, self.must_close).is_none()
+    }
 }
 
 struct Probe {
     totals: Totals,
     status: ItemStatus,
     detail: Option<String>,
+    /// Identities of the resolved roots, kept only for direct-deletion items
+    /// whose scan was complete.
+    #[cfg(windows)]
+    evidence: Option<live::windows::ItemEvidence>,
 }
 
 impl Probe {
@@ -31,6 +52,8 @@ impl Probe {
             totals: Totals::default(),
             status: ItemStatus::Unavailable,
             detail: Some(reason.into()),
+            #[cfg(windows)]
+            evidence: None,
         }
     }
 }
@@ -49,6 +72,19 @@ fn scan_items(
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
+    #[cfg(windows)]
+    let open = || windows::Backend::open(request.workers);
+    #[cfg(not(windows))]
+    let open = || Ok(());
+    scan_with(request, events, cancel, open)
+}
+
+fn scan_with(
+    request: &ScanRequest,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+    open: impl FnOnce() -> Result<Native, RunError>,
+) -> Result<ScanSnapshot, RunError> {
     cancel.check()?;
     let catalog = Catalog::builtin().map_err(|error| RunError::Refused(error.to_string()))?;
     let platform = current_platform()?;
@@ -62,8 +98,9 @@ fn scan_items(
     if !selected.is_empty() {
         candidates.retain(|item| selected.contains(item.info.id.as_str()));
     }
+    let backend = open()?;
     #[cfg(windows)]
-    let backend = windows::Backend::open(request.workers)?;
+    let mut bound = std::collections::HashMap::new();
     events(Event::ScanStarted {
         run_id: request.run_id.clone(),
         items: candidates.iter().map(|item| item.info.clone()).collect(),
@@ -71,6 +108,7 @@ fn scan_items(
     let mut items = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         cancel.check()?;
+        let direct = candidate.direct_deletion();
         let mut throttle = Throttle::new();
         let item_id = &candidate.info.id;
         let mut report = |totals| {
@@ -87,11 +125,11 @@ fn scan_items(
             None => {
                 #[cfg(windows)]
                 {
-                    backend.probe(&candidate, cancel, &mut report)
+                    backend.probe(&candidate, direct, cancel, &mut report)
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = candidate.roots;
+                    let _ = (candidate.roots, direct, &backend);
                     Probe::unavailable("native filesystem adapter pending")
                 }
             }
@@ -108,6 +146,10 @@ fn scan_items(
             status: probe.status,
             detail: probe.detail.clone(),
         });
+        #[cfg(windows)]
+        if let Some(found) = probe.evidence.take() {
+            bound.insert(item_id.clone(), found);
+        }
         items.push(ScannedItem {
             info: candidate.info,
             totals: probe.totals,
@@ -116,10 +158,14 @@ fn scan_items(
         });
     }
     cancel.check()?;
-    Ok(ScanSnapshot::new(request.run_id.clone(), items))
+    #[cfg(windows)]
+    let evidence = backend.seal(bound)?;
+    #[cfg(not(windows))]
+    let evidence = live::NoEvidence;
+    Ok(ScanSnapshot::new(request.run_id.clone(), items).with_sealed(live::Sealed::new(evidence)))
 }
 
-fn current_platform() -> Result<Platform, RunError> {
+pub(crate) fn current_platform() -> Result<Platform, RunError> {
     match std::env::consts::OS {
         "windows" => Ok(Platform::Windows),
         "linux" => Ok(Platform::Linux),
@@ -148,6 +194,8 @@ fn candidates(catalog: &Catalog, platform: Platform) -> Vec<Candidate<'_>> {
                     WindowsStatus::InventoryOnly => Some("inventory only"),
                     WindowsStatus::Planned => unavailable_action(item.action_id),
                 },
+                action: item.action_id,
+                must_close: &item.must_close,
             })
             .collect()
     } else {
@@ -165,6 +213,8 @@ fn candidates(catalog: &Catalog, platform: Platform) -> Vec<Candidate<'_>> {
                 },
                 roots: &item.roots,
                 availability: unavailable_action(item.action_id),
+                action: item.action_id,
+                must_close: &item.must_close,
             })
             .collect()
     }

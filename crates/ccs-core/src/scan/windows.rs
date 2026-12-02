@@ -1,16 +1,25 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use super::{Candidate, Probe};
 use crate::RootKey;
+use crate::live::windows::{Evidence, ItemEvidence, RootBinding};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
-use crate::windows_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, WindowsHome};
+use crate::windows_fs::{
+    Directory, DirectoryEntry, Entries, EntryKind, FileIdentity, FsError, WindowsHome,
+    current_principal,
+};
 
-pub(super) struct Backend {
+pub(crate) struct Backend {
     home: WindowsHome,
     workers: usize,
+    /// Fixtures ignore ambient tool overrides so results do not depend on the
+    /// machine running them. Production builds have no such switch.
+    #[cfg(test)]
+    hermetic: bool,
 }
 
 impl Backend {
@@ -19,12 +28,40 @@ impl Backend {
         let workers = requested.map_or(parallelism, usize::from).clamp(1, 8);
         let home =
             WindowsHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
-        Ok(Self { home, workers })
+        Ok(Self {
+            home,
+            workers,
+            #[cfg(test)]
+            hermetic: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(path: &Path, workers: usize) -> Result<Self, FsError> {
+        Ok(Self {
+            home: WindowsHome::open_fixture(path)?,
+            workers,
+            hermetic: true,
+        })
+    }
+
+    /// Bind the scan to the account and home it ran as, plus every direct
+    /// deletion root it resolved.
+    pub(super) fn seal(&self, items: HashMap<String, ItemEvidence>) -> Result<Evidence, RunError> {
+        let principal =
+            current_principal().map_err(|error| RunError::Refused(error.to_string()))?;
+        Ok(Evidence::new(
+            principal,
+            self.home.profile().to_path_buf(),
+            self.home.root().identity(),
+            items,
+        ))
     }
 
     pub(super) fn probe(
         &self,
         candidate: &Candidate<'_>,
+        direct: bool,
         cancel: &CancellationToken,
         progress: &mut impl FnMut(Totals),
     ) -> Probe {
@@ -34,24 +71,27 @@ impl Backend {
         };
         let mut report = Report::default();
         let mut found = false;
+        let mut bindings = Vec::new();
         for path in paths {
             if cancel.is_cancelled() {
                 break;
             }
             match resolve(self.home.root(), &path) {
-                Ok(Target::Directory(dir)) => {
+                Ok((target, binding)) => {
                     found = true;
-                    let walked = walker::walk(dir, self.workers, cancel, |current| {
-                        progress(walker::sum(report.totals, current));
-                    });
-                    report.add(walked.totals);
-                    if let Some(problem) = walked.problem {
-                        report.note(problem);
+                    bindings.push(binding);
+                    match target {
+                        Target::Directory(dir) => {
+                            let walked = walker::walk(dir, self.workers, cancel, |current| {
+                                progress(walker::sum(report.totals, current));
+                            });
+                            report.add(walked.totals);
+                            if let Some(problem) = walked.problem {
+                                report.note(problem);
+                            }
+                        }
+                        Target::File(totals) => report.add(totals),
                     }
-                }
-                Ok(Target::File(totals)) => {
-                    found = true;
-                    report.add(totals);
                 }
                 Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => report.note(error),
@@ -65,11 +105,23 @@ impl Backend {
         } else {
             ItemStatus::Missing
         };
+        let evidence = (direct && status == ItemStatus::Complete)
+            .then(|| ItemEvidence::new(bindings))
+            .flatten();
         Probe {
             totals: report.totals,
             status,
             detail: report.problem,
+            evidence,
         }
+    }
+
+    fn overridden(&self, name: &str) -> bool {
+        #[cfg(test)]
+        if self.hermetic {
+            return false;
+        }
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
     }
 
     fn paths(&self, candidate: &Candidate<'_>) -> Result<Vec<PathBuf>, String> {
@@ -81,11 +133,7 @@ impl Backend {
         }
         let mut paths = Vec::new();
         for target in candidate.roots {
-            if target
-                .overrides
-                .iter()
-                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-            {
+            if target.overrides.iter().any(|name| self.overridden(name)) {
                 return Err("configured cache location verification pending".to_owned());
             }
             let base = self.base(target.root).map_err(|error| error.to_string())?;
@@ -143,40 +191,55 @@ impl Backend {
     }
 }
 
-enum Target {
+pub(crate) enum Target {
     Directory(Directory),
     File(Totals),
 }
 
-fn resolve(root: &Directory, path: &Path) -> Result<Target, FsError> {
+/// Open every component below the home by handle and record the identity of
+/// each one. Nothing here follows a path string. A root whose identities
+/// cannot be bound still scans, but it cannot authorize deletion.
+fn resolve(root: &Directory, path: &Path) -> Result<(Target, Option<RootBinding>), FsError> {
     let mut components = path.components();
     let Some(Component::Normal(leaf)) = components.next_back() else {
         return Err(FsError::InvalidName);
     };
+    let mut names = Vec::new();
+    let mut identities = Vec::new();
     let mut parent = None;
     for component in components {
         let Component::Normal(name) = component else {
             return Err(FsError::InvalidName);
         };
-        parent = Some(parent.as_ref().unwrap_or(root).open_dir(name)?);
+        let next = parent.as_ref().unwrap_or(root).open_dir(name)?;
+        names.push(name.to_os_string());
+        identities.push(next.identity());
+        parent = Some(next);
     }
-    verify_target(parent.as_ref().unwrap_or(root), leaf)
+    let (target, identity, kind) = verify_target(parent.as_ref().unwrap_or(root), leaf)?;
+    names.push(leaf.to_os_string());
+    identities.push(identity);
+    Ok((target, RootBinding::new(names, identities, kind)))
 }
 
-fn verify_target(parent: &Directory, leaf: &OsStr) -> Result<Target, FsError> {
+fn verify_target(
+    parent: &Directory,
+    leaf: &OsStr,
+) -> Result<(Target, FileIdentity, EntryKind), FsError> {
     let (entry, logical_bytes, allocated_bytes) = parent.inspect_sized(leaf)?;
     if entry.kind == EntryKind::File {
-        return Ok(Target::File(Totals {
+        let totals = Totals {
             logical_bytes,
             allocated_bytes,
             entries: 1,
-        }));
+        };
+        return Ok((Target::File(totals), entry.identity, entry.kind));
     }
     let directory = parent.open_dir(leaf)?;
     if directory.identity() != entry.identity {
         return Err(FsError::Changed);
     }
-    Ok(Target::Directory(directory))
+    Ok((Target::Directory(directory), entry.identity, entry.kind))
 }
 
 impl WalkDirectory for Directory {
@@ -226,19 +289,34 @@ pub(crate) fn assert_native_fixture() {
         .iter()
         .find(|item| item.info.id == "bun")
         .unwrap();
-    let backend = Backend {
-        home: WindowsHome::open_fixture(temp.path()).unwrap(),
-        workers: 4,
-    };
+    let backend = Backend::fixture(temp.path(), 4).unwrap();
 
     let mut snapshots = Vec::new();
-    let result = backend.probe(item, &CancellationToken::default(), &mut |totals| {
+    let result = backend.probe(item, true, &CancellationToken::default(), &mut |totals| {
         snapshots.push(totals);
     });
     assert_eq!(result.status, ItemStatus::Complete);
     assert_eq!(result.detail, None);
+    assert!(
+        result.evidence.is_some(),
+        "a complete direct-deletion scan binds its root identities"
+    );
     assert_eq!(result.totals.logical_bytes, 12 * 16 * 8192);
     assert_eq!(result.totals.entries, 12 + 12 * 16);
     assert!(result.totals.allocated_bytes.is_some());
     assert_eq!(snapshots.last(), Some(&result.totals));
+}
+
+/// Run the real scan against a fixture home instead of the current profile.
+#[cfg(test)]
+pub(crate) fn scan_in_fixture(
+    home: &Path,
+    request: crate::run::ScanRequest,
+    events: &mut crate::run::EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<crate::run::ScanSnapshot, RunError> {
+    let result = super::scan_with(&request, events, cancel, || {
+        Backend::fixture(home, 2).map_err(|error| RunError::Refused(error.to_string()))
+    });
+    crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
 }
