@@ -5,14 +5,12 @@ export type ScannedItem = { info: ItemInfo; totals: Totals };
 
 const MiB = 1024 ** 2;
 const diskFree = 79 * 1024 ** 3;
+const replayInterval = 100;
+const maxBatchSize = 250;
 
 export function isPresetItem(info: ItemInfo, preset: "safe" | "all"): boolean {
-  return info.selectable && info.id !== "stale"
+  return info.selectable && info.id !== "stale" && !info.id.startsWith("stale-")
     && (info.risk === "safe" || (preset === "all" && info.risk === "caution"));
-}
-
-export function needsTypedYes(items: readonly ItemInfo[]): boolean {
-  return items.some(item => item.risk === "danger");
 }
 
 export function gateCatalog(catalog: SampleItem[]): SampleItem[] {
@@ -42,44 +40,45 @@ export async function replayScan(
     id, group, label, risk, selectable: availability === null,
   }));
   emit([{ type: "scan_started", run_id, items }]);
-  const batchSize = items.length > 100 ? 250 : 2;
-  for (let start = 0; start < items.length; start += batchSize) {
-    await delay(100, signal);
+  const batchSize = items.length > 100 ? maxBatchSize : 2;
+  let completed: RunEvent[] = [];
+  for (let start = 0;;) {
+    await delay(replayInterval, signal);
     if (signal.aborted) {
       emit([{ type: "cancelled", run_id, operation: "scan" }]);
       return;
     }
-    const progress: RunEvent[] = [];
-    const complete: RunEvent[] = [];
-    items.slice(start, start + batchSize).forEach((item, offset) => {
-      const index = start + offset;
+    const outgoing = completed;
+    completed = [];
+    const end = Math.min(start + batchSize, items.length);
+    for (let index = start; index < end; index++) {
+      const item = items[index];
       const entries = index % 89 + 1;
       const allocated_bytes = (8 + (index * 137) % 1150) * MiB;
       const logical_bytes = allocated_bytes - entries * 128;
       const item_id = item.id;
       if (item.selectable) {
-        progress.push({
+        outgoing.push({
           type: "item_progress", run_id, item_id, entries: Math.floor(entries / 2),
           logical_bytes: Math.floor(logical_bytes / 2), allocated_bytes: allocated_bytes / 2,
         });
       }
-      complete.push({
+      completed.push({
         type: "item_done", run_id, item_id,
         entries: item.selectable ? entries : 0,
         logical_bytes: item.selectable ? logical_bytes : 0,
         allocated_bytes: item.selectable ? allocated_bytes : null,
         status: item.selectable ? "complete" : "unavailable", detail: sample[index].availability,
       });
-    });
-    emit(progress);
-    await delay(30, signal);
-    if (signal.aborted) {
-      emit([{ type: "cancelled", run_id, operation: "scan" }]);
+    }
+    if (start === items.length) {
+      outgoing.push({ type: "done", run_id, operation: "scan", disk_free_before: diskFree, disk_free_after: null, freed_bytes: null });
+      emit(outgoing);
       return;
     }
-    emit(complete);
+    if (outgoing.length > 0) emit(outgoing);
+    start = end;
   }
-  emit([{ type: "done", run_id, operation: "scan", disk_free_before: diskFree, disk_free_after: null, freed_bytes: null }]);
 }
 
 export async function replayClean(
@@ -87,21 +86,23 @@ export async function replayClean(
   emit: EventSink, signal: AbortSignal,
 ): Promise<void> {
   if (items.length === 0 || items.some(item => !item.info.selectable)
-      || (needsTypedYes(items.map(item => item.info)) && typed !== "yes")) {
+      || (typed !== "yes" && items.some(item => item.info.risk === "danger"))) {
     emit([{ type: "error", run_id, operation: "clean", message: "Confirm the selected sample items first." }]);
     return;
   }
 
   let freed = 0;
-  const batchSize = Math.ceil(items.length / 6);
+  const batchSize = Math.min(maxBatchSize, Math.ceil(items.length / 6));
   for (let start = 0; start < items.length; start += batchSize) {
-    await delay(dryRun ? 0 : 90, signal);
+    await delay(dryRun ? 0 : replayInterval, signal);
     if (signal.aborted) {
       emit([{ type: "cancelled", run_id, operation: "clean" }]);
       return;
     }
     const events: RunEvent[] = [];
-    for (const { info, totals } of items.slice(start, start + batchSize)) {
+    const end = Math.min(start + batchSize, items.length);
+    for (let index = start; index < end; index++) {
+      const { info, totals } = items[index];
       const item_id = info.id;
       const held = !dryRun && item_id === "cargo";
       const bytes = totals.allocated_bytes ?? totals.logical_bytes;
@@ -114,10 +115,12 @@ export async function replayClean(
         outcome: dryRun ? "dry_run" : held ? "needs_elevation" : "cleaned",
       });
     }
+    if (end === items.length) {
+      events.push({
+        type: "done", run_id, operation: "clean", freed_bytes: freed,
+        disk_free_before: diskFree, disk_free_after: diskFree + freed,
+      });
+    }
     emit(events);
   }
-  emit([{
-    type: "done", run_id, operation: "clean", freed_bytes: freed,
-    disk_free_before: diskFree, disk_free_after: diskFree + freed,
-  }]);
 }

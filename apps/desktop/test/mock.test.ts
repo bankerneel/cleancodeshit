@@ -27,6 +27,8 @@ test("scan emits the L2 event fields and excludes disabled, stale, and danger it
   assert.equal(events.at(-1)?.type, "done");
   const fixture = gateCatalog(sample);
   assert.equal(new Set(fixture.map(item => item.id)).size, 10_000);
+  assert(fixture.filter(item => item.id.startsWith("stale-"))
+    .every(item => !isPresetItem({ ...item, selectable: true }, "all")));
 });
 
 test("danger confirmation is exact, a dry run preserves disk free, and admin reports only fixture bytes", async () => {
