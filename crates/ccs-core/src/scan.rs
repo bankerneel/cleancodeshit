@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use crate::live;
 use crate::run::{
     CancellationToken, Event, EventSink, ItemInfo, ItemStatus, Operation, RunError, ScanRequest,
     ScanSnapshot, ScannedItem, Totals, complete_run,
@@ -13,18 +14,36 @@ mod unix;
 mod windows;
 
 #[cfg(all(windows, test))]
-pub(crate) use windows::assert_native_fixture;
+pub(crate) use windows::{assert_native_fixture, scan_in_fixture};
 
 struct Candidate<'a> {
     info: ItemInfo,
     roots: &'a [Target],
     availability: Option<&'static str>,
+    // Only the Windows adapter binds target identities so far.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    action: ActionId,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    must_close: &'a [String],
+}
+
+impl Candidate<'_> {
+    /// Whether live cleanup may remove this item directly. A scan only binds
+    /// target identities for items that pass.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn direct_deletion(&self) -> bool {
+        live::skip_reason(&self.info.id, self.action, self.must_close).is_none()
+    }
 }
 
 struct Probe {
     totals: Totals,
     status: ItemStatus,
     detail: Option<String>,
+    /// Identities of the resolved roots, kept only for direct-deletion items
+    /// whose scan was complete.
+    #[cfg(windows)]
+    evidence: Option<live::windows::ItemEvidence>,
 }
 
 impl Probe {
@@ -33,6 +52,8 @@ impl Probe {
             totals: Totals::default(),
             status: ItemStatus::Unavailable,
             detail: Some(reason.into()),
+            #[cfg(windows)]
+            evidence: None,
         }
     }
 }
@@ -51,10 +72,45 @@ fn scan_items(
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
-    cancel.check()?;
-    let catalog = Catalog::builtin().map_err(|error| RunError::Refused(error.to_string()))?;
+    #[cfg(windows)]
+    {
+        scan_with(request, events, cancel, || {
+            windows::Backend::open(request.workers)
+        })
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        cancel.check()?;
+        let catalog = load_catalog()?;
+        let (platform, candidates) = select(request, &catalog)?;
+        let backend = unix::Backend::open(platform, request.workers)?;
+        scan_candidates(request, candidates, events, cancel, |candidate, report| {
+            backend.probe(candidate, cancel, report)
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        cancel.check()?;
+        let catalog = load_catalog()?;
+        let (_, candidates) = select(request, &catalog)?;
+        scan_candidates(request, candidates, events, cancel, |candidate, _| {
+            let _ = candidate.roots;
+            Probe::unavailable("native filesystem adapter pending")
+        })
+    }
+}
+
+fn load_catalog() -> Result<Catalog, RunError> {
+    Catalog::builtin().map_err(|error| RunError::Refused(error.to_string()))
+}
+
+/// Pick the catalog items a request asks for on this platform.
+fn select<'a>(
+    request: &ScanRequest,
+    catalog: &'a Catalog,
+) -> Result<(Platform, Vec<Candidate<'a>>), RunError> {
     let platform = current_platform()?;
-    let mut candidates = candidates(&catalog, platform);
+    let mut candidates = candidates(catalog, platform);
     let selected: HashSet<_> = request.item_ids.iter().map(String::as_str).collect();
     for id in &selected {
         if !candidates.iter().any(|item| item.info.id == *id) {
@@ -64,31 +120,59 @@ fn scan_items(
     if !selected.is_empty() {
         candidates.retain(|item| selected.contains(item.info.id.as_str()));
     }
-    #[cfg(windows)]
-    let backend = windows::Backend::open(request.workers)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let backend = unix::Backend::open(platform, request.workers)?;
-
-    scan_candidates(request, candidates, events, cancel, |candidate, report| {
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        {
-            backend.probe(candidate, cancel, report)
-        }
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        {
-            let _ = (candidate.roots, report);
-            Probe::unavailable("native filesystem adapter pending")
-        }
-    })
+    Ok((platform, candidates))
 }
 
+#[cfg(windows)]
+fn scan_with(
+    request: &ScanRequest,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+    open: impl FnOnce() -> Result<windows::Backend, RunError>,
+) -> Result<ScanSnapshot, RunError> {
+    cancel.check()?;
+    let catalog = load_catalog()?;
+    let (_, candidates) = select(request, &catalog)?;
+    let backend = open()?;
+    let collected = collect(request, candidates, events, cancel, |candidate, report| {
+        backend.probe(candidate, candidate.direct_deletion(), cancel, report)
+    })?;
+    let evidence = backend.seal(collected.bound)?;
+    Ok(ScanSnapshot::new(request.run_id.clone(), collected.items)
+        .with_sealed(live::Sealed::new(evidence)))
+}
+
+/// Scan without live-cleanup evidence: no adapter on this platform can
+/// delete, so the snapshot seals nothing.
+#[cfg(not(windows))]
 fn scan_candidates(
     request: &ScanRequest,
     candidates: Vec<Candidate<'_>>,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
-    mut probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
+    probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
 ) -> Result<ScanSnapshot, RunError> {
+    let collected = collect(request, candidates, events, cancel, probe_candidate)?;
+    Ok(ScanSnapshot::new(request.run_id.clone(), collected.items)
+        .with_sealed(live::Sealed::new(live::NoEvidence)))
+}
+
+struct Collected {
+    items: Vec<ScannedItem>,
+    /// Identities bound for direct-deletion items, keyed by catalog id.
+    #[cfg(windows)]
+    bound: std::collections::HashMap<String, live::windows::ItemEvidence>,
+}
+
+fn collect(
+    request: &ScanRequest,
+    candidates: Vec<Candidate<'_>>,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+    mut probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
+) -> Result<Collected, RunError> {
+    #[cfg(windows)]
+    let mut bound = std::collections::HashMap::new();
     events(Event::ScanStarted {
         run_id: request.run_id.clone(),
         items: candidates.iter().map(|item| item.info.clone()).collect(),
@@ -124,6 +208,10 @@ fn scan_candidates(
             status: probe.status,
             detail: probe.detail.clone(),
         });
+        #[cfg(windows)]
+        if let Some(found) = probe.evidence.take() {
+            bound.insert(item_id.clone(), found);
+        }
         items.push(ScannedItem {
             info: candidate.info,
             totals: probe.totals,
@@ -132,10 +220,14 @@ fn scan_candidates(
         });
     }
     cancel.check()?;
-    Ok(ScanSnapshot::new(request.run_id.clone(), items))
+    Ok(Collected {
+        items,
+        #[cfg(windows)]
+        bound,
+    })
 }
 
-fn current_platform() -> Result<Platform, RunError> {
+pub(crate) fn current_platform() -> Result<Platform, RunError> {
     match std::env::consts::OS {
         "windows" => Ok(Platform::Windows),
         "linux" => Ok(Platform::Linux),
@@ -164,6 +256,8 @@ fn candidates(catalog: &Catalog, platform: Platform) -> Vec<Candidate<'_>> {
                     WindowsStatus::InventoryOnly => Some("inventory only"),
                     WindowsStatus::Planned => unavailable_action(item.action_id),
                 },
+                action: item.action_id,
+                must_close: &item.must_close,
             })
             .collect()
     } else {
@@ -181,6 +275,8 @@ fn candidates(catalog: &Catalog, platform: Platform) -> Vec<Candidate<'_>> {
                 },
                 roots: &item.roots,
                 availability: unavailable_action(item.action_id),
+                action: item.action_id,
+                must_close: &item.must_close,
             })
             .collect()
     }

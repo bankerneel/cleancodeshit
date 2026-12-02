@@ -193,7 +193,14 @@ fn verified_parent(
         }
     }
     pinned.verify_chain()?;
-    Ok((Directory { pinned }, filename(OsStr::new(leaf))?))
+    Ok((
+        Directory {
+            pinned,
+            removable: false,
+            cancel: None,
+        },
+        filename(OsStr::new(leaf))?,
+    ))
 }
 
 fn has_extension(name: &str, extension: &str) -> bool {

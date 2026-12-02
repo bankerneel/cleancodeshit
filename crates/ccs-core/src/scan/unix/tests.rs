@@ -93,6 +93,8 @@ fn respects_target_platforms_and_refuses_unbounded_roots() {
             info: item.info.clone(),
             roots: &roots,
             availability: None,
+            action: item.action,
+            must_close: item.must_close,
         };
         assert!(paths(&candidate, Platform::Linux, |_| false).is_err());
     }

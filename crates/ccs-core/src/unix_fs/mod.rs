@@ -279,7 +279,11 @@ impl Directory {
     /// Verify the entire chain and the leaf identity and type before unlink.
     /// A nonempty directory is refused by the OS. POSIX cannot compare the
     /// leaf identity atomically with unlink, so shared writable chains fail.
-    pub fn delete_verified(&self, name: &OsStr, expected: EntryMetadata) -> Result<()> {
+    ///
+    /// Crate-private: live cleanup is disabled on Unix, so nothing outside the
+    /// fixtures calls this until the consent-gated run adopts it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn delete_verified(&self, name: &OsStr, expected: EntryMetadata) -> Result<()> {
         let name = component(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain(true)?;

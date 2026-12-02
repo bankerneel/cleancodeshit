@@ -9,24 +9,27 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    FileIdExtdDirectoryInformation, NtCreateFile, NtQueryDirectoryFileEx,
+    FILE_DISPOSITION_INFORMATION, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileDispositionInformation, FileIdExtdDirectoryInformation,
+    NtCreateFile, NtQueryDirectoryFileEx, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_TOKEN, HANDLE, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, STATUS_NO_MORE_FILES,
-    STATUS_NO_SUCH_FILE, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
+    ERROR_NO_TOKEN, HANDLE, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, STATUS_CANNOT_DELETE,
+    STATUS_DELETE_PENDING, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
+    STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, IsWellKnownSid,
-    SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
-    TokenElevationType, TokenElevationTypeFull, TokenUser, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid,
+    CheckTokenMembership, CreateWellKnownSid, GetLengthSid, GetTokenInformation, IsValidSid,
+    IsWellKnownSid, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenElevationType, TokenElevationTypeFull, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    CreateSemaphoreW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    ReleaseSemaphore, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 use windows_sys::Win32::UI::Shell::{
@@ -130,6 +133,49 @@ pub(super) fn standard_user() -> Result<()> {
         return Err(FsError::Elevated);
     }
     Ok(())
+}
+
+/// Copy the process token's user SID. Callers have already refused
+/// impersonation, so the process token is the effective identity.
+pub(super) fn user_sid() -> Result<Box<[u8]>> {
+    let mut token = null_mut();
+    // SAFETY: The process pseudo-handle is valid and token is a writable output.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let token = owned(token)?;
+    let mut user = [0usize; 16];
+    let mut returned = 0u32;
+    // SAFETY: The buffer is pointer-aligned and large enough for TOKEN_USER and
+    // its embedded SID. The query initializes both inside the live buffer.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: The successful TokenUser query initialized an aligned TOKEN_USER
+    // whose SID points into the live user buffer.
+    let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // SAFETY: The SID pointer is either valid or rejected by IsValidSid.
+    let length = if unsafe { IsValidSid(sid) } == 0 {
+        0
+    } else {
+        // SAFETY: IsValidSid accepted this SID, so its length can be read.
+        unsafe { GetLengthSid(sid) as usize }
+    };
+    if length == 0 || length > SECURITY_MAX_SID_SIZE as usize {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid account SID").into());
+    }
+    // SAFETY: A valid SID of this length lies entirely inside the user buffer,
+    // which stays live while the bytes are copied.
+    Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), length) }.into())
 }
 
 pub(super) fn profile() -> Result<OsString> {
@@ -245,6 +291,9 @@ pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
 #[derive(Clone, Copy)]
 pub(super) enum Open {
     Directory,
+    /// A directory that is listed, emptied and then disposed through this one
+    /// handle, so the object that was verified is the object that is deleted.
+    RemovableDirectory,
     Inspect,
     Launch,
     Delete,
@@ -267,6 +316,10 @@ pub(super) fn open_child(
     let (access, sharing) = match usage {
         Open::Directory => (
             FILE_TRAVERSE | FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        ),
+        Open::RemovableDirectory => (
+            DELETE | FILE_TRAVERSE | FILE_LIST_DIRECTORY,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         ),
         Open::Inspect => (0, FILE_SHARE_READ | FILE_SHARE_WRITE),
@@ -300,6 +353,9 @@ pub(super) fn open_child(
 fn check_status(status: i32) -> Result<()> {
     if status == STATUS_REPARSE_POINT_ENCOUNTERED {
         return Err(FsError::UnsafeEntry);
+    }
+    if status == STATUS_DELETE_PENDING {
+        return Err(FsError::DeletePending);
     }
     if status < 0 {
         // SAFETY: RtlNtStatusToDosError accepts any NTSTATUS value.
@@ -346,7 +402,16 @@ pub(super) fn identity(handle: &OwnedHandle) -> Result<FileIdentity> {
     })
 }
 
-pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
+/// What `FileStandardInfo` reports for an open handle.
+pub(super) struct Standard {
+    pub logical_bytes: u64,
+    /// `None` when Windows reports an unusable allocation size.
+    pub allocated_bytes: Option<u64>,
+    pub links: u32,
+    pub delete_pending: bool,
+}
+
+pub(super) fn standard_info(handle: &OwnedHandle) -> Result<Standard> {
     let mut output = FILE_STANDARD_INFO::default();
     // SAFETY: The information class matches the live writable output structure.
     if unsafe {
@@ -360,9 +425,19 @@ pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
     {
         return Err(io::Error::last_os_error().into());
     }
-    let logical = u64::try_from(output.EndOfFile)
+    let logical_bytes = u64::try_from(output.EndOfFile)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid file length"))?;
-    Ok((logical, u64::try_from(output.AllocationSize).ok()))
+    Ok(Standard {
+        logical_bytes,
+        allocated_bytes: u64::try_from(output.AllocationSize).ok(),
+        links: output.NumberOfLinks,
+        delete_pending: output.DeletePending,
+    })
+}
+
+pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
+    let standard = standard_info(handle)?;
+    Ok((standard.logical_bytes, standard.allocated_bytes))
 }
 
 pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
@@ -385,22 +460,31 @@ pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
     Ok(OsString::from_wide(&buffer[..length]))
 }
 
+/// Set the delete disposition on a handle the caller has already verified.
+///
+/// This is the plain, non-extended disposition. It carries no flags, so it
+/// never ignores the read-only attribute, never asks for POSIX semantics and
+/// never touches anything but the object this handle was opened on.
 pub(super) fn disposition(handle: &OwnedHandle) -> Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    let mut status_block = IO_STATUS_BLOCK::default();
     // SAFETY: The verified handle has DELETE access and the information class
     // matches the immutable, live input. The OS refuses nonempty directories.
-    if unsafe {
-        SetFileInformationByHandle(
+    // The native call keeps the NTSTATUS that SetFileInformationByHandle folds
+    // into a generic access error.
+    let status = unsafe {
+        NtSetInformationFile(
             handle.as_raw_handle(),
-            FileDispositionInfo,
-            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            &mut status_block,
+            (&disposition as *const FILE_DISPOSITION_INFORMATION).cast(),
             size_of_val(&disposition) as u32,
+            FileDispositionInformation,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().into());
+    };
+    if status == STATUS_CANNOT_DELETE {
+        return Err(FsError::CannotDelete);
     }
-    Ok(())
+    check_status(status)
 }
 
 pub(super) const NEXT: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, NextEntryOffset);
@@ -475,6 +559,30 @@ fn unicode_string(name: &[u16]) -> UNICODE_STRING {
         // UNICODE_STRING uses a mutable pointer even for input-only names.
         Buffer: name.as_ptr().cast_mut(),
     }
+}
+
+/// Take a named, process-independent lock without waiting. `Ok(None)` means
+/// another run holds it. The lock is a one-count semaphore, so it carries no
+/// thread affinity and a crashed holder cannot leave it taken: the kernel
+/// object goes away with its last handle.
+pub(super) fn try_lock(name: &str) -> Result<Option<OwnedHandle>> {
+    let name = wide_nul(OsStr::new(name));
+    // SAFETY: name is NUL-terminated and live. Null security attributes give
+    // the object the creator's default DACL.
+    let handle = owned(unsafe { CreateSemaphoreW(null(), 1, 1, name.as_ptr()) })?;
+    // SAFETY: handle is a live semaphore handle. A zero timeout never blocks.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => Ok(Some(handle)),
+        WAIT_TIMEOUT => Ok(None),
+        _ => Err(io::Error::last_os_error().into()),
+    }
+}
+
+/// Give a lock taken with [`try_lock`] back.
+pub(super) fn unlock(handle: &OwnedHandle) {
+    // SAFETY: handle is a live semaphore handle that this process took. A
+    // failed release only means the count was already restored.
+    unsafe { ReleaseSemaphore(handle.as_raw_handle(), 1, null_mut()) };
 }
 
 pub(super) fn owned(handle: HANDLE) -> Result<OwnedHandle> {
