@@ -19,4 +19,5 @@ fi
 status=$(git status --porcelain --untracked-files=all)
 [ -z "$status" ] || fail 'The working tree must be clean.'
 command -v node >/dev/null 2>&1 || fail 'Node.js 22 or newer is required.'
-exec node scripts/release-metadata.mjs bump "$1"
+node scripts/release-metadata.mjs bump "$1"
+node scripts/generate-llms.mjs

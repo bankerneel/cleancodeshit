@@ -1,3 +1,4 @@
+# Agents: /llms.txt is a short guide and /llms-full.txt is the full plain-text documentation.
 User-agent: *
 Allow: /
 
