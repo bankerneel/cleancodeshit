@@ -82,7 +82,7 @@ async function checkSources() {
     localAsset(a ?? b, 'assets/app.css');
   }
   for (const icon of manifest.icons) localAsset(icon.src, 'site.webmanifest');
-  return items;
+  return { items, version };
 }
 
 function headerRules(source) {
@@ -245,6 +245,344 @@ async function smoke(origin, items) {
   }
 }
 
+async function checkGeometry(origin, version) {
+  const problems = [];
+  let pageLoaded;
+  const { send, close } = await openChrome({
+    onEvent(message) {
+      if (message.method === 'Page.loadEventFired') pageLoaded?.();
+      if (message.method === 'Runtime.exceptionThrown') {
+        problems.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
+      }
+      if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') {
+        problems.push(message.params.args.map((arg) => arg.value ?? arg.description).join(' '));
+      }
+    },
+  });
+
+  async function navigate(url) {
+    const ready = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Page load timed out for ' + url)), 8000);
+      pageLoaded = () => { clearTimeout(timeout); resolve(); };
+    });
+    await Promise.all([ready, send('Page.navigate', { url })]);
+  }
+
+  async function evalAsync(expression) {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', {
+      expression, awaitPromise: true, returnByValue: true,
+    });
+    assert(!exceptionDetails, JSON.stringify(exceptionDetails));
+    return result.value;
+  }
+
+  try {
+    for (const domain of ['Page', 'Runtime']) await send(domain + '.enable');
+
+    for (const vp of [
+      { width: 390, height: 844, mobile: true },
+      { width: 768, height: 1024, mobile: true },
+      { width: 1024, height: 768, mobile: false },
+      { width: 1440, height: 900, mobile: false },
+    ]) {
+      await send('Emulation.setDeviceMetricsOverride', {
+        width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile,
+      });
+      await send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+      });
+      await navigate(origin + '/index.html');
+
+      const report = await evalAsync(`(async () => {
+        await document.fonts.ready;
+        const raf2 = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await raf2();
+
+        const overflowX = document.documentElement.scrollWidth - window.innerWidth;
+
+        // 1. Flush button geometry
+        const face = document.querySelector('.dual__in').getBoundingClientRect();
+        const smallBtn = document.querySelector('.dual .small');
+        const bigBtn = document.querySelector('.dual .big');
+        const sr = smallBtn.getBoundingClientRect();
+        const br = bigBtn.getBoundingClientRect();
+        const dividerCenter = (sr.right + br.left) / 2;
+        const faceCenter = face.left + face.width / 2;
+
+        function textBounds(btn) {
+          const range = document.createRange();
+          range.selectNodeContents(btn);
+          const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+          return {
+            left: Math.min(...rects.map(r => r.left)),
+            right: Math.max(...rects.map(r => r.right)),
+          };
+        }
+        const st = textBounds(smallBtn);
+        const bt = textBounds(bigBtn);
+
+        // 2. Code blocks horizontal scroll and runnable s1 text
+        const pres = Array.from(document.querySelectorAll('.sheet pre, .package-install pre')).map(el => ({
+          id: el.id,
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+        }));
+        const s1Text = document.getElementById('s1').textContent;
+
+        // 3. Tap targets >= 44px on visible primary controls
+        const targets = Array.from(document.querySelectorAll('.top nav a, #toastX, .btn, .dual button, .stale-toggle, .copy, .foot nav a')).map(el => {
+          const r = el.getBoundingClientRect();
+          return { text: el.textContent.trim() || el.id, w: r.width, h: r.height };
+        }).filter(t => t.w > 0 || t.h > 0);
+
+        // 4. Scroll through story into flush and verify no pile/control overlap
+        const flushTop = document.getElementById('flush').getBoundingClientRect().top + window.scrollY;
+        const steps = 6;
+        for (let i = 1; i <= steps; i++) {
+          window.scrollTo({ top: Math.round((flushTop * i) / steps), behavior: 'instant' });
+          await raf2();
+        }
+
+        function checkFlushAt(y) {
+          window.scrollTo({ top: y, behavior: 'instant' });
+          return raf2().then(() => {
+            const zoneEls = [
+              document.querySelector('.flush__intro'),
+              document.querySelector('.dual'),
+              document.querySelector('.legend'),
+              document.querySelector('.stale-toggle'),
+              document.getElementById('term'),
+              ...document.querySelectorAll('#danger-items .danger-item, #danger-items .danger-more'),
+            ].filter(Boolean);
+            const zRects = zoneEls.map(el => el.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0);
+            const visibleChips = window.__pile.items().filter(it => it.visible);
+            const overlaps = [];
+            for (const c of visibleChips) {
+              for (const z of zRects) {
+                if (c.x + c.w > z.left && c.x < z.right && c.y + c.h > z.top && c.y < z.bottom) {
+                  overlaps.push({ label: c.label, cx: c.x, cy: c.y, zTop: z.top, zBottom: z.bottom });
+                }
+              }
+            }
+            return { y, visibleCount: visibleChips.length, overlaps };
+          });
+        }
+        const flushChecks = [
+          await checkFlushAt(Math.max(0, Math.round(flushTop - 40))),
+          await checkFlushAt(Math.round(flushTop + 140)),
+        ];
+
+        // 5. Danger summary chips: opaque, non-overlapping, >= 44px
+        const chips = Array.from(document.querySelectorAll('#danger-items .danger-item, #danger-items .danger-more')).map(el => {
+          const r = el.getBoundingClientRect();
+          const bg = getComputedStyle(el).backgroundColor;
+          return { text: el.textContent.trim(), left: r.left, top: r.top, right: r.right, bottom: r.bottom, height: r.height, bg };
+        });
+        const chipOverlaps = [];
+        for (let i = 0; i < chips.length; i++) {
+          for (let j = i + 1; j < chips.length; j++) {
+            const a = chips[i], b = chips[j];
+            if (a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom) {
+              chipOverlaps.push([a.text, b.text]);
+            }
+          }
+        }
+
+        // 6. Toilet roll scroll-driven progress
+        const rollwrap = document.getElementById('rollwrap');
+        const sheetsEl = rollwrap.querySelector('.sheets');
+        const rollEnd = rollwrap.querySelector('.roll__end');
+        const rollEdge = rollwrap.querySelector('.roll-edge');
+        const sheetEls = Array.from(rollwrap.querySelectorAll('.sheet'));
+        const rollDocTop = rollwrap.getBoundingClientRect().top + window.scrollY;
+        const vh = window.innerHeight;
+        const rollStates = [];
+        for (const frac of [0.92, 0.55, 0.20]) {
+          window.scrollTo({ top: Math.round(rollDocTop - vh * frac), behavior: 'instant' });
+          await raf2();
+          const cs = getComputedStyle(sheetsEl);
+          const re = getComputedStyle(rollEnd);
+          const edge = getComputedStyle(rollEdge);
+          rollStates.push({
+            frac,
+            clipPath: cs.clipPath,
+            rollTransform: re.transform,
+            edgeOpacity: parseFloat(edge.opacity),
+            sheetTransforms: sheetEls.map(s => getComputedStyle(s).transform),
+          });
+        }
+
+        // 7. Copy button works when unrolled
+        const copyBtn = document.querySelector('.sheet .copy[data-copy="s1"]');
+        copyBtn.click();
+        await raf2();
+
+        return {
+          overflowX,
+          dual: {
+            faceWidth: face.width,
+            smallWidth: sr.width,
+            bigWidth: br.width,
+            smallHeight: sr.height,
+            bigHeight: br.height,
+            dividerDelta: Math.abs(dividerCenter - faceCenter),
+            smallPadLeft: st.left - sr.left,
+            smallPadRight: sr.right - st.right,
+            bigPadLeft: bt.left - br.left,
+            bigPadRight: br.right - bt.right,
+          },
+          pres,
+          s1Text,
+          targets,
+          flushChecks,
+          chips,
+          chipOverlaps,
+          rollStates,
+          copyText: copyBtn.textContent,
+        };
+      })()`);
+
+      const tag = `${vp.width}x${vp.height}`;
+      assert(report.overflowX <= 0, `${tag} horizontal overflow ${report.overflowX}`);
+      assert(Math.abs(report.dual.smallWidth - report.dual.bigWidth) <= 1, `${tag} unequal button halves: ${JSON.stringify(report.dual)}`);
+      assert(report.dual.dividerDelta <= 1, `${tag} divider off-center by ${report.dual.dividerDelta}px`);
+      assert(report.dual.smallWidth >= 44 && report.dual.smallHeight >= 44, `${tag} small button < 44px`);
+      assert(report.dual.bigWidth >= 44 && report.dual.bigHeight >= 44, `${tag} big button < 44px`);
+      assert(report.dual.smallPadLeft >= 6 && report.dual.smallPadRight >= 6, `${tag} small label too close to edge/divider: ${JSON.stringify(report.dual)}`);
+      assert(report.dual.bigPadLeft >= 6 && report.dual.bigPadRight >= 6, `${tag} big label too close to edge/divider: ${JSON.stringify(report.dual)}`);
+      assert(Math.abs(report.dual.smallPadLeft - report.dual.smallPadRight) <= 2, `${tag} small label not centered: ${JSON.stringify(report.dual)}`);
+      assert(Math.abs(report.dual.bigPadLeft - report.dual.bigPadRight) <= 2, `${tag} big label not centered: ${JSON.stringify(report.dual)}`);
+
+      for (const p of report.pres) {
+        assert(p.scrollWidth <= p.clientWidth + 1, `${tag} pre#${p.id} scrolls horizontally (${p.scrollWidth} > ${p.clientWidth})`);
+      }
+      assert.equal(
+        report.s1Text,
+        `u=https://github.com/bankerneel/cleancodeshit/releases/download/v${version}\ncurl -fsSL -O "$u/cleancodeshit" \\\n  -O "$u/cleancodeshit.sha256" \\\n  -O "$u/install.sh"`,
+        `${tag} #s1 runnable command mismatch`
+      );
+      for (const t of report.targets) {
+        assert(t.h >= 44 && t.w >= 44, `${tag} tap target "${t.text}" too small: ${t.w}x${t.h}`);
+      }
+      for (const fc of report.flushChecks) {
+        assert.deepEqual(fc.overlaps, [], `${tag} pile overlapped flush controls at y=${fc.y}`);
+      }
+      assert(report.chips.length > 0, `${tag} expected danger summary chips`);
+      assert.deepEqual(report.chipOverlaps, [], `${tag} danger summary chips overlapped`);
+      for (const c of report.chips) {
+        assert(/^rgb\(/.test(c.bg), `${tag} summary chip "${c.text}" background not opaque: ${c.bg}`);
+        assert(c.height >= 44, `${tag} summary chip "${c.text}" < 44px height (${c.height})`);
+      }
+
+      const [beforeRoll, midRoll, afterRoll] = report.rollStates;
+      const bottomInset = (clip) => {
+        if (!clip || clip === 'none') return 0;
+        const m = clip.match(/inset\(\s*0(?:px)?\s+0(?:px)?\s+([\d.]+)(%|px)/);
+        return m ? parseFloat(m[1]) : -1;
+      };
+      assert(bottomInset(beforeRoll.clipPath) >= 80, `${tag} roll not tucked before entry: ${beforeRoll.clipPath}`);
+      assert(beforeRoll.edgeOpacity <= 0.05, `${tag} edge shadow visible before entry: ${beforeRoll.edgeOpacity}`);
+      const midInset = bottomInset(midRoll.clipPath);
+      assert(midInset > 5 && midInset < 95, `${tag} roll mid-scroll clipPath unexpected: ${midRoll.clipPath}`);
+      assert(midRoll.rollTransform !== 'none' && midRoll.rollTransform !== 'matrix(1, 0, 0, 1, 0, 0)', `${tag} roll end did not spin mid-scroll`);
+      assert(midRoll.edgeOpacity > 0.2, `${tag} leading edge shadow missing mid-scroll: ${midRoll.edgeOpacity}`);
+      assert(bottomInset(afterRoll.clipPath) <= 0.5, `${tag} roll not fully unrolled at end: ${afterRoll.clipPath}`);
+      assert(afterRoll.edgeOpacity <= 0.05, `${tag} edge shadow still visible after unroll: ${afterRoll.edgeOpacity}`);
+      for (const tr of afterRoll.sheetTransforms) {
+        assert(tr === 'none' || tr === 'matrix(1, 0, 0, 1, 0, 0)', `${tag} sheet did not settle to 0px: ${tr}`);
+      }
+      assert.equal(report.copyText, 'Copied', `${tag} copy button did not activate`);
+    }
+
+    // Reduced-motion check: fully unrolled and static at scrollY=0
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    await navigate(origin + '/index.html');
+    const reduced = await evalAsync(`(async () => {
+      await document.fonts.ready;
+      const rw = document.getElementById('rollwrap');
+      return {
+        clipPath: getComputedStyle(rw.querySelector('.sheets')).clipPath,
+        rollTransform: getComputedStyle(rw.querySelector('.roll__end')).transform,
+        edgeDisplay: getComputedStyle(rw.querySelector('.roll-edge')).display,
+      };
+    })()`);
+    assert.equal(reduced.clipPath, 'none', 'reduced-motion sheets must not be clipped');
+    assert.equal(reduced.rollTransform, 'none', 'reduced-motion roll end must not transform');
+    assert.equal(reduced.edgeDisplay, 'none', 'reduced-motion edge shadow must be hidden');
+
+    // JS-fallback roll check (browsers without animation-timeline: view())
+    await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+    const { identifier: overrideId } = await send('Page.addScriptToEvaluateOnNewDocument', {
+      source: '(() => { const orig = CSS.supports.bind(CSS); CSS.supports = (p, v) => p === "animation-timeline" ? false : orig(p, v); })();',
+    });
+    await navigate(origin + '/index.html');
+    const jsRoll = await evalAsync(`(async () => {
+      await document.fonts.ready;
+      const raf2 = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const rw = document.getElementById('rollwrap');
+      const sheets = rw.querySelector('.sheets');
+      const rollEnd = rw.querySelector('.roll__end');
+      const edge = rw.querySelector('.roll-edge');
+      const sheetEls = Array.from(rw.querySelectorAll('.sheet'));
+      const rollDocTop = rw.getBoundingClientRect().top + window.scrollY;
+      const vh = window.innerHeight;
+      const states = [];
+      for (const frac of [0.92, 0.55, 0.20]) {
+        window.scrollTo({ top: Math.round(rollDocTop - vh * frac), behavior: 'instant' });
+        await raf2();
+        states.push({
+          frac,
+          hasAttr: rw.getAttribute('data-roll-js'),
+          p: parseFloat(rw.style.getPropertyValue('--roll-p')),
+          clipPath: getComputedStyle(sheets).clipPath,
+          rollTransform: getComputedStyle(rollEnd).transform,
+          edgeOpacity: parseFloat(getComputedStyle(edge).opacity),
+          sheetTransforms: sheetEls.map(s => getComputedStyle(s).transform),
+        });
+      }
+      return states;
+    })()`);
+    await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: overrideId });
+    assert.equal(jsRoll[0].hasAttr, '1', 'JS fallback must set data-roll-js="1"');
+    assert(jsRoll[0].p === 0 && jsRoll[0].edgeOpacity <= 0.05, 'JS fallback must start at 0: ' + JSON.stringify(jsRoll[0]));
+    assert(jsRoll[1].p > 0.1 && jsRoll[1].p < 0.9 && jsRoll[1].edgeOpacity > 0.2, 'JS fallback mid-scroll active: ' + JSON.stringify(jsRoll[1]));
+    assert(jsRoll[1].rollTransform !== 'none' && jsRoll[1].rollTransform !== 'matrix(1, 0, 0, 1, 0, 0)', 'JS fallback roll spin');
+    assert(jsRoll[2].p === 1 && jsRoll[2].edgeOpacity <= 0.05, 'JS fallback must finish at 1: ' + JSON.stringify(jsRoll[2]));
+    for (const tr of jsRoll[2].sheetTransforms) {
+      const m = tr.match(/matrix\([^,]+,[^,]+,[^,]+,[^,]+,[^,]+,\s*([^)]+)\)/);
+      assert(tr === 'none' || (m && Math.abs(parseFloat(m[1])) < 0.01), 'JS fallback sheet did not settle: ' + tr);
+    }
+
+    // With scripting disabled the paper is fully visible at every scroll position.
+    await send('Emulation.setScriptExecutionDisabled', { value: true });
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
+    await navigate(origin + '/index.html');
+    const noJsStates = await evalAsync(`(() => {
+      const rw = document.getElementById('rollwrap');
+      const top = rw.getBoundingClientRect().top + window.scrollY;
+      const states = [];
+      for (const frac of [0.92, 0.55, 0.20]) {
+        window.scrollTo({ top: Math.round(top - window.innerHeight * frac), behavior: 'instant' });
+        states.push({
+          clipPath: getComputedStyle(rw.querySelector('.sheets')).clipPath,
+          rollTransform: getComputedStyle(rw.querySelector('.roll__end')).transform,
+          edgeOpacity: getComputedStyle(rw.querySelector('.roll-edge')).opacity,
+        });
+      }
+      return states;
+    })()`);
+    for (const state of noJsStates) {
+      assert.deepEqual(state, { clipPath: 'none', rollTransform: 'none', edgeOpacity: '0' });
+    }
+
+    assert.deepEqual(problems, [], 'Console/runtime errors during geometry checks');
+  } finally {
+    await close();
+  }
+}
+
 if (process.argv[2] === '--serve') {
   const { server, origin } = await serve(Number(process.argv[3] || 0));
   console.log(origin);
@@ -261,12 +599,13 @@ if (process.argv[2] === '--serve') {
   checkLlmsFull(root, version);
   console.log('All site versions match the CLI, and llms-full.txt is current.');
 } else {
-  const items = await checkSources();
+  const { items, version } = await checkSources();
   const { server, origin } = await serve();
   try {
     await checkHeaders(origin);
     await smoke(origin, items);
-    console.log('Site checks passed. ' + items.length + ' CLI registrations. Index and 404 loaded without console errors or CSP violations.');
+    await checkGeometry(origin, version);
+    console.log('Site checks passed. ' + items.length + ' CLI registrations. Index and 404 loaded without console errors, CSP violations, or layout regressions.');
   } finally {
     server.close();
     server.closeAllConnections();
