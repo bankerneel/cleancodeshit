@@ -46,7 +46,43 @@ actual=$(sha256 "$staged")
 [ ! -d "$destination/cleancodeshit" ] && [ ! -L "$destination/cleancodeshit" ] || die 'Destination is a symbolic link or an existing directory.'
 mv -f -- "$staged" "$destination/cleancodeshit"
 printf 'Installed %s\n' "$destination/cleancodeshit"
+
+# The short name is a relative link to cleancodeshit. It never replaces anything:
+# a file, directory or link (even a dangling one) named ccsh in the destination
+# or anywhere else on PATH is left alone unless it is our own link.
+link="$destination/ccsh"
+alias_state=skip
+alias_blocker=
+points_here() {
+  local target
+  target=$(readlink -- "$1" 2>/dev/null) || return 1
+  [ "$target" = cleancodeshit ] || [ "$target" = "$destination/cleancodeshit" ]
+}
+if [ -L "$link" ] || [ -e "$link" ]; then
+  if [ -L "$link" ] && points_here "$link"; then alias_state=present; else alias_blocker=$link; fi
+else
+  rest=$PATH:
+  while [ -n "$rest" ]; do
+    entry=${rest%%:*}
+    rest=${rest#*:}
+    case "$entry" in /*) ;; *) continue ;; esac
+    real=$(CDPATH='' cd -P -- "$entry" 2>/dev/null && pwd -P) || continue
+    [ "$real" != "$destination" ] || continue
+    if [ -L "$real/ccsh" ] || [ -e "$real/ccsh" ]; then alias_blocker="$real/ccsh"; break; fi
+  done
+  if [ -z "$alias_blocker" ]; then
+    if ln -sn -- cleancodeshit "$link" 2>/dev/null; then alias_state=created; else alias_blocker=$link; fi
+  fi
+fi
+case "$alias_state" in
+  created) printf 'Installed %s (a link to cleancodeshit)\n' "$link" ;;
+  present) printf 'Kept %s (already a link to cleancodeshit)\n' "$link" ;;
+  *) printf "Skipped ccsh: %s already exists and is not this installer's link. To use that name for cleancodeshit anyway, add: alias ccsh=cleancodeshit\n" "$alias_blocker" ;;
+esac
+
+names=cleancodeshit
+[ "$alias_state" = skip ] || names='cleancodeshit or ccsh'
 case ":$PATH:" in
   *":$destination:"*) ;;
-  *) printf 'Add %s to your PATH to run cleancodeshit by name.\n' "$destination" ;;
+  *) printf 'Add %s to your PATH to run %s by name.\n' "$destination" "$names" ;;
 esac

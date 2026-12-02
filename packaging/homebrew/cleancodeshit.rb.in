@@ -7,9 +7,12 @@ class Cleancodeshit < Formula
 
   def install
     bin.install "cleancodeshit"
+    bin.install_symlink "cleancodeshit" => "ccsh"
   end
 
   test do
     assert_match "cleancodeshit 1.3.0", shell_output("#{bin}/cleancodeshit --version")
+    assert_match "cleancodeshit #{version}", shell_output("#{bin}/ccsh --version")
+    assert_equal "cleancodeshit", (bin/"ccsh").readlink.to_s
   end
 end
