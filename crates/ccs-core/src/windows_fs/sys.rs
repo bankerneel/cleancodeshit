@@ -250,13 +250,18 @@ pub(super) enum Open {
     Delete,
 }
 
-pub(super) fn open_child(parent: &OwnedHandle, name: &[u16], usage: Open) -> Result<OwnedHandle> {
+pub(super) fn open_child(
+    parent: &OwnedHandle,
+    name: &[u16],
+    usage: Open,
+    exact: bool,
+) -> Result<OwnedHandle> {
     let name = unicode_string(name);
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: parent.as_raw_handle(),
         ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        Attributes: OBJ_DONT_REPARSE | if exact { 0 } else { OBJ_CASE_INSENSITIVE },
         ..Default::default()
     };
     let (access, sharing) = match usage {
@@ -298,9 +303,8 @@ fn check_status(status: i32) -> Result<()> {
     }
     if status < 0 {
         // SAFETY: RtlNtStatusToDosError accepts any NTSTATUS value.
-        return Err(
-            io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32).into(),
-        );
+        let error = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(error as i32).into());
     }
     Ok(())
 }

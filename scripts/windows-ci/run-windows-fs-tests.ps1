@@ -55,14 +55,15 @@ function Wait-LibTest {
             $process.WaitForExit()
             throw 'The Windows filesystem tests timed out.'
         }
-        Write-Host ($stdout.GetAwaiter().GetResult())
+        $stdoutText = $stdout.GetAwaiter().GetResult()
+        Write-Host $stdoutText
         Write-Host ($stderr.GetAwaiter().GetResult())
         if ($process.ExitCode -ne 0) {
             throw "Windows filesystem tests exited with status $($process.ExitCode)."
         }
         foreach ($test in $ExpectedTest) {
-            $passed = 'test ' + [regex]::Escape($test) + ' \.\.\. ok'
-            if ($stdout.Result -notmatch $passed) {
+            $passed = '(?m)^test ' + [regex]::Escape($test) + ' \.\.\. ok\r?$'
+            if ($stdoutText -cnotmatch $passed) {
                 throw "Windows filesystem tests did not pass $test."
             }
         }
@@ -92,9 +93,20 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $elevatedTest = 'windows_fs::tests_policy::refuses_elevated_process'
 $standardTests = @(
     'windows_fs::tests_policy::allows_standard_process'
+    'windows_fs::tests_policy::fixture_rejects_dangerous_component_names'
+    'windows_fs::tests_policy::fixture_traverses_deep_unicode_names_beyond_max_path'
+    'windows_fs::tests_handles::junction_escape_is_skipped_and_refused'
     'windows_fs::tests_handles::file_symlink_is_skipped_and_refused'
+    'windows_fs::tests_handles::offline_file_is_skipped_before_open'
+    'windows_fs::tests_handles::another_volume_identity_is_refused'
+    'windows_fs::tests_handles::held_directory_cannot_be_renamed'
+    'windows_fs::tests_handles::stale_identity_refuses_swapped_file'
+    'windows_fs::entries::tests::refuses_filename_truncated_at_reported_length'
+    'windows_fs::entries::tests::refuses_offset_outside_reported_length_or_overlapping_current_record'
     'windows_fs::helper::tests::helper_accepts_only_selected_default_catalog_actions'
+    'windows_fs::helper::tests::helper_preflight_and_disposition_require_stored_names'
     'windows_fs::helper::tests::unprivileged_process_cannot_start_elevated_helper'
+    'windows_fs::helper::transport::tests::timeout_after_request_delivery_is_indeterminate'
 )
 $helperServer = 'windows_fs::helper::tests::hosted_server'
 $helperClient = 'windows_fs::helper::tests::hosted_client'

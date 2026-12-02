@@ -340,7 +340,9 @@ impl Iterator for Entries<'_> {
                 }
             };
             let name = entry.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
+            if matches!(name.to_bytes(), b"." | b"..")
+                || name.to_bytes().eq_ignore_ascii_case(b".git")
+            {
                 continue;
             }
             let result = self.directory.inspect_component(name);
@@ -363,7 +365,10 @@ impl Iterator for Entries<'_> {
 
 fn component(name: &OsStr) -> Result<CString> {
     let bytes = name.as_bytes();
-    if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&b'/') {
+    if matches!(bytes, b"" | b"." | b"..")
+        || bytes.contains(&b'/')
+        || bytes.eq_ignore_ascii_case(b".git")
+    {
         return Err(FsError::InvalidName);
     }
     CString::new(bytes).map_err(|_| FsError::InvalidName)
@@ -385,6 +390,9 @@ fn metadata(stat: &fs::Stat) -> Result<EntryMetadata> {
         FileType::Directory => EntryKind::Directory,
         _ => return Err(FsError::UnsafeEntry),
     };
+    #[cfg(target_os = "linux")]
+    let device = u64::from(stat.st_dev);
+    #[cfg(target_os = "macos")]
     let device = stat.st_dev as u64;
     let (logical_bytes, allocated_bytes) = match kind {
         EntryKind::Directory => (0, Some(0)),

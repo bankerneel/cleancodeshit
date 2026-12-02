@@ -9,10 +9,10 @@ pub mod catalog;
 pub mod elevated_delete;
 pub mod run;
 mod scan;
-#[cfg(any(windows, test))]
-mod walker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix_fs;
+#[cfg(any(windows, test))]
+mod walker;
 #[cfg(windows)]
 pub mod windows_fs;
 

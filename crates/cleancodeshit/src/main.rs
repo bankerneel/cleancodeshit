@@ -49,7 +49,7 @@ fn main() {
                 args.next(),
                 args.next(),
                 args.next(),
-                args.next(),
+                args.next().and_then(|digest| digest.into_string().ok()),
                 args.next(),
             ) else {
                 eprintln!("cleancodeshit: invalid elevated deletion arguments");
@@ -59,10 +59,9 @@ fn main() {
                 eprintln!("cleancodeshit: invalid elevated deletion arguments");
                 std::process::exit(2);
             }
-            if let Err(error) = ccs_core::elevated_delete::run_helper(
-                std::path::Path::new(&path),
-                digest.to_str().unwrap_or_default(),
-            ) {
+            if let Err(error) =
+                ccs_core::elevated_delete::run_helper(std::path::Path::new(&path), &digest)
+            {
                 eprintln!("cleancodeshit: elevated deletion refused or incomplete: {error}");
                 std::process::exit(1);
             }

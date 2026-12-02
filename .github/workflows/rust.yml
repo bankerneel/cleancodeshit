@@ -146,6 +146,7 @@ jobs:
       - name: Check Rust lints on the native target
         shell: bash
         run: |
+          set -eu
           rustup component add clippy --toolchain "$TOOLCHAIN"
           cargo +"$TOOLCHAIN" clippy --workspace --all-targets --locked -- -D warnings -D clippy::undocumented_unsafe_blocks
 

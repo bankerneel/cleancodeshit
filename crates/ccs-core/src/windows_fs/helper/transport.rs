@@ -1,5 +1,5 @@
-//! Local Windows IPC for the elevation helper. The kernel supplies the
-//! requesting token and both processes bind to the same one-use endpoint.
+//! Win32 transport for the handle-relative Windows filesystem adapter.
+//! The kernel supplies the requesting token and the helper's pipe server PID.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
@@ -7,15 +7,14 @@ use std::io;
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA,
     ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, LocalFree, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -29,17 +28,17 @@ use windows_sys::Win32::Security::{
     WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
     PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IMPERSONATION, WriteFile,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
     PIPE_NOWAIT, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+    SetNamedPipeHandleState,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, GetProcessId,
-    OpenProcessToken, OpenThreadToken, WaitForSingleObject,
+    GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, GetProcessId, OpenProcessToken,
+    OpenThreadToken, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     GetUserProfileDirectoryW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -47,6 +46,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+use crate::elevated_delete::{HelperError, HelperResult};
 use crate::windows_fs::{EntryKind, FsError, WindowsHome, filename, sys};
 
 const PREFIX: &str = r"\\.\pipe\ccs-elevated-";
@@ -54,9 +54,9 @@ const SUFFIX: &str = ".json";
 const MAX_BYTES: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const COMPLETION_TIMEOUT_MS: u32 = 30_000;
-// Querying the server identity requires read attributes as well as message I/O.
-// Keep FILE_APPEND_DATA out of the client mask, since it can create instances.
-const PIPE_CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
+// Read attributes permit the server PID check. Write attributes permit setting
+// the client's mode. FILE_APPEND_DATA would also permit creating instances.
+const PIPE_CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
 
 pub(super) struct Principal {
     pub(super) sid: Vec<u8>,
@@ -68,7 +68,7 @@ pub(super) struct Request {
     pub(super) bytes: Vec<u8>,
 }
 
-pub(super) fn current_principal() -> io::Result<Principal> {
+pub(super) fn current_principal() -> HelperResult<Principal> {
     let token = process_token()?;
     Ok(Principal {
         sid: user_sid(&token)?,
@@ -76,33 +76,36 @@ pub(super) fn current_principal() -> io::Result<Principal> {
     })
 }
 
-pub(super) fn launch(bytes: &[u8]) -> io::Result<()> {
+pub(super) fn launch(bytes: &[u8]) -> HelperResult<()> {
     check_size(bytes)?;
     let executable = std::env::current_exe()?;
     if executable.file_name() != Some(OsStr::new("cleancodeshit.exe")) {
-        return Err(refused(
+        return Err(HelperError::Refused(
             "UAC can only relaunch the running cleancodeshit.exe",
         ));
     }
     let folder = executable
         .parent()
-        .ok_or_else(|| refused("missing executable directory"))?;
-    let binary_dir = WindowsHome::pin(folder.as_os_str()).map_err(io::Error::other)?;
-    let binary_name = filename(OsStr::new("cleancodeshit.exe")).map_err(io::Error::other)?;
+        .ok_or(HelperError::Refused("missing executable directory"))?;
+    let binary_dir = WindowsHome::pin(folder.as_os_str())?;
+    let binary_name = filename(OsStr::new("cleancodeshit.exe"))?;
     let pinned = &binary_dir.root.pinned;
-    let expected = pinned.lookup(&binary_name).map_err(io::Error::other)?;
+    let expected = pinned.lookup(&binary_name, true)?;
     if expected.kind != EntryKind::File {
-        return Err(refused("the executable is not a verified local NTFS file"));
+        return Err(HelperError::Refused(
+            "the executable is not a verified local NTFS file",
+        ));
     }
-    let binary_handle = pinned
-        .open_verified(&binary_name, sys::Open::Launch, expected)
-        .map_err(io::Error::other)?;
-    pinned.verify_chain().map_err(io::Error::other)?;
+    let binary_handle = pinned.open_verified(&binary_name, sys::Open::Launch, expected, true)?;
+    pinned.verify_chain()?;
+    if pinned.lookup(&binary_name, true)? != expected {
+        return Err(FsError::Changed.into());
+    }
     let sid = user_sid(&process_token()?)?;
     let endpoint = new_endpoint(&sid)?;
     // The caller's DOS drive mappings can differ from the elevated account's.
     // Ask the shell to use the volume GUID path obtained from the pinned file.
-    let binary = wide(&sys::global_path(&binary_handle).map_err(io::Error::other)?);
+    let binary = wide(&sys::global_path(&binary_handle)?);
     let digest = manifest_digest(bytes)?;
     let arguments = wide(OsStr::new(&format!(
         "elevated-delete --manifest {endpoint} --sha256 {digest}"
@@ -119,38 +122,43 @@ pub(super) fn launch(bytes: &[u8]) -> io::Result<()> {
     };
     // SAFETY: the live strings and structure have the required Win32 types.
     if unsafe { ShellExecuteExW(&mut execute) } == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            Err(HelperError::ConsentCancelled)
+        } else {
+            Err(error.into())
+        };
     }
-    let process = sys::owned(execute.hProcess).map_err(io::Error::other)?;
+    let process = sys::owned(execute.hProcess)?;
     // SAFETY: process is the live handle returned by ShellExecuteExW.
     let process_id = unsafe { GetProcessId(process.as_raw_handle()) };
     if process_id == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     send(&endpoint, process_id, bytes)?;
-    // SAFETY: process stays live through the wait and exit status query.
-    let status = unsafe { WaitForSingleObject(process.as_raw_handle(), COMPLETION_TIMEOUT_MS) };
-    if status == WAIT_TIMEOUT {
-        return Err(indeterminate());
-    }
+    wait_for_helper(&process, COMPLETION_TIMEOUT_MS)
+}
+
+fn wait_for_helper(process: &OwnedHandle, timeout_ms: u32) -> HelperResult<()> {
+    // SAFETY: process stays live throughout the wait.
+    let status = unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) };
     if status != WAIT_OBJECT_0 {
-        return Err(io::Error::last_os_error());
+        return Err(HelperError::OutcomeUnknown);
     }
     let mut code = 0;
+    // SAFETY: the process handle is live and code is writable u32 storage.
     if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(HelperError::OutcomeUnknown);
     }
     if code != 0 {
-        return Err(refused(
-            "the elevated helper refused or did not complete the request",
-        ));
+        return Err(HelperError::HelperExited(code));
     }
     Ok(())
 }
 
-pub(super) fn receive(path: &Path) -> io::Result<Request> {
+pub(super) fn receive(path: &Path) -> HelperResult<Request> {
     if !matches!(sys::standard_user(), Err(FsError::Elevated)) {
-        return Err(refused(
+        return Err(HelperError::Refused(
             "the helper requires an elevated, non-impersonating process",
         ));
     }
@@ -158,70 +166,44 @@ pub(super) fn receive(path: &Path) -> io::Result<Request> {
     let _ = user_sid(&process_token()?)?;
     let (endpoint, expected_sid) = parse_endpoint(path)?;
     let pipe = create_pipe(endpoint, &expected_sid)?;
-    let mut bytes = vec![0u8; MAX_BYTES];
-    let mut count = 0;
-    let start = Instant::now();
-    loop {
-        // SAFETY: the server is synchronous and non-blocking. The pipe
-        // handle stays live and no overlapped structure is needed.
-        if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) } != 0 {
-            break;
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error().map(|code| code as u32) {
-            Some(ERROR_PIPE_CONNECTED) => break,
-            Some(ERROR_PIPE_LISTENING) => retry(start)?,
-            _ => return Err(error),
-        }
-    }
-    loop {
-        // SAFETY: bytes is a live writable MAX_BYTES allocation and count is
-        // writable. The message cannot write past the supplied length.
-        if unsafe {
-            ReadFile(
-                pipe.as_raw_handle(),
-                bytes.as_mut_ptr(),
-                MAX_BYTES as u32,
-                &mut count,
-                null_mut(),
-            )
-        } != 0
-        {
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if !matches!(
-            error.raw_os_error().map(|code| code as u32),
-            Some(ERROR_NO_DATA | ERROR_PIPE_LISTENING)
-        ) {
-            return Err(error);
-        }
-        retry(start)?;
-    }
-    bytes.truncate(count as usize);
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let bytes = read_request(&pipe, deadline)?;
     check_size(&bytes)?;
     let token = pipe_client_token(&pipe)?;
     let sid = user_sid(&token)?;
     if sid != expected_sid || is_elevated(&token)? {
-        return Err(refused(
+        return Err(HelperError::Refused(
             "the local pipe client is not the expected standard user",
         ));
     }
     let profile = profile(&token)?;
-    write_message(pipe.as_raw_handle(), &[1])?;
+    write_message(&pipe, &[1], deadline)?;
     Ok(Request {
         principal: Principal { sid, profile },
         bytes,
     })
 }
 
-pub(super) fn send(endpoint: &str, process_id: u32, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn send(endpoint: &str, process_id: u32, bytes: &[u8]) -> HelperResult<()> {
+    send_before(
+        endpoint,
+        process_id,
+        bytes,
+        Instant::now() + HANDSHAKE_TIMEOUT,
+    )
+}
+
+fn send_before(
+    endpoint: &str,
+    process_id: u32,
+    bytes: &[u8],
+    deadline: Instant,
+) -> HelperResult<()> {
     check_size(bytes)?;
-    let start = Instant::now();
     let connection = loop {
+        check_deadline(deadline)?;
         match OpenOptions::new()
             .access_mode(PIPE_CLIENT_ACCESS)
-            .custom_flags(FILE_FLAG_OVERLAPPED)
             .security_qos_flags(SECURITY_IMPERSONATION)
             .open(endpoint)
         {
@@ -232,112 +214,133 @@ pub(super) fn send(endpoint: &str, process_id: u32, bytes: &[u8]) -> io::Result<
                     Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
                 ) =>
             {
-                retry(start)?
+                retry(deadline)?
             }
-            Err(error) => return Err(context("open the authenticated pipe", error)),
+            Err(source) => {
+                return Err(HelperError::Transport {
+                    operation: "open the authenticated pipe",
+                    source,
+                });
+            }
         }
     };
     let mut server = 0;
     // SAFETY: the pipe and its output PID storage stay live. No data is sent
     // until the kernel confirms the launched process created this endpoint.
     if unsafe { GetNamedPipeServerProcessId(connection.as_raw_handle(), &mut server) } == 0 {
-        return Err(context(
-            "verify the pipe server identity",
-            io::Error::last_os_error(),
-        ));
+        return Err(HelperError::Transport {
+            operation: "verify the pipe server identity",
+            source: io::Error::last_os_error(),
+        });
     }
     if server != process_id {
-        return Err(refused(
+        return Err(HelperError::Refused(
             "the local pipe was not created by the launched helper",
         ));
     }
-    let handle = connection.as_raw_handle();
-    let written = pipe_io_until(handle, start, |count, operation| {
-        // SAFETY: the request stays live until the overlapped operation ends.
-        unsafe { WriteFile(handle, bytes.as_ptr(), bytes.len() as u32, count, operation) }
-    })?;
-    if written as usize != bytes.len() {
-        return Err(io::Error::from(io::ErrorKind::WriteZero));
+    let mode = PIPE_NOWAIT | PIPE_READMODE_MESSAGE;
+    // SAFETY: the authenticated local pipe and its mode input are live.
+    if unsafe { SetNamedPipeHandleState(connection.as_raw_handle(), &mode, null(), null()) } == 0 {
+        return Err(HelperError::Transport {
+            operation: "configure nonblocking pipe I/O",
+            source: io::Error::last_os_error(),
+        });
     }
-    let mut receipt = 0;
-    let read = pipe_io_until(handle, start, |count, operation| {
-        // SAFETY: the one-byte buffer stays live until the overlapped read ends.
-        unsafe { ReadFile(handle, &mut receipt, 1, count, operation) }
-    })?;
-    if read != 1 || receipt != 1 {
-        return Err(refused("the helper did not authenticate the local request"));
+    write_message(&connection, bytes, deadline)?;
+    let mut receipt = [0];
+    // Once written, the helper may proceed even if we cannot read its receipt.
+    let read = read_message(&connection, &mut receipt, deadline)
+        .map_err(|_| HelperError::OutcomeUnknown)?;
+    if read != 1 || receipt != [1] {
+        return Err(HelperError::OutcomeUnknown);
     }
     Ok(())
 }
 
-fn pipe_io_until(
-    handle: RawHandle,
-    started: Instant,
-    begin: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32,
-) -> io::Result<u32> {
-    // SAFETY: the event is non-inheritable and owned only by this operation.
-    let event =
-        sys::owned(unsafe { CreateEventW(null(), 1, 0, null()) }).map_err(io::Error::other)?;
-    let mut operation = OVERLAPPED {
-        hEvent: event.as_raw_handle(),
-        ..Default::default()
-    };
-    let mut count = 0;
-    if begin(&mut count, &mut operation) != 0 {
-        return Ok(count);
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
-        return Err(error);
-    }
-    let remaining = HANDSHAKE_TIMEOUT
-        .saturating_sub(started.elapsed())
-        .as_millis() as u32;
-    // SAFETY: the event and operation storage remain live throughout the wait.
-    let status = unsafe { WaitForSingleObject(event.as_raw_handle(), remaining) };
-    if status != WAIT_OBJECT_0 {
-        let error = if status == WAIT_TIMEOUT {
-            indeterminate()
-        } else {
-            io::Error::last_os_error()
-        };
-        // SAFETY: cancellation is asynchronous. Wait for completion before
-        // releasing the caller's buffer or the OVERLAPPED storage.
-        unsafe {
-            CancelIoEx(handle, &operation);
-            GetOverlappedResult(handle, &operation, &mut count, 1);
+fn read_request(pipe: &OwnedHandle, deadline: Instant) -> HelperResult<Vec<u8>> {
+    loop {
+        check_deadline(deadline)?;
+        // SAFETY: the live server handle is synchronous and uses PIPE_NOWAIT.
+        if unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) } != 0 {
+            break;
         }
-        return Err(error);
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(code) if code == ERROR_PIPE_CONNECTED as i32 => break,
+            Some(code) if code == ERROR_PIPE_LISTENING as i32 => retry(deadline)?,
+            _ => return Err(error.into()),
+        }
     }
-    // SAFETY: the event signalled completion and all output storage is live.
-    if unsafe { GetOverlappedResult(handle, &operation, &mut count, 0) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(count)
+    let mut bytes = vec![0; MAX_BYTES];
+    let read = read_message(pipe, &mut bytes, deadline)?;
+    bytes.truncate(read);
+    Ok(bytes)
 }
 
-fn write_message(handle: RawHandle, bytes: &[u8]) -> io::Result<()> {
-    let mut written = 0;
-    // SAFETY: bytes and the output counter are live and the pipe is synchronous.
-    if unsafe {
-        WriteFile(
-            handle,
-            bytes.as_ptr(),
-            bytes.len() as u32,
-            &mut written,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+fn read_message(
+    pipe: &impl AsRawHandle,
+    bytes: &mut [u8],
+    deadline: Instant,
+) -> HelperResult<usize> {
+    loop {
+        check_deadline(deadline)?;
+        let mut read = 0;
+        // SAFETY: the live pipe is synchronous and nonblocking. The buffer
+        // and count are writable and the length describes the whole buffer.
+        if unsafe {
+            ReadFile(
+                pipe.as_raw_handle(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                &mut read,
+                null_mut(),
+            )
+        } != 0
+        {
+            return Ok(read as usize);
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_NO_DATA | ERROR_PIPE_LISTENING)
+        ) {
+            return Err(error.into());
+        }
+        retry(deadline)?;
     }
-    if written as usize != bytes.len() {
-        return Err(io::Error::from(io::ErrorKind::WriteZero));
-    }
-    Ok(())
 }
 
-fn create_pipe(endpoint: &str, sid: &[u8]) -> io::Result<OwnedHandle> {
+fn write_message(pipe: &impl AsRawHandle, bytes: &[u8], deadline: Instant) -> HelperResult<()> {
+    loop {
+        check_deadline(deadline)?;
+        let mut written = 0;
+        // SAFETY: the live pipe is synchronous and nonblocking. The buffer
+        // and output count stay live for the duration of the call.
+        if unsafe {
+            WriteFile(
+                pipe.as_raw_handle(),
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        if written as usize == bytes.len() {
+            return Ok(());
+        }
+        // A full message pipe writes zero bytes. Any other count leaves
+        // delivery uncertain, so do not try to send a second message.
+        if written != 0 {
+            return Err(HelperError::OutcomeUnknown);
+        }
+        retry(deadline)?;
+    }
+}
+
+fn create_pipe(endpoint: &str, sid: &[u8]) -> HelperResult<OwnedHandle> {
     let sid = sddl_sid(sid)?;
     // The selected SID gets read access and message writes. It cannot create
     // pipe instances. Medium integrity clients may participate.
@@ -355,7 +358,7 @@ fn create_pipe(endpoint: &str, sid: &[u8]) -> io::Result<OwnedHandle> {
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -371,40 +374,39 @@ fn create_pipe(endpoint: &str, sid: &[u8]) -> io::Result<OwnedHandle> {
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            0,
+            1,
             MAX_BYTES as u32,
             0,
             &attributes,
         )
-    })
-    .map_err(io::Error::other);
+    });
     // SAFETY: the conversion API allocated the descriptor with LocalAlloc.
     unsafe { LocalFree(allocation) };
-    pipe
+    Ok(pipe?)
 }
 
-fn process_token() -> io::Result<OwnedHandle> {
+fn process_token() -> HelperResult<OwnedHandle> {
     let mut token = null_mut();
     // SAFETY: pseudo-handle for the current process and a writable out-pointer.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
-    sys::owned(token).map_err(io::Error::other)
+    Ok(sys::owned(token)?)
 }
 
-fn pipe_client_token(pipe: &OwnedHandle) -> io::Result<OwnedHandle> {
+fn pipe_client_token(pipe: &OwnedHandle) -> HelperResult<OwnedHandle> {
     // SAFETY: pipe is the server and this thread has received a client message.
     if unsafe { ImpersonateNamedPipeClient(pipe.as_raw_handle()) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     let mut token = null_mut();
     // SAFETY: retrieve the impersonation token using the client's own access
     // to that token. No filesystem action runs while impersonating.
     let result = if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 0, &mut token) } == 0
     {
-        Err(io::Error::last_os_error())
+        Err(io::Error::last_os_error().into())
     } else {
-        sys::owned(token).map_err(io::Error::other)
+        sys::owned(token).map_err(HelperError::from)
     };
     // SAFETY: only this thread is impersonating. The process aborts if Windows
     // cannot restore the token, so it never continues under an unknown identity.
@@ -414,14 +416,14 @@ fn pipe_client_token(pipe: &OwnedHandle) -> io::Result<OwnedHandle> {
     result
 }
 
-fn profile(token: &OwnedHandle) -> io::Result<OsString> {
+fn profile(token: &OwnedHandle) -> HelperResult<OsString> {
     let mut units = 0;
     // SAFETY: query the required length for this live user token.
     if unsafe { GetUserProfileDirectoryW(token.as_raw_handle(), null_mut(), &mut units) } != 0
         || io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
         || !(2..=32767).contains(&units)
     {
-        return Err(refused(
+        return Err(HelperError::Refused(
             "the authenticated user profile could not be resolved",
         ));
     }
@@ -430,17 +432,19 @@ fn profile(token: &OwnedHandle) -> io::Result<OsString> {
     if unsafe { GetUserProfileDirectoryW(token.as_raw_handle(), result.as_mut_ptr(), &mut units) }
         == 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     let end = result
         .iter()
         .position(|&unit| unit == 0)
         .filter(|&index| index != 0)
-        .ok_or_else(|| refused("the authenticated user profile is malformed"))?;
+        .ok_or(HelperError::Refused(
+            "the authenticated user profile is malformed",
+        ))?;
     Ok(OsString::from_wide(&result[..end]))
 }
 
-fn user_sid(token: &OwnedHandle) -> io::Result<Vec<u8>> {
+fn user_sid(token: &OwnedHandle) -> HelperResult<Vec<u8>> {
     let mut buffer = [0usize; 20];
     let mut returned = 0;
     // SAFETY: the pointer-aligned buffer is large enough for TOKEN_USER and
@@ -455,20 +459,24 @@ fn user_sid(token: &OwnedHandle) -> io::Result<Vec<u8>> {
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     // SAFETY: GetTokenInformation initialized the record and its embedded SID.
     let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // SAFETY: sid points to the complete SID in the live token buffer.
     if unsafe { IsWellKnownSid(sid, WinLocalSystemSid) } != 0 {
-        return Err(refused(
+        return Err(HelperError::Refused(
             "LocalSystem cannot participate in interactive elevation",
         ));
     }
+    // SAFETY: GetTokenInformation supplied a valid Windows SID.
     let count = unsafe { GetLengthSid(sid) } as usize;
-    Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), count) }.to_vec())
+    // SAFETY: count is the SID's byte length and the token buffer is still live.
+    let bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), count) };
+    Ok(bytes.to_vec())
 }
 
-fn is_elevated(token: &OwnedHandle) -> io::Result<bool> {
+fn is_elevated(token: &OwnedHandle) -> HelperResult<bool> {
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned = 0;
     // SAFETY: the information class matches the live output structure.
@@ -482,37 +490,38 @@ fn is_elevated(token: &OwnedHandle) -> io::Result<bool> {
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(io::Error::last_os_error().into());
     }
     Ok(elevation.TokenIsElevated != 0)
 }
 
-pub(super) fn new_endpoint(sid: &[u8]) -> io::Result<String> {
+pub(super) fn new_endpoint(sid: &[u8]) -> HelperResult<String> {
     let mut nonce = [0u8; 16];
     // SAFETY: nonce is a writable 16-byte allocation. This flag supplies the
     // system RNG without needing to open a provider handle.
-    if unsafe {
+    let status = unsafe {
         BCryptGenRandom(
             null_mut(),
             nonce.as_mut_ptr(),
             nonce.len() as u32,
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         )
-    } < 0
-    {
-        return Err(io::Error::other(
-            "could not create a local elevation endpoint",
-        ));
+    };
+    if status < 0 {
+        return Err(HelperError::Crypto {
+            operation: "could not create a local elevation endpoint",
+            status,
+        });
     }
     Ok(format!("{PREFIX}{}-{}{SUFFIX}", hex(&nonce), hex(sid)))
 }
 
-pub(super) fn manifest_digest(bytes: &[u8]) -> io::Result<String> {
+pub(super) fn manifest_digest(bytes: &[u8]) -> HelperResult<String> {
     check_size(bytes)?;
     let mut digest = [0u8; 32];
     // SAFETY: the built-in SHA-256 provider requires 32 bytes of output.
     // The input and output buffers stay live and do not overlap.
-    if unsafe {
+    let status = unsafe {
         BCryptHash(
             BCRYPT_SHA256_ALG_HANDLE,
             null(),
@@ -522,9 +531,12 @@ pub(super) fn manifest_digest(bytes: &[u8]) -> io::Result<String> {
             digest.as_mut_ptr(),
             digest.len() as u32,
         )
-    } < 0
-    {
-        return Err(io::Error::other("could not hash the elevation manifest"));
+    };
+    if status < 0 {
+        return Err(HelperError::Crypto {
+            operation: "could not hash the elevation manifest",
+            status,
+        });
     }
     Ok(hex(&digest))
 }
@@ -533,8 +545,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn parse_endpoint(path: &Path) -> io::Result<(&str, Vec<u8>)> {
-    let malformed = || refused("expected a one-use local elevation manifest pipe");
+fn parse_endpoint(path: &Path) -> HelperResult<(&str, Vec<u8>)> {
+    let malformed = || HelperError::Refused("expected a one-use local elevation manifest pipe");
     let endpoint = path.as_os_str().to_str().ok_or_else(malformed)?;
     let (nonce, sid) = endpoint
         .strip_prefix(PREFIX)
@@ -549,22 +561,27 @@ fn parse_endpoint(path: &Path) -> io::Result<(&str, Vec<u8>)> {
     {
         return Err(malformed());
     }
-    let sid = (0..sid.len())
-        .step_by(2)
-        .map(|offset| u8::from_str_radix(&sid[offset..offset + 2], 16))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| malformed())?;
+    let sid = sid
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(malformed)
+        })
+        .collect::<HelperResult<Vec<_>>>()?;
     Ok((endpoint, sid))
 }
 
-fn sddl_sid(sid: &[u8]) -> io::Result<String> {
+fn sddl_sid(sid: &[u8]) -> HelperResult<String> {
     let [1, count, authority @ ..] = sid else {
-        return Err(refused("invalid client SID"));
+        return Err(HelperError::Refused("invalid client SID"));
     };
     if !(1..=15).contains(count) || authority.len() != 6 + usize::from(*count) * 4 {
-        return Err(refused("invalid client SID length"));
+        return Err(HelperError::Refused("invalid client SID length"));
     }
-    let (authority, subs) = authority.split_at(6);
+    let (authority, mut subs) = authority.split_at(6);
     let authority = authority
         .iter()
         .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
@@ -573,28 +590,36 @@ fn sddl_sid(sid: &[u8]) -> io::Result<String> {
     } else {
         format!("S-1-0x{authority:012x}")
     };
-    for sub in subs.chunks_exact(4) {
-        let value = u32::from_le_bytes(sub.try_into().expect("four-byte SID subauthority"));
+    while let Some((sub, remaining)) = subs.split_first_chunk() {
+        let value = u32::from_le_bytes(*sub);
         sid.push_str(&format!("-{value}"));
+        subs = remaining;
     }
     Ok(sid)
 }
 
-fn check_size(bytes: &[u8]) -> io::Result<()> {
+fn check_size(bytes: &[u8]) -> HelperResult<()> {
     if !(1..=MAX_BYTES).contains(&bytes.len()) {
-        return Err(refused("manifest message must fit within 64 KiB"));
+        return Err(HelperError::Refused(
+            "manifest message must fit within 64 KiB",
+        ));
     }
     Ok(())
 }
 
-fn retry(start: Instant) -> io::Result<()> {
-    if start.elapsed() >= HANDSHAKE_TIMEOUT {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the local elevation handshake timed out",
-        ));
+fn check_deadline(deadline: Instant) -> HelperResult<()> {
+    if Instant::now() >= deadline {
+        return Err(HelperError::HandshakeTimedOut);
     }
-    std::thread::sleep(Duration::from_millis(25));
+    Ok(())
+}
+
+fn retry(deadline: Instant) -> HelperResult<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(HelperError::HandshakeTimedOut);
+    }
+    std::thread::sleep(remaining.min(Duration::from_millis(25)));
     Ok(())
 }
 
@@ -602,17 +627,36 @@ fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-fn refused(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, message)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
 
-fn context(operation: &str, error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("{operation}: {error}"))
-}
+    #[test]
+    fn timeout_after_request_delivery_is_indeterminate() {
+        const REQUEST: &[u8] = b"fixture";
+        let sid = user_sid(&process_token().unwrap()).unwrap();
+        let endpoint = new_endpoint(&sid).unwrap();
+        let pipe = create_pipe(&endpoint, &sid).unwrap();
+        let (release, keep_open) = mpsc::sync_channel(1);
 
-fn indeterminate() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "elevated deletion may be incomplete; rescan before retrying",
-    )
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let request = read_request(&pipe, Instant::now() + HANDSHAKE_TIMEOUT).unwrap();
+                assert_eq!(request, REQUEST);
+                // Keep the connection open without writing the receipt.
+                keep_open.recv_timeout(HANDSHAKE_TIMEOUT).unwrap();
+            });
+            let result = send_before(
+                &endpoint,
+                std::process::id(),
+                REQUEST,
+                Instant::now() + Duration::from_secs(2),
+            );
+            release.send(()).unwrap();
+            server.join().unwrap();
+            assert!(matches!(result, Err(HelperError::OutcomeUnknown)));
+        });
+    }
 }

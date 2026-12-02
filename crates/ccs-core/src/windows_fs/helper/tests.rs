@@ -35,6 +35,7 @@ fn helper_accepts_only_selected_default_catalog_actions() {
         ("bun", [".bun", "install", "cache", "disk.VHDX"]),
         ("bun", [".bun", "install", "cache", "file:secret"]),
         ("bun", [".bun", "install", "cache", ".."]),
+        ("bun", [".bun", "install", "cache", ".git"]),
         ("bun", [".bun", "install", "cache-override", "data"]),
     ] {
         assert!(validate_manifest(&manifest(selected(id, &path, EntryKind::File))).is_err());
@@ -50,10 +51,67 @@ fn helper_accepts_only_selected_default_catalog_actions() {
 }
 
 #[test]
+fn helper_preflight_and_disposition_require_stored_names() {
+    let fixture = tempfile::tempdir().unwrap();
+    let cache_path = fixture.path().join(".bun/install/cache");
+    std::fs::create_dir_all(&cache_path).unwrap();
+    let leaf = cache_path.join("MiXeD.txt");
+    std::fs::write(&leaf, b"fixture").unwrap();
+    let home = WindowsHome::open_fixture(fixture.path()).unwrap();
+    let root = home.root();
+    let bun = root.open_dir(OsStr::new(".bun")).unwrap();
+    let install = bun.open_dir(OsStr::new("install")).unwrap();
+    let cache = install.open_dir(OsStr::new("cache")).unwrap();
+    let entry = cache.inspect(OsStr::new("mixed.txt")).unwrap();
+    let mut request = manifest(SelectedEntry {
+        item_id: "bun".into(),
+        components: [".bun", "install", "cache", "MiXeD.txt"]
+            .map(str::to_owned)
+            .to_vec(),
+        parents: vec![
+            root.identity(),
+            bun.identity(),
+            install.identity(),
+            cache.identity(),
+        ],
+        entry,
+    });
+    preflight(&home, &request).unwrap();
+    request.targets[0].components[3] = "mixed.txt".into();
+    assert!(matches!(
+        preflight(&home, &request),
+        Err(HelperError::Filesystem(FsError::Changed))
+    ));
+    let alias = filename(OsStr::new("mixed.txt")).unwrap();
+    assert!(matches!(
+        cache.delete_component(&alias, entry.identity, Some(entry.kind)),
+        Err(FsError::Changed)
+    ));
+
+    request.targets[0].components = [".bun", "install", "cache", "Child", "keep.txt"]
+        .map(str::to_owned)
+        .to_vec();
+    std::fs::create_dir(cache_path.join("child")).unwrap();
+    std::fs::write(cache_path.join("child/keep.txt"), b"keep").unwrap();
+    let child = cache.open_dir(OsStr::new("child")).unwrap();
+    request.targets[0].parents.push(child.identity());
+    request.targets[0].entry = child.inspect(OsStr::new("keep.txt")).unwrap();
+    assert!(matches!(
+        preflight(&home, &request),
+        Err(HelperError::Filesystem(FsError::Changed))
+    ));
+    assert_eq!(std::fs::read(leaf).unwrap(), b"fixture");
+    assert_eq!(
+        std::fs::read(cache_path.join("child/keep.txt")).unwrap(),
+        b"keep"
+    );
+}
+
+#[test]
 fn unprivileged_process_cannot_start_elevated_helper() {
     super::super::ensure_standard_user().unwrap();
     let error = run(Path::new(r"C:\manifest.json"), "").unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(matches!(error, HelperError::Refused(_)));
 }
 
 fn hosted_context() -> (String, String) {
@@ -73,15 +131,17 @@ fn hosted_context() -> (String, String) {
 fn hosted_server() {
     let (endpoint, operation) = hosted_context();
     let request = transport::receive(Path::new(&endpoint)).unwrap();
-    let mut digest = transport::manifest_digest(&request.bytes).unwrap();
-    if operation == "changed-manifest" {
-        digest.push('0');
-    }
+    let approved = if operation == "changed-manifest" {
+        request.bytes.strip_suffix(b" ").unwrap()
+    } else {
+        &request.bytes
+    };
+    let digest = transport::manifest_digest(approved).unwrap();
     let result = authorize_and_delete(&request.principal, &request.bytes, &digest);
     match operation.as_str() {
         "delete" => result.unwrap(),
         "forged-sid" | "forged-profile" | "unapproved-item" | "changed-manifest" => {
-            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert!(matches!(result, Err(HelperError::Refused(_))));
         }
         _ => panic!("unknown fixture operation"),
     }
@@ -136,10 +196,10 @@ fn hosted_client() {
         .unwrap_or_else(|error| assert_eq!(operation, "unapproved-item", "{error}"));
     // Drop the inspection handles before the elevated test opens for DELETE.
     drop((cache, install, bun, home));
-    transport::send(
-        &endpoint,
-        process_id,
-        &serde_json::to_vec(&request).unwrap(),
-    )
-    .unwrap();
+    let mut bytes = serde_json::to_vec(&request).unwrap();
+    if operation == "changed-manifest" {
+        // Still valid JSON with the exact same target, but different bytes.
+        bytes.push(b' ');
+    }
+    transport::send(&endpoint, process_id, &bytes).unwrap();
 }

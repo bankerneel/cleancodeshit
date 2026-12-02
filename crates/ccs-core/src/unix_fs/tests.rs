@@ -21,8 +21,9 @@ fn refuses_invalid_names_and_symlink_escape() {
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("keep"), b"outside").unwrap();
     symlink(&outside, path.join("link")).unwrap();
+    fs::create_dir(path.join(".git")).unwrap();
     let root = home.root();
-    for name in ["", ".", "..", "a/../b", "/etc", "a\0b"] {
+    for name in ["", ".", "..", "a/../b", "/etc", "a\0b", ".git", ".GIT"] {
         assert!(matches!(
             root.inspect(name.as_ref()),
             Err(FsError::InvalidName)
@@ -221,11 +222,20 @@ fn removes_only_verified_empty_directories_and_files_at_long_paths() {
     }
 }
 
-#[test]
-#[ignore = "requires native GitHub-hosted Unix fixtures"]
-fn hosted_mount_immutable_and_root_owned_fixtures() {
+fn hosted_fixture() -> UnixHome {
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
     let anchor = std::env::var_os("CCS_UNIX_FIXTURE_HOME").expect("CI fixture home is required");
-    let home = UnixHome::open(Path::new(&anchor)).unwrap();
+    UnixHome::open(Path::new(&anchor)).unwrap()
+}
+
+#[test]
+#[ignore = "requires native GitHub-hosted Unix mount and ownership fixtures"]
+fn hosted_mount_and_root_owned_fixtures() {
+    let home = hosted_fixture();
     let root = home.root();
     assert!(matches!(
         root.open_dir("mounted".as_ref()),
@@ -243,13 +253,18 @@ fn hosted_mount_immutable_and_root_owned_fixtures() {
         Err(FsError::NeedsElevation)
     ));
     assert_eq!(owned.inspect("file".as_ref()).unwrap().logical_bytes, 4);
+}
 
-    if std::env::var_os("CCS_UNIX_IMMUTABLE").is_some() {
-        let immutable = root.inspect("immutable".as_ref()).unwrap();
-        assert!(matches!(
-            root.delete_verified("immutable".as_ref(), immutable),
-            Err(FsError::NeedsElevation)
-        ));
-        assert_eq!(root.inspect("immutable".as_ref()).unwrap().logical_bytes, 4);
-    }
+#[test]
+#[ignore = "requires native GitHub-hosted immutable-file support"]
+fn hosted_immutable_file_is_refused() {
+    assert_eq!(std::env::var("CCS_UNIX_IMMUTABLE").as_deref(), Ok("1"));
+    let home = hosted_fixture();
+    let root = home.root();
+    let immutable = root.inspect("immutable".as_ref()).unwrap();
+    assert!(matches!(
+        root.delete_verified("immutable".as_ref(), immutable),
+        Err(FsError::NeedsElevation)
+    ));
+    assert_eq!(root.inspect("immutable".as_ref()).unwrap().logical_bytes, 4);
 }

@@ -27,7 +27,7 @@ case $(uname -s) in
         if sudo -n chattr +i "$CCS_UNIX_FIXTURE_HOME/immutable"; then
             export CCS_UNIX_IMMUTABLE=1
         else
-            echo 'The hosted Linux filesystem or kernel disallows chattr +i.'
+            echo 'The Linux immutable-file fixture was skipped because chattr +i failed.'
         fi
         ;;
     Darwin)
@@ -43,16 +43,20 @@ case $(uname -s) in
         ;;
 esac
 
-test_name=unix_fs::tests::hosted_mount_immutable_and_root_owned_fixtures
-if ! output=$(cargo +"${TOOLCHAIN:?}" test --locked -p ccs-core --lib -- \
-    --ignored --exact "$test_name" 2>&1); then
+run_fixture() {
+    local test_name=$1 output
+    if ! output=$(cargo +"${TOOLCHAIN:?}" test --locked -p ccs-core --lib -- \
+        --ignored --exact "$test_name" 2>&1); then
+        printf '%s\n' "$output"
+        return 1
+    fi
     printf '%s\n' "$output"
-    exit 1
-fi
-printf '%s\n' "$output"
-grep -Fx "test $test_name ... ok" <<< "$output"
+    grep -Fx "test $test_name ... ok" <<< "$output"
+}
+
+run_fixture unix_fs::tests::hosted_mount_and_root_owned_fixtures
 test "$(cat "$CCS_UNIX_FIXTURE_HOME/root-owned/file")" = data
-if [[ -n ${CCS_UNIX_IMMUTABLE:-} ]]; then
+if [[ ${CCS_UNIX_IMMUTABLE:-} == 1 ]]; then
+    run_fixture unix_fs::tests::hosted_immutable_file_is_refused
     test "$(cat "$CCS_UNIX_FIXTURE_HOME/immutable")" = data
-    echo 'The native immutable-file fixture passed.'
 fi

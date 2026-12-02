@@ -104,6 +104,7 @@ pub(super) fn has_allow_acl(directory: &OwnedFd) -> Result<bool> {
     const ACL_NEXT_ENTRY: libc::c_int = -1;
     const ACL_EXTENDED_DENY: libc::c_int = 2;
 
+    // SAFETY: These declarations match Darwin's ACL functions in <sys/acl.h>.
     unsafe extern "C" {
         fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
         fn acl_get_entry(
@@ -179,12 +180,12 @@ pub(super) fn account_home(uid: u32) -> Result<PathBuf> {
         if found.is_null() {
             return Err(FsError::InvalidHome);
         }
-        // SAFETY: success with a non-null result initializes the record, and
-        // its directory string remains valid while storage is alive.
+        // SAFETY: success with a non-null result initializes the record.
         let user = unsafe { user.assume_init() };
         if user.pw_uid != uid || user.pw_dir.is_null() {
             return Err(FsError::InvalidHome);
         }
+        // SAFETY: pw_dir is NUL-terminated and its backing storage is live.
         let directory = unsafe { CStr::from_ptr(user.pw_dir) };
         return Ok(std::ffi::OsStr::from_bytes(directory.to_bytes()).into());
     }
