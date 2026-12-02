@@ -3,14 +3,16 @@
 load test_helper
 
 teardown() {
-  if [ -n "${RESTRICTED_DIR:-}" ] && [ -d "$RESTRICTED_DIR" ]; then
-    chmod u+rwx -- "$RESTRICTED_DIR"
-  fi
+  local dir
+  for dir in "${RESTRICTED_DIRS[@]}"; do
+    [ ! -d "$dir" ] || chmod u+rwx "$dir"
+  done
 }
 
 restrict_dir() {
   RESTRICTED_DIR="$1"
-  chmod "$2" -- "$RESTRICTED_DIR"
+  RESTRICTED_DIRS[${#RESTRICTED_DIRS[@]}]="$RESTRICTED_DIR"
+  chmod "$2" "$RESTRICTED_DIR"
   [ ! -w "$RESTRICTED_DIR" ] || skip "fixture filesystem does not enforce Unix permissions"
 }
 
@@ -19,20 +21,21 @@ no_sudo_called() {
   ! grep -Eq '^sudo([[:space:]]|$)' "$CCS_CLEANUP_LOG"
 }
 
-@test "npm EACCES leaves measured bytes, reports needs admin, and never asks for sudo" {
+@test "npm EACCES offers a retry that defaults to No and reports measured bytes" {
   fixture "$HOME/.npm/_cacache/content-v2/package"
   restrict_dir "$HOME/.npm/_cacache/content-v2" 555
   export CCS_NPM_CLEAN_ERROR="$RESTRICTED_DIR/package" CCS_TEST_STDOUT_TTY=1
   export TERM=xterm-256color COLORTERM=truecolor
   unset NO_COLOR
   size=$(du -sk "$HOME/.npm/_cacache" | awk '{ printf "%.1f KiB", $1 }')
-  run ccs_confirm $'y\ny' --select npm --ascii
+  run ccs_confirm $'y\n' --select npm --ascii
   [ "$status" -eq 1 ]
   has "$size in 1 item(s) needs admin rights"
   has $'\033[38;2;255;200;61mneeds admin\033[0m'
   has "Files owned by root"
   lacks "failed (exit"
-  lacks "Remove them with admin rights?"
+  has "Remove them with admin rights?"
+  has "[y/N]"
   [ -f "$RESTRICTED_DIR/package" ]
   grep -F "needs admin: $HOME/.npm/_cacache" "$XDG_STATE_HOME/cleancodeshit"/cleancodeshit-*
   no_sudo_called
@@ -41,7 +44,7 @@ no_sudo_called() {
 @test "a successful tool that leaves blocked cache bytes also reports needs admin" {
   fixture "$HOME/.npm/_cacache/content-v2/package"
   restrict_dir "$HOME/.npm/_cacache/content-v2" 555
-  run ccs --select npm --yes
+  run ccs_confirm y --select npm --yes
   [ "$status" -eq 1 ]
   has "1 item(s) needs admin rights"
   lacks "Proceed?"
@@ -69,9 +72,10 @@ no_sudo_called() {
   run ccs_confirm n --select npm
   [ "$status" -eq 0 ]
   has "Cancelled. Nothing changed."
-  run ccs --dry-run --select npm --yes --no-sudo
+  run ccs_confirm $'y\ny' --dry-run --select npm
   [ "$status" -eq 0 ]
   has "Dry run: nothing was changed."
+  lacks "Remove them with admin rights?"
   [ -f "$RESTRICTED_DIR/package" ]
   [ ! -d "$XDG_STATE_HOME/cleancodeshit" ]
   ! grep -F $'\tcache\tclean' "$CCS_CLEANUP_LOG"
@@ -83,10 +87,11 @@ no_sudo_called() {
   fixture "$HOME/.npm/_npx/private/package"
   restrict_dir "$HOME/.npm/_npx/private" 555
   export CCS_NPM_CLEAN_ERROR="$HOME/.npm/_npx/private/package"
-  run ccs --select npm --yes
+  run ccs_confirm $'y\ny' --select npm
   [ "$status" -eq 1 ]
   has "failed (exit 1)"
   lacks "needs admin"
+  lacks "Remove them with admin rights?"
   no_sudo_called
 }
 
@@ -105,14 +110,126 @@ no_sudo_called() {
   fixture "$HOME/.npm/_cacache/package"
   fixture "$HOME/replacement/_cacache/private/package"
   restrict_dir "$HOME/replacement/_cacache/private" 555
-  RESTRICTED_DIR="$HOME/.npm/_cacache/private"
+  RESTRICTED_DIRS[${#RESTRICTED_DIRS[@]}]="$HOME/.npm/_cacache/private"
   export CCS_NPM_REPLACEMENT="$HOME/replacement" CCS_NPM_CLEAN_ERROR="$HOME/.npm/_cacache/private/package"
   run ccs_confirm y --select npm
   [ "$status" -eq 1 ]
   lacks "needs admin"
-  [ -f "$RESTRICTED_DIR/package" ]
+  [ -f "$HOME/.npm/_cacache/private/package" ]
   [ -f "$HOME/npm-original/_cacache/package" ]
   no_sudo_called
+}
+
+admin_fixture() {
+  export CCS_SUDO_CASE="$1"
+  case "$CCS_REAL_UNAME" in
+    Linux) ADMIN_LOG_DIR="$XDG_STATE_HOME/cleancodeshit" ;;
+    Darwin) ADMIN_LOG_DIR="$HOME/Library/Logs/cleancodeshit" ;;
+    *) skip "native Linux or macOS utilities required" ;;
+  esac
+  export CCS_FAKE_UNAME="$CCS_REAL_UNAME"
+  fixture "$HOME/.npm/_cacache/private/package"
+  fixture "$CASE_ROOT/outside/package"
+  restrict_dir "$HOME/.npm/_cacache/private" 555
+  export CCS_NPM_CLEAN_ERROR="$RESTRICTED_DIR/package"
+}
+
+@test "approved retries authenticate once and remove only selected paths with the fixed shell" {
+  admin_fixture success
+  fixture "$HOME/.npm/_npx/private/package"
+  restrict_dir "$HOME/.npm/_npx/private" 555
+  fixture "$HOME/.bun/install/cache/unselected/package"
+
+  run ccs_confirm $'y\ny' --select npm,npx
+  [ "$status" -eq 0 ]
+  has "Admin retry deletes these paths in full"
+  has "$HOME/.npm/_cacache"
+  has "$HOME/.npm/_npx"
+  has "[admin]"
+  lacks "needs admin"
+  [ ! -e "$HOME/.npm/_cacache" ]
+  [ ! -e "$HOME/.npm/_npx" ]
+  [ -f "$HOME/.bun/install/cache/unselected/package" ]
+  [ -f "$CASE_ROOT/outside/package" ]
+  [ "$(grep -Fc $'sudo\t-v' "$CCS_CLEANUP_LOG")" -eq 1 ]
+  [ "$(grep -Fc $'sudo\t-n\t-u\troot\t--\t/bin/sh\t-c\t' "$CCS_CLEANUP_LOG")" -eq 2 ]
+  [ "$(grep -Fc $'\tcache\tclean\t' "$CCS_CLEANUP_LOG")" -eq 1 ]
+  grep -F 'admin authentication exit 0' "$ADMIN_LOG_DIR"/cleancodeshit-*
+  grep -F "admin retry exit 0 for $HOME/.npm/_cacache" "$ADMIN_LOG_DIR"/cleancodeshit-*
+  if [ "$CCS_REAL_UNAME" = Darwin ]; then
+    [ "$(stat -f '%Lp' "$ADMIN_LOG_DIR"/cleancodeshit-*)" = 600 ]
+  else
+    [ "$(stat -c '%a' "$ADMIN_LOG_DIR"/cleancodeshit-*)" = 600 ]
+  fi
+}
+
+@test "failed authentication does not run the removal shell and keeps needs admin" {
+  admin_fixture auth-failure
+  run ccs_confirm $'y\ny' --select npm
+  [ "$status" -eq 1 ]
+  has "needs admin"
+  lacks "[admin]"
+  [ "$(grep -Fc $'sudo\t-v' "$CCS_CLEANUP_LOG")" -eq 1 ]
+  ! grep -Fq $'sudo\t-n' "$CCS_CLEANUP_LOG"
+  [ -f "$RESTRICTED_DIR/package" ]
+  grep -F 'admin authentication exit 1' "$ADMIN_LOG_DIR"/cleancodeshit-*
+}
+
+@test "the user-side recheck refuses a leaf symlink placed during authentication" {
+  admin_fixture auth-symlink
+  RESTRICTED_DIRS[${#RESTRICTED_DIRS[@]}]="$HOME/.npm/original/private"
+  run ccs_confirm $'y\ny' --select npm
+  [ "$status" -eq 1 ]
+  [ -L "$HOME/.npm/_cacache" ]
+  [ -f "$CASE_ROOT/outside/package" ]
+  [ -f "$HOME/.npm/original/private/package" ]
+  ! grep -Fq $'sudo\t-n' "$CCS_CLEANUP_LOG"
+  grep -F 'admin retry skipped changed or ineligible path' "$ADMIN_LOG_DIR"/cleancodeshit-*
+}
+
+@test "the exact removal shell refuses a parent replaced after the user-side check" {
+  admin_fixture parent-swap
+  RESTRICTED_DIRS[${#RESTRICTED_DIRS[@]}]="$HOME/.npm.original/_cacache/private"
+  run ccs_confirm $'y\ny' --select npm
+  [ "$status" -eq 1 ]
+  [ -f "$HOME/.npm/_cacache/package" ]
+  [ -f "$HOME/.npm.original/_cacache/private/package" ]
+  grep -F 'admin retry exit 65' "$ADMIN_LOG_DIR"/cleancodeshit-*
+}
+
+@test "the exact removal shell refuses a symlink present before its leaf check" {
+  admin_fixture early-symlink
+  RESTRICTED_DIRS[${#RESTRICTED_DIRS[@]}]="$HOME/.npm/_cacache.original/private"
+  run ccs_confirm $'y\ny' --select npm
+  [ "$status" -eq 1 ]
+  [ -L "$HOME/.npm/_cacache" ]
+  [ -f "$CASE_ROOT/outside/package" ]
+  [ -f "$HOME/.npm/_cacache.original/private/package" ]
+  grep -F 'admin retry exit 66' "$ADMIN_LOG_DIR"/cleancodeshit-*
+}
+
+@test "rm unlinks a symlink placed after the final leaf check and leaves its target alone" {
+  admin_fixture late-symlink
+  RESTRICTED_DIRS[${#RESTRICTED_DIRS[@]}]="$HOME/.npm/_cacache.original/private"
+  run ccs_confirm $'y\ny' --select npm
+  [ "$status" -eq 0 ]
+  has "[admin]"
+  [ ! -L "$HOME/.npm/_cacache" ]
+  [ -f "$CASE_ROOT/outside/package" ]
+  [ -f "$HOME/.npm/_cacache.original/private/package" ]
+  grep -F 'admin retry exit 0' "$ADMIN_LOG_DIR"/cleancodeshit-*
+}
+
+@test "the exact removal shell refuses a native mount on the leaf after the user-side check" {
+  [ "${CI:-}" = true ] && [ "$CCS_REAL_UNAME" = Linux ] || skip "Linux CI only"
+  command -v unshare >/dev/null && unshare --user --map-root-user --mount --propagation private true 2>/dev/null ||
+    skip "unprivileged private mount namespaces unavailable"
+  admin_fixture mount
+  run ccs_confirm $'y\ny' --select npm
+  [ "$status" -eq 1 ]
+  if grep -Fq 'admin retry exit 77' "$ADMIN_LOG_DIR"/cleancodeshit-*; then skip "tmpfs mount unavailable in user namespace"; fi
+  [ -f "$RESTRICTED_DIR/package" ]
+  grep -F 'admin retry exit 68' "$ADMIN_LOG_DIR"/cleancodeshit-*
 }
 
 @test "a replaced symlink ancestor and an external cache override stay out of admin reporting" {

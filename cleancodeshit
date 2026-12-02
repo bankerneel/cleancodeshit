@@ -59,7 +59,7 @@ Options:
   -n, --dry-run     show what would run; change nothing
   -s, --select L    preselect items (see above)
   -y, --yes         do not ask for confirmation (refuses danger items)
-      --no-sudo     skip guidance for cleanup requiring admin rights
+      --no-sudo     skip admin retry prompts and manual recovery guidance
       --in DIR      include stale project folders under DIR in your home
       --older-than DAYS
                     project inactivity threshold (default: 30 days)
@@ -1524,7 +1524,8 @@ MISSING=()        # labels of items with nothing to clean here
 SCAN_NOTES=()
 DETAIL_ITEMS=() DETAIL_TEXT=()
 TARGET_ITEMS=() TARGET_PATHS=() TARGET_KINDS=()
-TARGET_IDENTITIES=() BEFORE_PARTIAL=() AFTER_PARTIAL=() NEEDS_ADMIN=()
+TARGET_IDENTITIES=() TARGET_PARENTS=() BEFORE_PARTIAL=() AFTER_PARTIAL=() NEEDS_ADMIN=()
+ADMIN_TARGETS=() ADMIN_RC=()
 
 # Sets BYTES[i] and NOTE[i]. Returns 1 when there is nothing to clean: the tool
 # or folder is absent, or it is empty. Unused networks have no size (-1).
@@ -1893,6 +1894,7 @@ run_item() {
 
 print_cleanup_status() {
   local i="$1" label="${LABEL[$1]}" rc="${RC[$1]}"
+  [ "${ADMIN_RC[i]:-}" != 0 ] || label="$label [admin]"
   if [ "${NEEDS_ADMIN[i]:-0}" = 1 ]; then
     printf '   %s!%s %-42s %sneeds admin%s\n' "$C_YELLOW" "$C_RESET" "$label" "$C_YELLOW" "$C_RESET"
   elif [ "$rc" -eq 0 ]; then
@@ -1910,6 +1912,96 @@ target_identity() {
   stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null
 }
 
+admin_action_allowed() {
+  case "${IDS[${TARGET_ITEMS[$1]}]}" in
+    stale) stale_is_eligible "${TARGET_PATHS[$1]}" ;;
+    vscode) editor_closed 'VS Code' ;;
+    cursor) editor_closed Cursor ;;
+    windsurf) editor_closed 'Windsurf and Devin Desktop' ;;
+  esac
+}
+
+admin_remove() {
+  # The elevated shell only uses fixed system utilities and a relative operand.
+  # Refusals: 64 bad arguments, 65 changed parent, 66 symlink, 67 changed leaf,
+  # 68 different device, 69 unsupported platform. rm reports its own failures.
+  # shellcheck disable=SC2016
+  sudo -n -u root -- /bin/sh -c '
+    [ "$#" -eq 5 ] || exit 64
+    parent=$1 base=$2
+    case "$parent" in /) exit 64 ;; /*) ;; *) exit 64 ;; esac
+    case "$base" in ""|.|..|.git|*/*) exit 64 ;; esac
+    case "$5" in
+      Linux) stat_flag=-c ;;
+      Darwin) stat_flag=-f ;;
+      *) exit 69 ;;
+    esac
+    cd -P "$parent" || exit 65
+    physical=$(pwd -P && printf .) || exit 65
+    [ "$physical" = "$parent
+." ] || exit 65
+    pinned=$(/usr/bin/stat "$stat_flag" "%d:%i" .) || exit 65
+    [ "$pinned" = "$3" ] || exit 65
+    leaf=./$base
+    [ ! -L "$leaf" ] || exit 66
+    observed=$(/usr/bin/stat "$stat_flag" "%d:%i" "$leaf") || exit 67
+    [ "${observed%%:*}" = "${pinned%%:*}" ] || exit 68
+    [ "$observed" = "$4" ] || exit 67
+    case "$5" in
+      Linux) exec /bin/rm -rf --one-file-system --preserve-root=all -- "$leaf" ;;
+      Darwin) exec /bin/rm -rfx -- "$leaf" ;;
+    esac
+  ' ccs-admin "$@"
+}
+
+retry_admin() {
+  local answer j i path parent rc offered=()
+  [ "$DRY_RUN" = 0 ] && [ "$ASSUME_YES" = 0 ] && [ "$NO_SUDO" = 0 ] && [ -t 0 ] && have sudo || return 0
+  for j in "${!ADMIN_TARGETS[@]}"; do
+    [ -n "${TARGET_PARENTS[j]:-}" ] || continue
+    admin_action_allowed "$j" || continue
+    offered[${#offered[@]}]="$j"
+  done
+  [ "${#offered[@]}" -gt 0 ] || return 0
+
+  echo
+  note "Admin retry deletes these paths in full:"
+  for j in "${offered[@]}"; do printf '     %q\n' "${TARGET_PATHS[j]}"; done
+  printf '  %sRemove them with admin rights?%s [y/N] ' "$C_BOLD$C_YELLOW" "$C_RESET"
+  IFS= read -r answer || answer=""
+  case "$answer" in
+    y|Y|yes|YES|Yes) ;;
+    *) printf 'admin retry declined\n' >>"$LOG"; return 0 ;;
+  esac
+
+  sudo -v; rc=$?
+  printf 'admin authentication exit %s\n' "$rc" >>"$LOG"
+  [ "$rc" -eq 0 ] || return 0
+
+  for j in "${offered[@]}"; do
+    i=${TARGET_ITEMS[j]}; path=${TARGET_PATHS[j]}; parent=${path%/*}
+    if ! home_path "$path" || [ "$VALID_PATH" != "$path" ] ||
+       [ "$(target_identity "$parent")" != "${TARGET_PARENTS[j]}" ] ||
+       [ "$(target_identity "$path")" != "${TARGET_IDENTITIES[j]}" ] ||
+       ! catalog_needs_admin "$path" || ! admin_action_allowed "$j"; then
+      printf 'admin retry skipped changed or ineligible path: %q\n' "$path" >>"$LOG"
+      rc=1
+    else
+      printf 'admin retry removing %q\n' "$path" >>"$LOG"
+      admin_remove "$parent" "${path##*/}" "${TARGET_PARENTS[j]}" "${TARGET_IDENTITIES[j]}" "$OS" >>"$LOG" 2>&1
+      rc=$?
+      printf 'admin retry exit %s for %q\n' "$rc" "$path" >>"$LOG"
+    fi
+    if [ "$rc" -ne 0 ] || [ -z "${ADMIN_RC[i]:-}" ]; then ADMIN_RC[i]=$rc; fi
+  done
+  for i in "${!ADMIN_RC[@]}"; do
+    measure_file_results "$i"
+    if [ "${ADMIN_RC[i]}" -ne 0 ] || { [ "${BYTES[i]}" = 0 ] && [ "${AFTER_PARTIAL[i]}" = 0 ]; }; then
+      RC[i]=${ADMIN_RC[i]}
+    fi
+  done
+}
+
 target_is_missing() {
   local path="$1"
   [ ! -e "$path" ] && [ ! -L "$path" ] || return 1
@@ -1923,8 +2015,10 @@ target_is_missing() {
 
 measure_file_results() {
   local i="$1" j path identity size seen=0 total=0 partial=0
+  NEEDS_ADMIN[i]=0
   for j in "${!TARGET_ITEMS[@]}"; do
     [ "${TARGET_ITEMS[j]}" = "$i" ] || continue
+    unset 'ADMIN_TARGETS[j]'
     seen=1
     path="${TARGET_PATHS[j]}"
     if ! home_path "$path" || [ "$VALID_PATH" != "$path" ]; then
@@ -1942,6 +2036,7 @@ measure_file_results() {
       identity=$(target_identity "$path") || continue
       if [ "$identity" = "${TARGET_IDENTITIES[j]:-}" ] && catalog_needs_admin "$path"; then
         NEEDS_ADMIN[i]=1
+        ADMIN_TARGETS[j]=1
         printf 'needs admin: %q\n' "$path" >>"$LOG"
       fi
     fi
@@ -1987,6 +2082,7 @@ report() {
     fi
     label="${LABEL[i]}"
     if [ "${IDS[i]}" = uv ] && [ -n "$UV_FORCE_RESULT" ]; then label="$label [--force]"; fi
+    [ "${ADMIN_RC[i]:-}" != 0 ] || label="$label [admin]"
     if [ "$before" -lt 0 ]; then
       printf '   %s %-42s %10s %10s %10s\n' "$status" "$label" "-" "-" "-"
     else
@@ -2069,6 +2165,9 @@ fi
 for j in "${!TARGET_ITEMS[@]}"; do
   contains "${TARGET_ITEMS[j]}" "${SELECTED[@]}" || continue
   TARGET_IDENTITIES[j]=$(target_identity "${TARGET_PATHS[j]}") || TARGET_IDENTITIES[j]=""
+  if [ "$ASSUME_YES" = 0 ] && [ "$NO_SUDO" = 0 ]; then
+    TARGET_PARENTS[j]=$(target_identity "${TARGET_PATHS[j]%/*}") || TARGET_PARENTS[j]=""
+  fi
 done
 
 if [ "$ASSUME_YES" = 0 ]; then
@@ -2092,6 +2191,7 @@ for i in "${SELECTED[@]}"; do
   measure_file_results "$i" || probe_item "$i" >/dev/null 2>&1 || BYTES[i]=0
 done
 progress_done
+retry_admin
 for i in "${SELECTED[@]}"; do print_cleanup_status "$i"; done
 
 report

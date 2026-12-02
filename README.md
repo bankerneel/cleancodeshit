@@ -106,7 +106,9 @@ Other flags: `--no-color` (also `NO_COLOR=1`), `--ascii` (also `CLEANCODESHIT_AS
 
 If a selected cache still holds entries owned by another user or blocked by directory permissions, the result shows `needs admin` and the size still held. `>=` marks the bytes that could be measured in a partially readable cache. The private run log names the affected catalog paths.
 
-Automatic admin retries are disabled in the Bash CLI. A cache directory or mount can change between a shell path check and recursive deletion. `--no-sudo` suppresses the manual recovery hint.
+After confirmed interactive cleanup, the Bash CLI can offer to delete the listed paths in full with admin rights. The prompt defaults to No. If you accept, it runs `sudo -v` once, rechecks the selected paths as your user, and invokes a fixed removal command for each eligible path. A successful retry is marked `[admin]` in the results. `--yes` and `--dry-run` skip the retry. `--no-sudo` skips the retry and the manual recovery hint while keeping the `needs admin` report.
+
+The elevated shell enters the physical parent directory, checks its path and device/inode identity, and removes only the relative leaf. It refuses an observed leaf symlink or a leaf on a different device. The removal command uses filesystem boundaries and never follows symlinks, so a link substituted after inspection can be unlinked without touching its target. A shell check cannot guarantee confinement if a mount changes after inspection or another writer moves the pinned parent directory.
 
 For the default npm cache, check the reported path first. If `~/.npm` is your own npm cache and it contains files left by a past `sudo npm` run, npm recommends restoring your ownership, then running cleanup again as your regular user.
 
