@@ -17,6 +17,7 @@ use std::fmt;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::OwnedHandle;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use windows_sys::Win32::Storage::FileSystem::{
@@ -54,7 +55,9 @@ impl fmt::Display for FsError {
             Self::InvalidProfile => "the Windows profile is not an absolute local drive path",
             Self::UnsupportedFilesystem => "the entry must be on the profile's local NTFS volume",
             Self::InvalidName => "expected one unambiguous Windows filename component",
-            Self::UnsafeEntry => "the entry is a reparse point or may recall offline data",
+            Self::UnsafeEntry => {
+                "the entry is a reparse point, offline data or an excluded disk image"
+            }
             Self::Changed => "the opened entry no longer matches its recorded identity",
             Self::InvalidDirectoryRecord => "Windows returned an invalid directory record",
             Self::Io(error) => return error.fmt(formatter),
@@ -101,6 +104,8 @@ pub struct DirectoryEntry {
     pub name: OsString,
     pub identity: FileIdentity,
     pub kind: EntryKind,
+    pub logical_bytes: u64,
+    pub allocated_bytes: Option<u64>,
 }
 
 pub fn ensure_standard_user() -> Result<()> {
@@ -109,23 +114,24 @@ pub fn ensure_standard_user() -> Result<()> {
 
 pub struct WindowsHome {
     root: Directory,
+    profile: PathBuf,
 }
 
 impl WindowsHome {
     /// Resolve the profile from Windows and pin its directory chain.
     pub fn open_current() -> Result<Self> {
         ensure_standard_user()?;
-        Self::pin(&sys::profile()?)
+        Self::pin(PathBuf::from(sys::profile()?))
     }
 
     #[cfg(test)]
-    fn open_fixture(path: &std::path::Path) -> Result<Self> {
+    pub(crate) fn open_fixture(path: &Path) -> Result<Self> {
         ensure_standard_user()?;
-        Self::pin(path.as_os_str())
+        Self::pin(path.to_path_buf())
     }
 
-    fn pin(path: &OsStr) -> Result<Self> {
-        let path: Vec<_> = path.encode_wide().collect();
+    fn pin(profile: PathBuf) -> Result<Self> {
+        let path: Vec<_> = profile.as_os_str().encode_wide().collect();
         let [drive, COLON, BACKSLASH, remaining @ ..] = path.as_slice() else {
             return Err(FsError::InvalidProfile);
         };
@@ -154,7 +160,26 @@ impl WindowsHome {
         current.verify_chain()?;
         Ok(Self {
             root: Directory { pinned: current },
+            profile,
         })
+    }
+
+    pub(crate) fn app_data(&self, roaming: bool) -> Result<PathBuf> {
+        self.relative_path(&PathBuf::from(sys::app_data(roaming)?))
+    }
+
+    pub(crate) fn relative_path(&self, path: &Path) -> Result<PathBuf> {
+        let relative = path
+            .strip_prefix(&self.profile)
+            .map_err(|_| FsError::InvalidProfile)?;
+        if relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(FsError::InvalidProfile);
+        }
+        Ok(relative.to_path_buf())
     }
 
     pub fn root(&self) -> &Directory {
@@ -255,7 +280,14 @@ impl Directory {
         let name = filename(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain()?;
-        self.inspect_component(&name)
+        self.inspect_component(&name).map(|(metadata, _)| metadata)
+    }
+
+    pub(crate) fn inspect_sized(&self, name: &OsStr) -> Result<(EntryMetadata, u64, Option<u64>)> {
+        let name = filename(name)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain()?;
+        self.measure_component(&name)
     }
 
     /// Mark the verified child handle for deletion. The OS decides when its
@@ -289,11 +321,21 @@ impl Directory {
         Ok(Entries::new(self))
     }
 
-    fn inspect_component(&self, name: &[u16]) -> Result<EntryMetadata> {
+    fn inspect_component(&self, name: &[u16]) -> Result<(EntryMetadata, OwnedHandle)> {
         let expected = self.pinned.lookup(name)?;
-        self.pinned
+        let handle = self
+            .pinned
             .open_verified(name, sys::Open::Inspect, expected)?;
-        Ok(expected)
+        Ok((expected, handle))
+    }
+
+    fn measure_component(&self, name: &[u16]) -> Result<(EntryMetadata, u64, Option<u64>)> {
+        let (metadata, handle) = self.inspect_component(name)?;
+        let (logical_bytes, allocated_bytes) = match metadata.kind {
+            EntryKind::Directory => (0, Some(0)),
+            EntryKind::File => sys::file_sizes(&handle)?,
+        };
+        Ok((metadata, logical_bytes, allocated_bytes))
     }
 }
 
@@ -345,6 +387,13 @@ fn filename(name: &OsStr) -> Result<Vec<u16>> {
 }
 
 fn validate_name(name: &[u16]) -> Result<()> {
+    if name.last_chunk::<5>().is_some_and(|suffix| {
+        suffix.iter().zip(b".vhdx").all(|(&unit, &byte)| {
+            u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte))
+        })
+    }) {
+        return Err(FsError::UnsafeEntry);
+    }
     if name.is_empty()
         || name.len() > 255
         || matches!(name.last(), Some(&SPACE | &DOT))

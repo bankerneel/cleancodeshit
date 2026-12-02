@@ -363,3 +363,33 @@ fn unsafe_attributes_flags_placeholder_policy_bits() {
         BIT_REPARSE_POINT | BIT_OFFLINE | BIT_RECALL_ON_OPEN | BIT_RECALL_ON_DATA_ACCESS
     ));
 }
+#[test]
+fn sizes_only_verified_files_and_excludes_windows_disk_images() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("cache.bin"), [1; 8192]).unwrap();
+    std::fs::write(temp.path().join("distro.VhDx"), [1; 8192]).unwrap();
+
+    let mut home = WindowsHome::open_fixture(temp.path()).unwrap();
+    assert!(matches!(
+        home.root().inspect(OsStr::new("distro.VhDx")),
+        Err(FsError::UnsafeEntry)
+    ));
+    let entries = home
+        .root_mut()
+        .entries()
+        .unwrap()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "cache.bin");
+    assert_eq!(entries[0].logical_bytes, 8192);
+    assert!(
+        entries[0]
+            .allocated_bytes
+            .is_some_and(|bytes| bytes >= 8192)
+    );
+}
+#[test]
+fn native_catalog_walker_scans_only_the_fixture_cache() {
+    crate::scan::assert_native_fixture();
+}

@@ -60,11 +60,12 @@ impl<'a> Entries<'a> {
             if validate_name(&name).is_err() {
                 continue;
             }
-            let actual = match self.directory.inspect_component(&name) {
-                Ok(metadata) => metadata,
-                Err(FsError::UnsafeEntry) => continue,
-                Err(error) => return Err(error),
-            };
+            let (actual, logical_bytes, allocated_bytes) =
+                match self.directory.measure_component(&name) {
+                    Ok(measured) => measured,
+                    Err(FsError::UnsafeEntry) => continue,
+                    Err(error) => return Err(error),
+                };
             if actual != expected {
                 return Err(FsError::Changed);
             }
@@ -72,8 +73,20 @@ impl<'a> Entries<'a> {
                 name: OsString::from_wide(&name),
                 identity: actual.identity,
                 kind: actual.kind,
+                logical_bytes,
+                allocated_bytes,
             }));
         }
+    }
+}
+
+impl Entries<'_> {
+    pub(crate) fn open_verified_dir(&self, entry: &DirectoryEntry) -> Result<Directory> {
+        let dir = self.directory.open_dir(&entry.name)?;
+        if dir.identity() != entry.identity {
+            return Err(FsError::Changed);
+        }
+        Ok(dir)
     }
 }
 
@@ -132,8 +145,8 @@ impl<'a> Record<'a> {
         let header = bytes
             .get(..sys::NAME)
             .ok_or(FsError::InvalidDirectoryRecord)?;
-        let u32_at = |offset| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
-        let name_len = u32_at(sys::NAME_LENGTH) as usize;
+        let u32_at = |offset| read_array(header, offset).map(u32::from_le_bytes);
+        let name_len = u32_at(sys::NAME_LENGTH)? as usize;
         if name_len == 0 || name_len > 255 * 2 || name_len % 2 != 0 {
             return Err(FsError::InvalidDirectoryRecord);
         }
@@ -141,17 +154,25 @@ impl<'a> Record<'a> {
         let name = bytes
             .get(sys::NAME..name_end)
             .ok_or(FsError::InvalidDirectoryRecord)?;
-        let next = u32_at(sys::NEXT) as usize;
+        let next = u32_at(sys::NEXT)? as usize;
         if next != 0 && (next < name_end || next % 8 != 0 || next > bytes.len() - sys::NAME) {
             return Err(FsError::InvalidDirectoryRecord);
         }
         Ok(Self {
             next: (next != 0).then_some(next),
-            attributes: u32_at(sys::ATTRIBUTES),
-            id: header[sys::ID..sys::ID + 16].try_into().unwrap(),
+            attributes: u32_at(sys::ATTRIBUTES)?,
+            id: read_array(header, sys::ID)?,
             name,
         })
     }
+}
+
+fn read_array<const N: usize>(buffer: &[u8], offset: usize) -> Result<[u8; N]> {
+    buffer
+        .get(offset..)
+        .and_then(<[u8]>::first_chunk::<N>)
+        .copied()
+        .ok_or(FsError::InvalidDirectoryRecord)
 }
 
 #[cfg(test)]

@@ -137,6 +137,12 @@ jobs:
         shell: bash
         run: cargo +1.100.0 run --locked -p ccs-core --example generate_catalog -- --check
 
+      - name: Check Rust lints on the native target
+        shell: bash
+        run: |
+          rustup component add clippy --toolchain "$TOOLCHAIN"
+          cargo +"$TOOLCHAIN" clippy --workspace --all-targets --locked -- -D warnings -D clippy::undocumented_unsafe_blocks
+
   msrv:
     name: MSRV check with Rust 1.85.0
     runs-on: ubuntu-24.04
