@@ -3,18 +3,22 @@
 //! The helper creates and serves the socket. For each client, the kernel
 //! supplies the effective user ID recorded at connect time. That ID is the only
 //! principal evidence: neither argv, the environment nor the manifest can
-//! supply it. The launcher needs no proof that the server is the helper. The
-//! manifest is not secret, and a counterfeit server cannot make the launcher
-//! report success because the launcher also requires the helper process to
-//! exit successfully.
+//! supply it. On the client side, the launcher verifies the run directory, the
+//! root-owned socket entry, and the server's kernel peer credential (`uid == 0`)
+//! before transmitting the manifest.
 
+use std::ffi::{CStr, CString, OsStr};
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{self, AtFlags, FileType};
+
 use crate::elevated_delete::{HelperError, HelperResult};
-use crate::unix_fs::sys;
+use crate::unix_fs::{FsError, component, sys};
 
 use super::MAX_MANIFEST_BYTES;
 
@@ -28,11 +32,18 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// A silent or slow client cannot hold the helper for longer than this.
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Directory in which only root can create entries.
+static UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+/// Directory in which only root (or `daemon` on macOS `/private/var/run`) can
+/// create entries.
 #[cfg(target_os = "linux")]
 const RUN_DIRECTORY: &str = "/run";
+#[cfg(target_os = "linux")]
+const RUN_COMPONENTS: &[&str] = &["run"];
 #[cfg(target_os = "macos")]
 const RUN_DIRECTORY: &str = "/private/var/run";
+#[cfg(target_os = "macos")]
+const RUN_COMPONENTS: &[&str] = &["private", "var", "run"];
 
 /// A connected client whose kernel-recorded user is `peer_uid`.
 pub(super) struct Connection {
@@ -95,15 +106,51 @@ impl Connection {
     }
 }
 
-/// Removes the socket this process created.
-struct SocketGuard(PathBuf);
+/// Removes the socket this process created relative to its pinned directory.
+struct SocketGuard {
+    dir_fd: OwnedFd,
+    name: CString,
+}
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        // Only root can create entries in the run directory. Removing a name
-        // never follows a link.
-        let _ = std::fs::remove_file(&self.0);
+        let _ = fs::unlinkat(&self.dir_fd, &self.name, AtFlags::empty());
     }
+}
+
+fn check_run_dir_fd(directory: &OwnedFd, allow_group_write: bool) -> HelperResult<()> {
+    let stat = fs::fstat(directory).map_err(FsError::from)?;
+    let write_mask = if allow_group_write { 0o002 } else { 0o022 };
+    if stat.st_uid != 0 || stat.st_mode & write_mask != 0 || sys::has_allow_acl(directory)? {
+        return Err(HelperError::Refused(
+            "the elevation socket directory is not root-controlled",
+        ));
+    }
+    Ok(())
+}
+
+/// Pin `RUN_DIRECTORY` without following symlinks and verify root ownership.
+fn verify_run_directory() -> HelperResult<OwnedFd> {
+    let mut directory = sys::anchor()?;
+    check_run_dir_fd(&directory, false)?;
+    let last_index = RUN_COMPONENTS.len() - 1;
+    for (index, part) in RUN_COMPONENTS.iter().enumerate() {
+        let name = component(OsStr::new(part))?;
+        directory = sys::directory(&directory, &name, false)?;
+        // macOS `/private/var/run` ships as 0775 `root:daemon`. Socket ownership
+        // and kernel peer_uid (`0`) are verified separately before trusting it.
+        let allow_group_write = cfg!(target_os = "macos") && index == last_index;
+        check_run_dir_fd(&directory, allow_group_write)?;
+    }
+    Ok(directory)
+}
+
+fn bind_with_open_mode(path: &Path) -> io::Result<UnixListener> {
+    let _guard = UMASK_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let previous = sys::set_umask(0);
+    let bound = UnixListener::bind(path);
+    sys::set_umask(previous);
+    bound
 }
 
 /// Accept clients until `handler` approves one or `timeout` passes. A client
@@ -112,16 +159,22 @@ impl Drop for SocketGuard {
 pub(super) fn serve<T>(
     endpoint: &Path,
     timeout: Duration,
+    handler: impl FnMut(&mut Connection, Instant) -> HelperResult<T>,
+) -> HelperResult<(Connection, T)> {
+    let (path, name) = validate_endpoint(endpoint)?;
+    let run_dir = verify_run_directory()?;
+    serve_with_dir(path, run_dir, name, timeout, handler)
+}
+
+fn serve_with_dir<T>(
+    path: &Path,
+    run_dir: OwnedFd,
+    name: CString,
+    timeout: Duration,
     mut handler: impl FnMut(&mut Connection, Instant) -> HelperResult<T>,
 ) -> HelperResult<(Connection, T)> {
-    let path = validate_endpoint(endpoint)?;
-    // The socket needs write permission for the intended user to connect. The
-    // peer credential check, not the file mode, authenticates clients.
-    let previous = sys::set_umask(0);
-    let bound = UnixListener::bind(path);
-    sys::set_umask(previous);
-    let listener = bound?;
-    let _guard = SocketGuard(path.to_owned());
+    let listener = bind_with_open_mode(path)?;
+    let _guard = SocketGuard { dir_fd: run_dir, name };
     listener.set_nonblocking(true)?;
 
     let deadline = Instant::now() + timeout;
@@ -134,6 +187,12 @@ pub(super) fn serve<T>(
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
                 let peer_uid = sys::peer_uid(&stream)?;
+                if peer_uid == 0 {
+                    last_refusal = Some(HelperError::Refused(
+                        "root cannot act as the unprivileged elevation client",
+                    ));
+                    continue;
+                }
                 let mut connection = Connection { stream, peer_uid };
                 match handler(&mut connection, deadline) {
                     Ok(value) => return Ok((connection, value)),
@@ -149,8 +208,7 @@ pub(super) fn serve<T>(
 }
 
 /// A fresh endpoint in the run directory. The launcher chooses the name and
-/// the helper creates it. Another local user who learns the name from the
-/// process list could only occupy it first, which makes the helper fail.
+/// the helper creates it.
 pub(super) fn new_endpoint() -> HelperResult<PathBuf> {
     let mut random = [0u8; TOKEN_HEX_LENGTH / 2];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
@@ -159,27 +217,71 @@ pub(super) fn new_endpoint() -> HelperResult<PathBuf> {
 }
 
 /// Accept only the exact endpoint shape that the launcher creates.
-pub(super) fn validate_endpoint(path: &Path) -> HelperResult<&Path> {
+pub(super) fn validate_endpoint(path: &Path) -> HelperResult<(&Path, CString)> {
     let malformed = || HelperError::Refused("expected a one-use local elevation socket");
     let text = path.to_str().ok_or_else(malformed)?;
-    let token = text
+    let file_name = text
         .strip_prefix(RUN_DIRECTORY)
         .and_then(|rest| rest.strip_prefix('/'))
-        .and_then(|rest| rest.strip_prefix(FILE_PREFIX))
+        .ok_or_else(malformed)?;
+    let token = file_name
+        .strip_prefix(FILE_PREFIX)
         .and_then(|rest| rest.strip_suffix(FILE_SUFFIX))
         .ok_or_else(malformed)?;
-    if token.len() != TOKEN_HEX_LENGTH || !token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    if token.len() != TOKEN_HEX_LENGTH
+        || !token
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     {
         return Err(malformed());
     }
-    Ok(path)
+    let name = component(OsStr::new(file_name))?;
+    Ok((path, name))
 }
 
-/// Connect to the helper's socket if it exists. A missing socket or one that
-/// is not accepting yet is not an error.
+/// Connect to the helper's socket if it exists, verifying the root-controlled
+/// run directory, root socket ownership, and kernel server peer UID (`0`).
 pub(super) fn try_connect(endpoint: &Path) -> HelperResult<Option<UnixStream>> {
-    match UnixStream::connect(endpoint) {
-        Ok(stream) => Ok(Some(stream)),
+    let (path, name) = validate_endpoint(endpoint)?;
+    let run_dir = verify_run_directory()?;
+    try_connect_verified(path, &run_dir, &name, Some(0))
+}
+
+#[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
+fn try_connect_verified(
+    path: &Path,
+    run_dir: &OwnedFd,
+    name: &CStr,
+    expected_server_uid: Option<u32>,
+) -> HelperResult<Option<UnixStream>> {
+    let stat = match fs::statat(run_dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(FsError::from(error).into()),
+    };
+    if FileType::from_raw_mode(stat.st_mode.into()) != FileType::Socket {
+        return Err(HelperError::Refused(
+            "the elevation endpoint is not a local Unix socket",
+        ));
+    }
+    if let Some(expected_uid) = expected_server_uid {
+        if stat.st_uid != expected_uid {
+            return Err(HelperError::Refused(
+                "the elevation endpoint is not owned by root",
+            ));
+        }
+    }
+    match UnixStream::connect(path) {
+        Ok(stream) => {
+            if let Some(expected_uid) = expected_server_uid {
+                if sys::peer_uid(&stream)? != expected_uid {
+                    return Err(HelperError::Refused(
+                        "the elevation endpoint is not served by root",
+                    ));
+                }
+            }
+            Ok(Some(stream))
+        }
         Err(error)
             if matches!(
                 error.kind(),
@@ -221,4 +323,62 @@ pub(super) fn deliver(stream: &mut UnixStream, bytes: &[u8], timeout: Duration) 
         )),
         _ => Err(HelperError::OutcomeUnknown),
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_serve_in_dir<T>(
+    dir: &Path,
+    file_name: &str,
+    timeout: Duration,
+    mut handler: impl FnMut(&mut Connection, Instant) -> HelperResult<T>,
+) -> HelperResult<(Connection, T)> {
+    let dir_fd = fs::open(
+        dir,
+        fs::OFlags::RDONLY | fs::OFlags::DIRECTORY | fs::OFlags::NOFOLLOW | fs::OFlags::CLOEXEC,
+        fs::Mode::empty(),
+    )
+    .map_err(FsError::from)?;
+    let name = component(OsStr::new(file_name))?;
+    let path = dir.join(file_name);
+    let listener = bind_with_open_mode(&path)?;
+    let _guard = SocketGuard { dir_fd, name };
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + timeout;
+    let mut last_refusal = None;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(last_refusal.unwrap_or(HelperError::HandshakeTimedOut));
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
+                let peer_uid = sys::peer_uid(&stream)?;
+                let mut connection = Connection { stream, peer_uid };
+                match handler(&mut connection, deadline) {
+                    Ok(value) => return Ok((connection, value)),
+                    Err(error) => last_refusal = Some(error),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_connect_in_dir(
+    dir: &Path,
+    file_name: &str,
+    expected_server_uid: Option<u32>,
+) -> HelperResult<Option<UnixStream>> {
+    let dir_fd = fs::open(
+        dir,
+        fs::OFlags::RDONLY | fs::OFlags::DIRECTORY | fs::OFlags::NOFOLLOW | fs::OFlags::CLOEXEC,
+        fs::Mode::empty(),
+    )
+    .map_err(FsError::from)?;
+    let name = component(OsStr::new(file_name))?;
+    try_connect_verified(&dir.join(file_name), &dir_fd, &name, expected_server_uid)
 }
