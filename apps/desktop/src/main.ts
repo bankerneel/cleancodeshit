@@ -355,12 +355,15 @@ export class Desktop {
       node,
       update: (updated: Row) => {
         if ("risk" in updated) return;
-        check.hidden = this.phase !== "review";
-        check.disabled = !updated.info.selectable || updated.status !== "complete";
-        check.checked = this.selected.has(updated.info.id);
+        const selected = this.selected.has(updated.info.id);
+        if (check.checked !== selected) check.checked = selected;
         if (previous?.phase === this.phase && previous.totals === updated.totals
             && previous.outcome === updated.outcome && previous.held === updated.held) return;
         previous = { phase: this.phase, totals: updated.totals, outcome: updated.outcome, held: updated.held };
+        const hidden = this.phase !== "review";
+        const disabled = !updated.info.selectable || updated.status !== "complete";
+        if (check.hidden !== hidden) check.hidden = hidden;
+        if (check.disabled !== disabled) check.disabled = disabled;
         status.classList.toggle("held", updated.held !== undefined);
         if (this.phase === "result") {
           status.textContent = updated.held !== undefined ? `Needs admin · ${bytes(updated.held)} held`

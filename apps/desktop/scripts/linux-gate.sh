@@ -41,14 +41,31 @@ case "$session" in
   *) printf 'Unknown session %s\n' "$session" >&2; exit 2 ;;
 esac
 
-launch_gate() {
+launch_gate() (
   local scenario=$1 animations=$2
   export HOME="$scratch/$scenario"
   export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
-  mkdir -p "$XDG_CONFIG_HOME/gtk-3.0" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
-  printf '[Settings]\ngtk-enable-animations=%s\n' "$animations" > "$XDG_CONFIG_HOME/gtk-3.0/settings.ini"
-  timeout --kill-after=5s 90s "${launch[@]}" "$app" > "$logs/$session-$scenario.log" 2>&1
-}
+  mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" || exit
+  if [ "$session" = wayland ]; then
+    # With the settings portal disabled, GDK Wayland reads the desktop GSettings key.
+    export GSETTINGS_BACKEND=keyfile
+    gsettings set org.gnome.desktop.interface enable-animations "$animations" || exit
+    if [ "$(gsettings get org.gnome.desktop.interface enable-animations)" != "$animations" ]; then
+      printf 'Could not set the Wayland desktop animation preference to %s.\n' "$animations" >&2
+      exit 1
+    fi
+  else
+    mkdir -p "$XDG_CONFIG_HOME/gtk-3.0" || exit
+    printf '[Settings]\ngtk-enable-animations=%s\n' "$animations" > "$XDG_CONFIG_HOME/gtk-3.0/settings.ini" || exit
+  fi
+  if timeout --kill-after=5s 90s "${launch[@]}" "$app"; then
+    exit 0
+  else
+    exit_code=$?
+    printf 'Desktop %s process exited with status %s.\n' "$scenario" "$exit_code" >&2
+    exit "$exit_code"
+  fi
+) > "$logs/$session-$1.log" 2>&1
 
 status=0
 launch_gate performance true || status=1
@@ -82,27 +99,38 @@ reduced = read_report("reduced")
 entries = performance.get("entries")
 mounted = performance.get("mounted_rows")
 simple = performance.get("simple_rendering") is True
-prefers_reduced = reduced.get("reduced_motion") is True
+performance_preference = performance.get("prefers_reduced_motion")
+reduced_preference = reduced.get("prefers_reduced_motion")
+reduced_fallback = reduced.get("reduced_motion") is True
 if entries != 10_000 or not isinstance(mounted, int) or not 1 <= mounted <= 35:
     issues.append("The gate did not verify 10,000 entries with a bounded set of mounted rows.")
-if not simple or not prefers_reduced:
-    issues.append("The simple rendering or GTK reduced-motion check did not pass.")
+if performance_preference is not False or reduced_preference is not True:
+    issues.append("WebKit must report full motion with GTK animations enabled and reduced motion with them disabled.")
+if not simple:
+    issues.append("The simple rendering check did not pass.")
+if not reduced_fallback:
+    issues.append("The system reduced-motion fallback did not pass.")
 
 frames = []
-for name, key in (("Scan and scroll", "scan_and_scroll"), ("Flush vortex", "vortex")):
+for name, key in (("Idle", "idle"), ("Scan and scroll", "scan_and_scroll"), ("Flush vortex", "vortex")):
     metrics = performance.get(key) or {}
+    p50 = metrics.get("p50_ms")
     p95 = metrics.get("p95_ms")
     count = metrics.get("frames", 0)
-    if not isinstance(p95, (float, int)) or not math.isfinite(p95) or not 0 < p95 < 16.7 or count < 30:
+    below_limit = isinstance(p95, (float, int)) and math.isfinite(p95) and 0 < p95 < 16.7
+    if key != "idle" and (not below_limit or count < 30):
         issues.append(f"{name} must have at least 30 frame intervals and p95 below 16.7 ms.")
-    frames.append(f"| {name} | {count} | {f'{p95:.3f}' if p95 is not None else 'Missing'} |")
+    frames.append(f"| {name} | {count} | {p50 if p50 is not None else 'Missing'} | {p95 if p95 is not None else 'Missing'} |")
 
 summary = "\n".join([
-    f"### Linux desktop gate ({session})", "", "| Phase | Frame intervals | p95 frame time (ms) |",
-    "| --- | ---: | ---: |", *frames, "",
+    f"### Linux desktop gate ({session})", "", "| Phase | Frame intervals | p50 (ms) | p95 (ms) |",
+    "| --- | ---: | ---: | ---: |", *frames, "",
+    "Intervals use WebKit requestAnimationFrame timestamps. Idle is a diagnostic baseline.",
     f"Scanned rows {entries}, peak mounted rows {mounted}.",
-    f"Simple rendering {'passed' if simple else 'failed'}. GTK reduced motion {'passed' if prefers_reduced else 'failed'}.",
-    "Software rendering on a hosted runner. NVIDIA hardware was unavailable.", "",
+    f"Simple rendering {'passed' if simple else 'failed'}. System reduced-motion fallback {'passed' if reduced_fallback else 'failed'}.",
+    f"WebKit reported prefers-reduced-motion={performance_preference} with GTK animations enabled and "
+    f"{reduced_preference} with GTK animations disabled.",
+    "Hosted software rendering. Physical 60 Hz displays and NVIDIA hardware were unavailable.", "",
     *(f"- {issue}" for issue in issues), "",
 ])
 print(summary)
