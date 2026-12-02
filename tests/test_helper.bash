@@ -23,6 +23,7 @@ setup() {
     PIP_CACHE_DIR HOMEBREW_CACHE PRE_COMMIT_HOME GRADLE_USER_HOME CARGO_HOME
   unset CCS_INTERRUPT_PIDS CCS_DOCKER_ROTATE_ENDPOINT CCS_FAKE_MOUNT GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
   unset CLEANCODESHIT_UV_FORCE CLEANCODESHIT_UV_LOCK_TIMEOUT CCS_UV_LOCK CCS_UV_NO_FORCE CCS_UV_PRUNE_STATUS
+  unset CCS_NPM_CLEAN_ERROR CCS_NPM_REPLACEMENT CCS_TEST_STDOUT_TTY
   HOME="$CASE_ROOT/home"
   XDG_CACHE_HOME="$HOME/.cache"
   XDG_CONFIG_HOME="$HOME/.config"
@@ -59,8 +60,8 @@ ccs() {
   "${BASH_UNDER_TEST:-bash}" "$PRODUCT" "$@"
 }
 
-# Substitute only the stdin TTY test so small scripted replies can exercise the
-# real interactive selection and confirmation code on Git Bash as well as Unix.
+# Substitute stdin's TTY test so scripted replies exercise interactive input.
+# Cases that test output on a terminal can also substitute stdout's TTY test.
 ccs_confirm() {
   local answer="$1"
   shift
@@ -69,7 +70,10 @@ ccs_confirm() {
   # shellcheck disable=SC2016
   printf '%s\n' "$answer" | "${BASH_UNDER_TEST:-bash}" -c '
     function [ {
-      if [[ "${1:-}" = -t && "${2:-}" = 0 ]]; then return 0; fi
+      if [[ "${1:-}" = -t ]]; then
+        if [[ "${2:-}" = 0 ]]; then return 0; fi
+        if [[ "${2:-}" = 1 && "${CCS_TEST_STDOUT_TTY:-}" = 1 ]]; then return 0; fi
+      fi
       builtin [ "$@"
     }
     product=$1; shift

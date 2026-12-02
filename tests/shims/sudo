@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# shellcheck source=_log.sh
+. "$(dirname -- "$0")/_log.sh"
+ccs_shim_log sudo "$@"
+# Bash's privileged retry is disabled. Any attempted escalation fails the fixture.
+exit 97

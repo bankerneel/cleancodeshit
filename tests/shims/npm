@@ -11,5 +11,16 @@ case " $* " in
       sleeper=$!
       printf '%s %s\n' "$$" "$sleeper" >"$CCS_INTERRUPT_PIDS"
       wait "$sleeper"
+    fi
+    if [ -n "${CCS_NPM_REPLACEMENT:-}" ]; then
+      case "$HOME:$CCS_NPM_REPLACEMENT" in
+        "${BATS_TEST_TMPDIR:?}/home:$HOME/"*) ;;
+        *) exit 97 ;;
+      esac
+      mv -- "$HOME/.npm" "$HOME/npm-original" && mv -- "$CCS_NPM_REPLACEMENT" "$HOME/.npm" || exit 98
+    fi
+    if [ -n "${CCS_NPM_CLEAN_ERROR:-}" ]; then
+      printf 'npm error EACCES: permission denied, unlink %s\n' "$CCS_NPM_CLEAN_ERROR" >&2
+      exit 1
     fi ;;
 esac

@@ -102,6 +102,21 @@ Forced pruning targets unused entries. It bypasses uv's in-use check and can dis
 
 Other flags: `--no-color` (also `NO_COLOR=1`), `--ascii` (also `CLEANCODESHIT_ASCII=1`), `-h` / `--help`, and `-V` / `--version`.
 
+### Files owned by root
+
+If a selected cache still holds entries owned by another user or blocked by directory permissions, the result shows `needs admin` and the size still held. `>=` marks the bytes that could be measured in a partially readable cache. The private run log names the affected catalog paths.
+
+Automatic admin retries are disabled in the Bash CLI. A cache directory or mount can change between a shell path check and recursive deletion. `--no-sudo` suppresses the manual recovery hint.
+
+For the default npm cache, check the reported path first. If `~/.npm` is your own npm cache and it contains files left by a past `sudo npm` run, npm recommends restoring your ownership, then running cleanup again as your regular user.
+
+```sh
+sudo chown -R "$(id -u):$(id -g)" ~/.npm
+cleancodeshit --select npm
+```
+
+On macOS, you can enable Touch ID for your own `sudo` commands. If `/etc/pam.d/sudo_local` is absent, copy `/etc/pam.d/sudo_local.template` to that path with admin rights. Then use `sudoedit /etc/pam.d/sudo_local` to uncomment `auth sufficient pam_tid.so`.
+
 ## Items
 
 Every ID, exact path, action, and official source is listed in [docs/items.md](docs/items.md).
