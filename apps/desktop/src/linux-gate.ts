@@ -277,7 +277,7 @@ export async function runGate(desktop: Desktop, firstRenderOpportunity: number, 
       report.scan_input_ms = scan.total;
       report.scan_handler_ms = scan.handler;
       report.scroll_input_ms = (await scrollInput).total;
-      report.entries = Number(byId("amount-label").textContent?.split("/")[0]);
+      report.entries = desktop.itemCount;
       assert(list.viewport.scrollHeight >= 10_000 * 52, "The virtual list did not contain the full fixture.");
       assert(list.viewport.clientHeight > 0, "The virtual list had no visible viewport.");
       assert(scrolledBeforeInput >= 44, "The scan did not scroll the virtual list.");

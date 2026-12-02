@@ -32,6 +32,14 @@ const scanStatusLabels: Record<Item["status"], string> = {
   unavailable: "Unavailable", incomplete: "Incomplete",
 };
 const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+const shown = new WeakMap<Node, string>();
+
+// Skip DOM writes that would not change the text, so a coalesced batch only dirties what moved.
+function setText(node: Node, text: string): void {
+  if (shown.get(node) === text) return;
+  shown.set(node, text);
+  node.textContent = text;
+}
 const sizeFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 
 export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
@@ -79,7 +87,14 @@ export class Desktop {
   private typedNeeded = false;
   private lastAction: Promise<void> = Promise.resolve();
 
-  constructor(private readonly catalog: SampleItem[] | null) {
+  // The native scan and the gate fixture share one row layout and one size accounting path.
+  private readonly detailed: boolean;
+  private allocatedSum = 0;
+  private allocatedKnown = 0;
+  private allocatedUnknown = 0;
+
+  constructor(private readonly catalog: SampleItem[] | null, gate = false) {
+    this.detailed = catalog === null || gate;
     if (catalog) {
       byId("preview-label").textContent = "Simulation preview. Uses sample data and leaves your files untouched.";
       byId("title").textContent = "Scan sample caches";
@@ -108,6 +123,10 @@ export class Desktop {
 
   settled(): Promise<void> {
     return this.lastAction;
+  }
+
+  get itemCount(): number {
+    return this.items.size;
   }
 
   private updateMotion(): void {
@@ -159,23 +178,27 @@ export class Desktop {
   }
 
   private setMetric(value: number | null, label: string): void {
-    byId("amount").textContent = bytes(value);
-    byId("amount-label").textContent = label;
+    setText(byId("amount"), bytes(value));
+    setText(byId("amount-label"), label);
+  }
+
+  // Add or remove one item's measured allocation, so a batch never rescans every item.
+  private account(item: Item, sign: 1 | -1): void {
+    if (!hasMeasurement(item)) return;
+    if (item.totals.allocated_bytes === null) this.allocatedUnknown += sign;
+    else {
+      this.allocatedKnown += sign;
+      this.allocatedSum += sign * item.totals.allocated_bytes;
+    }
   }
 
   private setLiveMetric(): void {
-    let allocated: number | null = null;
-    let unknown = false;
-    for (const item of this.items.values()) {
-      if (!hasMeasurement(item)) continue;
-      if (item.totals.allocated_bytes === null) unknown = true;
-      else allocated = (allocated ?? 0) + item.totals.allocated_bytes;
-    }
+    const allocated = this.allocatedKnown > 0 ? this.allocatedSum : null;
     this.setMetric(this.scanBytes, `Logical size / ${this.scanned}/${this.items.size} checked`);
     const amount = byId("allocated-amount");
-    amount.textContent = unknown && allocated !== null
+    setText(amount, this.allocatedUnknown > 0 && allocated !== null
       ? `Allocated size ${bytes(allocated)} (partial)`
-      : `Allocated size ${bytes(allocated)}`;
+      : `Allocated size ${bytes(allocated)}`);
     amount.hidden = false;
   }
 
@@ -197,8 +220,9 @@ export class Desktop {
         case "item_done": {
           const item = this.items.get(event.item_id);
           if (!item) break;
-          this.scanBytes += this.catalog ? measured(event) - measured(item.totals)
-            : event.logical_bytes - item.totals.logical_bytes;
+          this.account(item, -1);
+          this.scanBytes += this.detailed ? event.logical_bytes - item.totals.logical_bytes
+            : measured(event) - measured(item.totals);
           item.totals = event;
           if (event.type === "item_done") {
             this.scanned++;
@@ -207,6 +231,7 @@ export class Desktop {
           } else {
             item.status = "scanning";
           }
+          this.account(item, 1);
           break;
         }
         case "clean_progress":
@@ -241,8 +266,8 @@ export class Desktop {
       }
     }
     if (this.phase === "scan") {
-      if (this.catalog) this.setMetric(this.scanBytes, `${this.scanned}/${this.items.size} sample items checked`);
-      else this.setLiveMetric();
+      if (this.detailed) this.setLiveMetric();
+      else this.setMetric(this.scanBytes, `${this.scanned}/${this.items.size} sample items checked`);
       this.list.invalidate();
     } else {
       if (lastCleanProgress) {
@@ -264,12 +289,13 @@ export class Desktop {
     this.danger.value = "";
     this.scanned = 0;
     this.scanBytes = 0;
+    this.allocatedSum = this.allocatedKnown = this.allocatedUnknown = 0;
     this.diskBefore = null;
     this.diskAfter = null;
     const sample = this.catalog !== null;
     this.setPhase("scan", sample ? "Scanning sample caches" : "Scanning developer caches",
       sample ? "Sample sizes update as items are checked." : "Checking supported locations in your home.");
-    if (!sample) {
+    if (this.detailed) {
       this.list.setRows([]);
       this.setLiveMetric();
     }
@@ -367,6 +393,7 @@ export class Desktop {
     const needsAdmin = items.filter(item => item.held !== undefined);
     byId("admin").hidden = needsAdmin.length === 0;
     byId("admin-held").textContent = `${bytes(needsAdmin.reduce((sum, item) => sum + (item.held ?? 0), 0))} held in ${needsAdmin.length} sample item${needsAdmin.length === 1 ? "" : "s"}.`;
+    byId("allocated-amount").hidden = true;
     this.setMetric(this.freed, dryRun ? "Freed in dry run" : "Simulated space freed");
     this.list.setRows(items);
     this.endRun("Scan again");
@@ -390,7 +417,7 @@ export class Desktop {
     value.className = "value";
     const logical = document.createElement("div");
     const allocated = document.createElement("small");
-    if (!this.catalog) value.append(logical, allocated);
+    value.append(logical, allocated);
     node.append(risk, count, check, name, value);
     name.style.gridColumn = "2";
     let row: Row | undefined;
@@ -437,7 +464,7 @@ export class Desktop {
         if (check.hidden !== hidden) check.hidden = hidden;
         if (check.disabled !== disabled) check.disabled = disabled;
         status.classList.toggle("held", updated.held !== undefined);
-        if (!this.catalog) {
+        if (this.detailed && this.phase !== "result") {
           const label = updated.status === "complete" ? updated.info.group : scanStatusLabels[updated.status];
           status.title = status.textContent = updated.detail ? `${label} - ${updated.detail}` : label;
           const measured = hasMeasurement(updated);
@@ -446,12 +473,14 @@ export class Desktop {
         } else if (this.phase === "result") {
           status.textContent = updated.held !== undefined ? `Needs admin · ${bytes(updated.held)} held`
             : updated.outcome ? outcomeLabels[updated.outcome] : "Pending when stopped";
-          value.textContent = updated.outcome === "dry_run" ? bytes(measured(updated.totals)) + " est."
+          logical.textContent = updated.outcome === "dry_run" ? bytes(measured(updated.totals)) + " est."
             : updated.outcome ? bytes(updated.freed) : "…";
+          allocated.textContent = "";
         } else {
           status.textContent = updated.detail ?? (updated.status === "waiting" ? "Waiting" : updated.status === "scanning"
             ? "Scanning" : updated.status === "complete" ? updated.info.group : updated.status);
-          value.textContent = updated.status === "waiting" ? "…" : updated.status === "unavailable" ? "" : bytes(measured(updated.totals));
+          logical.textContent = updated.status === "waiting" ? "…" : updated.status === "unavailable" ? "" : bytes(measured(updated.totals));
+          allocated.textContent = "";
         }
       },
     };
@@ -495,8 +524,9 @@ async function start(): Promise<void> {
   try {
     const preview = await invoke<{ items: SampleItem[]; mode: "live" | "demo" | "linux_gate" }>("preview_catalog");
     if (preview.mode !== "live" && !preview.items.length) throw new Error("empty catalog");
+    const gate = preview.mode === "linux_gate";
     const desktop = new Desktop(preview.mode === "live" ? null
-      : preview.mode === "linux_gate" ? gateCatalog(preview.items) : preview.items);
+      : gate ? gateCatalog(preview.items) : preview.items, gate);
     if (preview.mode === "linux_gate") {
       const interactive = performance.now();
       const { runGate } = await import("./linux-gate.ts");
