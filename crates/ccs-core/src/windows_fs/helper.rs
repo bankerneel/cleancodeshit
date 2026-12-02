@@ -88,7 +88,7 @@ fn authorize_and_delete(
             "manifest SID or profile does not match the authenticated Windows user",
         ));
     }
-    let home = WindowsHome::pin(&principal.profile)?;
+    let home = WindowsHome::pin(principal.profile.as_os_str().into())?;
     preflight(&home, &manifest)?;
     for target in &manifest.targets {
         let (parent, name) = verified_parent(&home, target)?;

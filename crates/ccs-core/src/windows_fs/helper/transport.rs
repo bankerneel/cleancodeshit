@@ -87,7 +87,7 @@ pub(super) fn launch(bytes: &[u8]) -> HelperResult<()> {
     let folder = executable
         .parent()
         .ok_or(HelperError::Refused("missing executable directory"))?;
-    let binary_dir = WindowsHome::pin(folder.as_os_str())?;
+    let binary_dir = WindowsHome::pin(folder.to_path_buf())?;
     let binary_name = filename(OsStr::new("cleancodeshit.exe"))?;
     let pinned = &binary_dir.root.pinned;
     let expected = pinned.lookup(&binary_name, true)?;
