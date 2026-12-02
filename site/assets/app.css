@@ -241,22 +241,23 @@ h1,h2{font-family:var(--display);font-weight:400;text-transform:uppercase;letter
 
 @media (prefers-reduced-motion:no-preference){
   @supports (animation-timeline:view()) and (timeline-scope:--roll-tl){
-    .rollwrap{timeline-scope:--roll-tl}
-    .roll{view-timeline:--roll-tl block}
-    .sheets{animation:roll-unroll linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .roll__end{animation:roll-spin linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .roll-edge{animation:roll-edge-move linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .sheet:nth-child(1){animation:roll-settle-1 linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .sheet:nth-child(2){animation:roll-settle-2 linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .sheet:nth-child(3){animation:roll-settle-3 linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
+    .rollwrap[data-roll-css]{timeline-scope:--roll-tl}
+    .rollwrap[data-roll-css] .roll{view-timeline:--roll-tl block}
+    .rollwrap[data-roll-css] .sheets{animation:roll-unroll linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
+    .rollwrap[data-roll-css] .roll__end{animation:roll-spin linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
+    .rollwrap[data-roll-css] .roll-edge{animation:roll-edge-move linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
+    .rollwrap[data-roll-css] .sheet:nth-child(1){animation:roll-settle-1 linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
+    .rollwrap[data-roll-css] .sheet:nth-child(2){animation:roll-settle-2 linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
+    .rollwrap[data-roll-css] .sheet:nth-child(3){animation:roll-settle-3 linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
   }
-  .rollwrap[data-roll-js="1"] .sheets,.rollwrap[data-roll-js="1"] .roll__end,.rollwrap[data-roll-js="1"] .roll-edge,.rollwrap[data-roll-js="1"] .sheet{animation:none}
   .rollwrap[data-roll-js="1"] .sheets{clip-path:inset(0 0 calc((1 - var(--roll-p,1)) * 100%) 0)}
   .rollwrap[data-roll-js="1"] .roll__end{transform:rotate(calc(var(--roll-p,1) * var(--roll-turns,2.2turn)))}
   .rollwrap[data-roll-js="1"] .roll-edge{transform:translateY(calc((var(--roll-p,1) - 1) * 100%));opacity:clamp(0,min(var(--roll-p,1) * 14,(1 - var(--roll-p,1)) * 10),1)}
   .rollwrap[data-roll-js="1"] .sheet:nth-child(1){--settle:clamp(0,(var(--roll-p,1) - .28) / .08,1);transform:translateY(calc((1 - var(--settle)) * -2px))}
   .rollwrap[data-roll-js="1"] .sheet:nth-child(2){--settle:clamp(0,(var(--roll-p,1) - .60) / .08,1);transform:translateY(calc((1 - var(--settle)) * -2px))}
   .rollwrap[data-roll-js="1"] .sheet:nth-child(3){--settle:clamp(0,(var(--roll-p,1) - .90) / .10,1);transform:translateY(calc((1 - var(--settle)) * -2px))}
+  .rollwrap:focus-within .sheets{animation:none;clip-path:none}
+  .rollwrap:focus-within .roll-edge{display:none}
 }
 
 footer{background:var(--ink2);border-top:1px solid var(--line2);padding:56px 0 64px}

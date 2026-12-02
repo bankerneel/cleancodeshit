@@ -1436,7 +1436,9 @@
   }
 
   if (!reduce && rollwrap && rollEl && sheetsEl) {
-    if (!supportsViewTimeline) {
+    if (supportsViewTimeline) {
+      rollwrap.setAttribute('data-roll-css', '1');
+    } else {
       rollwrap.setAttribute('data-roll-js', '1');
       window.addEventListener('scroll', scheduleRoll, { passive: true });
     }

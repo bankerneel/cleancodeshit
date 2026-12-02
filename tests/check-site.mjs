@@ -555,18 +555,27 @@ async function checkGeometry(origin, version) {
       assert(tr === 'none' || (m && Math.abs(parseFloat(m[1])) < 0.01), 'JS fallback sheet did not settle: ' + tr);
     }
 
-    // No-JS check: still unrolls when scrolled into view via CSS animation-timeline
+    // With scripting disabled the paper is fully visible at every scroll position.
     await send('Emulation.setScriptExecutionDisabled', { value: true });
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
     await navigate(origin + '/index.html');
-    await evalAsync(`(() => {
+    const noJsStates = await evalAsync(`(() => {
       const rw = document.getElementById('rollwrap');
       const top = rw.getBoundingClientRect().top + window.scrollY;
-      window.scrollTo({ top: Math.round(top - window.innerHeight * 0.2), behavior: 'instant' });
+      const states = [];
+      for (const frac of [0.92, 0.55, 0.20]) {
+        window.scrollTo({ top: Math.round(top - window.innerHeight * frac), behavior: 'instant' });
+        states.push({
+          clipPath: getComputedStyle(rw.querySelector('.sheets')).clipPath,
+          rollTransform: getComputedStyle(rw.querySelector('.roll__end')).transform,
+          edgeOpacity: getComputedStyle(rw.querySelector('.roll-edge')).opacity,
+        });
+      }
+      return states;
     })()`);
-    await new Promise((r) => setTimeout(r, 150));
-    const noJsClip = await evalAsync(`(() => getComputedStyle(document.querySelector('#rollwrap .sheets')).clipPath)()`);
-    assert(noJsClip === 'none' || /inset\(0px 0px 0(?:%|px)/.test(noJsClip), 'no-JS sheets must be unrolled when scrolled in: ' + noJsClip);
+    for (const state of noJsStates) {
+      assert.deepEqual(state, { clipPath: 'none', rollTransform: 'none', edgeOpacity: '0' });
+    }
 
     assert.deepEqual(problems, [], 'Console/runtime errors during geometry checks');
   } finally {
