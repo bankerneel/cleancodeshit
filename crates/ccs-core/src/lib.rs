@@ -10,9 +10,9 @@ pub mod elevated_delete;
 mod live;
 pub mod run;
 mod scan;
-pub mod volume;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix_fs;
+pub mod volume;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod walker;
 #[cfg(windows)]

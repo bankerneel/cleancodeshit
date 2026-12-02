@@ -284,6 +284,9 @@ mod tests {
             display_path("`$(npm config get cache)/_cacache`, default `~/.npm/_cacache`"),
             "$(npm config get cache)/_cacache, default ~/.npm/_cacache"
         );
-        assert_eq!(display_path(&"a".repeat(500)).chars().count(), MAX_PATH_CHARS);
+        assert_eq!(
+            display_path(&"a".repeat(500)).chars().count(),
+            MAX_PATH_CHARS
+        );
     }
 }
