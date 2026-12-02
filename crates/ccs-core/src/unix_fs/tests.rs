@@ -133,6 +133,28 @@ fn refuses_shared_writable_parent() {
     assert!(file.exists());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn refuses_darwin_allow_acl_on_delete_parent() {
+    let (_space, path, home) = fixture();
+    let cache = path.join("cache");
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("file"), b"keep").unwrap();
+    let directory = home.root().open_dir("cache".as_ref()).unwrap();
+    let approved = directory.inspect("file".as_ref()).unwrap();
+    let status = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone allow add_file,delete_child"])
+        .arg(&cache)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(matches!(
+        directory.delete_verified("file".as_ref(), approved),
+        Err(FsError::SharedWritableDirectory)
+    ));
+    assert_eq!(fs::read(cache.join("file")).unwrap(), b"keep");
+}
+
 #[test]
 fn reports_bytes_still_held_on_permission_denial() {
     let (_space, path, home) = fixture();

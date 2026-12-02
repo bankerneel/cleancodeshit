@@ -217,10 +217,26 @@ impl PinnedDirectory {
     fn verify_chain(&self, deleting: bool) -> Result<()> {
         let mut child = self;
         let mut within_home = true;
-        while let Some(parent) = &child.parent {
-            if deleting && within_home && (fs::fstat(&child.fd)?.st_mode & 0o022 != 0) {
-                return Err(FsError::SharedWritableDirectory);
+        let mut trusted_child_owner = false;
+        loop {
+            if deleting {
+                let stat = fs::fstat(&child.fd)?;
+                let trusted_owner = stat.st_uid == 0 || stat.st_uid == getuid().as_raw();
+                let sticky_system_ancestor = !within_home
+                    && stat.st_uid == 0
+                    && stat.st_mode & 0o1000 != 0
+                    && trusted_child_owner;
+                if !trusted_owner
+                    || (stat.st_mode & 0o022 != 0 && !sticky_system_ancestor)
+                    || sys::has_allow_acl(&child.fd)?
+                {
+                    return Err(FsError::SharedWritableDirectory);
+                }
+                trusted_child_owner = trusted_owner;
             }
+            let Some(parent) = &child.parent else {
+                return Ok(());
+            };
             let reopened = sys::directory(&parent.directory.fd, &parent.name, parent.within_home)
                 .map_err(changed_if_missing)?;
             if metadata(&fs::fstat(&reopened)?)?.identity != child.identity {
@@ -229,7 +245,6 @@ impl PinnedDirectory {
             within_home = parent.within_home;
             child = &parent.directory;
         }
-        Ok(())
     }
 }
 

@@ -246,6 +246,7 @@ pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
 pub(super) enum Open {
     Directory,
     Inspect,
+    Launch,
     Delete,
 }
 
@@ -264,6 +265,7 @@ pub(super) fn open_child(parent: &OwnedHandle, name: &[u16], usage: Open) -> Res
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         ),
         Open::Inspect => (0, FILE_SHARE_READ | FILE_SHARE_WRITE),
+        Open::Launch => (FILE_EXECUTE, FILE_SHARE_READ),
         Open::Delete => (DELETE, FILE_SHARE_READ),
     };
     let mut result = null_mut();

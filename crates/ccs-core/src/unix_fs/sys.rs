@@ -89,6 +89,70 @@ pub(super) fn entries(directory: &OwnedFd) -> Result<fs::Dir> {
     Ok(fs::Dir::new(readable)?)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn has_allow_acl(_directory: &OwnedFd) -> Result<bool> {
+    // The group mode bits include the effective POSIX ACL mask on Linux.
+    Ok(false)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn has_allow_acl(directory: &OwnedFd) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_int = 2;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> *mut libc::c_void;
+        fn acl_get_entry(
+            acl: *mut libc::c_void,
+            id: libc::c_int,
+            entry: *mut *mut libc::c_void,
+        ) -> libc::c_int;
+        fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_int) -> libc::c_int;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+
+    // SAFETY: this is a live directory descriptor. A non-null ACL is owned
+    // by this function and stays live for every lookup below.
+    let acl = unsafe { acl_get_fd_np(directory.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(false)
+        } else {
+            Err(error.into())
+        };
+    }
+    let mut index = ACL_FIRST_ENTRY;
+    let result = loop {
+        let mut entry = ptr::null_mut();
+        // SAFETY: acl owns each returned entry. The out-pointer is writable.
+        if unsafe { acl_get_entry(acl, index, &mut entry) } != 0 {
+            let error = io::Error::last_os_error();
+            break if error.raw_os_error() == Some(libc::EINVAL) {
+                Ok(false)
+            } else {
+                Err(error.into())
+            };
+        }
+        let mut tag = 0;
+        // SAFETY: a successful lookup returned an entry within the live ACL.
+        if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+            break Err(io::Error::last_os_error().into());
+        }
+        if tag != ACL_EXTENDED_DENY {
+            break Ok(true);
+        }
+        index = ACL_NEXT_ENTRY;
+    };
+    // SAFETY: the ACL is owned and no entry is used after freeing it.
+    unsafe { acl_free(acl) };
+    result
+}
+
 pub(super) fn account_home(uid: u32) -> Result<PathBuf> {
     let mut user = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut storage = vec![0_u8; 1024];

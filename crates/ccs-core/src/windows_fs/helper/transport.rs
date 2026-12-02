@@ -89,7 +89,7 @@ pub(super) fn launch(bytes: &[u8]) -> io::Result<()> {
         return Err(refused("the executable is not a verified local NTFS file"));
     }
     let _binary_handle = pinned
-        .open_verified(&binary_name, sys::Open::Inspect, expected)
+        .open_verified(&binary_name, sys::Open::Launch, expected)
         .map_err(io::Error::other)?;
     pinned.verify_chain().map_err(io::Error::other)?;
     let sid = user_sid(&process_token()?)?;
