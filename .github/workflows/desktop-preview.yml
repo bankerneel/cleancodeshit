@@ -85,6 +85,9 @@ jobs:
           set -eu
           npm ci
           npm test
+      - name: Verify brand asset sizes and packaging config
+        shell: bash
+        run: node apps/desktop/scripts/verify-package-icons.mjs assets
       - name: Bundle preview with local Tauri CLI
         id: package
         working-directory: apps/desktop
@@ -104,6 +107,27 @@ jobs:
           expected=x86_64
           if [ "$CCS_TARGET" = aarch64-apple-darwin ]; then expected=arm64; fi
           test "$(lipo -archs "$bundle/Contents/MacOS/cleancodeshit-desktop")" = "$expected"
+      - name: Verify Windows application and installer icon resources
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          installers=("target/$CCS_TARGET/release/bundle/nsis/"*.exe)
+          test "${#installers[@]}" -eq 1
+          node apps/desktop/scripts/verify-package-icons.mjs windows \
+            "target/$CCS_TARGET/release/cleancodeshit-desktop.exe" "${installers[0]}"
+      - name: Verify macOS app icon and DMG background read-only
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          dmgs=("target/$CCS_TARGET/release/bundle/dmg/"*.dmg)
+          test "${#dmgs[@]}" -eq 1
+          mount="$RUNNER_TEMP/ccs-dmg-mount"
+          mkdir -p "$mount"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "${dmgs[0]}"
+          trap 'hdiutil detach "$mount" -force' EXIT
+          node apps/desktop/scripts/verify-package-icons.mjs macos "$mount" "$mount/Clean Code Shit.app"
       - name: Verify Linux installer files
         if: runner.os == 'Linux'
         shell: bash

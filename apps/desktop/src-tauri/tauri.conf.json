@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Clean Code Shit | Simulation Preview",
+        "title": "Clean Code Shit",
         "width": 990,
         "height": 760,
         "minWidth": 620,
@@ -29,12 +29,35 @@
   },
   "bundle": {
     "active": true,
-    "icon": ["../../../assets/brand/icon-192.png", "../../../assets/brand/icon-512.png", "../../../assets/brand/favicon.ico", "icons/icon.icns"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ],
     "resources": {
       "../../../LICENSE": "licenses/cleancodeshit.txt",
       "../../../site/assets/fonts/LICENSE-archivo-black.txt": "licenses/archivo-black.txt",
       "../../../site/assets/fonts/LICENSE-ibm-plex-mono.txt": "licenses/ibm-plex-mono.txt"
     },
-    "macOS": { "minimumSystemVersion": "14.0", "signingIdentity": "-" }
+    "macOS": {
+      "minimumSystemVersion": "14.0",
+      "signingIdentity": "-",
+      "dmg": {
+        "background": "icons/dmg-background.png",
+        "windowSize": { "width": 660, "height": 400 }
+      }
+    },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "installMode": "currentUser"
+      }
+    }
   }
 }
