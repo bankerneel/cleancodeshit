@@ -145,7 +145,7 @@
 
     var noop = {
       setHighlights: function () {}, setPreview: function () {}, flush: function () { return []; },
-      reset: function () {}, getItems: function () { return []; }
+      reset: function () {}, getItems: function () { return []; }, refreshZones: function () {}
     };
     if (!ctx) return noop;
 
@@ -154,9 +154,13 @@
     var seq = 0, pickSeq = 0, bag = [], pools = { safe: [], caution: [], danger: [], stale: [] };
     var highlighted = Object.create(null), preview = null;
     var targetFill = .15, spawnBudget = 0, slabPlaced = false;
-    var running = false, raf = 0, last = 0, covered = false, resizeT = 0, lastScrollY = 0;
-    var stages = [], stageIndex = -1, flushTop = Infinity;
+    var running = false, raf = 0, scrollRaf = 0, last = 0, covered = false, resizeT = 0, lastScrollY = 0;
+    var stages = [], stageIndex = -1, flushTop = Infinity, opaqueTop = Infinity;
+    var zones = [], termZone = null, ZONE_PAD = 8;
     var opaqueStart = document.querySelector('.opaque');
+    var flushEl = document.getElementById('flush');
+    var flushResultEl = flushEl ? flushEl.querySelector('.flush__result') : null;
+    var termEl = document.getElementById('term');
     var sprites = new Map(), glowUntil = 0;
     var onSlabLand = opts.onSlabLand;
     var measureCtx = document.createElement('canvas').getContext('2d');
@@ -508,11 +512,13 @@
       ctx.restore();
     }
 
-    function drawChip(it, now) {
+    function drawChip(it, now, vpZones) {
+      var x = it.fx == null ? it.x : it.fx;
+      if (chipHitsZone(it, x, it.y, vpZones)) return;
       var bright = preview && it.risk !== 'danger' && preview(it);
       var alpha = preview ? (bright ? 1 : .18)
         : it.risk === 'danger' || it.slab ? .9 : it.risk === 'caution' ? .72 : .6;
-      drawItem(it, it.fx == null ? it.x : it.fx, it.y, it.a, 1, alpha, glowAt(it, now));
+      drawItem(it, x, it.y, it.a, 1, alpha, glowAt(it, now));
     }
 
     function drawSpiral(v, fade) {
@@ -544,9 +550,10 @@
 
     function draw(now) {
       if (!W || !H) return;
+      var vpZones = activeZones(lastScrollY);
       ctx.clearRect(0, 0, W, H);
-      for (var i = 0; i < items.length; i++) drawChip(items[i], now);
-      for (var i = 0; i < falling.length; i++) drawChip(falling[i], now);
+      for (var i = 0; i < items.length; i++) drawChip(items[i], now, vpZones);
+      for (var i = 0; i < falling.length; i++) drawChip(falling[i], now, vpZones);
       for (var i = 0; i < dust.length; i++) {
         var p = dust[i];
         ctx.globalAlpha = Math.max(0, p.life);
@@ -637,6 +644,7 @@
     function kick() {
       var now = performance.now();
       if (reduce || covered || document.hidden || running || !active(now)) return;
+      if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
       running = true;
       last = now;
       raf = requestAnimationFrame(tick);
@@ -644,13 +652,120 @@
 
     function stop() {
       if (raf) cancelAnimationFrame(raf);
+      if (scrollRaf) cancelAnimationFrame(scrollRaf);
       raf = 0;
+      scrollRaf = 0;
       running = false;
+    }
+
+    function requestDraw() {
+      if (running || covered || scrollRaf) return;
+      scrollRaf = requestAnimationFrame(function () {
+        scrollRaf = 0;
+        if (!running && !covered) draw(performance.now());
+      });
+    }
+
+    function cacheZones() {
+      var y = window.scrollY;
+      var next = [];
+      function pushEl(el, fixed) {
+        if (!el) return;
+        var r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return;
+        next.push({
+          fixed: !!fixed,
+          left: r.left,
+          right: r.right,
+          top: fixed ? r.top : r.top + y,
+          bottom: fixed ? r.bottom : r.bottom + y
+        });
+      }
+      if (flushEl) {
+        pushEl(flushEl.querySelector('.flush__intro'), false);
+        pushEl(flushEl.querySelector('.dual'), false);
+        pushEl(flushEl.querySelector('.legend'), false);
+        pushEl(flushEl.querySelector('.stale-toggle'), false);
+        flushEl.querySelectorAll('#danger-items .danger-item, #danger-items .danger-more').forEach(function (chip) {
+          pushEl(chip, false);
+        });
+        var again = document.getElementById('again');
+        if (again && !again.hidden) pushEl(again, false);
+        var confirm = document.getElementById('danger-confirm');
+        if (confirm && confirm.childElementCount) pushEl(confirm, confirm.hasAttribute('data-pile'));
+      }
+      zones = next;
+
+      if (termEl && flushEl && flushResultEl) {
+        var tr = termEl.getBoundingClientRect();
+        var rr = flushResultEl.getBoundingClientRect();
+        var fr = flushEl.getBoundingClientRect();
+        var cs = getComputedStyle(termEl);
+        var fcs = getComputedStyle(flushEl);
+        var sticky = cs.position === 'sticky';
+        var stickyTop = sticky ? (parseFloat(cs.top) || 88) : 0;
+        var padBottom = parseFloat(fcs.paddingBottom) || 0;
+        var lift = parseFloat(termEl.style.getPropertyValue('--term-lift')) || 0;
+        termZone = tr.width > 0 && tr.height > 0 ? {
+          left: tr.left,
+          right: tr.right,
+          height: tr.height,
+          flowTop: rr.top + y,
+          maxTop: fr.bottom + y - padBottom - tr.height,
+          sticky: sticky,
+          stickyTop: stickyTop,
+          lift: lift
+        } : null;
+      } else {
+        termZone = null;
+      }
+    }
+
+    function activeZones(y) {
+      var out = [];
+      for (var i = 0; i < zones.length; i++) {
+        var z = zones[i];
+        var t = z.fixed ? z.top : z.top - y;
+        var b = z.fixed ? z.bottom : z.bottom - y;
+        if (b + ZONE_PAD <= 0 || t - ZONE_PAD >= H || z.right + ZONE_PAD <= 0 || z.left - ZONE_PAD >= W) continue;
+        out.push({ left: z.left, right: z.right, top: t, bottom: b });
+      }
+      if (termZone) {
+        var top = termZone.sticky
+          ? Math.min(termZone.maxTop - y, Math.max(termZone.stickyTop, termZone.flowTop - y))
+          : (termZone.flowTop - y);
+        top += termZone.lift;
+        var bottom = top + termZone.height;
+        if (bottom + ZONE_PAD > 0 && top - ZONE_PAD < H && termZone.right + ZONE_PAD > 0 && termZone.left - ZONE_PAD < W) {
+          out.push({ left: termZone.left, right: termZone.right, top: top, bottom: bottom });
+        }
+      }
+      return out;
+    }
+
+    function chipHitsZone(it, x, y, vpZones) {
+      if (!vpZones || !vpZones.length) return false;
+      var hw = it.w * .5, hh = it.h * .5;
+      var ew = hw, eh = hh;
+      if (it.a) {
+        var ca = Math.abs(Math.cos(it.a)), sa = Math.abs(Math.sin(it.a));
+        ew = hw * ca + hh * sa;
+        eh = hw * sa + hh * ca;
+      }
+      var cx = x + hw, cy = y + hh;
+      var l = cx - ew, r = cx + ew, t = cy - eh, b = cy + eh;
+      for (var i = 0; i < vpZones.length; i++) {
+        var z = vpZones[i];
+        if (r > z.left - ZONE_PAD && l < z.right + ZONE_PAD && b > z.top - ZONE_PAD && t < z.bottom + ZONE_PAD) {
+          return true;
+        }
+      }
+      return false;
     }
 
     /* All sections from the first opaque section through the footer are contiguous. */
     function updateCoverage(y) {
-      var full = y >= flushTop && opaqueStart.getBoundingClientRect().top <= 0;
+      var full = y >= flushTop && opaqueTop <= y;
       if (full === covered) return;
       covered = full;
       if (covered) stop(); else kick();
@@ -688,6 +803,9 @@
         };
       });
       flushTop = document.getElementById('flush').getBoundingClientRect().top + y;
+      opaqueTop = opaqueStart ? opaqueStart.getBoundingClientRect().top + y : Infinity;
+      lastScrollY = y;
+      cacheZones();
       stageIndex = -1;
       selectStage(y);
       updateCoverage(y);
@@ -738,7 +856,12 @@
       updateCoverage(y);
       var stage = selectStage(y);
       if (y >= flushTop && y - dy < flushTop && opts.onReachFlush) opts.onReachFlush();
-      if (dy <= 0 || y >= flushTop || covered || vortex || pendingDone) return;
+      if (dy <= 0 || y >= flushTop || covered || vortex || pendingDone) {
+        if (!covered && !running) {
+          if (reduce) draw(performance.now()); else requestDraw();
+        }
+        return;
+      }
       spawnBudget += dy * .03;
       var allowance = Math.min(6, Math.floor(spawnBudget));
       spawnBudget %= 1;
@@ -750,6 +873,8 @@
       if (added) {
         onChange(getItems());
         if (reduce) draw(performance.now()); else kick();
+      } else if (!running) {
+        if (reduce) draw(performance.now()); else requestDraw();
       }
     }
 
@@ -766,16 +891,22 @@
     }
 
     function debugItems() {
-      var snapshot = items.map(function (it) { return snapshotOf(it, it.x, it.y, true); });
-      falling.forEach(function (it) { snapshot.push(snapshotOf(it, it.fx == null ? it.x : it.fx, it.y, false)); });
+      var vpZones = activeZones(lastScrollY);
+      var snapshot = items.map(function (it) {
+        return snapshotOf(it, it.x, it.y, true, !chipHitsZone(it, it.x, it.y, vpZones));
+      });
+      falling.forEach(function (it) {
+        var x = it.fx == null ? it.x : it.fx;
+        snapshot.push(snapshotOf(it, x, it.y, false, !chipHitsZone(it, x, it.y, vpZones)));
+      });
       if (vortex) vortex.parts.forEach(function (part) {
-        if (part.k < 1) snapshot.push(snapshotOf(part.it, part.x, part.y, false));
+        if (part.k < 1) snapshot.push(snapshotOf(part.it, part.x, part.y, false, true));
       });
       return Object.freeze(snapshot);
     }
 
-    function snapshotOf(it, x, y, settled) {
-      return Object.freeze({ label: it.label, risk: it.risk, x: x, y: y, w: it.w, h: it.h, settled: settled });
+    function snapshotOf(it, x, y, settled, visible) {
+      return Object.freeze({ label: it.label, risk: it.risk, x: x, y: y, w: it.w, h: it.h, settled: settled, visible: visible });
     }
 
     function init() {
@@ -866,8 +997,16 @@
         heights = new Float32Array(cols);
         seedHero();
         onChange(getItems());
+        cacheZones();
+        draw(performance.now());
       },
-      getItems: getItems
+      getItems: getItems,
+      refreshZones: function () {
+        cacheZones();
+        if (!covered && !running) {
+          if (reduce) draw(performance.now()); else requestDraw();
+        }
+      }
     };
   }
 
@@ -1051,11 +1190,13 @@
         more.addEventListener('click', function () {
           dangerPage = (dangerPage + 1) % pageCount;
           paint();
+          pile.refreshZones();
           dangerList.querySelector('.danger-more').focus({ preventScroll: true });
         });
         dangerList.appendChild(more);
       }
       paint();
+      pile.refreshZones();
     }
 
     /* ---------- tiny inline confirm form ---------- */
@@ -1065,6 +1206,7 @@
       delete dangerConfirm.dataset.pile;
       if (restoreFocus && returnFocus) returnFocus.focus({ preventScroll: true });
       returnFocus = null;
+      pile.refreshZones();
     }
 
     function placeDangerPrompt() {
@@ -1072,6 +1214,7 @@
       if (!viewport || !dangerConfirm.hasAttribute('data-pile')) return;
       var inset = Math.max(0, innerHeight - viewport.height - viewport.offsetTop);
       dangerConfirm.style.setProperty('--keyboard-inset', inset + 'px');
+      pile.refreshZones();
     }
     window.visualViewport?.addEventListener('resize', placeDangerPrompt, { passive: true });
     window.visualViewport?.addEventListener('scroll', placeDangerPrompt, { passive: true });
@@ -1122,6 +1265,7 @@
       });
 
       input.focus({ preventScroll: !trigger });
+      pile.refreshZones();
     }
 
     /* ---------- terminal transcript, grouped by registered CLI item ---------- */
@@ -1158,11 +1302,13 @@
       summary.innerHTML = '<span class="tot">Freed: ' + fmt(sumTenths(removed)) + '</span>' +
         '<span>Disk free: ' + fmt(SAMPLE_CAPACITY - before) + ' &gt; ' + fmt(SAMPLE_CAPACITY - after) + '</span>';
       summary.hidden = false;
+      pile.refreshZones();
     }
 
     function revealResult() {
       if (singleColumn.matches) {
         if (!reduce) term.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        pile.refreshZones();
         return;
       }
       // Keep the result clear even if a control was pressed low in the viewport.
@@ -1170,8 +1316,10 @@
       var bottom = term.getBoundingClientRect().bottom;
       if (bottom <= capLine - 12) return;
       term.style.setProperty('--term-lift', (capLine - 12 - bottom) + 'px');
+      pile.refreshZones();
       window.addEventListener('scroll', function () {
         term.style.removeProperty('--term-lift');
+        pile.refreshZones();
       }, { once: true, passive: true });
     }
 
@@ -1190,6 +1338,7 @@
         busy = false;
         buttons.forEach(function (b) { b.disabled = false; });
         againBtn.hidden = false;
+        pile.refreshZones();
         queueMicrotask(revealResult);
       });
 
@@ -1234,6 +1383,7 @@
       summary.replaceChildren();
       summary.hidden = true;
       term.style.removeProperty('--term-lift');
+      pile.refreshZones();
       window.scrollTo({ top: 0, behavior: 'instant' });
     });
 
@@ -1251,20 +1401,58 @@
   });
 
   /* ---------- toilet roll unroll ---------- */
-  var sheets = document.querySelectorAll('.sheet');
-  var sio = new IntersectionObserver(function (entries) {
-    entries.forEach(function (e) {
-      if (!e.isIntersecting) return;
-      sheets.forEach(function (s, i) { setTimeout(function () { s.classList.add('in'); }, reduce ? 0 : i * 260); });
-      sio.disconnect();
-    });
-  }, { threshold: 0.2 });
-  sio.observe(document.querySelector('.sheets'));
+  var rollwrap = document.getElementById('rollwrap');
+  var rollEl = rollwrap ? rollwrap.querySelector('.roll') : null;
+  var sheetsEl = rollwrap ? rollwrap.querySelector('.sheets') : null;
+  var supportsViewTimeline = typeof CSS !== 'undefined' && CSS.supports &&
+    CSS.supports('animation-timeline', 'view()') &&
+    CSS.supports('timeline-scope', '--roll-tl') &&
+    CSS.supports('animation-range', 'cover 14% cover 68%');
+  var rollStartY = 0, rollEndY = 1, rollRaf = 0, rollResizeT = 0;
+
+  function measureRoll() {
+    if (!rollwrap || !rollEl || !sheetsEl) return;
+    var vh = window.innerHeight;
+    var y = window.scrollY;
+    var rollDocTop = rollwrap.getBoundingClientRect().top + y;
+    var sheetsH = sheetsEl.offsetHeight;
+    var rollD = rollEl.offsetHeight || 84;
+    var turns = sheetsH / (Math.PI * rollD);
+    rollwrap.style.setProperty('--roll-turns', turns.toFixed(4) + 'turn');
+    rollStartY = rollDocTop - vh * 0.85;
+    rollEndY = Math.min(rollDocTop - vh * 0.25, Math.max(rollStartY + 1, document.documentElement.scrollHeight - vh));
+  }
+
+  function paintRoll() {
+    rollRaf = 0;
+    if (!rollwrap) return;
+    var p = (window.scrollY - rollStartY) / Math.max(1, rollEndY - rollStartY);
+    if (p < 0) p = 0; else if (p > 1) p = 1;
+    rollwrap.style.setProperty('--roll-p', p.toFixed(4));
+  }
+
+  function scheduleRoll() {
+    if (!rollRaf) rollRaf = requestAnimationFrame(paintRoll);
+  }
+
+  if (!reduce && rollwrap && rollEl && sheetsEl) {
+    if (!supportsViewTimeline) {
+      rollwrap.setAttribute('data-roll-js', '1');
+      window.addEventListener('scroll', scheduleRoll, { passive: true });
+    }
+    window.addEventListener('resize', function () {
+      clearTimeout(rollResizeT);
+      rollResizeT = setTimeout(function () {
+        measureRoll();
+        if (!supportsViewTimeline) paintRoll();
+      }, 160);
+    }, { passive: true });
+  }
 
   /* copy buttons */
   document.querySelectorAll('[data-copy]').forEach(function (b) {
     b.addEventListener('click', function () {
-      var text = document.getElementById(b.getAttribute('data-copy')).innerText;
+      var text = document.getElementById(b.getAttribute('data-copy')).textContent;
       function ok() { b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1400); }
       function fallback() {
         var ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
@@ -1289,6 +1477,18 @@
       onSlabLand: function () { showToast(true); },
       onReachFlush: function () { showToast(false); }
     });
+    var origRefresh = pile.refreshZones;
+    pile.refreshZones = function () {
+      origRefresh();
+      if (!reduce && rollwrap && rollEl && sheetsEl) {
+        measureRoll();
+        if (!supportsViewTimeline) paintRoll();
+      }
+    };
     controls = createFlushControls({ pile: pile, setUsed: setUsed, showToast: showToast });
+    if (!reduce && rollwrap && rollEl && sheetsEl) {
+      measureRoll();
+      if (!supportsViewTimeline) paintRoll();
+    }
   });
 })();

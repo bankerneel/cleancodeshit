@@ -174,30 +174,35 @@
         <button type="button" class="copy" data-copy="brew">Copy</button>
       </div>
       <h3 class="install-manual">Manual install</h3>
-      <div class="rollwrap">
-        <div class="roll" aria-hidden="true"></div>
-        <div class="sheets">
-          <div class="sheet">
-            <p class="sn">sheet 1 of 3</p>
-            <h3>Download the release</h3>
-            <pre id="s1">u=https://github.com/bankerneel/cleancodeshit/releases/download/v1.3.0
-curl -fsSL -O "$u/cleancodeshit"      -O "$u/cleancodeshit.sha256"      -O "$u/install.sh"</pre>
-            <div class="row"><span>Three files, one folder.</span><button type="button" class="copy" data-copy="s1">Copy</button></div>
-          </div>
-          <div class="sheet">
-            <p class="sn">sheet 2 of 3</p>
-            <h3>Check the checksum</h3>
-            <pre id="s2">shasum -a 256 -c cleancodeshit.sha256   <span class="c"># macOS</span>
+      <div class="rollwrap" id="rollwrap">
+        <div class="roll" aria-hidden="true"><span class="roll__end"></span></div>
+        <div class="sheets-stage">
+          <div class="sheets">
+            <div class="sheet">
+              <p class="sn">sheet 1 of 3</p>
+              <h3>Download the release</h3>
+              <pre id="s1">u=https://github.com/bankerneel/cleancodeshit/releases/download/v1.3.0
+curl -fsSL -O "$u/cleancodeshit" \
+  -O "$u/cleancodeshit.sha256" \
+  -O "$u/install.sh"</pre>
+              <div class="row"><span>Three files, one folder.</span><button type="button" class="copy" data-copy="s1">Copy</button></div>
+            </div>
+            <div class="sheet">
+              <p class="sn">sheet 2 of 3</p>
+              <h3>Check the checksum</h3>
+              <pre id="s2">shasum -a 256 -c cleancodeshit.sha256   <span class="c"># macOS</span>
 sha256sum -c cleancodeshit.sha256       <span class="c"># Linux</span></pre>
-            <div class="row"><span>Both print <b>cleancodeshit: OK</b>.</span><button type="button" class="copy" data-copy="s2">Copy</button></div>
-          </div>
-          <div class="sheet">
-            <p class="sn">sheet 3 of 3</p>
-            <h3>Install, then look first</h3>
-            <pre id="s3">bash install.sh
+              <div class="row"><span>Both print <b>cleancodeshit: OK</b>.</span><button type="button" class="copy" data-copy="s2">Copy</button></div>
+            </div>
+            <div class="sheet">
+              <p class="sn">sheet 3 of 3</p>
+              <h3>Install, then look first</h3>
+              <pre id="s3">bash install.sh
 cleancodeshit --dry-run</pre>
-            <div class="row"><span>Installs to <b>~/.local/bin</b>; links <b>ccsh</b> when included and free.</span><button type="button" class="copy" data-copy="s3">Copy</button></div>
+              <div class="row"><span>Installs to <b>~/.local/bin</b>; links <b>ccsh</b> when included and free.</span><button type="button" class="copy" data-copy="s3">Copy</button></div>
+            </div>
           </div>
+          <div class="roll-edge" aria-hidden="true"></div>
         </div>
       </div>
       <div class="package-install">
