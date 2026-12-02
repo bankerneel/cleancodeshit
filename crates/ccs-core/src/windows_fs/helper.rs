@@ -197,6 +197,7 @@ fn verified_parent(
         Directory {
             pinned,
             removable: false,
+            cancel: None,
         },
         filename(OsStr::new(leaf))?,
     ))

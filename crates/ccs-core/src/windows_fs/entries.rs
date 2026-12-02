@@ -3,6 +3,8 @@ use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::OwnedHandle;
 
+use crate::run::CancellationToken;
+
 use super::{
     Directory, DirectoryEntry, EntryMetadata, FileIdentity, FsError, Opened, Removed, Result,
     ensure_standard_user, entry_kind, is_git_component, is_unsafe_attributes, sys, validate_name,
@@ -139,7 +141,8 @@ impl Iterator for Entries<'_> {
         if self.finished {
             return None;
         }
-        self.next_checked(&|| false)
+        let cancel = self.directory.cancel.clone();
+        self.next_checked(&|| cancel.as_ref().is_some_and(CancellationToken::is_cancelled))
     }
 }
 

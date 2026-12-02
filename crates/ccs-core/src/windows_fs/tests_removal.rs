@@ -462,3 +462,37 @@ fn the_per_home_cleanup_lock_is_exclusive_and_released_on_drop() {
         .lock_cleanup()
         .expect("the lock is released when the run ends");
 }
+
+#[test]
+fn a_cancel_token_travels_with_a_directory_and_stops_its_own_iterator() {
+    let (_temp, home) = fixture();
+    let sub = home.join("sub");
+    fs::create_dir_all(sub.join("child")).unwrap();
+    for index in 0..150 {
+        fs::write(sub.join(format!("image-{index:03}.vhdx")), b"x").unwrap();
+    }
+    fs::write(sub.join("zz-plain.txt"), b"plain").unwrap();
+    let handle = pin(&home);
+    let token = crate::run::CancellationToken::default();
+    let mut directory = handle
+        .root()
+        .open_dir(OsStr::new("sub"))
+        .unwrap()
+        .with_cancel(&token);
+
+    // Not cancelled: the plain iterator lists the file and the child.
+    let listed = directory.entries().unwrap().count();
+    assert_eq!(listed, 2);
+
+    // Cancelled: the very first record stops the plain `Iterator`, which is
+    // what the walker uses, even though nearly every record would be skipped.
+    token.cancel();
+    let first = directory.entries().unwrap().next();
+    assert!(matches!(first, Some(Err(FsError::Cancelled))), "{first:?}");
+
+    // Directories opened from it carry the same token.
+    let child = directory.open_dir(OsStr::new("child")).unwrap();
+    let mut child = child;
+    let first = child.entries().unwrap().next();
+    assert!(matches!(first, Some(Err(FsError::Cancelled))), "{first:?}");
+}

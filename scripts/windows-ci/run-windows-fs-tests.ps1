@@ -139,6 +139,7 @@ $standardTests = @(
     'windows_fs::tests_removal::a_directory_that_refuses_delete_access_can_still_be_listed_but_is_never_disposed'
     'windows_fs::tests_removal::enumeration_asks_for_cancellation_for_every_record_including_skipped_ones'
     'windows_fs::tests_removal::the_per_home_cleanup_lock_is_exclusive_and_released_on_drop'
+    'windows_fs::tests_removal::a_cancel_token_travels_with_a_directory_and_stops_its_own_iterator'
 )
 $helperServer = 'windows_fs::helper::tests::hosted_server'
 $helperClient = 'windows_fs::helper::tests::hosted_client'

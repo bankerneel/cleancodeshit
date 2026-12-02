@@ -386,8 +386,11 @@ fn measure(
             entries: 1,
         });
     }
+    // The token travels with the directory, so a cancel is seen inside the
+    // enumeration of every directory the measurement walks, not only between
+    // entries.
     let directory = match parent.open_dir(leaf) {
-        Ok(directory) => directory,
+        Ok(directory) => directory.with_cancel(cancel),
         Err(error) => return Measured::Incomplete(error.to_string()),
     };
     if directory.identity() != identity {

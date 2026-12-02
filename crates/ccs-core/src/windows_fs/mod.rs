@@ -43,6 +43,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 pub use entries::Entries;
 
+use crate::run::CancellationToken;
+
 const BACKSLASH: u16 = b'\\' as u16;
 const COLON: u16 = b':' as u16;
 const DOT: u16 = b'.' as u16;
@@ -230,6 +232,7 @@ impl WindowsHome {
             root: Directory {
                 pinned: current,
                 removable: false,
+                cancel: None,
             },
             profile,
         })
@@ -368,6 +371,9 @@ pub struct Directory {
     /// Opened with delete access, so this same handle can be disposed once the
     /// directory is empty.
     removable: bool,
+    /// Asked before every record an enumeration of this directory reads, and
+    /// handed to every directory opened from it.
+    cancel: Option<CancellationToken>,
 }
 
 impl Directory {
@@ -383,7 +389,16 @@ impl Directory {
         Ok(Self {
             pinned,
             removable: false,
+            cancel: self.cancel.clone(),
         })
+    }
+
+    /// Make every enumeration of this directory, and of the directories
+    /// opened from it, stop with [`FsError::Cancelled`] once `cancel` is set,
+    /// even in a run of records the enumeration skips.
+    pub(crate) fn with_cancel(mut self, cancel: &CancellationToken) -> Self {
+        self.cancel = Some(cancel.clone());
+        self
     }
 
     pub fn inspect(&self, name: &OsStr) -> Result<EntryMetadata> {
@@ -419,9 +434,18 @@ impl Directory {
         expected: FileIdentity,
         exact_kind: Option<EntryKind>,
     ) -> Result<()> {
-        // Privileged requests bind both the entry kind and the stored name.
-        self.dispose_entry(name, expected, exact_kind, exact_kind.is_some(), &|| false)
-            .map(drop)
+        // Privileged requests bind both the entry kind and the stored name. The
+        // helper reports a name that another handle keeps pending as success,
+        // as it always has, so nothing is confirmed here.
+        self.dispose_entry(
+            name,
+            expected,
+            exact_kind,
+            exact_kind.is_some(),
+            false,
+            &|| false,
+        )
+        .map(drop)
     }
 
     /// Remove one file the planner enumerated, then confirm it is gone.
@@ -443,7 +467,14 @@ impl Directory {
         }
         let name = filename(name)?;
         ensure_standard_user()?;
-        self.dispose_entry(&name, expected.identity, Some(expected.kind), exact, stop)
+        self.dispose_entry(
+            &name,
+            expected.identity,
+            Some(expected.kind),
+            exact,
+            true,
+            stop,
+        )
     }
 
     /// Open a directory that can later remove itself. The caller retains
@@ -495,7 +526,11 @@ impl Directory {
             }),
         });
         Ok(Opened {
-            directory: Directory { pinned, removable },
+            directory: Directory {
+                pinned,
+                removable,
+                cancel: self.cancel.clone(),
+            },
             blocked,
         })
     }
@@ -539,6 +574,7 @@ impl Directory {
         expected: FileIdentity,
         kind: Option<EntryKind>,
         exact: bool,
+        confirm: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Removed> {
         self.pinned.verify_chain()?;
@@ -578,9 +614,14 @@ impl Directory {
         if !sys::standard_info(&handle)?.delete_pending {
             return Err(FsError::CannotDelete);
         }
-        // Close the handle that carried the disposition, then confirm.
+        // Close the handle that carried the disposition, then confirm that the
+        // name is gone before any byte is called freed.
         drop(handle);
-        confirm_gone(&self.pinned, name, exact, freed)
+        if confirm {
+            confirm_gone(&self.pinned, name, exact, freed)
+        } else {
+            Ok(Removed { freed_bytes: freed })
+        }
     }
 
     /// A read-only or system entry can report access denied when opened for
