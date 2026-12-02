@@ -62,7 +62,7 @@ impl fmt::Display for FsError {
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
             Self::UnprivilegedParent => {
-                "the containing directory is not closed to the principal and needs no elevation"
+                "the bound directory chain is not closed to the principal"
             }
             Self::Io(error) => return error.fmt(formatter),
         })
@@ -279,13 +279,23 @@ impl PinnedDirectory {
         }
     }
 
-    /// A closed directory can be changed only by `owner`. Privileged removal
-    /// is limited to entries of such directories so the principal cannot
-    /// replace a leaf between its final identity check and `unlinkat`.
-    fn require_closed(&self, owner: u32) -> Result<()> {
-        let stat = fs::fstat(&self.fd)?;
-        if stat.st_uid != owner || stat.st_mode & 0o022 != 0 || sys::has_allow_acl(&self.fd)? {
-            return Err(FsError::UnprivilegedParent);
+    /// Every directory in the bound chain from the root down to this directory
+    /// must belong to `owner`, must not be group- or world-writable (without
+    /// sticky exemptions), and must carry no allow ACLs.
+    fn require_closed_chain(&self, owner: u32) -> Result<()> {
+        let mut current = Some(self);
+        while let Some(directory) = current {
+            let stat = fs::fstat(&directory.fd)?;
+            if stat.st_uid != owner
+                || stat.st_mode & 0o022 != 0
+                || sys::has_allow_acl(&directory.fd)?
+            {
+                return Err(FsError::UnprivilegedParent);
+            }
+            current = directory
+                .parent
+                .as_ref()
+                .map(|parent| parent.directory.as_ref());
         }
         Ok(())
     }
@@ -355,19 +365,27 @@ impl Directory {
     ) -> Result<EntryMetadata> {
         self.pinned.verify_chain_as(true, authority.principal)?;
         if let Some(owner) = authority.closed_owner {
-            self.pinned.require_closed(owner)?;
+            self.pinned.require_closed_chain(owner)?;
         }
-        let (stat, _leaf) = sys::inspect(&self.pinned.fd, name).map_err(changed_if_missing)?;
+        let (stat, leaf_fd) = sys::inspect(&self.pinned.fd, name).map_err(changed_if_missing)?;
         let actual = metadata(&stat)?;
         if actual.identity != expected.identity || actual.kind != expected.kind {
             return Err(FsError::Changed);
         }
-        // A file with another name is an alias. Privileged removal refuses it.
-        if authority.closed_owner.is_some()
-            && actual.kind == EntryKind::File
-            && link_count(&stat) != 1
-        {
-            return Err(FsError::UnsafeEntry);
+        if authority.closed_owner.is_some() {
+            if actual != expected {
+                return Err(FsError::Changed);
+            }
+            // A file with another name is an alias. Privileged removal refuses it.
+            if actual.kind == EntryKind::File && link_count(&stat) != 1 {
+                return Err(FsError::UnsafeEntry);
+            }
+            if let Some(ref fd) = leaf_fd {
+                if sys::has_allow_acl(fd)? {
+                    return Err(FsError::SharedWritableDirectory);
+                }
+            }
+            sys::check_privileged_leaf_flags(&stat)?;
         }
         Ok(actual)
     }

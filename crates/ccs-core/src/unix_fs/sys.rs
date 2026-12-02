@@ -238,7 +238,7 @@ pub(super) fn peer_uid(socket: &impl std::os::fd::AsRawFd) -> Result<u32> {
     if code != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    if length as usize != std::mem::size_of::<libc::ucred>() {
+    if length as usize != std::mem::size_of::<libc::ucred>() || credentials.uid == libc::uid_t::MAX {
         return Err(FsError::Changed);
     }
     Ok(credentials.uid)
@@ -255,7 +255,66 @@ pub(super) fn peer_uid(socket: &impl std::os::fd::AsRawFd) -> Result<u32> {
     if code != 0 {
         return Err(io::Error::last_os_error().into());
     }
+    if euid == libc::uid_t::MAX {
+        return Err(FsError::Changed);
+    }
     Ok(euid)
+}
+
+/// Inspect a root-controlled binary without following symlinks. Opens the
+/// binary descriptor when requested so ACL checks run on the pinned file.
+#[cfg(target_os = "linux")]
+pub(super) fn inspect_root_binary(
+    parent: &OwnedFd,
+    name: &CStr,
+    open_for_acl: bool,
+) -> Result<(fs::Stat, Option<OwnedFd>)> {
+    let _ = open_for_acl;
+    let child = open_child(parent, name, OFlags::PATH | OFlags::CLOEXEC, false)?;
+    let stat = fs::fstat(&child)?;
+    Ok((stat, Some(child)))
+}
+
+/// Inspect a root-controlled binary without following symlinks. Opens the
+/// binary descriptor when requested so ACL checks run on the pinned file.
+#[cfg(target_os = "macos")]
+pub(super) fn inspect_root_binary(
+    parent: &OwnedFd,
+    name: &CStr,
+    open_for_acl: bool,
+) -> Result<(fs::Stat, Option<OwnedFd>)> {
+    let stat = fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    if !open_for_acl {
+        return Ok((stat, None));
+    }
+    if fs::FileType::from_raw_mode(stat.st_mode) != fs::FileType::RegularFile {
+        return Err(FsError::UnsafeEntry);
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let opened = fs::openat(parent, name, flags, Mode::empty())?;
+    let current = fs::fstat(&opened)?;
+    if current.st_dev != stat.st_dev || current.st_ino != stat.st_ino {
+        return Err(FsError::Changed);
+    }
+    Ok((current, Some(opened)))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn check_privileged_leaf_flags(_stat: &fs::Stat) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn check_privileged_leaf_flags(stat: &fs::Stat) -> Result<()> {
+    let blocked = libc::UF_IMMUTABLE
+        | libc::SF_IMMUTABLE
+        | libc::UF_APPEND
+        | libc::SF_APPEND
+        | libc::SF_NOUNLINK;
+    if stat.st_flags & blocked != 0 {
+        return Err(FsError::NeedsElevation);
+    }
+    Ok(())
 }
 
 /// Replace the process file creation mask and return the previous mask.

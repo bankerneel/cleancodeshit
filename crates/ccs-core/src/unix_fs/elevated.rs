@@ -2,25 +2,28 @@
 //!
 //! This module is the only code that applies the Unix adapter's descriptor
 //! checks with root authority. It is a separate path from the ordinary adapter,
-//! which still refuses root. The model is the following.
+//! which still refuses root.
 //!
-//! * The launcher runs as the ordinary user, describes exact entries with the
-//!   ordinary adapter, writes a versioned, bounded manifest, and asks `sudo`,
-//!   `pkexec` or the native macOS administrator prompt to run the helper. The
-//!   launch tool and the helper must sit in a root-controlled directory chain.
-//! * The helper never trusts argv, the environment, the process tree or the
-//!   manifest for the user. It serves a one-use socket and reads the client's
-//!   effective user ID from the kernel. It takes the home from the account
-//!   database for that ID. The manifest must match both and must hash to the
-//!   digest on the approved command line.
-//! * Only entries of an approved default catalog item are removed. Each is a
-//!   file or an empty directory, identified by device and inode together with
-//!   every parent. The helper removes an entry only when its directory is owned
-//!   by root and writable by no one else, so the user cannot replace the entry
-//!   between the final identity check and `unlinkat`. An entry the user could
-//!   remove without elevation is refused.
-//! * There are no paths after the pin, no links, no mount crossings, no hard
-//!   links, no recursion and no external commands.
+//! Security model and current gate:
+//!
+//! * The unprivileged launcher describes exact entries with the ordinary
+//!   adapter, writes a versioned, bounded manifest, and validates the
+//!   installed `cleancodeshit` binary and launch tool in a root-controlled
+//!   chain.
+//! * The helper never trusts argv, the environment, the process tree, or the
+//!   manifest for the invoking user. It serves a one-use socket in a root-owned
+//!   run directory, reads the client's effective user ID from the kernel, and
+//!   derives the home directory from the account database for that ID. The
+//!   launcher independently verifies the endpoint socket and server kernel
+//!   credential (`uid == 0`). `SUDO_UID` and `PKEXEC_UID` are checked only as
+//!   supplementary consistency guards.
+//! * Containment requires proving the entire bound directory chain, leaf, and
+//!   mount/ACL/flag constraints through disposition. A root-owned immediate
+//!   parent does not protect a chain containing a user-writable ancestor such
+//!   as a standard user's home directory, because `unlinkat` is not atomic with
+//!   chain validation. Therefore all Unix launchers (`sudo`, `pkexec`, and the
+//!   macOS administrator prompt) and `run_helper` remain disabled until
+//!   full-chain containment through disposition is established.
 
 mod launcher;
 mod sha256;
@@ -61,7 +64,8 @@ const CONSENT_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long the launcher waits for the helper to exit after the receipt.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
-/// Privileged removal is limited to entries of directories owned by root.
+/// Privileged removal requires the entire bound directory chain to be owned
+/// by root with no write access by others.
 const CLOSED_OWNER: u32 = 0;
 
 /// One exact entry that the user selected. Order a directory after every
@@ -184,6 +188,16 @@ fn current_platform() -> Platform {
     }
 }
 
+fn any_launcher_enabled() -> bool {
+    [
+        Launcher::Sudo,
+        Launcher::Pkexec,
+        Launcher::MacAdministratorPrompt,
+    ]
+    .into_iter()
+    .any(Launcher::is_enabled)
+}
+
 fn manifest_name(name: &str) -> HelperResult<CString> {
     if name.len() > MAX_NAME_BYTES {
         return Err(HelperError::Refused("an entry name is too long"));
@@ -255,6 +269,7 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
     for (index, target) in manifest.targets.iter().enumerate() {
         if !(1..=MAX_COMPONENTS).contains(&target.components.len())
             || target.components.len() != target.parents.len()
+            || target.parents.contains(&target.entry.identity)
             || !identities.insert(target.entry.identity)
         {
             return Err(HelperError::Refused(
@@ -265,11 +280,12 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
             manifest_name(name)?;
         }
         authorize_scope(&catalog, target)?;
-        // An entry's descendants must be removed before the entry itself.
+        // An entry's descendants must precede the directory that holds them.
         let earlier = &manifest.targets[..index];
         if earlier.iter().any(|before| {
-            target.components.len() > before.components.len()
-                && target.components.starts_with(&before.components)
+            before.components == target.components
+                || (target.components.len() > before.components.len()
+                    && target.components.starts_with(&before.components))
         }) {
             return Err(HelperError::Refused(
                 "selected entries must precede the directory that holds them",
@@ -341,7 +357,8 @@ fn bind_principal(peer_uid: u32, manifest: &Manifest) -> HelperResult<UnixHome> 
 }
 
 /// Authenticate and verify a request without changing anything. `closed_owner`
-/// is root in production. Only the tests of the engine pass another owner.
+/// is root in production. Only tests of the non-elevated engine pass another
+/// owner when checking protocol and scope enforcement.
 fn authorize(
     bytes: &[u8],
     digest: &str,
@@ -394,7 +411,10 @@ fn ensure_root_process() -> HelperResult<()> {
 fn cross_check_launcher_environment(principal: u32) -> HelperResult<()> {
     for name in ["SUDO_UID", "PKEXEC_UID"] {
         if let Some(value) = std::env::var_os(name) {
-            let claimed = value.to_str().and_then(|text| text.parse::<u32>().ok());
+            let claimed = value
+                .to_str()
+                .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|text| text.parse::<u32>().ok());
             if claimed != Some(principal) {
                 return Err(HelperError::Refused(
                     "the launcher user disagrees with the authenticated client",
@@ -405,18 +425,25 @@ fn cross_check_launcher_environment(principal: u32) -> HelperResult<()> {
     Ok(())
 }
 
-/// The hidden helper. `endpoint` is the socket that the launcher approved and
-/// `digest` is the SHA-256 of the manifest that it approved.
+/// The hidden helper. Remains disabled until full-chain containment through
+/// disposition is established on Unix.
 pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
+    if !any_launcher_enabled() {
+        return Err(HelperError::UnsupportedPlatform);
+    }
+    run_checked(endpoint, digest)
+}
+
+fn run_checked(endpoint: &Path, digest: &str) -> HelperResult<()> {
     ensure_root_process()?;
     // A helper that a user could replace would run that user's code as root.
-    launcher::verify_root_controlled(&std::env::current_exe()?)?;
+    launcher::verify_root_controlled_helper(&std::env::current_exe()?)?;
     let digest = parse_digest(digest)?;
     let (connection, (home, manifest)) =
         transport::serve(endpoint, HANDSHAKE_TIMEOUT, |connection, deadline| {
             let bytes = connection.read_message(deadline)?;
-            let request = authorize(&bytes, digest, connection.peer_uid, CLOSED_OWNER)?;
             cross_check_launcher_environment(connection.peer_uid)?;
+            let request = authorize(&bytes, digest, connection.peer_uid, CLOSED_OWNER)?;
             connection.send_receipt()?;
             Ok(request)
         })?;
@@ -427,27 +454,33 @@ pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
     execute(&home, &manifest, authority, || !connection.launcher_stopped())
 }
 
-/// Ask the operating system for administrator rights, then have the helper at
-/// `helper` remove the selected entries. Intended for a worker thread because
-/// it waits for the user. `helper` must be an installed `cleancodeshit` in a
-/// root-controlled location. Cancelling before the helper's receipt removes
-/// nothing. Cancelling afterwards stops the helper between entries and entries
-/// already removed stay removed. Rescan after an error that is not a refusal.
+/// Request elevation for `targets` via `launcher`. Currently disabled on
+/// Linux and macOS because full-chain containment through disposition is not
+/// yet established.
 pub fn launch_unix(
     targets: Vec<SelectedEntry>,
     launcher: Launcher,
-    helper: &Path,
+    cancel: &CancellationToken,
+) -> HelperResult<()> {
+    if cancel.is_cancelled() {
+        return Err(HelperError::Cancelled);
+    }
+    if !launcher.is_enabled() {
+        return Err(launcher.availability_error());
+    }
+    launch_unix_checked(targets, launcher, cancel)
+}
+
+fn launch_unix_checked(
+    targets: Vec<SelectedEntry>,
+    launcher: Launcher,
     cancel: &CancellationToken,
 ) -> HelperResult<()> {
     super::ensure_standard_user()?;
     let tool = launcher.tool()?;
-    if helper.file_name() != Some(OsStr::new(launcher::HELPER_NAME)) {
-        return Err(HelperError::Refused(
-            "the helper executable must be named cleancodeshit",
-        ));
-    }
-    launcher::verify_root_controlled(helper)?;
-    launcher::verify_root_controlled(tool)?;
+    let helper = std::env::current_exe()?;
+    launcher::verify_root_controlled_helper(&helper)?;
+    launcher::verify_root_controlled_tool(tool)?;
 
     let home = UnixHome::open_current()?;
     let uid = getuid().as_raw();
@@ -475,7 +508,7 @@ pub fn launch_unix(
 
     let endpoint = transport::new_endpoint()?;
     let digest = sha256::hex_digest(&bytes);
-    let arguments = launcher::arguments(launcher, helper, &endpoint, &digest);
+    let arguments = launcher::arguments(launcher, &helper, &endpoint, &digest);
     let mut child = launcher::spawn(launcher, tool, &arguments)?;
     session(&mut child, launcher, &endpoint, &bytes, cancel)
 }
@@ -525,7 +558,7 @@ fn session(
     loop {
         if cancel.is_cancelled() {
             // Closing the connection tells the helper to stop between entries.
-            drop(connection.take());
+            connection = None;
         }
         match child.try_wait()? {
             Some(status) => return finish(status, cancel),

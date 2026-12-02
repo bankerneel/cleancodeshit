@@ -11,10 +11,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
-use rustix::fs::{self, AtFlags, FileType};
+use rustix::fs::{self, FileType};
 
 use crate::elevated_delete::{HelperError, HelperResult};
-use crate::unix_fs::{FsError, component, sys};
+use crate::unix_fs::{FsError, component, link_count, sys};
 
 /// The only executable name that the helper accepts.
 pub(super) const HELPER_NAME: &str = "cleancodeshit";
@@ -38,6 +38,40 @@ pub enum Launcher {
 }
 
 impl Launcher {
+    /// Whether this launch route is currently enabled on this platform.
+    ///
+    /// Both verified original-principal authentication and end-to-end
+    /// containment through `unlinkat` disposition must be established before
+    /// any route can be enabled.
+    pub fn is_enabled(self) -> bool {
+        match self {
+            Self::Sudo | Self::Pkexec | Self::MacAdministratorPrompt => false,
+        }
+    }
+
+    pub(super) fn availability_error(self) -> HelperError {
+        let reason = match self {
+            Self::Sudo if cfg!(target_os = "linux") => {
+                "sudo elevated deletion on Linux is disabled until full-chain containment through disposition is established"
+            }
+            Self::Sudo if cfg!(target_os = "macos") => {
+                "sudo elevated deletion on macOS is disabled until full-chain containment through disposition and root-only endpoint storage are established"
+            }
+            Self::Sudo => "sudo elevated deletion is unavailable on this platform",
+            Self::Pkexec if cfg!(target_os = "linux") => {
+                "pkexec elevated deletion on Linux is disabled until full-chain containment through disposition and polkit policy are established"
+            }
+            Self::Pkexec => "pkexec is only offered on Linux",
+            Self::MacAdministratorPrompt if cfg!(target_os = "macos") => {
+                "the macOS administrator prompt is disabled because it lacks root real-UID enforcement, runs through sh, and lacks full-chain containment"
+            }
+            Self::MacAdministratorPrompt => {
+                "the macOS administrator prompt is only offered on macOS"
+            }
+        };
+        HelperError::LauncherUnavailable(reason)
+    }
+
     /// Absolute path of the launch tool on this platform.
     pub(super) fn tool(self) -> HelperResult<&'static Path> {
         let path = match self {
@@ -45,20 +79,31 @@ impl Launcher {
             Self::Pkexec if cfg!(target_os = "linux") => "/usr/bin/pkexec",
             Self::MacAdministratorPrompt if cfg!(target_os = "macos") => "/usr/bin/osascript",
             Self::Pkexec | Self::MacAdministratorPrompt => {
-                return Err(HelperError::LauncherUnavailable(
-                    "this launcher is not offered on this platform",
-                ));
+                return Err(self.availability_error());
             }
         };
         Ok(Path::new(path))
     }
 }
 
-/// Require an absolute, canonical path whose every directory and final file
-/// is owned by root and writable by no one else, with no links, so no other
-/// user can replace what root is about to run.
+/// Require an installed `cleancodeshit` binary in a root-controlled chain,
+/// with no symlinks, no write access or allow ACLs, and no setuid/setgid bits.
+pub(super) fn verify_root_controlled_helper(path: &Path) -> HelperResult<()> {
+    if path.file_name() != Some(OsStr::new(HELPER_NAME)) {
+        return Err(HelperError::Refused(
+            "the helper executable must be named cleancodeshit",
+        ));
+    }
+    verify_root_controlled_inner(path, false)
+}
+
+/// Require a root-controlled system launch tool (`sudo`, `pkexec`, `osascript`).
+pub(super) fn verify_root_controlled_tool(path: &Path) -> HelperResult<()> {
+    verify_root_controlled_inner(path, true)
+}
+
 #[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
-pub(super) fn verify_root_controlled(path: &Path) -> HelperResult<()> {
+fn verify_root_controlled_inner(path: &Path, allow_setuid: bool) -> HelperResult<()> {
     let relative = path
         .as_os_str()
         .as_bytes()
@@ -76,13 +121,23 @@ pub(super) fn verify_root_controlled(path: &Path) -> HelperResult<()> {
         require_root_directory(&directory)?;
     }
     let leaf = component(OsStr::from_bytes(leaf))?;
-    let stat = fs::statat(&directory, &leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(FsError::from)?;
+    let (stat, leaf_fd) = sys::inspect_root_binary(&directory, &leaf, !allow_setuid)?;
     if FileType::from_raw_mode(stat.st_mode.into()) != FileType::RegularFile
         || stat.st_uid != 0
         || stat.st_mode & 0o022 != 0
         || stat.st_mode & 0o100 == 0
     {
         return Err(HelperError::Refused(NOT_ROOT_CONTROLLED));
+    }
+    if !allow_setuid {
+        if stat.st_mode & 0o6000 != 0 || link_count(&stat) != 1 {
+            return Err(HelperError::Refused(NOT_ROOT_CONTROLLED));
+        }
+        if let Some(ref fd) = leaf_fd {
+            if sys::has_allow_acl(fd)? {
+                return Err(HelperError::Refused(NOT_ROOT_CONTROLLED));
+            }
+        }
     }
     Ok(())
 }

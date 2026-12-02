@@ -3,15 +3,21 @@
 use std::fmt;
 use std::path::Path;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::io;
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use crate::CatalogError;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::unix_fs::FsError;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use crate::unix_fs::elevated::{Launcher, SelectedEntry, launch_unix};
+#[cfg(windows)]
+use crate::windows_fs::FsError;
 #[cfg(windows)]
 pub use crate::windows_fs::helper::{SelectedEntry, launch_windows};
-#[cfg(windows)]
-use crate::{CatalogError, windows_fs::FsError};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) type HelperResult<T> = Result<T, HelperError>;
 
 /// Failure to authorize, launch, or complete a scoped deletion request.
@@ -19,25 +25,25 @@ pub(crate) type HelperResult<T> = Result<T, HelperError>;
 #[non_exhaustive]
 pub enum HelperError {
     UnsupportedPlatform,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Refused(&'static str),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     ConsentCancelled,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     HandshakeTimedOut,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     /// Deletion may have started. Rescan before retrying.
     OutcomeUnknown,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     /// The helper exited unsuccessfully. Earlier entries may have been deleted.
     HelperExited(u32),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Catalog(CatalogError),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Filesystem(FsError),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Manifest(serde_json::Error),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Io(io::Error),
     #[cfg(windows)]
     Transport {
@@ -49,6 +55,16 @@ pub enum HelperError {
         operation: &'static str,
         status: i32,
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Cancelled,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ConsentTimedOut,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    NotElevated,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    LauncherUnavailable(&'static str),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    LauncherExited(i32),
 }
 
 impl fmt::Display for HelperError {
@@ -57,58 +73,82 @@ impl fmt::Display for HelperError {
             Self::UnsupportedPlatform => formatter.write_str(
                 "this platform has no verified transport and filesystem confinement for privileged deletion",
             ),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Refused(reason) => formatter.write_str(reason),
             #[cfg(windows)]
             Self::ConsentCancelled => formatter.write_str("Windows elevation was cancelled"),
-            #[cfg(windows)]
-            Self::HandshakeTimedOut => formatter.write_str("the local elevation handshake timed out"),
-            #[cfg(windows)]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::ConsentCancelled => formatter.write_str("elevation was cancelled"),
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            Self::HandshakeTimedOut => {
+                formatter.write_str("the local elevation handshake timed out")
+            }
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::OutcomeUnknown => {
                 formatter.write_str("elevated deletion may be incomplete; rescan before retrying")
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::HelperExited(code) => write!(
                 formatter,
                 "the elevated helper exited with code {code}; rescan before retrying"
             ),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Catalog(error) => error.fmt(formatter),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Filesystem(error) => error.fmt(formatter),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Manifest(error) => write!(formatter, "invalid elevation manifest: {error}"),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Io(error) => error.fmt(formatter),
             #[cfg(windows)]
             Self::Transport { operation, source } => write!(formatter, "{operation}: {source}"),
             #[cfg(windows)]
-            Self::Crypto { operation, status } => write!(formatter, "{operation} (NTSTATUS 0x{status:08x})"),
+            Self::Crypto { operation, status } => {
+                write!(formatter, "{operation} (NTSTATUS 0x{status:08x})")
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Cancelled => formatter.write_str("elevated deletion was cancelled"),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::ConsentTimedOut => {
+                formatter.write_str("the elevation confirmation timed out")
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::NotElevated => {
+                formatter.write_str("the elevated helper requires root privileges")
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::LauncherUnavailable(reason) => formatter.write_str(reason),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::LauncherExited(code) => {
+                write!(formatter, "the elevation launcher exited with code {code}")
+            }
         }
     }
 }
 
 impl std::error::Error for HelperError {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Catalog(error) => Some(error),
             Self::Filesystem(error) => Some(error),
             Self::Manifest(error) => Some(error),
-            Self::Io(error) | Self::Transport { source: error, .. } => Some(error),
+            Self::Io(error) => Some(error),
+            #[cfg(windows)]
+            Self::Transport { source, .. } => Some(source),
             _ => None,
         }
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl From<io::Error> for HelperError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl From<FsError> for HelperError {
     fn from(error: FsError) -> Self {
         Self::Filesystem(error)
@@ -116,13 +156,18 @@ impl From<FsError> for HelperError {
 }
 
 /// Run the internal helper against a local, authenticated manifest transport.
-/// No supported transport means no elevation and no filesystem access.
+/// No supported transport or verified containment means no elevation and no
+/// filesystem access.
 pub fn run_helper(manifest: &Path, digest: &str) -> Result<(), HelperError> {
     #[cfg(windows)]
     {
         crate::windows_fs::helper::run(manifest, digest)
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        crate::unix_fs::elevated::run(manifest, digest)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (manifest, digest);
         Err(HelperError::UnsupportedPlatform)
