@@ -159,10 +159,15 @@ fn scan_with(
     }
     cancel.check()?;
     #[cfg(windows)]
-    let evidence = backend.seal(bound)?;
+    let snapshot = match backend.seal(bound)? {
+        Some(evidence) => ScanSnapshot::new(request.run_id.clone(), items)
+            .with_sealed(live::Sealed::new(evidence)),
+        None => ScanSnapshot::new(request.run_id.clone(), items),
+    };
     #[cfg(not(windows))]
-    let evidence = live::NoEvidence;
-    Ok(ScanSnapshot::new(request.run_id.clone(), items).with_sealed(live::Sealed::new(evidence)))
+    let snapshot = ScanSnapshot::new(request.run_id.clone(), items)
+        .with_sealed(live::Sealed::new(live::NoEvidence));
+    Ok(snapshot)
 }
 
 pub(crate) fn current_platform() -> Result<Platform, RunError> {

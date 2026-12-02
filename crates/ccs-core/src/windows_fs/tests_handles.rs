@@ -286,7 +286,13 @@ fn held_directory_cannot_be_renamed() {
     let rename = fs::rename(&stable, &renamed);
     assert!(rename.is_err(), "held directory rename must fail");
     assert!(stable.is_dir(), "held directory was renamed away");
-    assert!(!renamed.exists(), "rename target appeared despite refusal");
+    assert!(
+        matches!(
+            fs::symlink_metadata(&renamed),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ),
+        "rename target appeared despite refusal"
+    );
 
     // Releasing the handle removes the block.
     drop(held);
@@ -410,7 +416,10 @@ fn locked_leaf_is_safely_refused() {
             .delete_verified(OsStr::new("locked.txt"), identity),
         "delete unlocked leaf",
     );
-    assert!(!leaf.exists());
+    assert!(matches!(
+        fs::symlink_metadata(&leaf),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    ));
 }
 
 #[test]
@@ -431,7 +440,13 @@ fn verified_file_deletion_succeeds() {
             .delete_verified(OsStr::new("doomed.txt"), metadata.identity),
         "delete verified file",
     );
-    assert!(!leaf.exists(), "verified file was not deleted");
+    assert!(
+        matches!(
+            fs::symlink_metadata(&leaf),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ),
+        "verified file was not deleted"
+    );
 }
 
 #[test]
@@ -452,7 +467,13 @@ fn verified_empty_directory_deletion_succeeds() {
             .delete_verified(OsStr::new("empty-dir"), metadata.identity),
         "delete verified empty directory",
     );
-    assert!(!empty.exists(), "verified empty directory was not deleted");
+    assert!(
+        matches!(
+            fs::symlink_metadata(&empty),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ),
+        "verified empty directory was not deleted"
+    );
 }
 
 #[test]

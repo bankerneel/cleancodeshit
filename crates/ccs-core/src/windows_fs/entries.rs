@@ -1,11 +1,13 @@
 use std::ffi::OsString;
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::OwnedHandle;
+
+use crate::run::CancellationToken;
 
 use super::{
     Directory, DirectoryEntry, EntryMetadata, FileIdentity, FsError, Result, ensure_standard_user,
-    entry_kind, is_git_component, is_unsafe_attributes, sys, validate_name,
+    entry_kind, filename, is_git_component, is_unsafe_attributes, sys, validate_name,
 };
 
 const BATCH_SIZE: usize = 32 * 1024;
@@ -18,10 +20,22 @@ pub struct Entries<'a> {
     offset: Option<usize>,
     restart: bool,
     finished: bool,
+    cancel: Option<&'a CancellationToken>,
 }
 
 impl<'a> Entries<'a> {
     pub(super) fn new(directory: &'a mut Directory) -> Self {
+        Self::inner(directory, None)
+    }
+
+    pub(super) fn new_with_cancel(
+        directory: &'a mut Directory,
+        cancel: &'a CancellationToken,
+    ) -> Self {
+        Self::inner(directory, Some(cancel))
+    }
+
+    fn inner(directory: &'a mut Directory, cancel: Option<&'a CancellationToken>) -> Self {
         Self {
             directory,
             buffer: Box::new(sys::DirectoryBuffer([0; BATCH_SIZE])),
@@ -29,11 +43,20 @@ impl<'a> Entries<'a> {
             offset: None,
             restart: true,
             finished: false,
+            cancel,
         }
+    }
+
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(FsError::Cancelled);
+        }
+        Ok(())
     }
 
     fn next_entry(&mut self) -> Result<Option<DirectoryEntry>> {
         loop {
+            self.check_cancel()?;
             let offset = match self.offset {
                 Some(offset) => offset,
                 None => {
@@ -54,6 +77,9 @@ impl<'a> Entries<'a> {
                 .ok_or(FsError::InvalidDirectoryRecord)?;
             let record = Record::parse(batch)?;
             self.offset = record.next.map(|next| offset + next);
+            #[cfg(test)]
+            super::hooks::trigger_enum_record();
+            self.check_cancel()?;
             let Some(expected) = record.metadata(self.directory.identity().volume) else {
                 continue;
             };
@@ -65,10 +91,18 @@ impl<'a> Entries<'a> {
                 match self.directory.measure_component(&name, true) {
                     Ok(measured) => measured,
                     Err(FsError::UnsafeEntry) => continue,
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        return Err(FsError::Entry {
+                            name: OsString::from_wide(&name),
+                            error: Box::new(error),
+                        });
+                    }
                 };
             if actual != expected {
-                return Err(FsError::Changed);
+                return Err(FsError::Entry {
+                    name: OsString::from_wide(&name),
+                    error: Box::new(FsError::Changed),
+                });
             }
             return Ok(Some(DirectoryEntry {
                 name: OsString::from_wide(&name),
@@ -83,18 +117,34 @@ impl<'a> Entries<'a> {
 
 impl Entries<'_> {
     pub(crate) fn open_verified_dir(&self, entry: &DirectoryEntry) -> Result<Directory> {
-        let dir = self.directory.open_dir(&entry.name)?;
-        if dir.identity() != entry.identity {
-            return Err(FsError::Changed);
-        }
-        Ok(dir)
+        let wide = filename(&entry.name)?;
+        self.directory.open_child_dir_exact(&wide, entry.identity)
+    }
+
+    pub(crate) fn open_verified_dir_for_delete(&self, entry: &DirectoryEntry) -> Result<Directory> {
+        let wide = filename(&entry.name)?;
+        self.directory
+            .open_child_dir_for_delete(&wide, entry.identity, true)
     }
 
     /// Mark one entry this enumeration returned for deletion. The identity the
     /// enumeration recorded must still match, and the directory refuses an
     /// entry that is nonempty, read-only, in use or no longer verifiable.
-    pub fn delete_verified(&self, entry: &DirectoryEntry) -> Result<()> {
-        self.directory.delete_verified(&entry.name, entry.identity)
+    #[cfg(test)]
+    pub(crate) fn delete_verified(&self, entry: &DirectoryEntry) -> Result<()> {
+        self.delete_verified_cancellable(entry, None)
+    }
+
+    pub(crate) fn delete_verified_cancellable(
+        &self,
+        entry: &DirectoryEntry,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<()> {
+        if is_git_component(entry.name.encode_wide()) {
+            return Err(FsError::UnsafeEntry);
+        }
+        self.directory
+            .delete_verified_with_cancel(&entry.name, entry.identity, cancel)
     }
 }
 
@@ -106,9 +156,11 @@ impl Iterator for Entries<'_> {
             return None;
         }
         let result = ensure_standard_user()
+            .and_then(|()| self.check_cancel())
             .and_then(|()| self.directory.pinned.verify_chain())
             .and_then(|()| self.next_entry());
-        self.finished = !matches!(result, Ok(Some(_)));
+        self.finished = matches!(result, Ok(None))
+            || matches!(&result, Err(error) if !matches!(error, FsError::Entry { .. }));
         result.transpose()
     }
 }

@@ -117,6 +117,13 @@ $standardTests = @(
     'windows_fs::tests_clean::cancellation_between_items_and_before_start_touch_nothing_more'
     'windows_fs::tests_clean::incomplete_scan_cannot_authorize_deletion'
     'windows_fs::tests_clean::evidence_from_another_home_is_refused'
+    'windows_fs::tests_clean::ordinary_scan_works_without_evidence_and_production_live_clean_is_disabled'
+    'windows_fs::tests_clean::child_directory_disposition_holds_lifetime_handle_without_drop_reopen'
+    'windows_fs::tests_clean::acl_denial_in_preflight_enumeration_and_disposition_reports_verified_held_bytes'
+    'windows_fs::tests_clean::cancellation_inside_enumeration_and_immediately_before_disposition'
+    'windows_fs::tests_clean::per_profile_lock_blocks_contention_releases_on_drop_and_recovers_abandoned'
+    'windows_fs::tests_clean::outside_hard_link_target_survives_and_allocated_bytes_match_scan'
+    'windows_fs::tests_clean::protected_policy_enforces_git_at_mutation_and_refuses_special_entries'
 )
 $helperServer = 'windows_fs::helper::tests::hosted_server'
 $helperClient = 'windows_fs::helper::tests::hosted_client'

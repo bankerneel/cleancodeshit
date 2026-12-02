@@ -1,12 +1,17 @@
 //! Windows live cleanup through verified handles.
 //!
-//! A scan binds, for each direct-deletion item, the home-relative name and the
-//! file identity of every component of each root it resolved. Cleanup reopens
-//! that chain handle by handle, refuses anything whose identity differs, and
-//! removes entries one at a time with [`Directory::delete_verified`]. That call
-//! rechecks the pinned parent chain and the entry's identity and attributes
-//! before it sets a delete disposition on the verified handle. There is no
-//! path-based deletion anywhere in this module and no fallback to one.
+//! When enabled, a scan retains lifetime-bound handles for the original
+//! profile, ancestor directories (without delete sharing) and each bound
+//! catalog root leaf. Cleanup keeps those lifetime handles open while
+//! acquiring the delete-bound handle (with no drop/reopen gap across child
+//! directory disposition or root deletion) under an exclusive per-profile lock.
+//! There is no path-based deletion anywhere in this module and no fallback to one.
+//!
+//! Production live direct deletion currently stays disabled because Windows
+//! standard user-mode opens cannot block concurrent `FILE_WRITE_ATTRIBUTES`
+//! handles from changing protected attributes (including attaching a junction
+//! or offline flag) before unlink or inspect `FILE_ATTRIBUTE_RECALL_ON_OPEN` on
+//! the open handle itself.
 //!
 //! Entries the adapter does not enumerate are never touched. They are reparse
 //! points (links, junctions, mounts), cloud placeholders and offline data,
@@ -23,7 +28,8 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::PathBuf;
+use std::os::windows::io::OwnedHandle;
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
@@ -33,9 +39,13 @@ use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
 use crate::walker;
 use crate::windows_fs::{
-    Directory, DirectoryEntry, Entries, EntryKind, FileIdentity, FsError, Principal, WindowsHome,
-    current_principal,
+    Directory, DirectoryEntry, Entries, EntryKind, FileIdentity, FsError, Principal, ProfileLock,
+    WindowsHome, current_principal,
 };
+
+/// Explicit statement of the Windows user-mode limit that keeps production
+/// live direct deletion disabled for now.
+pub(crate) const NATIVE_ATTRIBUTE_LIMIT: &str = "Windows direct deletion stays disabled because standard user-mode opens cannot block concurrent FILE_WRITE_ATTRIBUTES handles or detect FILE_ATTRIBUTE_RECALL_ON_OPEN on the handle before unlink; use --dry-run";
 
 /// A direct-deletion item binds at most this many roots.
 const MAX_ROOTS_PER_ITEM: usize = 8;
@@ -49,25 +59,23 @@ const MAX_DISPLAY_PATHS: usize = 8;
 const MAX_DISPLAY_CHARS: usize = 240;
 const MAX_MEASURE_WORKERS: usize = 4;
 
-/// The principal, home and root identities a scan sealed into its snapshot.
+/// The principal, pinned home and root lifetime bindings a scan sealed into its
+/// snapshot.
 #[derive(Debug)]
 pub(crate) struct Evidence {
     principal: Principal,
-    profile: PathBuf,
-    home: FileIdentity,
+    home: WindowsHome,
     items: HashMap<String, ItemEvidence>,
 }
 
 impl Evidence {
     pub(crate) fn new(
         principal: Principal,
-        profile: PathBuf,
-        home: FileIdentity,
+        home: WindowsHome,
         items: HashMap<String, ItemEvidence>,
     ) -> Self {
         Self {
             principal,
-            profile,
             home,
             items,
         }
@@ -92,31 +100,41 @@ impl ItemEvidence {
 }
 
 /// A catalog-resolved root: each component's name and file identity, from the
-/// first name below the home to the leaf.
+/// first name below the home to the leaf, plus a pinned parent directory chain
+/// and an open lifetime pin on the leaf object.
 #[derive(Debug)]
 pub(crate) struct RootBinding {
     names: Vec<OsString>,
     identities: Vec<FileIdentity>,
     kind: EntryKind,
+    parent: Directory,
+    leaf_pin: Mutex<Option<OwnedHandle>>,
 }
 
 impl RootBinding {
+    pub(crate) fn fits_depth(names: &[OsString], identities: &[FileIdentity]) -> bool {
+        !names.is_empty()
+            && names.len() <= MAX_ROOT_DEPTH
+            && names.len() == identities.len()
+            && !names.iter().any(|name| is_git(name))
+    }
+
     pub(crate) fn new(
         names: Vec<OsString>,
         identities: Vec<FileIdentity>,
         kind: EntryKind,
+        parent: Directory,
+        leaf_pin: OwnedHandle,
     ) -> Option<Self> {
-        if names.is_empty()
-            || names.len() > MAX_ROOT_DEPTH
-            || names.len() != identities.len()
-            || names.iter().any(|name| is_git(name))
-        {
+        if !Self::fits_depth(&names, &identities) {
             return None;
         }
         Some(Self {
             names,
             identities,
             kind,
+            parent,
+            leaf_pin: Mutex::new(Some(leaf_pin)),
         })
     }
 
@@ -155,13 +173,24 @@ fn is_git(name: &OsStr) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
 }
 
-/// The Windows adapter: the current account's home, pinned again at cleanup.
+/// The Windows adapter: the current account's home, pinned again at cleanup
+/// under an exclusive per-profile lock.
 pub(crate) struct Windows {
     home: WindowsHome,
+    _profile_lock: ProfileLock,
+    disposition_enabled: bool,
 }
 
 impl Windows {
-    fn bind(home: WindowsHome, evidence: &Evidence) -> Result<Self, RunError> {
+    pub(crate) fn available_ok() -> bool {
+        false
+    }
+
+    fn bind(
+        home: WindowsHome,
+        evidence: &Evidence,
+        disposition_enabled: bool,
+    ) -> Result<Self, RunError> {
         let principal =
             current_principal().map_err(|error| RunError::Refused(error.to_string()))?;
         if principal != evidence.principal {
@@ -169,36 +198,68 @@ impl Windows {
                 "the account running cleanup is not the account that scanned".to_owned(),
             ));
         }
-        if home.profile() != evidence.profile {
+        evidence.home.verify().map_err(|_| {
+            RunError::Refused(
+                "the scanned home directory changed or became unreadable since the scan".to_owned(),
+            )
+        })?;
+        home.verify().map_err(|_| {
+            RunError::Refused("the home directory could not be verified".to_owned())
+        })?;
+        if home.profile() != evidence.home.profile() {
             return Err(RunError::Refused(
                 "the profile differs from the one that was scanned".to_owned(),
             ));
         }
-        if home.root().identity() != evidence.home {
+        if home.root().identity() != evidence.home.root().identity() {
             return Err(RunError::Refused(
                 "the home directory changed since the scan".to_owned(),
             ));
         }
-        Ok(Self { home })
+        let profile_lock = ProfileLock::acquire(evidence.home.root().identity())
+            .map_err(|error| RunError::Refused(error.to_string()))?;
+        Ok(Self {
+            home,
+            _profile_lock: profile_lock,
+            disposition_enabled,
+        })
     }
 
-    /// Bind a fixture home. Tests only: production always pins the account's
-    /// own profile, and there is no switch that changes that.
+    /// Bind a fixture home. Tests only: production always stays disabled due to
+    /// the documented Windows user-mode protected-attribute limit.
     #[cfg(test)]
     pub(crate) fn fixture(path: &std::path::Path, evidence: &Evidence) -> Result<Self, RunError> {
         let home = WindowsHome::open_fixture(path)
             .map_err(|error| RunError::Refused(error.to_string()))?;
-        Self::bind(home, evidence)
+        Self::bind(home, evidence, true)
+    }
+
+    /// Bind a fixture home with production disposition gating preserved, to test
+    /// fail-closed behavior under `live::run`.
+    #[cfg(test)]
+    pub(crate) fn fixture_fail_closed(
+        path: &std::path::Path,
+        evidence: &Evidence,
+    ) -> Result<Self, RunError> {
+        Self::available()?;
+        let home = WindowsHome::open_fixture(path)
+            .map_err(|error| RunError::Refused(error.to_string()))?;
+        Self::bind(home, evidence, false)
     }
 }
 
 impl LiveBackend for Windows {
     type Evidence = Evidence;
 
+    fn available() -> Result<(), RunError> {
+        Err(RunError::Refused(NATIVE_ATTRIBUTE_LIMIT.to_owned()))
+    }
+
     fn open(evidence: &Evidence) -> Result<Self, RunError> {
+        Self::available()?;
         let home =
             WindowsHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
-        Self::bind(home, evidence)
+        Self::bind(home, evidence, Self::available_ok())
     }
 
     fn is_bound(evidence: &Evidence, item_id: &str) -> bool {
@@ -211,6 +272,9 @@ impl LiveBackend for Windows {
         item_id: &str,
         control: &mut Control<'_>,
     ) -> ItemReport {
+        if !self.disposition_enabled {
+            return ItemReport::skipped(NATIVE_ATTRIBUTE_LIMIT);
+        }
         let Some(item) = evidence.items.get(item_id) else {
             return ItemReport::skipped("the scan did not bind verified target identities");
         };
@@ -222,92 +286,153 @@ impl LiveBackend for Windows {
             if state.cancelled {
                 break;
             }
-            self.clean_root(root, control, &mut state);
+            self.clean_root(evidence, root, control, &mut state);
         }
         state.report()
     }
 }
 
-/// Why a bound root was not cleaned.
-enum Stop {
-    Gone,
-    Skip(String),
-}
-
 /// The measurement of a root through verified handles.
 enum Measured {
     Gone,
-    Present(Totals),
+    Present {
+        totals: Totals,
+        denied_in_tree: bool,
+    },
     Changed,
+    Denied,
     Incomplete(String),
     Cancelled,
 }
 
 impl Windows {
-    fn clean_root(&self, root: &RootBinding, control: &mut Control<'_>, state: &mut ItemState) {
-        let chain = match self.open_parent(root) {
-            Ok(chain) => chain,
-            Err(Stop::Gone) => {
-                state.gone += 1;
-                return;
+    fn clean_root(
+        &self,
+        evidence: &Evidence,
+        root: &RootBinding,
+        control: &mut Control<'_>,
+        state: &mut ItemState,
+    ) {
+        if control.cancelled() {
+            state.cancelled = true;
+            return;
+        }
+        if !root.parent.descends_from(evidence.home.root())
+            || root.parent.identity()
+                != root
+                    .identities
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .copied()
+                    .unwrap_or_else(|| self.home.root().identity())
+        {
+            state.skip(format!(
+                "a parent of {} does not match the scanned home",
+                root.display()
+            ));
+            return;
+        }
+        if let Err(error) = root.parent.verify_chain() {
+            match error {
+                FsError::Cancelled => state.cancelled = true,
+                FsError::Io(io_err) if io_err.kind() == io::ErrorKind::NotFound => state.gone += 1,
+                error if error.is_permission_denied() => {
+                    state.record_denied(&root.display(), 0);
+                }
+                FsError::Changed => {
+                    state.skip(format!("a parent of {} changed since the scan", root.display()));
+                }
+                error => {
+                    state.skip(format!("{} could not be reopened: {error}", root.display()));
+                }
             }
-            Err(Stop::Skip(reason)) => {
-                state.skip(reason);
-                return;
-            }
-        };
-        let parent = chain.as_ref().unwrap_or(self.home.root());
+            return;
+        }
+        let parent = &root.parent;
         let leaf = root.leaf();
         let Some(identity) = root.leaf_identity() else {
             state.skip("the bound root has no identity".to_owned());
             return;
         };
 
-        let before = match measure(parent, leaf, root, identity, control.cancel()) {
-            Measured::Present(totals) => totals,
-            Measured::Gone => {
-                state.gone += 1;
-                return;
+        let pin_status = {
+            let guard = root
+                .leaf_pin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.as_ref() {
+                None => Err(FsError::Changed),
+                Some(pin) => Directory::pin_identity(pin),
             }
-            Measured::Changed => {
+        };
+        match pin_status {
+            Ok(pin_identity) if pin_identity == identity => {}
+            Ok(_) | Err(FsError::Changed) => {
                 state.skip(format!("{} changed since the scan", root.display()));
                 return;
             }
-            Measured::Incomplete(why) => {
+            Err(error) if error.is_permission_denied() => {
+                state.record_denied(&root.display(), 0);
+                return;
+            }
+            Err(error) => {
                 state.skip(format!(
-                    "{} could not be verified before cleanup: {why}",
+                    "{} could not be verified before cleanup: {error}",
                     root.display()
                 ));
                 return;
             }
-            Measured::Cancelled => {
-                state.cancelled = true;
-                return;
-            }
-        };
+        }
+
+        let (before, before_verified) =
+            match measure(parent, leaf, root, identity, control.cancel()) {
+                Measured::Present {
+                    totals,
+                    denied_in_tree,
+                } => (totals, !denied_in_tree),
+                Measured::Gone => {
+                    state.gone += 1;
+                    return;
+                }
+                Measured::Denied => {
+                    state.record_denied(&root.display(), 0);
+                    return;
+                }
+                Measured::Changed => {
+                    state.skip(format!("{} changed since the scan", root.display()));
+                    return;
+                }
+                Measured::Incomplete(why) => {
+                    state.skip(format!(
+                        "{} could not be verified before cleanup: {why}",
+                        root.display()
+                    ));
+                    return;
+                }
+                Measured::Cancelled => {
+                    state.cancelled = true;
+                    return;
+                }
+            };
 
         let total = before.entries + u64::from(root.kind == EntryKind::Directory);
         let mut ctx = Ctx::new(control, root.display(), Some(total));
-        let removable = match root.kind {
-            EntryKind::File => true,
-            EntryKind::Directory => match parent.open_dir(leaf) {
-                Ok(mut directory) if directory.identity() == identity => {
-                    let emptied = clear_dir(&mut directory, 0, &mut ctx);
-                    drop(directory);
-                    emptied
+        match root.kind {
+            EntryKind::File => {
+                if !ctx.halted() {
+                    ctx.delete_pinned_file_root(
+                        parent,
+                        leaf,
+                        identity,
+                        &root.leaf_pin,
+                        before.logical_bytes,
+                    );
                 }
-                Ok(_) => {
-                    ctx.tally.changed += 1;
-                    false
-                }
-                Err(error) => {
-                    ctx.refused(&error, None, 0);
-                    false
-                }
-            },
-        };
-        if removable && !ctx.halted() {
-            ctx.delete_root(parent, leaf, identity, before.logical_bytes);
+            }
+            EntryKind::Directory => {
+                clean_directory_root(parent, leaf, identity, &root.leaf_pin, &mut ctx);
+            }
         }
         let summary = ctx.finish();
         state.absorb(&summary);
@@ -317,36 +442,100 @@ impl Windows {
         }
 
         match measure(parent, leaf, root, identity, control.cancel()) {
-            Measured::Gone => state.removed_root(delta(&before, None)),
-            Measured::Present(rest) => state.remaining_root(delta(&before, Some(&rest))),
-            Measured::Changed | Measured::Incomplete(_) => state.remaining_root(None),
+            Measured::Gone => {
+                let freed = before_verified.then(|| delta(&before, None)).flatten();
+                state.removed_root(freed);
+            }
+            Measured::Present {
+                totals: rest,
+                denied_in_tree,
+            } => {
+                let freed = (before_verified && !denied_in_tree)
+                    .then(|| delta(&before, Some(&rest)))
+                    .flatten();
+                state.remaining_root(freed);
+            }
+            Measured::Denied | Measured::Changed | Measured::Incomplete(_) => {
+                state.remaining_root(None)
+            }
             Measured::Cancelled => state.cancelled = true,
         }
     }
+}
 
-    /// Reopen every directory above the leaf by handle and require the
-    /// identity the scan recorded.
-    fn open_parent(&self, root: &RootBinding) -> Result<Option<Directory>, Stop> {
-        let parents = root.names.len().saturating_sub(1);
-        let mut current: Option<Directory> = None;
-        for (name, expected) in root.names[..parents].iter().zip(&root.identities) {
-            let next = current
-                .as_ref()
-                .unwrap_or(self.home.root())
-                .open_dir(name)
-                .map_err(|error| match classify(&error) {
-                    Refusal::Gone => Stop::Gone,
-                    _ => Stop::Skip(format!("{} could not be reopened: {error}", root.display())),
-                })?;
-            if next.identity() != *expected {
-                return Err(Stop::Skip(format!(
-                    "a parent of {} changed since the scan",
-                    root.display()
-                )));
+/// Clear and dispose a bound directory root without closing and reopening its
+/// delete-bound handle once opened. Keeps `leaf_pin` open continuously until
+/// the `DirectoryDelete` handle is open and identity-verified, and re-pins the
+/// leaf before dropping `dir` if disposition does not occur.
+fn clean_directory_root(
+    parent: &Directory,
+    leaf: &OsStr,
+    identity: FileIdentity,
+    leaf_pin: &Mutex<Option<OwnedHandle>>,
+    ctx: &mut Ctx<'_, '_>,
+) {
+    match parent.open_dir_for_delete(leaf, identity) {
+        Ok(mut dir) => {
+            if dir.identity() != identity {
+                ctx.tally.changed += 1;
+                return;
             }
-            current = Some(next);
+            // Drop leaf_pin only after the DELETE handle pins the same kernel object.
+            *leaf_pin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let emptied = clear_dir(&mut dir, 0, ctx);
+            let disposed = if emptied && !ctx.halted() {
+                match dir.dispose_verified(Some(ctx.control.cancel())) {
+                    Ok(()) => {
+                        ctx.removed += 1;
+                        ctx.control.progress(ctx.removed, ctx.total);
+                        true
+                    }
+                    Err(FsError::Cancelled) => {
+                        ctx.cancelled = true;
+                        false
+                    }
+                    Err(error) => {
+                        // A directory root that reached disposition was just emptied; its
+                        // verified held size on refusal is zero bytes.
+                        ctx.refused(&error, None, 0);
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if !disposed {
+                if let Ok((_, repin)) = parent.open_pin(leaf) {
+                    *leaf_pin
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(repin);
+                }
+            }
+            drop(dir);
         }
-        Ok(current)
+        Err(delete_err)
+            if delete_err.is_permission_denied() || classify(&delete_err) == Refusal::InUse =>
+        {
+            // Retain leaf_pin and still clear any accessible descendants before
+            // recording the root refusal with zero verified held bytes.
+            if let Ok(mut dir) = parent.open_dir(leaf) {
+                if dir.identity() == identity {
+                    let _ = clear_dir(&mut dir, 0, ctx);
+                    drop(dir);
+                } else {
+                    ctx.tally.changed += 1;
+                    return;
+                }
+            }
+            if !ctx.halted() {
+                ctx.refused(&delete_err, None, 0);
+            }
+        }
+        Err(error) => {
+            ctx.refused(&error, None, 0);
+        }
     }
 }
 
@@ -363,6 +552,8 @@ fn measure(
         Err(error) => {
             return match classify(&error) {
                 Refusal::Gone => Measured::Gone,
+                Refusal::Denied => Measured::Denied,
+                _ if matches!(error, FsError::Cancelled) => Measured::Cancelled,
                 _ => Measured::Incomplete(error.to_string()),
             };
         }
@@ -371,15 +562,25 @@ fn measure(
         return Measured::Changed;
     }
     if entry.kind == EntryKind::File {
-        return Measured::Present(Totals {
-            logical_bytes,
-            allocated_bytes,
-            entries: 1,
-        });
+        return Measured::Present {
+            totals: Totals {
+                logical_bytes,
+                allocated_bytes,
+                entries: 1,
+            },
+            denied_in_tree: false,
+        };
     }
     let directory = match parent.open_dir(leaf) {
         Ok(directory) => directory,
-        Err(error) => return Measured::Incomplete(error.to_string()),
+        Err(error) => {
+            return match classify(&error) {
+                Refusal::Gone => Measured::Gone,
+                Refusal::Denied => Measured::Denied,
+                _ if matches!(error, FsError::Cancelled) => Measured::Cancelled,
+                _ => Measured::Incomplete(error.to_string()),
+            };
+        }
     };
     if directory.identity() != identity {
         return Measured::Changed;
@@ -392,8 +593,15 @@ fn measure(
         return Measured::Cancelled;
     }
     match report.problem {
+        Some(_) if report.denied => Measured::Present {
+            totals: report.totals,
+            denied_in_tree: true,
+        },
         Some(problem) => Measured::Incomplete(problem),
-        None => Measured::Present(report.totals),
+        None => Measured::Present {
+            totals: report.totals,
+            denied_in_tree: false,
+        },
     }
 }
 
@@ -417,14 +625,19 @@ enum Refusal {
 }
 
 fn classify(error: &FsError) -> Refusal {
-    match error {
+    match error.unwrap_entry().1 {
         FsError::ReadOnly => Refusal::ReadOnly,
         FsError::CannotDelete | FsError::DeletePending => Refusal::InUse,
         FsError::UnsafeEntry | FsError::InvalidName | FsError::UnsupportedFilesystem => {
             Refusal::Protected
         }
         FsError::Changed | FsError::InvalidDirectoryRecord => Refusal::Changed,
-        FsError::Elevated | FsError::Impersonating | FsError::InvalidProfile => Refusal::Other,
+        FsError::Elevated
+        | FsError::Impersonating
+        | FsError::InvalidProfile
+        | FsError::Cancelled
+        | FsError::ProfileBusy => Refusal::Other,
+        FsError::Entry { .. } => Refusal::Other,
         FsError::Io(error) if error.kind() == io::ErrorKind::NotFound => Refusal::Gone,
         FsError::Io(error) => match error
             .raw_os_error()
@@ -542,31 +755,41 @@ impl<'a, 'c> Ctx<'a, 'c> {
 
     /// Delete one enumerated entry. `true` when it is gone.
     fn delete(&mut self, entries: &Entries<'_>, entry: &DirectoryEntry) -> bool {
-        match entries.delete_verified(entry) {
+        match entries.delete_verified_cancellable(entry, Some(self.control.cancel())) {
             Ok(()) => {
                 self.removed += 1;
                 self.control.progress(self.removed, self.total);
                 true
             }
+            Err(FsError::Cancelled) => {
+                self.cancelled = true;
+                false
+            }
             Err(error) => {
-                self.refused(&error, Some(&entry.name), entry.logical_bytes);
+                let bytes = match entry.kind {
+                    EntryKind::File => entry.logical_bytes,
+                    EntryKind::Directory => 0,
+                };
+                self.refused(&error, Some(&entry.name), bytes);
                 classify(&error) == Refusal::Gone
             }
         }
     }
 
-    fn delete_root(
+    fn delete_pinned_file_root(
         &mut self,
         parent: &Directory,
         leaf: &OsStr,
         identity: FileIdentity,
+        pin: &Mutex<Option<OwnedHandle>>,
         bytes: u64,
     ) {
-        match parent.delete_verified(leaf, identity) {
+        match parent.delete_pinned_file(leaf, identity, pin, Some(self.control.cancel())) {
             Ok(()) => {
                 self.removed += 1;
                 self.control.progress(self.removed, self.total);
             }
+            Err(FsError::Cancelled) => self.cancelled = true,
             Err(error) => self.refused(&error, None, bytes),
         }
     }
@@ -618,8 +841,15 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
         .inspect(OsStr::new(".git"))
         .ok()
         .map(|meta| meta.identity);
-    let mut entries = match dir.entries() {
+    let mut entries = match dir.entries_cancellable(ctx.control.cancel()) {
         Ok(entries) => entries,
+        Err(FsError::Cancelled) => {
+            ctx.cancelled = true;
+            return Sweep {
+                left: 0,
+                finished: false,
+            };
+        }
         Err(error) => {
             ctx.refused(&error, None, 0);
             return Sweep {
@@ -645,11 +875,26 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
             }
             Some(Ok(entry)) => entry,
             Some(Err(error)) => {
-                ctx.refused(&error, None, 0);
-                return Sweep {
-                    left: left + 1,
-                    finished: false,
-                };
+                let (entry_name, inner) = error.unwrap_entry();
+                let is_entry = entry_name.is_some();
+                if matches!(inner, FsError::Cancelled) {
+                    ctx.cancelled = true;
+                    return Sweep {
+                        left,
+                        finished: false,
+                    };
+                }
+                ctx.refused(inner, entry_name, 0);
+                if classify(inner) != Refusal::Gone {
+                    left += 1;
+                }
+                if !is_entry {
+                    return Sweep {
+                        left,
+                        finished: false,
+                    };
+                }
+                continue;
             }
         };
         if is_git(&entry.name) || git == Some(entry.identity) {
@@ -659,14 +904,50 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
         }
         let gone = match entry.kind {
             EntryKind::File => ctx.delete(&entries, &entry),
-            EntryKind::Directory => match entries.open_verified_dir(&entry) {
+            EntryKind::Directory => match entries.open_verified_dir_for_delete(&entry) {
                 Ok(mut child) => {
                     ctx.stack.push(entry.name.clone());
                     let emptied = clear_dir(&mut child, depth + 1, ctx);
                     ctx.stack.pop();
-                    // Release the handle first: it does not share delete access.
-                    drop(child);
-                    emptied && ctx.delete(&entries, &entry)
+                    if emptied && !ctx.halted() {
+                        match child.dispose_verified(Some(ctx.control.cancel())) {
+                            Ok(()) => {
+                                ctx.removed += 1;
+                                ctx.control.progress(ctx.removed, ctx.total);
+                                true
+                            }
+                            Err(FsError::Cancelled) => {
+                                ctx.cancelled = true;
+                                false
+                            }
+                            Err(error) => {
+                                ctx.refused(&error, Some(&entry.name), 0);
+                                classify(&error) == Refusal::Gone
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                }
+                Err(error)
+                    if error.is_permission_denied() || classify(&error) == Refusal::InUse =>
+                {
+                    match entries.open_verified_dir(&entry) {
+                        Ok(mut child) => {
+                            ctx.stack.push(entry.name.clone());
+                            let _ = clear_dir(&mut child, depth + 1, ctx);
+                            ctx.stack.pop();
+                            drop(child);
+                            if !ctx.halted() {
+                                ctx.refused(&error, Some(&entry.name), 0);
+                            }
+                            false
+                        }
+                        Err(read_error) => {
+                            ctx.refused(&read_error, Some(&entry.name), 0);
+                            classify(&read_error) == Refusal::Gone
+                        }
+                    }
                 }
                 Err(error) => {
                     ctx.refused(&error, Some(&entry.name), 0);
@@ -702,6 +983,16 @@ impl ItemState {
         if self.skipped.len() < MAX_DISPLAY_PATHS {
             self.skipped.push(reason);
         }
+    }
+
+    fn record_denied(&mut self, display: &str, bytes: u64) {
+        self.tally.denied += 1;
+        self.denied_bytes = self.denied_bytes.saturating_add(bytes);
+        if self.denied_paths.len() < MAX_DISPLAY_PATHS {
+            self.denied_paths.push(display.to_owned());
+        }
+        self.remaining_roots += 1;
+        self.freed_unverified = true;
     }
 
     fn absorb(&mut self, summary: &Summary) {
@@ -873,6 +1164,24 @@ mod tests {
         }
         assert_eq!(classify(&FsError::Changed), Refusal::Changed);
         assert_eq!(classify(&FsError::Elevated), Refusal::Other);
+        assert_eq!(classify(&FsError::Cancelled), Refusal::Other);
+        assert_eq!(classify(&FsError::ProfileBusy), Refusal::Other);
+        assert_eq!(
+            classify(&FsError::Entry {
+                name: OsString::from("blocked"),
+                error: Box::new(identity_error(ERROR_ACCESS_DENIED)),
+            }),
+            Refusal::Denied
+        );
+    }
+
+    #[test]
+    fn windows_available_reports_native_protected_attribute_limit() {
+        let Err(RunError::Refused(message)) = Windows::available() else {
+            panic!("Windows::available must fail closed");
+        };
+        assert!(message.contains("FILE_WRITE_ATTRIBUTES"), "{message}");
+        assert!(message.contains("FILE_ATTRIBUTE_RECALL_ON_OPEN"), "{message}");
     }
 
     #[test]
@@ -1010,13 +1319,20 @@ mod tests {
 
     #[test]
     fn bindings_refuse_git_deep_unbalanced_and_oversized_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("leaf"), b"x").unwrap();
+        let home = WindowsHome::open_fixture(temp.path()).unwrap();
+        let (_, pin) = home.root().open_pin(OsStr::new("leaf")).unwrap();
         let id = |byte| FileIdentity::test_value(byte);
         let names = |parts: &[&str]| parts.iter().map(OsString::from).collect::<Vec<_>>();
         let make = |parts: &[&str]| {
+            let cloned_pin = pin.try_clone().unwrap();
             RootBinding::new(
                 names(parts),
                 (0..parts.len()).map(|index| id(index as u8)).collect(),
                 EntryKind::Directory,
+                home.root().clone_pinned(),
+                cloned_pin,
             )
         };
         assert!(make(&[".bun", "install", "cache"]).is_some());
@@ -1024,7 +1340,16 @@ mod tests {
         assert!(make(&["proj", ".GIT", "cache"]).is_none());
         let deep = vec!["d"; MAX_ROOT_DEPTH + 1];
         assert!(make(&deep).is_none());
-        assert!(RootBinding::new(names(&["a", "b"]), vec![id(1)], EntryKind::Directory).is_none());
+        assert!(
+            RootBinding::new(
+                names(&["a", "b"]),
+                vec![id(1)],
+                EntryKind::Directory,
+                home.root().clone_pinned(),
+                pin.try_clone().unwrap(),
+            )
+            .is_none()
+        );
 
         let root = || make(&["a"]);
         assert!(ItemEvidence::new(vec![root()]).is_some());

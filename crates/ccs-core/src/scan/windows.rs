@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use super::{Candidate, Probe};
 use crate::RootKey;
@@ -13,9 +15,15 @@ use crate::windows_fs::{
     current_principal,
 };
 
+/// Upper bound on pinned OS handles retained inside a single sealed snapshot.
+const MAX_RETAINED_HANDLES: usize = 128;
+
 pub(crate) struct Backend {
     home: WindowsHome,
     workers: usize,
+    issue_evidence: bool,
+    remaining_handles: Mutex<usize>,
+    ancestors: Mutex<HashMap<(FileIdentity, Vec<u16>), Directory>>,
     /// Fixtures ignore ambient tool overrides so results do not depend on the
     /// machine running them. Production builds have no such switch.
     #[cfg(test)]
@@ -28,9 +36,18 @@ impl Backend {
         let workers = requested.map_or(parallelism, usize::from).clamp(1, 8);
         let home =
             WindowsHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
+        let issue_evidence = crate::live::windows::Windows::available_ok();
+        let remaining = if issue_evidence {
+            MAX_RETAINED_HANDLES.saturating_sub(home.handle_count())
+        } else {
+            0
+        };
         Ok(Self {
             home,
             workers,
+            issue_evidence: issue_evidence && remaining > 0,
+            remaining_handles: Mutex::new(if issue_evidence { remaining } else { 0 }),
+            ancestors: Mutex::new(HashMap::new()),
             #[cfg(test)]
             hermetic: false,
         })
@@ -38,24 +55,44 @@ impl Backend {
 
     #[cfg(test)]
     pub(crate) fn fixture(path: &Path, workers: usize) -> Result<Self, FsError> {
+        Self::fixture_with_handle_budget(path, workers, MAX_RETAINED_HANDLES)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_handle_budget(
+        path: &Path,
+        workers: usize,
+        max_retained_handles: usize,
+    ) -> Result<Self, FsError> {
+        let home = WindowsHome::open_fixture(path)?;
+        let remaining = max_retained_handles.saturating_sub(home.handle_count());
+        let issue_evidence = max_retained_handles > 0 && remaining > 0;
         Ok(Self {
-            home: WindowsHome::open_fixture(path)?,
+            home,
             workers,
+            issue_evidence,
+            remaining_handles: Mutex::new(if issue_evidence { remaining } else { 0 }),
+            ancestors: Mutex::new(HashMap::new()),
             hermetic: true,
         })
     }
 
     /// Bind the scan to the account and home it ran as, plus every direct
-    /// deletion root it resolved.
-    pub(super) fn seal(&self, items: HashMap<String, ItemEvidence>) -> Result<Evidence, RunError> {
+    /// deletion root it resolved when cleanup evidence is enabled.
+    pub(super) fn seal(
+        &self,
+        items: HashMap<String, ItemEvidence>,
+    ) -> Result<Option<Evidence>, RunError> {
+        if !self.issue_evidence {
+            return Ok(None);
+        }
         let principal =
             current_principal().map_err(|error| RunError::Refused(error.to_string()))?;
-        Ok(Evidence::new(
+        Ok(Some(Evidence::new(
             principal,
-            self.home.profile().to_path_buf(),
-            self.home.root().identity(),
+            self.home.clone_pinned(),
             items,
-        ))
+        )))
     }
 
     pub(super) fn probe(
@@ -76,7 +113,7 @@ impl Backend {
             if cancel.is_cancelled() {
                 break;
             }
-            match resolve(self.home.root(), &path) {
+            match self.resolve(&path, direct) {
                 Ok((target, binding)) => {
                     found = true;
                     bindings.push(binding);
@@ -196,30 +233,133 @@ pub(crate) enum Target {
     File(Totals),
 }
 
-/// Open every component below the home by handle and record the identity of
-/// each one. Nothing here follows a path string. A root whose identities
-/// cannot be bound still scans, but it cannot authorize deletion.
-fn resolve(root: &Directory, path: &Path) -> Result<(Target, Option<RootBinding>), FsError> {
-    let mut components = path.components();
-    let Some(Component::Normal(leaf)) = components.next_back() else {
-        return Err(FsError::InvalidName);
-    };
-    let mut names = Vec::new();
-    let mut identities = Vec::new();
-    let mut parent = None;
-    for component in components {
-        let Component::Normal(name) = component else {
+impl Backend {
+    /// Open every component below the home by handle and bind lifetime handles
+    /// within the snapshot budget. An item outside budget or without live
+    /// cleanup evidence still scans cleanly, with `None` binding.
+    fn resolve(&self, path: &Path, direct: bool) -> Result<(Target, Option<RootBinding>), FsError> {
+        let mut components = path.components();
+        let Some(Component::Normal(leaf)) = components.next_back() else {
             return Err(FsError::InvalidName);
         };
-        let next = parent.as_ref().unwrap_or(root).open_dir(name)?;
-        names.push(name.to_os_string());
-        identities.push(next.identity());
-        parent = Some(next);
+        let mut names = Vec::new();
+        let mut identities = Vec::new();
+        let mut current = self.home.root().clone_pinned();
+        let mut newly_opened = Vec::new();
+        for component in components {
+            let Component::Normal(name) = component else {
+                return Err(FsError::InvalidName);
+            };
+            let key = (current.identity(), fold_component(name));
+            let next = if direct && self.issue_evidence {
+                self.ancestors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&key)
+                    .map(Directory::clone_pinned)
+            } else {
+                None
+            };
+            let next = match next {
+                Some(cached) => cached,
+                None => {
+                    let opened = current.open_dir(name)?;
+                    newly_opened.push((key, opened.clone_pinned()));
+                    opened
+                }
+            };
+            names.push(name.to_os_string());
+            identities.push(next.identity());
+            current = next;
+        }
+        let (target, identity, kind) = verify_target(&current, leaf)?;
+        names.push(leaf.to_os_string());
+        identities.push(identity);
+
+        let binding = if direct && self.issue_evidence {
+            self.bind_root(&current, &newly_opened, names, identities, kind)?
+        } else {
+            None
+        };
+        Ok((target, binding))
     }
-    let (target, identity, kind) = verify_target(parent.as_ref().unwrap_or(root), leaf)?;
-    names.push(leaf.to_os_string());
-    identities.push(identity);
-    Ok((target, RootBinding::new(names, identities, kind)))
+
+    fn bind_root(
+        &self,
+        parent: &Directory,
+        newly_opened: &[((FileIdentity, Vec<u16>), Directory)],
+        names: Vec<std::ffi::OsString>,
+        identities: Vec<FileIdentity>,
+        kind: EntryKind,
+    ) -> Result<Option<RootBinding>, FsError> {
+        let Some(leaf_name) = names.last() else {
+            return Ok(None);
+        };
+        if !RootBinding::fits_depth(&names, &identities) {
+            return Ok(None);
+        }
+        // Only issue evidence if remaining budget covers both uncached
+        // ancestors and the leaf pin handle.
+        let needed = newly_opened.len() + 1;
+        {
+            let mut remaining = self
+                .remaining_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *remaining < needed {
+                return Ok(None);
+            }
+            *remaining -= needed;
+        }
+        let (meta, leaf_pin) = match parent.open_pin(leaf_name) {
+            Ok(pinned) => pinned,
+            Err(error) => {
+                *self
+                    .remaining_handles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) += needed;
+                return Err(error);
+            }
+        };
+        let Some(&expected_id) = identities.last() else {
+            return Ok(None);
+        };
+        if meta.identity != expected_id || meta.kind != kind {
+            *self
+                .remaining_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += needed;
+            return Err(FsError::Changed);
+        }
+        if !newly_opened.is_empty() {
+            let mut ancestors = self
+                .ancestors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (key, dir) in newly_opened {
+                ancestors.insert(key.clone(), dir.clone_pinned());
+            }
+        }
+        Ok(RootBinding::new(
+            names,
+            identities,
+            kind,
+            parent.clone_pinned(),
+            leaf_pin,
+        ))
+    }
+}
+
+fn fold_component(name: &OsStr) -> Vec<u16> {
+    name.encode_wide()
+        .map(|unit| {
+            if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+                unit + 32
+            } else {
+                unit
+            }
+        })
+        .collect()
 }
 
 fn verify_target(
@@ -248,6 +388,17 @@ impl WalkDirectory for Directory {
 
     fn entries(&mut self) -> Result<Self::Entries<'_>, Self::Error> {
         Directory::entries(self)
+    }
+
+    fn entries_cancellable(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Self::Entries<'_>, Self::Error> {
+        Directory::entries_cancellable(self, cancel)
+    }
+
+    fn is_denied(error: &Self::Error) -> bool {
+        error.is_permission_denied()
     }
 }
 
@@ -315,8 +466,20 @@ pub(crate) fn scan_in_fixture(
     events: &mut crate::run::EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<crate::run::ScanSnapshot, RunError> {
+    scan_in_fixture_with_handle_budget(home, request, events, cancel, MAX_RETAINED_HANDLES)
+}
+
+#[cfg(test)]
+pub(crate) fn scan_in_fixture_with_handle_budget(
+    home: &Path,
+    request: crate::run::ScanRequest,
+    events: &mut crate::run::EventSink<'_>,
+    cancel: &CancellationToken,
+    max_retained_handles: usize,
+) -> Result<crate::run::ScanSnapshot, RunError> {
     let result = super::scan_with(&request, events, cancel, || {
-        Backend::fixture(home, 2).map_err(|error| RunError::Refused(error.to_string()))
+        Backend::fixture_with_handle_budget(home, 2, max_retained_handles)
+            .map_err(|error| RunError::Refused(error.to_string()))
     });
     crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
 }

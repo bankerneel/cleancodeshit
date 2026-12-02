@@ -16,7 +16,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Win32::Foundation::{
     ERROR_NO_TOKEN, HANDLE, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, STATUS_CANNOT_DELETE,
     STATUS_DELETE_PENDING, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
-    STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
+    STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, GetLengthSid, GetTokenInformation, IsValidSid,
@@ -28,7 +28,8 @@ use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    CreateMutexW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    ReleaseMutex, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 use windows_sys::Win32::UI::Shell::{
@@ -290,6 +291,8 @@ pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
 #[derive(Clone, Copy)]
 pub(super) enum Open {
     Directory,
+    DirectoryDelete,
+    Pin,
     Inspect,
     Launch,
     Delete,
@@ -314,6 +317,11 @@ pub(super) fn open_child(
             FILE_TRAVERSE | FILE_LIST_DIRECTORY,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
         ),
+        Open::DirectoryDelete => (
+            FILE_TRAVERSE | FILE_LIST_DIRECTORY | DELETE,
+            FILE_SHARE_READ,
+        ),
+        Open::Pin => (0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
         Open::Inspect => (0, FILE_SHARE_READ | FILE_SHARE_WRITE),
         Open::Launch => (FILE_EXECUTE, FILE_SHARE_READ),
         Open::Delete => (DELETE, FILE_SHARE_READ),
@@ -536,6 +544,68 @@ pub(super) fn owned(handle: HANDLE) -> Result<OwnedHandle> {
     // SAFETY: Callers give us a freshly opened file or token handle. No other
     // owner calls CloseHandle and handle values that signal failure are rejected.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+pub(super) struct ProfileMutex {
+    handle: OwnedHandle,
+}
+
+impl Drop for ProfileMutex {
+    fn drop(&mut self) {
+        // SAFETY: ProfileMutex is constructed only after WaitForSingleObject
+        // grants ownership to this thread, and ProfileLock is !Send + !Sync.
+        unsafe { ReleaseMutex(self.handle.as_raw_handle()) };
+    }
+}
+
+pub(super) fn acquire_profile_mutex(volume: u64, id: &[u8; 16]) -> Result<ProfileMutex> {
+    let name = wide_nul(OsStr::new(&profile_mutex_name(volume, id)));
+    // SAFETY: name is a live NUL-terminated UTF-16 string in the Local\
+    // namespace. bInitialOwner is FALSE so ownership comes only from the
+    // immediate zero-timeout wait below.
+    let handle = owned(unsafe { CreateMutexW(null(), 0, name.as_ptr()) })?;
+    // SAFETY: handle is a live mutex handle and zero timeout never blocks.
+    let wait = unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) };
+    if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+        Ok(ProfileMutex { handle })
+    } else if wait == WAIT_TIMEOUT {
+        Err(FsError::ProfileBusy)
+    } else {
+        Err(io::Error::last_os_error().into())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn abandon_profile_mutex(volume: u64, id: [u8; 16]) -> Result<OwnedHandle> {
+    let thread = std::thread::spawn(move || -> Result<OwnedHandle> {
+        let name = wide_nul(OsStr::new(&profile_mutex_name(volume, &id)));
+        // SAFETY: name is a live NUL-terminated UTF-16 string. The worker
+        // thread acquires ownership and exits without ReleaseMutex while the
+        // returned handle keeps the kernel mutex alive in the abandoned state.
+        let handle = owned(unsafe { CreateMutexW(null(), 0, name.as_ptr()) })?;
+        // SAFETY: handle is a live mutex handle and zero timeout never blocks.
+        let wait = unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            Ok(handle)
+        } else if wait == WAIT_TIMEOUT {
+            Err(FsError::ProfileBusy)
+        } else {
+            Err(io::Error::last_os_error().into())
+        }
+    });
+    thread
+        .join()
+        .map_err(|_| io::Error::other("mutex abandon thread panicked"))?
+}
+
+fn profile_mutex_name(volume: u64, id: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+
+    let mut name = format!("Local\\ccs-profile-{volume:016x}-");
+    for byte in id {
+        let _ = write!(&mut name, "{byte:02x}");
+    }
+    name
 }
 
 fn wide_nul(value: &OsStr) -> Vec<u16> {

@@ -19,6 +19,17 @@ pub(crate) trait WalkDirectory: Sized + Send {
         Self: 'a;
 
     fn entries(&mut self) -> Result<Self::Entries<'_>, Self::Error>;
+
+    fn entries_cancellable(
+        &mut self,
+        _cancel: &CancellationToken,
+    ) -> Result<Self::Entries<'_>, Self::Error> {
+        self.entries()
+    }
+
+    fn is_denied(_error: &Self::Error) -> bool {
+        false
+    }
 }
 
 pub(crate) trait WalkEntries: Iterator<Item = Result<Self::Entry, Self::Error>> {
@@ -43,6 +54,7 @@ pub(crate) enum Kind {
 pub(crate) struct Report {
     pub totals: Totals,
     pub problem: Option<String>,
+    pub denied: bool,
 }
 
 impl Default for Report {
@@ -53,6 +65,7 @@ impl Default for Report {
                 ..Totals::default()
             },
             problem: None,
+            denied: false,
         }
     }
 }
@@ -66,6 +79,13 @@ impl Report {
         if self.problem.is_none() {
             self.problem = Some(message.to_string().chars().take(240).collect());
         }
+    }
+
+    pub(crate) fn note_error<E: std::fmt::Display>(&mut self, error: &E, denied: bool) {
+        if denied {
+            self.denied = true;
+        }
+        self.note(error);
     }
 }
 
@@ -188,10 +208,10 @@ impl<D: WalkDirectory> Walker<'_, D> {
         if self.cancel.is_cancelled() {
             return;
         }
-        let mut entries = match dir.entries() {
+        let mut entries = match dir.entries_cancellable(self.cancel) {
             Ok(entries) => entries,
             Err(error) => {
-                self.report().note(error);
+                self.report().note_error(&error, D::is_denied(&error));
                 return;
             }
         };
@@ -202,7 +222,7 @@ impl<D: WalkDirectory> Walker<'_, D> {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    self.report().note(error);
+                    self.report().note_error(&error, D::is_denied(&error));
                     continue;
                 }
             };
@@ -229,7 +249,7 @@ impl<D: WalkDirectory> Walker<'_, D> {
                         dir,
                         depth: depth + 1,
                     }),
-                    Err(error) => self.report().note(error),
+                    Err(error) => self.report().note_error(&error, D::is_denied(&error)),
                 }
             }
         }

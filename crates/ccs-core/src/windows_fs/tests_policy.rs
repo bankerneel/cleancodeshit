@@ -323,7 +323,10 @@ fn case_alias_resolves_to_the_verified_identity() {
     home.root()
         .delete_verified(OsStr::new("MIXED.txt"), exact.identity)
         .unwrap();
-    assert!(!path.exists());
+    assert!(matches!(
+        std::fs::symlink_metadata(&path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    ));
 }
 
 // ---------------------------------------------------------------------------
