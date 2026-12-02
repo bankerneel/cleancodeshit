@@ -18,7 +18,14 @@ const palette = new Map([
 const controls = /\x1b\[[0-9;?]*[A-Za-z]/g;
 const escape = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
-function terminalHtml(raw) {
+// BSD script(1) on macOS echoes the EOF from redirected stdin as a literal ^D
+// at the start of the PTY transcript. Remove that one prefix and nothing else.
+const ptyEofEcho = /^\^D\r?\n?/;
+export function stripLeadingPtyEof(raw) {
+  return raw.replace(ptyEofEcho, '');
+}
+
+export function terminalHtml(raw) {
   const lines = raw.replaceAll('\r\n', '\n').trim().split('\n');
   let hidden = false;
   return lines.map((line) => {
@@ -64,12 +71,13 @@ export async function renderReadmeShot(cli) {
     });
     if (error) throw error;
     assert.equal(status, 0, stderr || 'Could not generate the sample terminal fixture');
+    const transcript = stripLeadingPtyEof(stdout);
     const version = cli.match(/^VERSION="([^"]+)"$/m)?.[1];
-    const plain = stdout.replace(controls, '');
+    const plain = transcript.replace(controls, '');
     assert(plain.includes(`cleancodeshit ${version}`) && plain.includes('Dry run:'), 'Missing sample transcript or version');
     const template = await readFile(new URL('./terminal.html', import.meta.url), 'utf8');
     const page = join(temporary, 'terminal.html');
-    await writeFile(page, template.replace('<!-- transcript -->', () => terminalHtml(stdout)));
+    await writeFile(page, template.replace('<!-- transcript -->', () => terminalHtml(transcript)));
 
     let pageLoaded;
     chrome = await openChrome({
