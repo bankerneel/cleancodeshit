@@ -9,10 +9,7 @@ use std::process::ExitCode;
 
 use ccs_core::{ActionId, Catalog, Platform, Risk};
 use serde::{Deserialize, Serialize};
-use tauri::{
-    AppHandle, Manager, State, WebviewWindowBuilder, WindowEvent,
-    http::{HeaderValue, header::HeaderName},
-};
+use tauri::{AppHandle, Manager, State, WindowEvent, utils::config::HeaderSource};
 
 mod scan;
 
@@ -208,33 +205,6 @@ async fn open_creator_website() -> Result<(), PreviewError> {
         .map_err(|_| PreviewError::WebsiteOpenFailed)
 }
 
-/// Creates the main window from its configuration. The configuration sets `create: false` so that
-/// the Linux gate can ask for the own-origin isolation experiment below without a second build.
-fn open_main_window(app: &tauri::App, isolation_probe: bool) -> tauri::Result<()> {
-    let Some(config) = app.config().app.windows.first().cloned() else {
-        return Ok(());
-    };
-    let mut builder = WebviewWindowBuilder::from_config(app.handle(), &config)?;
-    if isolation_probe {
-        // Diagnostic only. These are the headers that `app.security.headers` would add to every
-        // response from the app's own `tauri://` origin, so the result also answers whether the
-        // configuration route can work. The page still has to report what WebKit actually did.
-        builder = builder.on_web_resource_request(|_request, response| {
-            let headers = response.headers_mut();
-            headers.insert(
-                HeaderName::from_static("cross-origin-opener-policy"),
-                HeaderValue::from_static("same-origin"),
-            );
-            headers.insert(
-                HeaderName::from_static("cross-origin-embedder-policy"),
-                HeaderValue::from_static("require-corp"),
-            );
-        });
-    }
-    builder.build()?;
-    Ok(())
-}
-
 fn main() -> ExitCode {
     let env_is_one = |name: &str| std::env::var_os(name).is_some_and(|value| value == "1");
     let mode = if cfg!(target_os = "linux") && env_is_one("CCS_DESKTOP_GATE") {
@@ -244,13 +214,20 @@ fn main() -> ExitCode {
     } else {
         PreviewMode::Live
     };
-    let isolation_probe =
-        mode == PreviewMode::LinuxGate && env_is_one("CCS_DESKTOP_ISOLATION_PROBE");
+    let mut context = tauri::generate_context!();
+    if mode == PreviewMode::LinuxGate && env_is_one("CCS_DESKTOP_ISOLATION_PROBE") {
+        // Use the ordinary own-origin response path for this isolated CI run.
+        let headers = context
+            .config_mut()
+            .app
+            .security
+            .headers
+            .get_or_insert_default();
+        headers.cross_origin_opener_policy = Some(HeaderSource::Inline("same-origin".to_owned()));
+        headers.cross_origin_embedder_policy =
+            Some(HeaderSource::Inline("require-corp".to_owned()));
+    }
     let result = tauri::Builder::default()
-        .setup(move |app| {
-            open_main_window(app, isolation_probe)?;
-            Ok(())
-        })
         .manage(mode)
         .manage(scan::ScanRuns::default())
         .on_window_event(|window, event| {
@@ -267,7 +244,7 @@ fn main() -> ExitCode {
             finish_linux_gate,
             open_creator_website
         ])
-        .run(tauri::generate_context!());
+        .run(context);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
