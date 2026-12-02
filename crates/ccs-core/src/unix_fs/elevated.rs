@@ -85,11 +85,7 @@ impl SelectedEntry {
     /// Describe an entry beneath the current user's home with the ordinary
     /// adapter, which refuses root and verifies each parent. Names that are
     /// not valid UTF-8 cannot be described.
-    pub fn describe(
-        home: &UnixHome,
-        item_id: &str,
-        components: &[&str],
-    ) -> super::Result<Self> {
+    pub fn describe(home: &UnixHome, item_id: &str, components: &[&str]) -> super::Result<Self> {
         let (leaf, parents) = components.split_last().ok_or(FsError::InvalidName)?;
         let mut identities = vec![home.root().identity()];
         let mut opened: Option<Directory> = None;
@@ -451,7 +447,9 @@ fn run_checked(endpoint: &Path, digest: &str) -> HelperResult<()> {
         principal: manifest.uid,
         closed_owner: Some(CLOSED_OWNER),
     };
-    execute(&home, &manifest, authority, || !connection.launcher_stopped())
+    execute(&home, &manifest, authority, || {
+        !connection.launcher_stopped()
+    })
 }
 
 /// Request elevation for `targets` via `launcher`. Currently disabled on
@@ -558,7 +556,7 @@ fn session(
     loop {
         if cancel.is_cancelled() {
             // Closing the connection tells the helper to stop between entries.
-            connection = None;
+            drop(connection.take());
         }
         match child.try_wait()? {
             Some(status) => return finish(status, cancel),

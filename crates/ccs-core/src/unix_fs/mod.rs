@@ -61,9 +61,7 @@ impl fmt::Display for FsError {
             Self::UnsupportedFilesystem => "safe descriptor-relative opens are unavailable",
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
-            Self::UnprivilegedParent => {
-                "the bound directory chain is not closed to the principal"
-            }
+            Self::UnprivilegedParent => "the bound directory chain is not closed to the principal",
             Self::Io(error) => return error.fmt(formatter),
         })
     }

@@ -238,7 +238,8 @@ pub(super) fn peer_uid(socket: &impl std::os::fd::AsRawFd) -> Result<u32> {
     if code != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    if length as usize != std::mem::size_of::<libc::ucred>() || credentials.uid == libc::uid_t::MAX {
+    if length as usize != std::mem::size_of::<libc::ucred>() || credentials.uid == libc::uid_t::MAX
+    {
         return Err(FsError::Changed);
     }
     Ok(credentials.uid)

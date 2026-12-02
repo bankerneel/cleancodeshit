@@ -37,7 +37,11 @@ fn sample_entry(item_id: &str, names: &[&str], kind: EntryKind) -> SelectedEntry
             identity,
             kind,
             logical_bytes: if kind == EntryKind::Directory { 0 } else { 4 },
-            allocated_bytes: Some(if kind == EntryKind::Directory { 0 } else { 4096 }),
+            allocated_bytes: Some(if kind == EntryKind::Directory {
+                0
+            } else {
+                4096
+            }),
         },
     }
 }
@@ -148,15 +152,24 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         )],
     );
     bad.version = 2;
-    assert!(matches!(validate_manifest(&bad), Err(HelperError::Refused(_))));
+    assert!(matches!(
+        validate_manifest(&bad),
+        Err(HelperError::Refused(_))
+    ));
 
     bad.version = MANIFEST_VERSION;
     bad.uid = 0;
-    assert!(matches!(validate_manifest(&bad), Err(HelperError::Refused(_))));
+    assert!(matches!(
+        validate_manifest(&bad),
+        Err(HelperError::Refused(_))
+    ));
 
     bad.uid = uid;
     bad.targets.clear();
-    assert!(matches!(validate_manifest(&bad), Err(HelperError::Refused(_))));
+    assert!(matches!(
+        validate_manifest(&bad),
+        Err(HelperError::Refused(_))
+    ));
 
     let many = (0..=MAX_TARGETS)
         .map(|i| {
@@ -213,7 +226,11 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         ),
         ("npm", &[".npm", "_cacache"], EntryKind::File),
         ("npx", &[".npm", "_npx"], EntryKind::File),
-        ("bun", &[".bun", "install", "cache", ".git"], EntryKind::File),
+        (
+            "bun",
+            &[".bun", "install", "cache", ".git"],
+            EntryKind::File,
+        ),
         ("bun", &[".bun", "install", "cache", ".."], EntryKind::File),
     ];
     for (item, path, kind) in rejected {
@@ -356,8 +373,8 @@ fn containment_rejects_user_writable_ancestors_hard_links_and_size_drift() {
     fs::write(&leaf, b"data").unwrap();
     let other_link = cache_dir.join("alias.bin");
 
-    let entry = SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", "entry.bin"])
-        .unwrap();
+    let entry =
+        SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", "entry.bin"]).unwrap();
     let uid = getuid().as_raw();
     let manifest = sample_manifest(uid, home_path.to_str().unwrap(), vec![entry]);
 
@@ -526,11 +543,7 @@ fn launcher_arguments_exit_codes_and_root_controlled_checks() {
         .unwrap();
     let status = cancelled_mac.wait().unwrap();
     assert!(matches!(
-        exit_error(
-            Launcher::MacAdministratorPrompt,
-            status,
-            &mut cancelled_mac
-        ),
+        exit_error(Launcher::MacAdministratorPrompt, status, &mut cancelled_mac),
         HelperError::ConsentCancelled
     ));
 
@@ -695,30 +708,34 @@ fn hosted_server() {
     verify_root_controlled_tool(Path::new("/usr/bin/sudo")).unwrap();
 
     let mut observed: Option<HelperError> = None;
-    let (connection, _) = serve(&endpoint, Duration::from_secs(10), |connection, deadline| {
-        if connection.peer_uid != expected_uid {
-            return Err(HelperError::Refused("unexpected test peer"));
-        }
-        let bytes = connection.read_message(deadline)?;
-        let digest = if operation == "changed-manifest" {
-            let trimmed = bytes.strip_suffix(b" ").unwrap();
-            hex_digest(trimmed)
-        } else {
-            hex_digest(&bytes)
-        };
-        let outcome = cross_check_launcher_environment(connection.peer_uid)
-            .and_then(|()| authorize(&bytes, &digest, connection.peer_uid, CLOSED_OWNER));
-        match outcome {
-            Ok(request) => {
-                connection.send_receipt()?;
-                Ok(Some(request))
+    let (connection, _) = serve(
+        &endpoint,
+        Duration::from_secs(10),
+        |connection, deadline| {
+            if connection.peer_uid != expected_uid {
+                return Err(HelperError::Refused("unexpected test peer"));
             }
-            Err(error) => {
-                observed = Some(error);
-                Ok(None)
+            let bytes = connection.read_message(deadline)?;
+            let digest = if operation == "changed-manifest" {
+                let trimmed = bytes.strip_suffix(b" ").unwrap();
+                hex_digest(trimmed)
+            } else {
+                hex_digest(&bytes)
+            };
+            let outcome = cross_check_launcher_environment(connection.peer_uid)
+                .and_then(|()| authorize(&bytes, &digest, connection.peer_uid, CLOSED_OWNER));
+            match outcome {
+                Ok(request) => {
+                    connection.send_receipt()?;
+                    Ok(Some(request))
+                }
+                Err(error) => {
+                    observed = Some(error);
+                    Ok(None)
+                }
             }
-        }
-    })
+        },
+    )
     .expect("hosted serve failed");
     drop(connection);
     let result = observed.expect("expected observed refusal");
