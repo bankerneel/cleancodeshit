@@ -172,7 +172,7 @@ fn resolve(root: &Directory, path: &Path) -> Result<Directory, FsError> {
     opened.ok_or(FsError::InvalidName)
 }
 
-struct WalkListing<'a> {
+pub(crate) struct WalkListing<'a> {
     parent: &'a Directory,
     entries: Entries<'a>,
 }
