@@ -4,6 +4,7 @@
 //! name and retain its identity before requesting deletion.
 
 mod entries;
+pub(crate) mod helper;
 #[allow(unsafe_code)]
 mod sys;
 
@@ -81,19 +82,22 @@ impl From<io::Error> for FsError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileIdentity {
     volume: u64,
     id: [u8; 16],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     File,
     Directory,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntryMetadata {
     pub identity: FileIdentity,
     pub kind: EntryKind,
@@ -295,16 +299,25 @@ impl Directory {
     pub fn delete_verified(&self, name: &OsStr, expected: FileIdentity) -> Result<()> {
         let name = filename(name)?;
         ensure_standard_user()?;
+        self.delete_component(&name, expected, None)
+    }
+
+    fn delete_component(
+        &self,
+        name: &[u16],
+        expected: FileIdentity,
+        kind: Option<EntryKind>,
+    ) -> Result<()> {
         self.pinned.verify_chain()?;
-        let preflight = self.pinned.lookup(&name)?;
-        if preflight.identity != expected {
+        let preflight = self.pinned.lookup(name)?;
+        if preflight.identity != expected || kind.is_some_and(|kind| kind != preflight.kind) {
             return Err(FsError::Changed);
         }
         let handle = self
             .pinned
-            .open_verified(&name, sys::Open::Delete, preflight)?;
+            .open_verified(name, sys::Open::Delete, preflight)?;
         self.pinned.verify_chain()?;
-        if self.pinned.lookup(&name)? != preflight {
+        if self.pinned.lookup(name)? != preflight {
             return Err(FsError::Changed);
         }
         // Attributes can change without a new file ID. Check again on the

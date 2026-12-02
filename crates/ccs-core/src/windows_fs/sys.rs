@@ -451,7 +451,7 @@ fn unicode_string(name: &[u16]) -> UNICODE_STRING {
     }
 }
 
-fn owned(handle: HANDLE) -> Result<OwnedHandle> {
+pub(super) fn owned(handle: HANDLE) -> Result<OwnedHandle> {
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error().into());
     }

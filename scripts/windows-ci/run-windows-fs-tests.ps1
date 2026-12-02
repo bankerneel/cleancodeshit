@@ -11,12 +11,12 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'This helper requires a disposable GitHub-hosted runner.'
 }
 
-function Invoke-LibTest {
+function Start-LibTest {
     param(
         [string] $Executable,
         [string[]] $Arguments,
-        [string[]] $ExpectedTest,
-        [pscredential] $Credential
+        [pscredential] $Credential,
+        [hashtable] $FixtureEnvironment = @{}
     )
 
     $start = [System.Diagnostics.ProcessStartInfo]::new($Executable)
@@ -28,6 +28,9 @@ function Invoke-LibTest {
     foreach ($argument in $Arguments) {
         $start.ArgumentList.Add($argument)
     }
+    foreach ($entry in $FixtureEnvironment.GetEnumerator()) {
+        $start.Environment[$entry.Key] = $entry.Value
+    }
     if ($Credential) {
         $start.UserName = $Credential.UserName
         $start.Domain = '.'
@@ -35,7 +38,15 @@ function Invoke-LibTest {
         $start.LoadUserProfile = $true
     }
 
-    $process = [System.Diagnostics.Process]::Start($start)
+    [System.Diagnostics.Process]::Start($start)
+}
+
+function Wait-LibTest {
+    param(
+        [System.Diagnostics.Process] $Process,
+        [string[]] $ExpectedTest
+    )
+
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
@@ -61,6 +72,18 @@ function Invoke-LibTest {
     }
 }
 
+function Invoke-LibTest {
+    param(
+        [string] $Executable,
+        [string[]] $Arguments,
+        [string[]] $ExpectedTest,
+        [pscredential] $Credential
+    )
+
+    $process = Start-LibTest -Executable $Executable -Arguments $Arguments -Credential $Credential
+    Wait-LibTest -Process $process -ExpectedTest $ExpectedTest
+}
+
 $principal = [Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'The original runner token must be elevated for the refusal fixture.'
@@ -70,7 +93,11 @@ $elevatedTest = 'windows_fs::tests_policy::refuses_elevated_process'
 $standardTests = @(
     'windows_fs::tests_policy::allows_standard_process'
     'windows_fs::tests_handles::file_symlink_is_skipped_and_refused'
+    'windows_fs::helper::tests::helper_accepts_only_selected_default_catalog_actions'
+    'windows_fs::helper::tests::unprivileged_process_cannot_start_elevated_helper'
 )
+$helperServer = 'windows_fs::helper::tests::hosted_server'
+$helperClient = 'windows_fs::helper::tests::hosted_client'
 $source = (Resolve-Path -LiteralPath $TestExecutable).Path
 $stage = Join-Path $env:ProgramData ('ccs-windows-fs-' + [guid]::NewGuid().ToString('N'))
 $executable = Join-Path $stage 'ccs-core-tests.exe'
@@ -105,7 +132,50 @@ try {
         throw 'Could not set the ACL on the disposable test staging directory.'
     }
 
-    Invoke-LibTest -Executable $executable -Arguments @('windows_fs::', '--include-ignored', '--skip', $elevatedTest) -ExpectedTest $standardTests -Credential $credential
+    Invoke-LibTest -Executable $executable -Arguments @('windows_fs::', '--include-ignored', '--skip', $elevatedTest, '--skip', 'windows_fs::helper::tests::hosted_') -ExpectedTest $standardTests -Credential $credential
+
+    # Exercise the real pipe authentication and NTFS deletion with a different
+    # standard-user SID. The hosted session cannot display the UAC consent UI.
+    $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$($account.SID)'"
+    if (-not $profile -or $profile.Special -or -not [System.IO.Directory]::Exists($profile.LocalPath)) {
+        throw 'The disposable standard-user profile was not loaded.'
+    }
+    $cache = Join-Path $profile.LocalPath '.bun/install/cache'
+    $blocked = Join-Path $cache 'blocked.txt'
+    $sentinel = Join-Path $profile.LocalPath 'ccs-helper-outside.txt'
+    New-Item -ItemType Directory -Path $cache -Force | Out-Null
+    & icacls.exe $cache /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' "*$($account.SID):(OI)(CI)(RX)"
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not restrict the disposable Bun cache fixture.'
+    }
+    [System.IO.File]::WriteAllText($blocked, 'elevated fixture')
+    [System.IO.File]::WriteAllText($sentinel, 'outside cache')
+
+    $sidBytes = [byte[]]::new($account.SID.BinaryLength)
+    $account.SID.GetBinaryForm($sidBytes, 0)
+    $sidHex = [Convert]::ToHexString($sidBytes).ToLowerInvariant()
+    foreach ($operation in @('forged-sid', 'forged-profile', 'unapproved-item', 'delete')) {
+        $fixtureEnv = @{
+            CCS_WINDOWS_HELPER_PIPE = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
+            CCS_WINDOWS_HELPER_OPERATION = $operation
+        }
+        $server = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperServer) -FixtureEnvironment $fixtureEnv
+        try {
+            $fixtureEnv.CCS_WINDOWS_HELPER_PROCESS_ID = $server.Id.ToString()
+            $client = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperClient) -Credential $credential -FixtureEnvironment $fixtureEnv
+            Wait-LibTest -Process $client -ExpectedTest $helperClient
+        } catch {
+            Wait-LibTest -Process $server -ExpectedTest $helperServer
+            throw
+        }
+        Wait-LibTest -Process $server -ExpectedTest $helperServer
+        if ([System.IO.File]::Exists($blocked) -ne ($operation -ne 'delete')) {
+            throw "Unexpected cache state after $operation."
+        }
+        if ([System.IO.File]::ReadAllText($sentinel) -ne 'outside cache') {
+            throw "Outside sentinel changed after $operation."
+        }
+    }
 }
 finally {
     try {

@@ -1,5 +1,5 @@
 //! Preview CLI for Clean Code Shit 2.0.
-//!
+
 #![forbid(unsafe_code)]
 
 use std::io::{self, Write};
@@ -23,29 +23,46 @@ Preview scanning is read only.
 ";
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os().skip(1);
     let Some(option) = args.next() else {
         print!("{HELP}");
         return;
     };
 
-    match option.as_str() {
-        "-h" | "--help" => print!("{HELP}"),
-        "-V" | "--version" => println!("cleancodeshit {}", env!("CARGO_PKG_VERSION")),
-        "--catalog" => catalog_summary(),
-        "--scan" => match (args.next().as_deref(), args.next().as_deref()) {
+    match option.to_str() {
+        Some("-h" | "--help") => print!("{HELP}"),
+        Some("-V" | "--version") => println!("cleancodeshit {}", env!("CARGO_PKG_VERSION")),
+        Some("--catalog") => catalog_summary(),
+        Some("--scan") => match (args.next(), args.next()) {
             (None, None) => scan_catalog(false),
-            (Some("--json"), None) => scan_catalog(true),
+            (Some(format), None) if format == "--json" => scan_catalog(true),
             _ => invalid_scan_options(),
         },
-        "--json" => {
+        Some("--json") => {
             if args.next().is_some() {
                 invalid_scan_options();
             }
             scan_catalog(true);
         }
-        other => {
-            eprintln!("cleancodeshit: unrecognized option `{other}`\n");
+        Some("elevated-delete") => {
+            let (Some(flag), Some(path), None) = (args.next(), args.next(), args.next()) else {
+                eprintln!("cleancodeshit: invalid elevated deletion arguments");
+                std::process::exit(2);
+            };
+            if flag != "--manifest" {
+                eprintln!("cleancodeshit: invalid elevated deletion arguments");
+                std::process::exit(2);
+            }
+            if let Err(error) = ccs_core::elevated_delete::run_helper(std::path::Path::new(&path)) {
+                eprintln!("cleancodeshit: elevated deletion refused or incomplete: {error}");
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            eprintln!(
+                "cleancodeshit: unrecognized option `{}`\n",
+                option.to_string_lossy()
+            );
             print!("{HELP}");
             std::process::exit(2);
         }

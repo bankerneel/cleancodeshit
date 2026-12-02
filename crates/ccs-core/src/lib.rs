@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 pub mod catalog;
+pub mod elevated_delete;
 pub mod run;
 mod scan;
 #[cfg(any(windows, test))]
