@@ -173,10 +173,8 @@ fn known_folder(id: &GUID) -> Result<OsString> {
 pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
     let drive = wide_nul(OsStr::new(&format!("{}:\\", char::from(letter))));
     // SAFETY: drive is a NUL-terminated drive root.
-    if !matches!(
-        unsafe { GetDriveTypeW(drive.as_ptr()) },
-        DRIVE_FIXED | DRIVE_REMOVABLE
-    ) {
+    let drive_type = unsafe { GetDriveTypeW(drive.as_ptr()) };
+    if !matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE) {
         return Err(FsError::UnsupportedFilesystem);
     }
     let root = wide_nul(OsStr::new(&format!("\\\\?\\{}:\\", char::from(letter))));

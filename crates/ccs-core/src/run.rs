@@ -277,7 +277,7 @@ fn preview_clean(
     for item in snapshot {
         cancel.check()?;
         let selected = match &request.selection {
-            Selection::Ids(ids) => ids.iter().any(|id| *id == item.info.id),
+            Selection::Ids(ids) => ids.contains(&item.info.id),
             Selection::Safe => item.info.id != "stale" && item.info.risk == Risk::Safe,
             Selection::All => item.info.id != "stale" && item.info.risk != Risk::Danger,
         };
