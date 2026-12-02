@@ -29,7 +29,11 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
 };
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
-use windows_sys::Win32::UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData, KF_FLAG_DONT_VERIFY,
+    SHGetKnownFolderPath,
+};
+use windows_sys::core::GUID;
 
 use super::{FileIdentity, FsError, Result};
 
@@ -126,10 +130,23 @@ pub(super) fn standard_user() -> Result<()> {
 }
 
 pub(super) fn profile() -> Result<OsString> {
+    known_folder(&FOLDERID_Profile)
+}
+
+pub(super) fn app_data(roaming: bool) -> Result<OsString> {
+    known_folder(if roaming {
+        &FOLDERID_RoamingAppData
+    } else {
+        &FOLDERID_LocalAppData
+    })
+}
+
+fn known_folder(id: &GUID) -> Result<OsString> {
     let mut buffer = null_mut();
     // SAFETY: buffer is a writable out-pointer for the current user's known
-    // profile. The allocation, if any, belongs to the caller.
-    let status = unsafe { SHGetKnownFolderPath(&FOLDERID_Profile, 0, null_mut(), &mut buffer) };
+    // folder. The allocation, if any, belongs to the caller.
+    let status =
+        unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, null_mut(), &mut buffer) };
     let path = if status < 0 {
         Err(io::Error::from_raw_os_error(status).into())
     } else if buffer.is_null() {
@@ -320,6 +337,25 @@ pub(super) fn identity(handle: &OwnedHandle) -> Result<FileIdentity> {
         volume: output.VolumeSerialNumber,
         id: output.FileId.Identifier,
     })
+}
+
+pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
+    let mut output = FILE_STANDARD_INFO::default();
+    // SAFETY: The information class matches the live writable output structure.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileStandardInfo,
+            (&mut output as *mut FILE_STANDARD_INFO).cast(),
+            size_of_val(&output) as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let logical = u64::try_from(output.EndOfFile)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid file length"))?;
+    Ok((logical, u64::try_from(output.AllocationSize).ok()))
 }
 
 pub(super) fn disposition(handle: &OwnedHandle) -> Result<()> {

@@ -26,6 +26,14 @@ impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn check(&self) -> Result<(), RunError> {
+        if self.is_cancelled() {
+            Err(RunError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +166,10 @@ pub struct ScanSnapshot {
 }
 
 impl ScanSnapshot {
+    pub(crate) fn new(run_id: String, items: Vec<ScannedItem>) -> Self {
+        Self { run_id, items }
+    }
+
     pub fn run_id(&self) -> &str {
         &self.run_id
     }
@@ -227,7 +239,7 @@ pub fn scan(
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
-    refuse_unavailable(request.run_id, Operation::Scan, events, cancel)
+    crate::scan::scan(request, events, cancel)
 }
 
 /// Execute a selection against a trusted snapshot.

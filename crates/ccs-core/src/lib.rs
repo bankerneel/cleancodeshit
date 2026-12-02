@@ -8,6 +8,9 @@
 
 pub mod catalog;
 pub mod run;
+mod scan;
+#[cfg(any(windows, test))]
+mod walker;
 #[cfg(windows)]
 pub mod windows_fs;
 

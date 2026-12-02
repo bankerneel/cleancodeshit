@@ -60,11 +60,12 @@ impl<'a> Entries<'a> {
             if validate_name(&name).is_err() {
                 continue;
             }
-            let actual = match self.directory.inspect_component(&name) {
-                Ok(metadata) => metadata,
-                Err(FsError::UnsafeEntry) => continue,
-                Err(error) => return Err(error),
-            };
+            let (actual, logical_bytes, allocated_bytes) =
+                match self.directory.measure_component(&name) {
+                    Ok(measured) => measured,
+                    Err(FsError::UnsafeEntry) => continue,
+                    Err(error) => return Err(error),
+                };
             if actual != expected {
                 return Err(FsError::Changed);
             }
@@ -72,8 +73,20 @@ impl<'a> Entries<'a> {
                 name: OsString::from_wide(&name),
                 identity: actual.identity,
                 kind: actual.kind,
+                logical_bytes,
+                allocated_bytes,
             }));
         }
+    }
+}
+
+impl Entries<'_> {
+    pub(crate) fn open_verified_dir(&self, entry: &DirectoryEntry) -> Result<Directory> {
+        let dir = self.directory.open_dir(&entry.name)?;
+        if dir.identity() != entry.identity {
+            return Err(FsError::Changed);
+        }
+        Ok(dir)
     }
 }
 
