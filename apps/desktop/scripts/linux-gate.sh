@@ -52,6 +52,8 @@ esac
 
 launch_gate() (
   local scenario=$1 animations=$2
+  # The cpu-raster scenario is diagnostic evidence only: it shows how much of the frame cost is the GL compositing path.
+  if [ "$scenario" = cpu-raster ]; then export WEBKIT_DISABLE_COMPOSITING_MODE=1; fi
   export HOME="$scratch/$scenario"
   export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
   mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" || exit
@@ -79,6 +81,8 @@ launch_gate() (
 status=0
 launch_gate performance true || status=1
 launch_gate reduced false || status=1
-cat "$logs/$session-performance.log" "$logs/$session-reduced.log"
+launch_gate cpu-raster true || printf 'The diagnostic cpu-raster run did not finish and does not affect the gate.
+' >&2
+cat "$logs/$session-performance.log" "$logs/$session-reduced.log" "$logs/$session-cpu-raster.log"
 python3 "$harness" summarize "$session" "$logs" || status=1
 exit "$status"
