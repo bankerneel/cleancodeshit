@@ -12,6 +12,7 @@ on:
       - 'site/assets/app.js'
       - '.github/workflows/rust.yml'
       - 'scripts/windows-ci/*.ps1'
+      - 'scripts/unix-ci/*.sh'
   pull_request:
     branches: [main]
     paths:
@@ -23,6 +24,7 @@ on:
       - 'site/assets/app.js'
       - '.github/workflows/rust.yml'
       - 'scripts/windows-ci/*.ps1'
+      - 'scripts/unix-ci/*.sh'
 
 permissions:
   contents: read
@@ -81,6 +83,10 @@ jobs:
           else
             cargo +"$TOOLCHAIN" test --workspace --all-targets --locked
           fi
+      - name: Test Unix mount, ownership and immutable-file policy
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/unix-ci/run-unix-fs-tests.sh
       - name: Build and locate the ccs-core lib test executable
         if: runner.os == 'Windows'
         id: test-exe

@@ -1,0 +1,392 @@
+//! Descriptor-relative access beneath a pinned Linux or macOS home.
+//!
+//! Callers authorize each entry against their plan. The adapter opens and
+//! deletes one component at a time and never performs recursive deletion.
+
+#[allow(unsafe_code)]
+mod sys;
+
+#[cfg(test)]
+mod tests;
+
+use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fmt;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use rustix::fs::{self, AtFlags, FileType};
+use rustix::io::Errno;
+use rustix::process::{geteuid, getuid};
+
+const MAX_DEPTH: usize = 256;
+
+pub type Result<T> = std::result::Result<T, FsError>;
+
+#[derive(Debug)]
+pub enum FsError {
+    Elevated,
+    InvalidHome,
+    InvalidName,
+    DepthLimit,
+    UnsafeEntry,
+    SharedWritableDirectory,
+    MountBoundary,
+    UnsupportedFilesystem,
+    Changed,
+    NeedsElevation,
+    Io(io::Error),
+}
+
+impl fmt::Display for FsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Elevated => "the Unix filesystem adapter requires an ordinary user",
+            Self::InvalidHome => "the home must be a physical directory owned by the user",
+            Self::InvalidName => "expected one Unix filename component",
+            Self::DepthLimit => "the directory chain exceeds the adapter depth limit",
+            Self::UnsafeEntry => "the entry is a symlink or a special file",
+            Self::SharedWritableDirectory => "a directory in the target chain is shared writable",
+            Self::MountBoundary => "the entry crosses a mount boundary",
+            Self::UnsupportedFilesystem => "safe descriptor-relative opens are unavailable",
+            Self::Changed => "the entry no longer matches its recorded identity or type",
+            Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
+            Self::Io(error) => return error.fmt(formatter),
+        })
+    }
+}
+
+impl std::error::Error for FsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<Errno> for FsError {
+    fn from(error: Errno) -> Self {
+        io::Error::from(error).into()
+    }
+}
+
+impl From<io::Error> for FsError {
+    fn from(error: io::Error) -> Self {
+        match error.raw_os_error() {
+            Some(libc::EACCES | libc::EPERM) => Self::NeedsElevation,
+            Some(libc::ELOOP) => Self::UnsafeEntry,
+            Some(libc::EXDEV) => Self::MountBoundary,
+            _ => Self::Io(error),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EntryKind {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntryMetadata {
+    pub identity: FileIdentity,
+    pub kind: EntryKind,
+    pub logical_bytes: u64,
+    pub allocated_bytes: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct DirectoryEntry {
+    pub name: OsString,
+    pub metadata: EntryMetadata,
+}
+
+pub fn ensure_standard_user() -> Result<()> {
+    let real = getuid();
+    let effective = geteuid();
+    if effective.is_root() || effective != real {
+        return Err(FsError::Elevated);
+    }
+    Ok(())
+}
+
+pub struct UnixHome {
+    root: Directory,
+}
+
+impl UnixHome {
+    /// Resolve the home from the account database, independently of HOME.
+    pub fn open_current() -> Result<Self> {
+        ensure_standard_user()?;
+        let uid = getuid().as_raw();
+        Self::pin(&sys::account_home(uid)?, uid)
+    }
+
+    /// Pin a caller-approved absolute physical home, such as a test fixture.
+    pub fn open(path: &Path) -> Result<Self> {
+        ensure_standard_user()?;
+        Self::pin(path, getuid().as_raw())
+    }
+
+    pub fn root(&self) -> &Directory {
+        &self.root
+    }
+
+    fn pin(path: &Path, owner: u32) -> Result<Self> {
+        let bytes = path.as_os_str().as_bytes();
+        let relative = bytes.strip_prefix(b"/").ok_or(FsError::InvalidHome)?;
+        let names = relative.split(|&byte| byte == b'/');
+        if !names
+            .clone()
+            .all(|bytes| component(OsStr::from_bytes(bytes)).is_ok())
+        {
+            return Err(FsError::InvalidHome);
+        }
+
+        let fd = sys::anchor()?;
+        let identity = metadata(&fs::fstat(&fd)?)?.identity;
+        let mut pinned = Arc::new(PinnedDirectory {
+            fd,
+            identity,
+            parent: None,
+            depth: 0,
+        });
+        for name in names {
+            let name = component(OsStr::from_bytes(name))?;
+            pinned = PinnedDirectory::open(&pinned, name, false, None)?;
+        }
+        pinned.verify_chain(false)?;
+        if fs::fstat(&pinned.fd)?.st_uid != owner {
+            return Err(FsError::InvalidHome);
+        }
+        Ok(Self {
+            root: Directory { pinned },
+        })
+    }
+}
+
+struct PinnedDirectory {
+    fd: OwnedFd,
+    identity: FileIdentity,
+    parent: Option<Parent>,
+    depth: usize,
+}
+
+struct Parent {
+    directory: Arc<PinnedDirectory>,
+    name: CString,
+    within_home: bool,
+}
+
+impl PinnedDirectory {
+    fn open(
+        parent: &Arc<Self>,
+        name: CString,
+        within_home: bool,
+        expected: Option<FileIdentity>,
+    ) -> Result<Arc<Self>> {
+        if parent.depth == MAX_DEPTH {
+            return Err(FsError::DepthLimit);
+        }
+        let fd = sys::directory(&parent.fd, &name, within_home)?;
+        let identity = metadata(&fs::fstat(&fd)?)?.identity;
+        if expected.is_some_and(|expected| expected != identity) {
+            return Err(FsError::Changed);
+        }
+        Ok(Arc::new(Self {
+            fd,
+            identity,
+            parent: Some(Parent {
+                directory: Arc::clone(parent),
+                name,
+                within_home,
+            }),
+            depth: parent.depth + 1,
+        }))
+    }
+
+    fn verify_chain(&self, deleting: bool) -> Result<()> {
+        let mut child = self;
+        let mut within_home = true;
+        while let Some(parent) = &child.parent {
+            if deleting && within_home && (fs::fstat(&child.fd)?.st_mode & 0o022 != 0) {
+                return Err(FsError::SharedWritableDirectory);
+            }
+            let reopened = sys::directory(&parent.directory.fd, &parent.name, parent.within_home)
+                .map_err(changed_if_missing)?;
+            if metadata(&fs::fstat(&reopened)?)?.identity != child.identity {
+                return Err(FsError::Changed);
+            }
+            within_home = parent.within_home;
+            child = &parent.directory;
+        }
+        Ok(())
+    }
+}
+
+pub struct Directory {
+    pinned: Arc<PinnedDirectory>,
+}
+
+impl Directory {
+    pub fn identity(&self) -> FileIdentity {
+        self.pinned.identity
+    }
+
+    pub fn open_dir(&self, name: &OsStr) -> Result<Self> {
+        let name = component(name)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        let before = self.inspect_component(&name)?;
+        if before.kind != EntryKind::Directory {
+            return Err(FsError::Changed);
+        }
+        let pinned = PinnedDirectory::open(&self.pinned, name, true, Some(before.identity))?;
+        Ok(Self { pinned })
+    }
+
+    pub fn inspect(&self, name: &OsStr) -> Result<EntryMetadata> {
+        let name = component(name)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        self.inspect_component(&name)
+    }
+
+    /// Verify the entire chain and the leaf identity and type before unlink.
+    /// A nonempty directory is refused by the OS. POSIX cannot compare the
+    /// leaf identity atomically with unlink, so shared writable chains fail.
+    pub fn delete_verified(&self, name: &OsStr, expected: EntryMetadata) -> Result<()> {
+        let name = component(name)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(true)?;
+        let (stat, _leaf) = sys::inspect(&self.pinned.fd, &name).map_err(changed_if_missing)?;
+        let actual = metadata(&stat)?;
+        if actual.identity != expected.identity || actual.kind != expected.kind {
+            return Err(FsError::Changed);
+        }
+        self.pinned.verify_chain(true)?;
+        let current = self.inspect_component(&name).map_err(changed_if_missing)?;
+        if current.identity != actual.identity || current.kind != actual.kind {
+            return Err(FsError::Changed);
+        }
+        let flags = match actual.kind {
+            EntryKind::Directory => AtFlags::REMOVEDIR,
+            EntryKind::File => AtFlags::empty(),
+        };
+        Ok(fs::unlinkat(&self.pinned.fd, &name, flags)?)
+    }
+
+    /// Stream entries with bounded memory. Links, special entries and mount
+    /// points are omitted. Any error marks the listing incomplete.
+    pub fn entries(&self) -> Result<Entries<'_>> {
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        Ok(Entries {
+            directory: self,
+            stream: sys::entries(&self.pinned.fd)?,
+            finished: false,
+        })
+    }
+
+    fn inspect_component(&self, name: &CStr) -> Result<EntryMetadata> {
+        let (stat, _) = sys::inspect(&self.pinned.fd, name)?;
+        metadata(&stat)
+    }
+}
+
+pub struct Entries<'a> {
+    directory: &'a Directory,
+    stream: fs::Dir,
+    finished: bool,
+}
+
+impl Iterator for Entries<'_> {
+    type Item = Result<DirectoryEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        for entry in self.stream.by_ref() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.finished = true;
+                    return Some(Err(error.into()));
+                }
+            };
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let result = self.directory.inspect_component(name);
+            match result {
+                Ok(metadata) if metadata.identity.inode == entry.ino() => {
+                    return Some(Ok(DirectoryEntry {
+                        name: OsStr::from_bytes(name.to_bytes()).to_os_string(),
+                        metadata,
+                    }));
+                }
+                Err(FsError::UnsafeEntry | FsError::MountBoundary) => continue,
+                Ok(_) => return Some(Err(FsError::Changed)),
+                Err(error) => return Some(Err(changed_if_missing(error))),
+            }
+        }
+        self.finished = true;
+        self.directory.pinned.verify_chain(false).err().map(Err)
+    }
+}
+
+fn component(name: &OsStr) -> Result<CString> {
+    let bytes = name.as_bytes();
+    if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&b'/') {
+        return Err(FsError::InvalidName);
+    }
+    CString::new(bytes).map_err(|_| FsError::InvalidName)
+}
+
+fn changed_if_missing(error: FsError) -> FsError {
+    match error {
+        FsError::Io(ref io) if matches!(io.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+            FsError::Changed
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
+fn metadata(stat: &fs::Stat) -> Result<EntryMetadata> {
+    let kind = match FileType::from_raw_mode(stat.st_mode.into()) {
+        FileType::RegularFile => EntryKind::File,
+        FileType::Directory => EntryKind::Directory,
+        _ => return Err(FsError::UnsafeEntry),
+    };
+    let device = stat.st_dev as u64;
+    let (logical_bytes, allocated_bytes) = match kind {
+        EntryKind::Directory => (0, Some(0)),
+        EntryKind::File => (
+            stat.st_size.try_into().map_err(|_| FsError::Changed)?,
+            u64::try_from(stat.st_blocks)
+                .ok()
+                .and_then(|blocks| blocks.checked_mul(512)),
+        ),
+    };
+    Ok(EntryMetadata {
+        identity: FileIdentity {
+            device,
+            inode: stat.st_ino,
+        },
+        kind,
+        logical_bytes,
+        allocated_bytes,
+    })
+}
