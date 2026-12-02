@@ -70,7 +70,7 @@ pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option
     if stat.st_dev != fs::fstat(parent)?.st_dev {
         return Err(FsError::MountBoundary);
     }
-    if fs::FileType::from_raw_mode(stat.st_mode.into()) == fs::FileType::Directory {
+    if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
         let opened = directory(parent, name, true)?;
         let current = fs::fstat(&opened)?;
         if current.st_dev != stat.st_dev || current.st_ino != stat.st_ino {
