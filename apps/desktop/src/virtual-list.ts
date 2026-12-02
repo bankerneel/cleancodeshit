@@ -73,7 +73,8 @@ export class VirtualList<T> {
       let view = this.mounted.get(index);
       if (!view) {
         view = this.pool.pop() ?? this.createRow();
-        view.node.style.transform = `translateY(${index * rowHeight}px)`;
+        // Plain offsets keep each row out of its own transform layer.
+        view.node.style.top = `${index * rowHeight}px`;
         view.node.dataset.index = String(index);
         view.node.setAttribute("aria-posinset", String(index + 1));
         view.node.setAttribute("aria-setsize", String(this.rows.length));
