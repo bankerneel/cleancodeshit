@@ -4,12 +4,16 @@ export type SampleItem = Omit<ItemInfo, "selectable"> & { availability: string |
 export type ScannedItem = { info: ItemInfo; totals: Totals };
 
 const MiB = 1024 ** 2;
-const diskFree = 79 * 1024 ** 3;
+// Sample disk numbers for the demo and the gate. They are labelled as a sample wherever they show.
+export const sampleDiskTotal = 256 * 1024 ** 3;
+export const sampleDiskFree = 79 * 1024 ** 3;
 const replayInterval = 100;
 const maxBatchSize = 250;
 
-export function isPresetItem(info: ItemInfo, preset: "safe" | "all"): boolean {
-  return info.selectable && info.id !== "stale" && !info.id.startsWith("stale-")
+// The live window only plans, and the core marks live items as not selectable until cleanup ships.
+// Plan only mode ignores that flag. Danger and stale items stay out of both presets either way.
+export function isPresetItem(info: ItemInfo, preset: "safe" | "all", planOnly = false): boolean {
+  return (planOnly || info.selectable) && info.id !== "stale" && !info.id.startsWith("stale-")
     && (info.risk === "safe" || (preset === "all" && info.risk === "caution"));
 }
 
@@ -72,7 +76,7 @@ export async function replayScan(
       });
     }
     if (start === items.length) {
-      outgoing.push({ type: "done", run_id, operation: "scan", disk_free_before: diskFree, disk_free_after: null, freed_bytes: null });
+      outgoing.push({ type: "done", run_id, operation: "scan", disk_free_before: sampleDiskFree, disk_free_after: null, freed_bytes: null });
       emit(outgoing);
       return;
     }
@@ -118,7 +122,7 @@ export async function replayClean(
     if (end === items.length) {
       events.push({
         type: "done", run_id, operation: "clean", freed_bytes: freed,
-        disk_free_before: diskFree, disk_free_after: diskFree + freed,
+        disk_free_before: sampleDiskFree, disk_free_after: sampleDiskFree + freed,
       });
     }
     emit(events);

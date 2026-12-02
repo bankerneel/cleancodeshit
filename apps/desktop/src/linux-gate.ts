@@ -178,7 +178,6 @@ function checked(id: string, value: boolean): void {
 
 async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promise<void> {
   const primary = byId<HTMLButtonElement>("primary");
-  const canvas = byId<HTMLCanvasElement>("vortex");
   primary.click();
   await desktop.settled();
   assert(!byId("review").hidden && !desktop.list.viewport.hidden, "The review list did not open.");
@@ -209,9 +208,9 @@ async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promis
   input.dispatchEvent(new Event("input"));
   assert(!primary.disabled, "Danger confirmation rejected the exact text.");
   primary.click();
-  assert(!byId("clean").hidden && canvas.hidden, "The fallback opened a canvas or skipped the progress screen.");
+  assert(!byId("clean").hidden && !desktop.flushing, "The fallback started the vortex or skipped the progress screen.");
   await desktop.settled();
-  assert(!byId("result").hidden && canvas.hidden, "The fallback did not reach the results without a canvas.");
+  assert(!byId("result").hidden && !desktop.flushing, "The fallback did not reach the results without a vortex.");
   const progress = byId<HTMLProgressElement>("progress");
   assert(progress.value > 0 && progress.value === progress.max, "The fallback did not report completed progress.");
 }
@@ -235,7 +234,6 @@ export async function runGate(desktop: Desktop, firstRenderOpportunity: number, 
       report.reduced_motion = true;
     } else {
       const primary = byId<HTMLButtonElement>("primary");
-      const canvas = byId<HTMLCanvasElement>("vortex");
       const list = desktop.list;
       const preview = byId("preview-view");
       const cancel = byId("cancel");
@@ -289,15 +287,16 @@ export async function runGate(desktop: Desktop, firstRenderOpportunity: number, 
       byId("all").click();
       checked("dry-run", false);
       let cleanInput: Promise<InputTiming> | undefined;
-      report.vortex = await measure(() => !canvas.hidden, () => {
-        cleanInput = measureInput(clickPrimary, () => !canvas.hidden && preview.dataset.phase === "clean");
+      // The flush vortex runs on the pile canvas, so it is sampled through the pile's own state.
+      report.vortex = await measure(() => desktop.flushing, () => {
+        cleanInput = measureInput(clickPrimary, () => desktop.flushing && preview.dataset.phase === "clean");
       });
       await desktop.settled();
       assert(cleanInput, "The cleanup did not collect an input sample.");
       const clean = await cleanInput;
       report.clean_input_ms = clean.total;
       report.clean_handler_ms = clean.handler;
-      assert(!byId("result").hidden && canvas.hidden, "The vortex did not finish at the results screen.");
+      assert(!byId("result").hidden && !desktop.flushing, "The vortex did not finish at the results screen.");
       assert(!desktop.mediaPreference.matches, "The system reduced-motion preference changed during the performance run.");
       await checkFallback(desktop, true);
       report.simple_rendering = true;

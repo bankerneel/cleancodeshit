@@ -9,6 +9,16 @@
   <body>
     <header class="top">
       <div class="brand">Clean Code <span>Shit</span></div>
+      <div id="disk" class="disk" role="group" aria-label="Disk usage">
+        <div class="disk__row">
+          <span id="disk-used">Disk size unavailable</span>
+          <span id="disk-reclaim"></span>
+        </div>
+        <div id="disk-bar" class="disk__bar" role="img" aria-label="Disk usage unavailable">
+          <span id="seg-used" class="seg sys"></span>
+          <span id="seg-junk" class="seg junk"></span>
+        </div>
+      </div>
       <div class="top-actions">
         <label class="toggle"><input id="simple" type="checkbox"> Simple rendering</label>
         <button type="button" id="about-open" class="quiet" aria-expanded="false" aria-controls="about">About</button>
@@ -21,64 +31,98 @@
       <p id="about-error" role="alert" hidden></p>
       <button type="button" id="about-back">Back to preview</button>
     </section>
-    <main id="preview-view">
-      <div id="preview-label" class="preview">Read-only preview.</div>
-      <ol class="steps" aria-label="Preview steps">
-        <li data-step="scan" aria-current="step">Scan</li>
-        <li data-step="review">Review</li>
-        <li data-step="clean">Clean</li>
-        <li data-step="result">Result</li>
-      </ol>
-      <div class="heading">
-        <div>
-          <h1 id="title" tabindex="-1">Scan developer caches</h1>
-          <p id="subtitle" role="status">Loading preview...</p>
-        </div>
-        <div id="metric" class="metric" hidden>
-          <strong id="amount"></strong><span id="amount-label"></span>
-          <span id="allocated-amount" hidden></span>
-        </div>
-      </div>
-      <p id="error" class="error" role="alert" hidden></p>
-      <section id="review" aria-label="Cleanup selection" hidden>
-        <div class="toolbar">
-          <div class="presets" aria-label="Selection presets">
-            <button type="button" id="safe">Safe</button>
-            <button type="button" id="all" title="Select available safe and caution items, excluding stale projects">All</button>
-            <button type="button" id="clear">Clear</button>
+    <main id="preview-view" class="shell" data-phase="scan">
+      <aside class="rail" aria-label="Plan controls">
+        <div id="preview-label" class="preview">Read-only preview.</div>
+        <ol class="steps" aria-label="Preview steps">
+          <li data-step="scan" aria-current="step">Scan</li>
+          <li data-step="review">Review</li>
+          <li data-step="clean">Clean</li>
+          <li data-step="result">Result</li>
+        </ol>
+        <div class="dual" role="group" aria-label="Cleanup plan">
+          <div class="dual__in">
+            <button type="button" id="safe" disabled aria-describedby="plan-note"><span class="dual__word">Safe</span><small id="safe-sub">Scan first</small></button>
+            <span class="dual__divider" aria-hidden="true"></span>
+            <button type="button" id="all" disabled aria-describedby="plan-note" title="Select available safe and caution items, excluding stale projects"><span class="dual__word">All</span><small id="all-sub">Scan first</small></button>
           </div>
-          <label class="toggle"><input id="dry-run" type="checkbox" checked> Dry run</label>
         </div>
+        <p id="plan-note" class="note">Pick a plan after the scan.</p>
+        <div class="legend" role="group" aria-label="Show risk levels">
+          <button type="button" class="lg lg-safe" data-kind="safe" aria-pressed="true">Safe <b id="count-safe">0</b></button>
+          <button type="button" class="lg lg-caution" data-kind="caution" aria-pressed="true">Caution <b id="count-caution">0</b></button>
+          <button type="button" class="lg lg-danger" data-kind="danger" aria-pressed="true">Danger <b id="count-danger">0</b></button>
+          <button type="button" class="lg lg-stale" data-kind="stale" aria-pressed="true">Stale, opt in <b id="count-stale">0</b></button>
+        </div>
+        <div class="stale">
+          <label class="toggle"><input id="include-stale" type="checkbox"> Include stale folders</label>
+          <button type="button" id="pick-folder" disabled aria-describedby="stale-note">Choose folder</button>
+          <p id="stale-note" class="note">Opt in only. Never part of Safe or All.</p>
+        </div>
+        <p class="credit">Created by Neel Banker, based on real-life usage.</p>
+      </aside>
+      <section class="stage" aria-label="Scan results">
+        <div class="heading">
+          <div>
+            <h1 id="title" tabindex="-1">Scan developer caches</h1>
+            <p id="subtitle" role="status">Loading preview...</p>
+          </div>
+          <div id="metric" class="metric" hidden>
+            <strong id="amount"></strong><span id="amount-label"></span>
+            <span id="allocated-amount" hidden></span>
+          </div>
+        </div>
+        <ul class="stats" aria-label="Scan summary">
+          <li id="stat-items">0 items</li>
+          <li id="stat-largest">No scan yet</li>
+          <li id="stat-selected">0 selected</li>
+        </ul>
+        <p id="error" class="error" role="alert" hidden></p>
+        <section id="review" aria-label="Cleanup selection" hidden>
+          <div class="toolbar">
+            <button type="button" id="clear">Clear</button>
+            <label class="toggle" id="dry-run-label"><input id="dry-run" type="checkbox" checked> Dry run</label>
+          </div>
+        </section>
+        <section id="clean" aria-label="Simulation progress" hidden>
+          <p id="clean-status"></p>
+          <progress id="progress" value="0" max="1" aria-label="Items completed"></progress>
+        </section>
+        <section id="result" aria-label="Cleanup summary" hidden>
+          <dl class="disk-result">
+            <div><dt>Sample disk free before</dt><dd id="disk-before"></dd></div>
+            <div><dt>Sample disk free after</dt><dd id="disk-after"></dd></div>
+          </dl>
+          <div id="admin" class="admin" hidden>
+            <div><h2>Needs admin</h2><p id="admin-held"></p></div>
+            <div><button type="button" aria-describedby="admin-note" disabled>Use admin rights</button><p id="admin-note">Available after native approval is integrated.</p></div>
+          </div>
+        </section>
+        <div class="details-bar">
+          <button type="button" id="details-toggle" aria-expanded="false" aria-controls="items">Details</button>
+          <p id="selection" hidden></p>
+        </div>
+        <div id="items" class="items" tabindex="0" role="list" aria-label="Scan items" hidden></div>
+        <footer>
+          <div id="confirmation" class="confirmation" hidden>
+            <label for="danger">Type <strong>yes</strong> to confirm danger items</label>
+            <input id="danger" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+          </div>
+          <div class="actions">
+            <button type="button" id="cancel" hidden>Cancel</button>
+            <button type="button" id="primary" class="primary" disabled>Start scan</button>
+          </div>
+        </footer>
       </section>
-      <section id="clean" aria-label="Simulation progress" hidden>
-        <p id="clean-status"></p>
-        <progress id="progress" value="0" max="1" aria-label="Items completed"></progress>
-        <canvas id="vortex" aria-hidden="true" hidden></canvas>
-      </section>
-      <section id="result" aria-label="Cleanup summary" hidden>
-        <dl class="disk">
-          <div><dt>Sample disk free before</dt><dd id="disk-before"></dd></div>
-          <div><dt>Sample disk free after</dt><dd id="disk-after"></dd></div>
-        </dl>
-        <div id="admin" class="admin" hidden>
-          <div><h2>Needs admin</h2><p id="admin-held"></p></div>
-          <div><button type="button" aria-describedby="admin-note" disabled>Use admin rights</button><p id="admin-note">Available after native approval is integrated.</p></div>
-        </div>
-      </section>
-      <div id="items" class="items" tabindex="0" role="list" aria-label="Scan items" hidden></div>
-      <footer>
-        <p id="selection" hidden></p>
-        <div id="confirmation" class="confirmation" hidden>
-          <label for="danger">Type <strong>yes</strong> to confirm danger items</label>
-          <input id="danger" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
-        </div>
-        <div class="actions">
-          <button type="button" id="cancel" hidden>Cancel</button>
-          <button type="button" id="primary" class="primary" disabled>Start scan</button>
-        </div>
-      </footer>
+      <aside class="term" aria-label="Run log">
+        <div class="term__head"><span>Run log</span><span id="term-mode">live</span></div>
+        <div id="term-log" class="term__log" role="log" aria-live="off" tabindex="0"></div>
+        <div id="term-summary" class="term__summary" hidden></div>
+      </aside>
     </main>
-    <p class="credit">Created by Neel Banker, based on real-life usage.</p>
+    <div id="band" class="band">
+      <canvas id="pile" role="img" aria-label="Empty pile. Scan to fill it."></canvas>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
