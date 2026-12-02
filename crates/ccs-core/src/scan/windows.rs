@@ -207,3 +207,38 @@ impl WalkEntries for Entries<'_> {
         self.open_verified_dir(entry)
     }
 }
+
+#[cfg(test)]
+pub(crate) fn assert_native_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join(".bun/install/cache");
+    for bucket in 0..12 {
+        let directory = cache.join(format!("bucket-{bucket:02}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        for blob in 0..16 {
+            std::fs::write(directory.join(format!("blob-{blob:02}")), [1; 8192]).unwrap();
+        }
+    }
+    std::fs::write(cache.join("ignored.vhdx"), [1; 8192]).unwrap();
+    let catalog = crate::Catalog::builtin().unwrap();
+    let candidates = super::candidates(&catalog, crate::Platform::Windows);
+    let item = candidates
+        .iter()
+        .find(|item| item.info.id == "bun")
+        .unwrap();
+    let backend = Backend {
+        home: WindowsHome::open_fixture(temp.path()).unwrap(),
+        workers: 4,
+    };
+
+    let mut snapshots = Vec::new();
+    let result = backend.probe(item, &CancellationToken::default(), &mut |totals| {
+        snapshots.push(totals);
+    });
+    assert_eq!(result.status, ItemStatus::Complete);
+    assert_eq!(result.detail, None);
+    assert_eq!(result.totals.logical_bytes, 12 * 16 * 8192);
+    assert_eq!(result.totals.entries, 12 + 12 * 16);
+    assert!(result.totals.allocated_bytes.is_some());
+    assert_eq!(snapshots.last(), Some(&result.totals));
+}

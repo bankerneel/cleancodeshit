@@ -10,6 +10,9 @@ use crate::{ActionId, Catalog, Platform, Target, WindowsStatus};
 #[cfg(windows)]
 mod windows;
 
+#[cfg(all(windows, test))]
+pub(crate) use windows::assert_native_fixture;
+
 struct Candidate<'a> {
     info: ItemInfo,
     roots: &'a [Target],

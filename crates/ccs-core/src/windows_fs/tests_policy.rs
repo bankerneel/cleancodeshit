@@ -389,3 +389,7 @@ fn sizes_only_verified_files_and_excludes_windows_disk_images() {
             .is_some_and(|bytes| bytes >= 8192)
     );
 }
+#[test]
+fn native_catalog_walker_scans_only_the_fixture_cache() {
+    crate::scan::assert_native_fixture();
+}
