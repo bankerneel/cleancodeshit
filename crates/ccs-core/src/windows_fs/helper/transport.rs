@@ -28,8 +28,8 @@ use windows_sys::Win32::Security::{
     WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_DATA, FILE_WRITE_DATA, PIPE_ACCESS_DUPLEX, ReadFile,
-    SECURITY_IMPERSONATION, SYNCHRONIZE, WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_WRITE_DATA, PIPE_ACCESS_DUPLEX,
+    ReadFile, SECURITY_IMPERSONATION, WriteFile,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
@@ -51,6 +51,9 @@ const PREFIX: &str = r"\\.\pipe\ccs-elevated-";
 const SUFFIX: &str = ".json";
 const MAX_BYTES: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+// Querying the server identity requires read attributes as well as message I/O.
+// Keep FILE_APPEND_DATA out of the client mask, since it can create instances.
+const PIPE_CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 
 pub(super) struct Principal {
     pub(super) sid: Vec<u8>,
@@ -208,7 +211,7 @@ pub(super) fn send(endpoint: &str, process_id: u32, bytes: &[u8]) -> io::Result<
     let start = Instant::now();
     let connection = loop {
         match OpenOptions::new()
-            .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE)
+            .access_mode(PIPE_CLIENT_ACCESS)
             .security_qos_flags(SECURITY_IMPERSONATION)
             .open(endpoint)
         {
@@ -221,14 +224,17 @@ pub(super) fn send(endpoint: &str, process_id: u32, bytes: &[u8]) -> io::Result<
             {
                 retry(start)?
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(context("open the authenticated pipe", error)),
         }
     };
     let mut server = 0;
     // SAFETY: the pipe and its output PID storage stay live. No data is sent
     // until the kernel confirms the launched process created this endpoint.
     if unsafe { GetNamedPipeServerProcessId(connection.as_raw_handle(), &mut server) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(context(
+            "verify the pipe server identity",
+            io::Error::last_os_error(),
+        ));
     }
     if server != process_id {
         return Err(refused(
@@ -281,10 +287,10 @@ fn write_message(handle: std::os::windows::io::RawHandle, bytes: &[u8]) -> io::R
 
 fn create_pipe(endpoint: &str, sid: &[u8]) -> io::Result<OwnedHandle> {
     let sid = sddl_sid(sid)?;
-    // The selected SID gets message I/O and SYNCHRONIZE, without permission
-    // to create pipe instances. Medium integrity clients may participate.
+    // The selected SID gets read access and message writes. It cannot create
+    // pipe instances. Medium integrity clients may participate.
     let descriptor = wide(OsStr::new(&format!(
-        "D:P(A;;GA;;;OW)(A;;0x00100003;;;{sid})S:(ML;;NW;;;ME)"
+        "D:P(A;;GA;;;OW)(A;;{PIPE_CLIENT_ACCESS:#010x};;;{sid})S:(ML;;NW;;;ME)"
     )));
     let mut allocation = null_mut();
     // SAFETY: this is a live, NUL-terminated SDDL and a writable out-pointer.
@@ -526,4 +532,8 @@ fn wide(text: &OsStr) -> Vec<u16> {
 
 fn refused(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+fn context(operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
 }

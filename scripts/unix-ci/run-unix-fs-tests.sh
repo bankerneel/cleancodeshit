@@ -43,9 +43,16 @@ case $(uname -s) in
         ;;
 esac
 
-cargo +"${TOOLCHAIN:?}" test --locked -p ccs-core --lib -- \
-    --ignored --exact unix_fs::tests::hosted_mount_immutable_and_root_owned_fixtures
+test_name=unix_fs::tests::hosted_mount_immutable_and_root_owned_fixtures
+if ! output=$(cargo +"${TOOLCHAIN:?}" test --locked -p ccs-core --lib -- \
+    --ignored --exact "$test_name" 2>&1); then
+    printf '%s\n' "$output"
+    exit 1
+fi
+printf '%s\n' "$output"
+grep -Fx "test $test_name ... ok" <<< "$output"
 test "$(cat "$CCS_UNIX_FIXTURE_HOME/root-owned/file")" = data
 if [[ -n ${CCS_UNIX_IMMUTABLE:-} ]]; then
     test "$(cat "$CCS_UNIX_FIXTURE_HOME/immutable")" = data
+    echo 'The native immutable-file fixture passed.'
 fi
