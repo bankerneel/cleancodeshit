@@ -8,6 +8,14 @@ All notable changes to Clean Code Shit are recorded here. The format follows [Ke
 
 - A release command that updates the CLI, documentation, and website together. Pushing a release tag publishes verified assets and updates the Homebrew tap when configured.
 - Arch Linux packaging, with a `PKGBUILD` attached to each GitHub release and an AUR upload when the maintainer account is ready.
+- A `needs admin` result when a selected cache still holds files owned by root or blocked by directory permissions, often left by a past `sudo npm`. The result shows the size still held and the run exits with an error instead of reporting a bare failure.
+- An optional admin retry after interactive cleanup. It lists the paths, defaults to No, runs `sudo -v` once, and removes each path with a fixed command pinned to the checked parent directory. `--yes` and `--dry-run` skip it, and `--no-sudo` turns it off. The README covers manual recovery and Touch ID for `sudo` on macOS.
+- A short credit line under the banner.
+- `llms.txt` and a generated `llms-full.txt` on the website, and `AGENTS.md` for coding agents working in the repository.
+
+### Changed
+
+- Sizes of partially readable caches are shown with `>=` and left out of the freed total.
 
 ## [1.2.1] - 2026-11-28
 
