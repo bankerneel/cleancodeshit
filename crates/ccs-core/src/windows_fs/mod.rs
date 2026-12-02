@@ -9,6 +9,8 @@ pub(crate) mod helper;
 mod sys;
 
 #[cfg(test)]
+mod tests_clean;
+#[cfg(test)]
 mod tests_handles;
 #[cfg(test)]
 mod tests_policy;
@@ -21,9 +23,11 @@ use std::os::windows::io::OwnedHandle;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
 pub use entries::Entries;
@@ -45,6 +49,12 @@ pub enum FsError {
     UnsafeEntry,
     Changed,
     InvalidDirectoryRecord,
+    /// The file carries the read-only attribute. It is never cleared here.
+    ReadOnly,
+    /// Windows refused the delete disposition, for example for a mapped image.
+    CannotDelete,
+    /// A handle elsewhere keeps an earlier deletion pending.
+    DeletePending,
     Io(io::Error),
 }
 
@@ -61,6 +71,9 @@ impl fmt::Display for FsError {
             }
             Self::Changed => "the opened entry no longer matches its recorded identity",
             Self::InvalidDirectoryRecord => "Windows returned an invalid directory record",
+            Self::ReadOnly => "the file has the read-only attribute",
+            Self::CannotDelete => "Windows refused to delete the entry while it is in use",
+            Self::DeletePending => "the entry is already pending deletion",
             Self::Io(error) => return error.fmt(formatter),
         };
         formatter.write_str(message)
@@ -89,6 +102,17 @@ pub struct FileIdentity {
     id: [u8; 16],
 }
 
+#[cfg(test)]
+impl FileIdentity {
+    /// A stand-in identity for tests that never open a handle.
+    pub(crate) fn test_value(byte: u8) -> Self {
+        Self {
+            volume: 1,
+            id: [byte; 16],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
@@ -114,6 +138,16 @@ pub struct DirectoryEntry {
 
 pub fn ensure_standard_user() -> Result<()> {
     sys::standard_user()
+}
+
+/// The security identifier of the standard account running this process.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Principal(Box<[u8]>);
+
+/// Refuse elevated and impersonating tokens, then read the account identity.
+pub fn current_principal() -> Result<Principal> {
+    ensure_standard_user()?;
+    sys::user_sid().map(Principal)
 }
 
 pub struct WindowsHome {
@@ -184,6 +218,12 @@ impl WindowsHome {
             return Err(FsError::InvalidProfile);
         }
         Ok(relative.to_path_buf())
+    }
+
+    /// The profile path this home was pinned from. It is display and binding
+    /// data only and never authorizes an open.
+    pub fn profile(&self) -> &Path {
+        &self.profile
     }
 
     pub fn root(&self) -> &Directory {
@@ -300,6 +340,8 @@ impl Directory {
 
     /// Mark the verified child handle for deletion. The OS decides when its
     /// filesystem disposition takes effect and refuses a nonempty directory.
+    /// A read-only file is refused and never modified. Windows does not honor
+    /// the attribute on directories, so it does not block removing one.
     pub fn delete_verified(&self, name: &OsStr, expected: FileIdentity) -> Result<()> {
         let name = filename(name)?;
         ensure_standard_user()?;
@@ -321,15 +363,49 @@ impl Directory {
         }
         let handle = self
             .pinned
-            .open_verified(name, sys::Open::Delete, preflight, exact)?;
+            .open_verified(name, sys::Open::Delete, preflight, exact)
+            .map_err(|error| self.explain_refusal(name, preflight, exact, error))?;
         self.pinned.verify_chain()?;
         if self.pinned.lookup(name, exact)? != preflight {
             return Err(FsError::Changed);
         }
         // Attributes can change without a new file ID. Check again on the
         // verified handle immediately before setting its disposition.
-        checked_attributes(&handle)?;
+        let attributes = checked_attributes(&handle)?;
+        if attributes & FILE_ATTRIBUTE_READONLY != 0 && attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(FsError::ReadOnly);
+        }
         sys::disposition(&handle)
+    }
+
+    /// A read-only entry can report access denied when opened for deletion.
+    /// An attributes-only open of the same verified entry tells the two cases
+    /// apart without needing delete access.
+    fn explain_refusal(
+        &self,
+        name: &[u16],
+        expected: EntryMetadata,
+        exact: bool,
+        error: FsError,
+    ) -> FsError {
+        let denied = matches!(
+            &error,
+            FsError::Io(io) if io.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+        );
+        if !denied {
+            return error;
+        }
+        match self.inspect_component(name, exact) {
+            Ok((metadata, handle))
+                if metadata == expected
+                    && metadata.kind == EntryKind::File
+                    && sys::attributes(&handle)
+                        .is_ok_and(|attributes| attributes & FILE_ATTRIBUTE_READONLY != 0) =>
+            {
+                FsError::ReadOnly
+            }
+            _ => error,
+        }
     }
 
     /// Enumerate names and identities from the pinned directory. Unsafe entries

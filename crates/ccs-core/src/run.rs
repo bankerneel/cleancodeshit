@@ -159,15 +159,35 @@ pub struct ScannedItem {
     pub detail: Option<String>,
 }
 
+/// The immutable result of a scan.
+///
+/// Only [`scan`] can seal the evidence that lets a live clean run. The
+/// evidence stays inside the process and the snapshot cannot be cloned,
+/// serialized or rebuilt from caller data, so a forged or deserialized scan
+/// can only ever be a dry run.
 #[derive(Debug)]
 pub struct ScanSnapshot {
     run_id: String,
     items: Vec<ScannedItem>,
+    live: Option<crate::live::NativeSealed>,
 }
 
 impl ScanSnapshot {
     pub(crate) fn new(run_id: String, items: Vec<ScannedItem>) -> Self {
-        Self { run_id, items }
+        Self {
+            run_id,
+            items,
+            live: None,
+        }
+    }
+
+    pub(crate) fn with_sealed(mut self, sealed: crate::live::NativeSealed) -> Self {
+        self.live = Some(sealed);
+        self
+    }
+
+    pub(crate) fn sealed(&self) -> Option<&crate::live::NativeSealed> {
+        self.live.as_ref()
     }
 
     pub fn run_id(&self) -> &str {
@@ -186,6 +206,9 @@ pub enum Selection {
     Ids(Vec<String>),
 }
 
+/// Consent for a live run. A plan with a danger item needs `Typed("yes")`
+/// exactly. `Confirmed` covers a plan without one. Anything else refuses the
+/// whole run before any item is touched.
 #[derive(Debug)]
 pub enum Confirmation {
     Unconfirmed,
@@ -193,7 +216,8 @@ pub enum Confirmation {
     Typed(String),
 }
 
-/// An in-process request tied to a scan held by the trusted caller.
+/// An in-process request tied to a scan held by the trusted caller. It names
+/// catalog item IDs only and never a path.
 pub struct CleanRequest<'a> {
     pub run_id: String,
     pub snapshot: &'a ScanSnapshot,
@@ -243,12 +267,22 @@ pub fn scan(
 }
 
 /// Execute a selection against a trusted snapshot.
+///
+/// A dry run reports the plan and never writes. A live run removes only the
+/// direct-deletion items the snapshot's scan bound to verified roots, through
+/// the platform adapter. It reports cancellation as `Err(Cancelled)` after
+/// emitting an `ItemCleaned` event for every selected item, so work already
+/// done stays recorded in the event stream.
 pub fn clean(
     request: CleanRequest<'_>,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<CleanResult, RunError> {
-    let result = preview_clean(&request, events, cancel);
+    let result = if request.dry_run {
+        preview_clean(&request, events, cancel)
+    } else {
+        crate::live::clean(&request, events, cancel)
+    };
     complete_run(request.run_id, Operation::Clean, events, result)
 }
 
@@ -258,11 +292,6 @@ fn preview_clean(
     cancel: &CancellationToken,
 ) -> Result<CleanResult, RunError> {
     cancel.check()?;
-    if !request.dry_run {
-        return Err(RunError::Refused(
-            "live cleanup is unavailable in this build".to_owned(),
-        ));
-    }
     let snapshot = request.snapshot.items();
     if let Selection::Ids(ids) = &request.selection {
         for id in ids {

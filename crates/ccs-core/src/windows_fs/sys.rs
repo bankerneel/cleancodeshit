@@ -9,18 +9,20 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    FileIdExtdDirectoryInformation, NtCreateFile, NtQueryDirectoryFileEx,
+    FILE_DISPOSITION_INFORMATION, FILE_OPEN, FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT,
+    FILE_SYNCHRONOUS_IO_NONALERT, FileDispositionInformation, FileIdExtdDirectoryInformation,
+    NtCreateFile, NtQueryDirectoryFileEx, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_TOKEN, HANDLE, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, STATUS_NO_MORE_FILES,
-    STATUS_NO_SUCH_FILE, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
+    ERROR_NO_TOKEN, HANDLE, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, STATUS_CANNOT_DELETE,
+    STATUS_DELETE_PENDING, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE,
+    STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, IsWellKnownSid,
-    SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
-    TokenElevationType, TokenElevationTypeFull, TokenUser, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid,
+    CheckTokenMembership, CreateWellKnownSid, GetLengthSid, GetTokenInformation, IsValidSid,
+    IsWellKnownSid, SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenElevationType, TokenElevationTypeFull, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -130,6 +132,49 @@ pub(super) fn standard_user() -> Result<()> {
         return Err(FsError::Elevated);
     }
     Ok(())
+}
+
+/// Copy the process token's user SID. Callers have already refused
+/// impersonation, so the process token is the effective identity.
+pub(super) fn user_sid() -> Result<Box<[u8]>> {
+    let mut token = null_mut();
+    // SAFETY: The process pseudo-handle is valid and token is a writable output.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let token = owned(token)?;
+    let mut user = [0usize; 16];
+    let mut returned = 0u32;
+    // SAFETY: The buffer is pointer-aligned and large enough for TOKEN_USER and
+    // its embedded SID. The query initializes both inside the live buffer.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: The successful TokenUser query initialized an aligned TOKEN_USER
+    // whose SID points into the live user buffer.
+    let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    // SAFETY: The SID pointer is either valid or rejected by IsValidSid.
+    let length = if unsafe { IsValidSid(sid) } == 0 {
+        0
+    } else {
+        // SAFETY: IsValidSid accepted this SID, so its length can be read.
+        unsafe { GetLengthSid(sid) as usize }
+    };
+    if length == 0 || length > SECURITY_MAX_SID_SIZE as usize {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid account SID").into());
+    }
+    // SAFETY: A valid SID of this length lies entirely inside the user buffer,
+    // which stays live while the bytes are copied.
+    Ok(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), length) }.into())
 }
 
 pub(super) fn profile() -> Result<OsString> {
@@ -301,6 +346,9 @@ fn check_status(status: i32) -> Result<()> {
     if status == STATUS_REPARSE_POINT_ENCOUNTERED {
         return Err(FsError::UnsafeEntry);
     }
+    if status == STATUS_DELETE_PENDING {
+        return Err(FsError::DeletePending);
+    }
     if status < 0 {
         // SAFETY: RtlNtStatusToDosError accepts any NTSTATUS value.
         let error = unsafe { RtlNtStatusToDosError(status) };
@@ -386,21 +434,25 @@ pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
 }
 
 pub(super) fn disposition(handle: &OwnedHandle) -> Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    let mut status_block = IO_STATUS_BLOCK::default();
     // SAFETY: The verified handle has DELETE access and the information class
     // matches the immutable, live input. The OS refuses nonempty directories.
-    if unsafe {
-        SetFileInformationByHandle(
+    // The native call keeps the NTSTATUS that SetFileInformationByHandle folds
+    // into a generic access error.
+    let status = unsafe {
+        NtSetInformationFile(
             handle.as_raw_handle(),
-            FileDispositionInfo,
-            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            &mut status_block,
+            (&disposition as *const FILE_DISPOSITION_INFORMATION).cast(),
             size_of_val(&disposition) as u32,
+            FileDispositionInformation,
         )
-    } == 0
-    {
-        return Err(io::Error::last_os_error().into());
+    };
+    if status == STATUS_CANNOT_DELETE {
+        return Err(FsError::CannotDelete);
     }
-    Ok(())
+    check_status(status)
 }
 
 pub(super) const NEXT: usize = offset_of!(FILE_ID_EXTD_DIR_INFO, NextEntryOffset);

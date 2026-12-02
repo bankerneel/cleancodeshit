@@ -107,6 +107,16 @@ $standardTests = @(
     'windows_fs::helper::tests::helper_preflight_and_disposition_require_stored_names'
     'windows_fs::helper::tests::unprivileged_process_cannot_start_elevated_helper'
     'windows_fs::helper::transport::tests::timeout_after_request_delivery_is_indeterminate'
+    # Live deletion runs only here, as the disposable standard account, against
+    # fake homes inside that account's temporary directory.
+    'windows_fs::tests_clean::direct_clean_removes_only_verified_roots_and_preserves_protected_entries'
+    'windows_fs::tests_clean::refusals_happen_before_any_mutation'
+    'windows_fs::tests_clean::presets_never_include_danger_or_stale_items'
+    'windows_fs::tests_clean::swapped_root_or_parent_is_skipped_and_never_followed'
+    'windows_fs::tests_clean::cancellation_inside_an_item_keeps_partial_progress_and_stops_later_items'
+    'windows_fs::tests_clean::cancellation_between_items_and_before_start_touch_nothing_more'
+    'windows_fs::tests_clean::incomplete_scan_cannot_authorize_deletion'
+    'windows_fs::tests_clean::evidence_from_another_home_is_refused'
 )
 $helperServer = 'windows_fs::helper::tests::hosted_server'
 $helperClient = 'windows_fs::helper::tests::hosted_client'

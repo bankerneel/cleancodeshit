@@ -1,0 +1,1207 @@
+//! Live cleanup behind a platform adapter.
+//!
+//! Live cleanup only deletes directly, by verified filesystem handle. It never
+//! launches a tool, prompts for elevation or falls back to a path-based
+//! removal. The shared rules live here and each operating system implements
+//! [`LiveBackend`]. Windows uses the verified handle adapter. Other platforms
+//! stay closed until their adapters land.
+//!
+//! A [`ScanSnapshot`](crate::run::ScanSnapshot) authorizes a live run only when
+//! the scan sealed it with adapter evidence. The evidence binds the account and
+//! home that scanned plus the identities of the catalog-resolved roots, and it
+//! cannot be built or deserialized outside the crate. The confirmed selection
+//! is intersected with that snapshot. Every requested ID and the typed consent
+//! are validated before the first mutation. Presets contain no danger or stale
+//! item. Callers never supply a path.
+//!
+//! Each selected item ends in exactly one `ItemCleaned` event:
+//!
+//! - `Cleaned`: every bound root was removed and a fresh measurement confirms
+//!   that it is gone.
+//! - `Skipped`: nothing was touched. The detail names the reason.
+//! - `NeedsElevation`: Windows denied permission for at least one entry. The
+//!   `NeedsElevation` event lists display paths and the verified bytes held.
+//! - `Failed`: some entries remain, because they are in use, read only,
+//!   protected (links, placeholders, `.git`, disk images) or changed during the
+//!   run. Everything else under the root was still removed.
+//! - `Cancelled`: cancellation was observed inside the item or before it began.
+//!   Entries already removed stay removed.
+//!
+//! `freed_bytes` is the drop in allocated bytes between a measurement taken
+//! before cleanup and another taken after it, and only when both measurements
+//! completed. Otherwise it is null and the detail says why. It is not a change
+//! in free disk space: hard links, compression and deletions that other
+//! handles keep pending can all make the two differ.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use crate::run::{
+    CancellationToken, CleanOutcome, CleanRequest, CleanResult, CleanedItem, Confirmation, Event,
+    EventSink, ItemStatus, RunError, ScannedItem, Selection,
+};
+use crate::{ActionId, Catalog, Platform, Risk};
+
+#[cfg(not(windows))]
+mod unsupported;
+#[cfg(windows)]
+pub(crate) mod windows;
+
+#[cfg(windows)]
+type Native = windows::Windows;
+#[cfg(not(windows))]
+type Native = unsupported::Unsupported;
+
+#[cfg(not(windows))]
+pub(crate) use unsupported::NoEvidence;
+
+/// Scan-time evidence sealed into a snapshot by the native adapter.
+pub(crate) type NativeSealed = Sealed<<Native as LiveBackend>::Evidence>;
+
+/// A snapshot older than this cannot authorize deletion.
+pub(crate) const MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(30 * 60);
+/// A selection names at most this many item IDs.
+const MAX_SELECTED_IDS: usize = 512;
+const MAX_ID_LEN: usize = 64;
+const MAX_DETAIL_CHARS: usize = 400;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Items whose catalog root is itself the unit the Bash cleaner removes
+/// (`rm -rf` of that exact directory). Every other `remove_entries` item needs
+/// an entry filter first, so it is not eligible for whole-root deletion.
+const WHOLE_ROOT_ITEMS: &[&str] = &[
+    "bun",
+    "cargo",
+    "codex_logs",
+    "copilot_logs",
+    "npx",
+    "opencode_logs",
+    "playwright",
+];
+
+/// Evidence from a scan, stamped with the moment it was sealed.
+#[derive(Debug)]
+pub(crate) struct Sealed<E> {
+    created: Instant,
+    evidence: E,
+}
+
+impl<E> Sealed<E> {
+    pub(crate) fn new(evidence: E) -> Self {
+        Self {
+            created: Instant::now(),
+            evidence,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn created_at(evidence: E, created: Instant) -> Self {
+        Self { created, evidence }
+    }
+
+    pub(crate) fn evidence(&self) -> &E {
+        &self.evidence
+    }
+
+    fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
+        if now.saturating_duration_since(self.created) > MAX_SNAPSHOT_AGE {
+            return Err(refused(
+                "the scan is too old to authorize cleanup; scan again",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What a platform provides for live cleanup.
+pub(crate) trait LiveBackend: Sized {
+    /// Opaque scan-time evidence: the principal, the home and the identities
+    /// of the catalog-resolved roots. It is sealed into a snapshot by the scan.
+    type Evidence: fmt::Debug + Send + Sync;
+
+    /// Fail before any validation when this build cannot clean live.
+    fn available() -> Result<(), RunError> {
+        Ok(())
+    }
+
+    /// Prove the process is still the principal and home the scan bound.
+    fn open(evidence: &Self::Evidence) -> Result<Self, RunError>;
+
+    /// Whether the scan bound verified roots for this item.
+    fn is_bound(evidence: &Self::Evidence, item_id: &str) -> bool;
+
+    /// Remove one item's bound roots. The backend rechecks identity and
+    /// containment for every entry, honors cancellation and never mutates
+    /// anything outside the bound roots.
+    fn clean_item(
+        &self,
+        evidence: &Self::Evidence,
+        item_id: &str,
+        control: &mut Control<'_>,
+    ) -> ItemReport;
+}
+
+/// Cancellation and progress for one item.
+pub(crate) struct Control<'a> {
+    cancel: &'a CancellationToken,
+    progress: &'a mut (dyn FnMut(u64, Option<u64>) + 'a),
+}
+
+// The cancellation and progress hooks serve adapters that delete. Until the
+// Unix adapter lands, only the Windows adapter and the tests call them.
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<'a> Control<'a> {
+    pub(crate) fn new(
+        cancel: &'a CancellationToken,
+        progress: &'a mut (dyn FnMut(u64, Option<u64>) + 'a),
+    ) -> Self {
+        Self { cancel, progress }
+    }
+
+    pub(crate) fn cancel(&self) -> &CancellationToken {
+        self.cancel
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub(crate) fn progress(&mut self, done: u64, total: Option<u64>) {
+        (self.progress)(done, total);
+    }
+}
+
+/// The outcome of one item as reported by an adapter.
+#[derive(Debug)]
+pub(crate) struct ItemReport {
+    pub outcome: CleanOutcome,
+    pub freed_bytes: Option<u64>,
+    pub detail: Option<String>,
+    pub elevation: Option<Elevation>,
+}
+
+impl ItemReport {
+    pub(crate) fn skipped(reason: impl Into<String>) -> Self {
+        Self {
+            outcome: CleanOutcome::Skipped,
+            freed_bytes: None,
+            detail: Some(reason.into()),
+            elevation: None,
+        }
+    }
+}
+
+/// Entries that permissions kept in place. Paths are display text only.
+/// Only the Windows adapter reports them so far.
+#[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct Elevation {
+    pub paths: Vec<String>,
+    pub bytes: u64,
+}
+
+fn refused(message: &str) -> RunError {
+    RunError::Refused(message.to_owned())
+}
+
+/// Why an item cannot be removed directly by this build, or `None`.
+///
+/// Tool-driven and supervisor-required actions are never direct deletions.
+/// Matching on every action keeps a newly added action closed until it is
+/// classified here.
+pub(crate) fn skip_reason(
+    id: &str,
+    action: ActionId,
+    must_close: &[String],
+) -> Option<&'static str> {
+    match action {
+        ActionId::RemoveEntries => {}
+        ActionId::NpmCacheClean
+        | ActionId::PnpmStorePrune
+        | ActionId::UvCachePrune
+        | ActionId::GoCacheClean
+        | ActionId::BrewCleanup
+        | ActionId::NugetClearHttpCache
+        | ActionId::NugetClearPluginsCache
+        | ActionId::NugetClearTemp
+        | ActionId::DockerRemoveAllContainers
+        | ActionId::DockerPruneStoppedContainers
+        | ActionId::DockerRemoveMatchingImages
+        | ActionId::DockerPruneImages
+        | ActionId::DockerPruneBuildCache
+        | ActionId::DockerPruneNetworks
+        | ActionId::DockerPruneVolumes => {
+            return Some("tool-driven action; direct deletion is not allowed");
+        }
+        ActionId::RemoveStaleArtifacts => {
+            return Some("stale artifact cleanup needs project verification first");
+        }
+        ActionId::InventoryOnly => return Some("inventory only"),
+        ActionId::Unavailable => return Some("no verified catalog action"),
+    }
+    if !must_close.is_empty() {
+        return Some("active application check pending");
+    }
+    if !WHOLE_ROOT_ITEMS.contains(&id) {
+        return Some("entry filter pending; whole-root deletion is not verified for this item");
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct Rule<'a> {
+    risk: Risk,
+    action: ActionId,
+    must_close: &'a [String],
+}
+
+fn rules(catalog: &Catalog, platform: Platform) -> HashMap<&str, Rule<'_>> {
+    if platform == Platform::Windows {
+        catalog
+            .windows
+            .iter()
+            .map(|item| {
+                (
+                    item.id.as_str(),
+                    Rule {
+                        risk: item.risk,
+                        action: item.action_id,
+                        must_close: &item.must_close,
+                    },
+                )
+            })
+            .collect()
+    } else {
+        catalog
+            .items
+            .iter()
+            .filter(|item| item.platforms.contains(&platform))
+            .map(|item| {
+                (
+                    item.id.as_str(),
+                    Rule {
+                        risk: item.risk,
+                        action: item.action_id,
+                        must_close: &item.must_close,
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+fn is_stale(id: &str, action: ActionId) -> bool {
+    id == "stale" || action == ActionId::RemoveStaleArtifacts
+}
+
+enum Step<'a> {
+    Clean(&'a ScannedItem),
+    Skip(&'a ScannedItem, String),
+}
+
+impl Step<'_> {
+    fn item(&self) -> &ScannedItem {
+        match self {
+            Self::Clean(item) | Self::Skip(item, _) => item,
+        }
+    }
+}
+
+/// Validate the whole request without touching anything. Any problem refuses
+/// the entire run.
+fn plan<'a>(
+    request: &'a CleanRequest<'_>,
+    catalog: &Catalog,
+    platform: Platform,
+    is_bound: impl Fn(&str) -> bool,
+) -> Result<Vec<Step<'a>>, RunError> {
+    let rules = rules(catalog, platform);
+    let snapshot = request.snapshot.items();
+    let requested: Option<HashSet<&str>> = match &request.selection {
+        Selection::Ids(ids) => {
+            if ids.len() > MAX_SELECTED_IDS {
+                return Err(refused("too many item IDs in the selection"));
+            }
+            let present: HashSet<&str> =
+                snapshot.iter().map(|item| item.info.id.as_str()).collect();
+            for id in ids {
+                if id.len() > MAX_ID_LEN || !present.contains(id.as_str()) {
+                    return Err(RunError::Refused(format!(
+                        "item absent from this scan: {}",
+                        id.chars().take(MAX_ID_LEN).collect::<String>()
+                    )));
+                }
+            }
+            Some(ids.iter().map(String::as_str).collect())
+        }
+        Selection::Safe | Selection::All => None,
+    };
+
+    let mut selected = Vec::new();
+    let mut danger = false;
+    for item in snapshot {
+        let id = item.info.id.as_str();
+        let Some(rule) = rules.get(id).copied() else {
+            return Err(RunError::Refused(format!(
+                "scanned item is not in the catalog: {id}"
+            )));
+        };
+        if item.info.risk != rule.risk {
+            return Err(RunError::Refused(format!(
+                "scanned risk for {id} does not match the catalog; scan again"
+            )));
+        }
+        let chosen = match (&request.selection, &requested) {
+            (Selection::Ids(_), Some(ids)) => ids.contains(id),
+            (Selection::Safe, _) => rule.risk == Risk::Safe && !is_stale(id, rule.action),
+            (Selection::All, _) => rule.risk != Risk::Danger && !is_stale(id, rule.action),
+            (Selection::Ids(_), None) => false,
+        };
+        if !chosen {
+            continue;
+        }
+        danger |= rule.risk == Risk::Danger;
+        selected.push((item, rule));
+    }
+    check_confirmation(&request.confirmation, danger)?;
+
+    Ok(selected
+        .into_iter()
+        .map(
+            |(item, rule)| match decide(item, rule, is_bound(&item.info.id)) {
+                None => Step::Clean(item),
+                Some(reason) => Step::Skip(item, reason),
+            },
+        )
+        .collect())
+}
+
+/// Danger items need the exact lowercase word `yes`. Everything else needs at
+/// least an explicit confirmation. A mismatched typed answer never counts.
+fn check_confirmation(confirmation: &Confirmation, danger: bool) -> Result<(), RunError> {
+    match confirmation {
+        Confirmation::Typed(answer) if answer == "yes" => Ok(()),
+        Confirmation::Confirmed if !danger => Ok(()),
+        Confirmation::Unconfirmed => Err(refused("live cleanup needs confirmation")),
+        Confirmation::Confirmed => Err(refused(
+            "danger items need the typed word yes; nothing was cleaned",
+        )),
+        Confirmation::Typed(_) => Err(refused(
+            "the typed answer was not exactly yes; nothing was cleaned",
+        )),
+    }
+}
+
+/// `None` means the item may go to the adapter. Otherwise the reason it will
+/// be skipped.
+fn decide(item: &ScannedItem, rule: Rule<'_>, bound: bool) -> Option<String> {
+    match item.status {
+        ItemStatus::Complete => {}
+        ItemStatus::Missing => return Some("nothing was found at scan time".to_owned()),
+        ItemStatus::Unavailable => {
+            return Some(
+                item.detail
+                    .clone()
+                    .unwrap_or_else(|| "unavailable at scan time".to_owned()),
+            );
+        }
+        ItemStatus::Incomplete => {
+            return Some(format!(
+                "the scan was incomplete{}",
+                item.detail
+                    .as_deref()
+                    .map(|detail| format!(": {detail}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(reason) = skip_reason(&item.info.id, rule.action, rule.must_close) {
+        return Some(reason.to_owned());
+    }
+    if !bound {
+        return Some("the scan did not bind verified target identities".to_owned());
+    }
+    None
+}
+
+/// Execute a selection of live items for the current platform.
+pub(crate) fn clean(
+    request: &CleanRequest<'_>,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<CleanResult, RunError> {
+    cancel.check()?;
+    Native::available()?;
+    run::<Native>(
+        request,
+        request.snapshot.sealed(),
+        <Native as LiveBackend>::open,
+        events,
+        cancel,
+    )
+}
+
+/// The platform-neutral run, parameterized so fixtures can inject a backend.
+pub(crate) fn run<B: LiveBackend>(
+    request: &CleanRequest<'_>,
+    sealed: Option<&Sealed<B::Evidence>>,
+    open: impl FnOnce(&B::Evidence) -> Result<B, RunError>,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<CleanResult, RunError> {
+    cancel.check()?;
+    let sealed = sealed.ok_or_else(|| {
+        refused("this scan carries no verified target evidence; scan again before cleaning")
+    })?;
+    sealed.check_fresh(Instant::now())?;
+    let catalog = Catalog::builtin().map_err(|error| RunError::Refused(error.to_string()))?;
+    let platform = crate::scan::current_platform()?;
+    let evidence = sealed.evidence();
+    let steps = plan(request, &catalog, platform, |id| B::is_bound(evidence, id))?;
+    cancel.check()?;
+    let backend = open(evidence)?;
+    execute(&backend, evidence, steps, &request.run_id, events, cancel)
+}
+
+fn execute<B: LiveBackend>(
+    backend: &B,
+    evidence: &B::Evidence,
+    steps: Vec<Step<'_>>,
+    run_id: &str,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<CleanResult, RunError> {
+    let mut items = Vec::with_capacity(steps.len());
+    let mut steps = steps.into_iter();
+    while let Some(step) = steps.next() {
+        if cancel.is_cancelled() {
+            cancel_remaining(std::iter::once(step).chain(steps), run_id, events);
+            return Err(RunError::Cancelled);
+        }
+        let item_id = step.item().info.id.clone();
+        let report = match step {
+            Step::Skip(_, reason) => ItemReport::skipped(reason),
+            Step::Clean(_) => {
+                let mut gate = ProgressGate::default();
+                let mut emit = |done: u64, total: Option<u64>| {
+                    if gate.admit(Instant::now()) {
+                        events(Event::CleanProgress {
+                            run_id: run_id.to_owned(),
+                            item_id: item_id.clone(),
+                            entries_done: done,
+                            entries_total: total,
+                        });
+                    }
+                };
+                backend.clean_item(evidence, &item_id, &mut Control::new(cancel, &mut emit))
+            }
+        };
+        let ItemReport {
+            outcome,
+            freed_bytes,
+            detail,
+            elevation,
+        } = report;
+        if let Some(Elevation { paths, bytes }) = elevation {
+            events(Event::NeedsElevation {
+                run_id: run_id.to_owned(),
+                item_id: item_id.clone(),
+                paths,
+                bytes,
+            });
+        }
+        events(Event::ItemCleaned {
+            run_id: run_id.to_owned(),
+            item_id: item_id.clone(),
+            freed_bytes,
+            outcome,
+            detail: detail.map(|detail| bounded(&detail)),
+        });
+        items.push(CleanedItem {
+            item_id,
+            freed_bytes,
+            outcome,
+        });
+        if outcome == CleanOutcome::Cancelled {
+            cancel_remaining(steps, run_id, events);
+            return Err(RunError::Cancelled);
+        }
+    }
+    cancel.check()?;
+    Ok(CleanResult {
+        items,
+        disk_free_before: None,
+        disk_free_after: None,
+    })
+}
+
+/// Account for items that never started. Their outcome is cancelled and
+/// nothing under them was touched.
+fn cancel_remaining<'a>(
+    steps: impl Iterator<Item = Step<'a>>,
+    run_id: &str,
+    events: &mut EventSink<'_>,
+) {
+    for step in steps {
+        events(Event::ItemCleaned {
+            run_id: run_id.to_owned(),
+            item_id: step.item().info.id.clone(),
+            freed_bytes: None,
+            outcome: CleanOutcome::Cancelled,
+            detail: Some("not started; cancelled before this item".to_owned()),
+        });
+    }
+}
+
+fn bounded(text: &str) -> String {
+    text.chars().take(MAX_DETAIL_CHARS).collect()
+}
+
+/// Coalesces progress to one event per interval and always admits the first.
+#[derive(Default)]
+struct ProgressGate {
+    last: Option<Instant>,
+}
+
+impl ProgressGate {
+    fn admit(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < PROGRESS_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::run::{ItemInfo, Operation, ScanSnapshot, Totals, complete_run};
+
+    struct MockEvidence;
+
+    impl fmt::Debug for MockEvidence {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("MockEvidence")
+        }
+    }
+
+    /// Records every call so a test can assert that nothing mutated.
+    struct Mock<'a> {
+        calls: &'a RefCell<Vec<String>>,
+        script: fn(&str, &mut Control<'_>) -> ItemReport,
+    }
+
+    impl LiveBackend for Mock<'_> {
+        type Evidence = MockEvidence;
+
+        fn open(_: &MockEvidence) -> Result<Self, RunError> {
+            Err(refused("mock backends are injected"))
+        }
+
+        fn is_bound(_: &MockEvidence, item_id: &str) -> bool {
+            item_id != "codex_logs"
+        }
+
+        fn clean_item(
+            &self,
+            _: &MockEvidence,
+            item_id: &str,
+            control: &mut Control<'_>,
+        ) -> ItemReport {
+            self.calls.borrow_mut().push(item_id.to_owned());
+            (self.script)(item_id, control)
+        }
+    }
+
+    fn cleaned(_: &str, _: &mut Control<'_>) -> ItemReport {
+        ItemReport {
+            outcome: CleanOutcome::Cleaned,
+            freed_bytes: Some(4096),
+            detail: Some("removed".to_owned()),
+            elevation: None,
+        }
+    }
+
+    fn item(id: &str, risk: Risk, status: ItemStatus) -> ScannedItem {
+        ScannedItem {
+            info: ItemInfo {
+                id: id.to_owned(),
+                group: "test".to_owned(),
+                label: id.to_owned(),
+                risk,
+                selectable: false,
+            },
+            totals: Totals {
+                logical_bytes: 4096,
+                allocated_bytes: Some(4096),
+                entries: 1,
+            },
+            status,
+            detail: None,
+        }
+    }
+
+    /// Windows catalog IDs, so the rules come from the real catalog.
+    fn snapshot() -> ScanSnapshot {
+        ScanSnapshot::new(
+            "scan".to_owned(),
+            vec![
+                item("bun", Risk::Safe, ItemStatus::Complete),
+                item("npm", Risk::Safe, ItemStatus::Complete),
+                item("codex_logs", Risk::Safe, ItemStatus::Complete),
+                item("playwright", Risk::Caution, ItemStatus::Complete),
+                item("claude_history", Risk::Danger, ItemStatus::Complete),
+                item("stale", Risk::Caution, ItemStatus::Complete),
+                item("copilot_logs", Risk::Safe, ItemStatus::Missing),
+                item("opencode_logs", Risk::Safe, ItemStatus::Incomplete),
+                item("cargo", Risk::Safe, ItemStatus::Unavailable),
+            ],
+        )
+    }
+
+    struct Outcome {
+        result: Result<CleanResult, RunError>,
+        events: Vec<Event>,
+        calls: Vec<String>,
+    }
+
+    fn live(
+        snapshot: &ScanSnapshot,
+        selection: Selection,
+        confirmation: Confirmation,
+        sealed: Option<Sealed<MockEvidence>>,
+        script: fn(&str, &mut Control<'_>) -> ItemReport,
+        cancel: &CancellationToken,
+        mut on_event: impl FnMut(&Event),
+    ) -> Outcome {
+        let calls = RefCell::new(Vec::new());
+        let mut events = Vec::new();
+        let request = CleanRequest {
+            run_id: "clean".to_owned(),
+            snapshot,
+            selection,
+            confirmation,
+            dry_run: false,
+        };
+        let result = {
+            let mut sink = |event: Event| {
+                on_event(&event);
+                events.push(event);
+            };
+            let result = run::<Mock<'_>>(
+                &request,
+                sealed.as_ref(),
+                |_| {
+                    Ok(Mock {
+                        calls: &calls,
+                        script,
+                    })
+                },
+                &mut sink,
+                cancel,
+            );
+            complete_run("clean".to_owned(), Operation::Clean, &mut sink, result)
+        };
+        Outcome {
+            result,
+            events,
+            calls: calls.into_inner(),
+        }
+    }
+
+    fn fresh() -> Option<Sealed<MockEvidence>> {
+        Some(Sealed::new(MockEvidence))
+    }
+
+    fn ids(ids: &[&str]) -> Selection {
+        Selection::Ids(ids.iter().map(|id| (*id).to_owned()).collect())
+    }
+
+    fn run_simple(selection: Selection, confirmation: Confirmation) -> Outcome {
+        live(
+            &snapshot(),
+            selection,
+            confirmation,
+            fresh(),
+            cleaned,
+            &CancellationToken::default(),
+            |_| {},
+        )
+    }
+
+    fn refusal(outcome: &Outcome) -> &str {
+        match &outcome.result {
+            Err(RunError::Refused(message)) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    fn cleaned_events(outcome: &Outcome) -> Vec<(&str, CleanOutcome)> {
+        outcome
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ItemCleaned {
+                    item_id, outcome, ..
+                } => Some((item_id.as_str(), *outcome)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn policy_never_deletes_tool_driven_stale_or_unverified_items() {
+        let none: &[String] = &[];
+        for action in [
+            ActionId::NpmCacheClean,
+            ActionId::PnpmStorePrune,
+            ActionId::UvCachePrune,
+            ActionId::GoCacheClean,
+            ActionId::BrewCleanup,
+            ActionId::NugetClearHttpCache,
+            ActionId::NugetClearPluginsCache,
+            ActionId::NugetClearTemp,
+            ActionId::DockerRemoveAllContainers,
+            ActionId::DockerPruneStoppedContainers,
+            ActionId::DockerRemoveMatchingImages,
+            ActionId::DockerPruneImages,
+            ActionId::DockerPruneBuildCache,
+            ActionId::DockerPruneNetworks,
+            ActionId::DockerPruneVolumes,
+        ] {
+            assert_eq!(
+                skip_reason("bun", action, none),
+                Some("tool-driven action; direct deletion is not allowed"),
+                "{action}"
+            );
+        }
+        for (action, id) in [
+            (ActionId::RemoveStaleArtifacts, "stale"),
+            (ActionId::InventoryOnly, "nuget_global_packages"),
+            (ActionId::Unavailable, "cursor"),
+        ] {
+            assert!(skip_reason(id, action, none).is_some(), "{action}");
+        }
+        let close = vec!["Code".to_owned()];
+        assert_eq!(
+            skip_reason("bun", ActionId::RemoveEntries, &close),
+            Some("active application check pending")
+        );
+        for id in [
+            "yarn",
+            "pip",
+            "puppeteer",
+            "hf_hub",
+            "claude_debug",
+            "claude_history",
+            "vscode",
+            "gradle",
+        ] {
+            assert!(
+                skip_reason(id, ActionId::RemoveEntries, none).is_some(),
+                "{id} needs an entry filter before whole-root deletion"
+            );
+        }
+        for id in WHOLE_ROOT_ITEMS {
+            assert_eq!(skip_reason(id, ActionId::RemoveEntries, none), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn whole_root_items_match_catalog_direct_deletion_entries() {
+        let catalog = Catalog::builtin().unwrap();
+        for id in WHOLE_ROOT_ITEMS {
+            let item = catalog
+                .windows
+                .iter()
+                .find(|item| item.id == *id)
+                .unwrap_or_else(|| panic!("{id} is not a Windows catalog item"));
+            assert_eq!(item.action_id, ActionId::RemoveEntries, "{id}");
+            assert!(item.must_close.is_empty(), "{id}");
+            assert!(!item.roots.is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn danger_selection_needs_the_exact_typed_word_before_anything_runs() {
+        for confirmation in [
+            Confirmation::Unconfirmed,
+            Confirmation::Confirmed,
+            Confirmation::Typed("YES".to_owned()),
+            Confirmation::Typed("yes ".to_owned()),
+            Confirmation::Typed("y".to_owned()),
+            Confirmation::Typed(String::new()),
+        ] {
+            let outcome = run_simple(ids(&["bun", "claude_history"]), confirmation);
+            assert!(refusal(&outcome).contains("yes") || refusal(&outcome).contains("confirm"));
+            assert!(outcome.calls.is_empty(), "nothing may run before consent");
+            assert!(matches!(outcome.events.as_slice(), [Event::Error { .. }]));
+        }
+        let outcome = run_simple(
+            ids(&["bun", "claude_history"]),
+            Confirmation::Typed("yes".to_owned()),
+        );
+        assert!(outcome.result.is_ok());
+        assert_eq!(outcome.calls, ["bun"]);
+        assert_eq!(
+            cleaned_events(&outcome),
+            [
+                ("bun", CleanOutcome::Cleaned),
+                ("claude_history", CleanOutcome::Skipped)
+            ]
+        );
+    }
+
+    #[test]
+    fn non_danger_selection_needs_confirmation_and_rejects_a_wrong_typed_answer() {
+        let outcome = run_simple(ids(&["bun"]), Confirmation::Unconfirmed);
+        assert!(refusal(&outcome).contains("confirmation"));
+        let outcome = run_simple(ids(&["bun"]), Confirmation::Typed("no".to_owned()));
+        assert!(refusal(&outcome).contains("exactly yes"));
+        assert!(outcome.calls.is_empty());
+        for confirmation in [
+            Confirmation::Confirmed,
+            Confirmation::Typed("yes".to_owned()),
+        ] {
+            let outcome = run_simple(ids(&["bun"]), confirmation);
+            assert_eq!(outcome.calls, ["bun"]);
+        }
+    }
+
+    #[test]
+    fn every_requested_id_is_validated_before_the_first_mutation() {
+        for bad in ["nope", "", "BUN", &"x".repeat(MAX_ID_LEN + 1)] {
+            let outcome = run_simple(ids(&["bun", bad]), Confirmation::Confirmed);
+            assert!(refusal(&outcome).starts_with("item absent from this scan"));
+            assert!(outcome.calls.is_empty());
+            assert!(matches!(outcome.events.as_slice(), [Event::Error { .. }]));
+        }
+        let many = (0..=MAX_SELECTED_IDS).map(|_| "bun".to_owned()).collect();
+        let outcome = run_simple(Selection::Ids(many), Confirmation::Confirmed);
+        assert!(refusal(&outcome).contains("too many"));
+        assert!(outcome.calls.is_empty());
+    }
+
+    #[test]
+    fn presets_exclude_danger_and_stale_and_skip_what_the_scan_cannot_authorize() {
+        let outcome = run_simple(Selection::All, Confirmation::Confirmed);
+        // npm is tool-driven and codex_logs has no scan binding, so only bun
+        // and playwright reach the adapter.
+        assert_eq!(outcome.calls, ["bun", "playwright"]);
+        let events = cleaned_events(&outcome);
+        let seen: Vec<_> = events.iter().map(|(id, _)| *id).collect();
+        assert!(!seen.contains(&"claude_history"), "danger is not a preset");
+        assert!(!seen.contains(&"stale"), "stale is not a preset");
+        for (id, expected) in [
+            ("bun", CleanOutcome::Cleaned),
+            ("npm", CleanOutcome::Skipped),
+            ("codex_logs", CleanOutcome::Skipped),
+            ("copilot_logs", CleanOutcome::Skipped),
+            ("opencode_logs", CleanOutcome::Skipped),
+            ("cargo", CleanOutcome::Skipped),
+        ] {
+            assert!(events.contains(&(id, expected)), "{id}: {events:?}");
+        }
+
+        let outcome = run_simple(Selection::Safe, Confirmation::Confirmed);
+        assert_eq!(outcome.calls, ["bun"]);
+        let seen: Vec<_> = cleaned_events(&outcome)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(!seen.contains(&"playwright"), "caution is not safe");
+    }
+
+    #[test]
+    fn skip_reasons_are_reported_without_calling_the_adapter() {
+        let outcome = run_simple(
+            ids(&[
+                "npm",
+                "codex_logs",
+                "copilot_logs",
+                "opencode_logs",
+                "cargo",
+            ]),
+            Confirmation::Confirmed,
+        );
+        assert!(outcome.calls.is_empty());
+        let reasons: HashMap<_, _> = outcome
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ItemCleaned {
+                    item_id,
+                    detail,
+                    freed_bytes: None,
+                    ..
+                } => Some((item_id.as_str(), detail.clone().unwrap())),
+                _ => None,
+            })
+            .collect();
+        assert!(reasons["npm"].contains("tool-driven"));
+        assert!(reasons["codex_logs"].contains("did not bind"));
+        assert!(reasons["copilot_logs"].contains("nothing was found"));
+        assert!(reasons["opencode_logs"].contains("incomplete"));
+        assert_eq!(reasons["cargo"], "unavailable at scan time");
+    }
+
+    #[test]
+    fn a_snapshot_without_sealed_evidence_or_with_old_evidence_is_refused() {
+        let outcome = live(
+            &snapshot(),
+            ids(&["bun"]),
+            Confirmation::Confirmed,
+            None,
+            cleaned,
+            &CancellationToken::default(),
+            |_| {},
+        );
+        assert!(refusal(&outcome).contains("no verified target evidence"));
+        assert!(outcome.calls.is_empty());
+
+        let old = Instant::now()
+            .checked_sub(MAX_SNAPSHOT_AGE + Duration::from_secs(1))
+            .map(|created| Sealed::created_at(MockEvidence, created));
+        if old.is_some() {
+            let outcome = live(
+                &snapshot(),
+                ids(&["bun"]),
+                Confirmation::Confirmed,
+                old,
+                cleaned,
+                &CancellationToken::default(),
+                |_| {},
+            );
+            assert!(refusal(&outcome).contains("too old"));
+            assert!(outcome.calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_snapshot_that_disagrees_with_the_catalog_is_refused() {
+        let snapshot = ScanSnapshot::new(
+            "scan".to_owned(),
+            vec![item("bun", Risk::Danger, ItemStatus::Complete)],
+        );
+        let outcome = live(
+            &snapshot,
+            ids(&["bun"]),
+            Confirmation::Typed("yes".to_owned()),
+            fresh(),
+            cleaned,
+            &CancellationToken::default(),
+            |_| {},
+        );
+        assert!(refusal(&outcome).contains("does not match the catalog"));
+        let snapshot = ScanSnapshot::new(
+            "scan".to_owned(),
+            vec![item("not-in-catalog", Risk::Safe, ItemStatus::Complete)],
+        );
+        let outcome = live(
+            &snapshot,
+            Selection::Safe,
+            Confirmation::Confirmed,
+            fresh(),
+            cleaned,
+            &CancellationToken::default(),
+            |_| {},
+        );
+        assert!(refusal(&outcome).contains("not in the catalog"));
+        assert!(outcome.calls.is_empty());
+    }
+
+    #[test]
+    fn needs_elevation_event_precedes_its_item_event_and_carries_verified_bytes() {
+        fn denied(_: &str, _: &mut Control<'_>) -> ItemReport {
+            ItemReport {
+                outcome: CleanOutcome::NeedsElevation,
+                freed_bytes: Some(8192),
+                detail: Some("1 entry denied".to_owned()),
+                elevation: Some(Elevation {
+                    paths: vec!["AppData\\x".to_owned()],
+                    bytes: 4096,
+                }),
+            }
+        }
+        let outcome = live(
+            &snapshot(),
+            ids(&["bun"]),
+            Confirmation::Confirmed,
+            fresh(),
+            denied,
+            &CancellationToken::default(),
+            |_| {},
+        );
+        assert!(outcome.result.is_ok());
+        assert!(matches!(
+            outcome.events.as_slice(),
+            [
+                Event::NeedsElevation { bytes: 4096, .. },
+                Event::ItemCleaned {
+                    outcome: CleanOutcome::NeedsElevation,
+                    freed_bytes: Some(8192),
+                    ..
+                },
+                Event::Done { .. },
+            ]
+        ));
+    }
+
+    #[test]
+    fn cancellation_before_an_item_marks_it_and_the_rest_cancelled() {
+        let cancel = CancellationToken::default();
+        let outcome = live(
+            &snapshot(),
+            ids(&["bun", "playwright"]),
+            Confirmation::Confirmed,
+            fresh(),
+            cleaned,
+            &cancel,
+            |event| {
+                if matches!(event, Event::ItemCleaned { item_id, .. } if item_id == "bun") {
+                    cancel.cancel();
+                }
+            },
+        );
+        assert_eq!(outcome.result.as_ref().unwrap_err(), &RunError::Cancelled);
+        assert_eq!(outcome.calls, ["bun"]);
+        assert_eq!(
+            cleaned_events(&outcome),
+            [
+                ("bun", CleanOutcome::Cleaned),
+                ("playwright", CleanOutcome::Cancelled)
+            ]
+        );
+        assert!(matches!(
+            outcome.events.last(),
+            Some(Event::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn cancellation_inside_an_item_keeps_its_partial_outcome() {
+        fn interrupted(id: &str, control: &mut Control<'_>) -> ItemReport {
+            if id == "bun" {
+                control.progress(3, Some(10));
+                control.cancel().cancel();
+                return ItemReport {
+                    outcome: CleanOutcome::Cancelled,
+                    freed_bytes: None,
+                    detail: Some("cancelled after removing 3 entries".to_owned()),
+                    elevation: None,
+                };
+            }
+            cleaned(id, control)
+        }
+        let outcome = live(
+            &snapshot(),
+            ids(&["bun", "playwright"]),
+            Confirmation::Confirmed,
+            fresh(),
+            interrupted,
+            &CancellationToken::default(),
+            |_| {},
+        );
+        assert_eq!(outcome.result.as_ref().unwrap_err(), &RunError::Cancelled);
+        assert_eq!(outcome.calls, ["bun"], "later items never start");
+        assert!(matches!(
+            outcome.events.as_slice(),
+            [
+                Event::CleanProgress {
+                    entries_done: 3,
+                    entries_total: Some(10),
+                    ..
+                },
+                Event::ItemCleaned {
+                    outcome: CleanOutcome::Cancelled,
+                    ..
+                },
+                Event::ItemCleaned {
+                    outcome: CleanOutcome::Cancelled,
+                    freed_bytes: None,
+                    ..
+                },
+                Event::Cancelled { .. },
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_cancelled_token_refuses_to_start_and_touches_nothing() {
+        let cancel = CancellationToken::default();
+        cancel.cancel();
+        let outcome = live(
+            &snapshot(),
+            ids(&["bun"]),
+            Confirmation::Confirmed,
+            fresh(),
+            cleaned,
+            &cancel,
+            |_| {},
+        );
+        assert_eq!(outcome.result.as_ref().unwrap_err(), &RunError::Cancelled);
+        assert!(outcome.calls.is_empty());
+    }
+
+    #[test]
+    fn progress_is_coalesced_to_one_event_per_interval() {
+        let now = Instant::now();
+        let mut gate = ProgressGate::default();
+        assert!(gate.admit(now));
+        assert!(!gate.admit(now + Duration::from_millis(99)));
+        assert!(gate.admit(now + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn long_details_are_bounded() {
+        assert_eq!(bounded(&"x".repeat(5000)).len(), MAX_DETAIL_CHARS);
+    }
+
+    #[test]
+    fn dry_run_semantics_stay_in_the_preview_path() {
+        // A dry run never reaches this module: the public entry point routes
+        // it to the preview, which needs neither evidence nor confirmation.
+        let snapshot = snapshot();
+        let mut events = Vec::new();
+        let result = crate::run::clean(
+            CleanRequest {
+                run_id: "dry".to_owned(),
+                snapshot: &snapshot,
+                selection: Selection::Ids(vec!["bun".to_owned()]),
+                confirmation: Confirmation::Unconfirmed,
+                dry_run: true,
+            },
+            &mut |event| events.push(event),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(result.items[0].outcome, CleanOutcome::DryRun);
+        assert_eq!(result.items[0].freed_bytes, None);
+    }
+
+    #[test]
+    fn a_plain_snapshot_cannot_authorize_a_live_run_on_the_native_platform() {
+        let snapshot = snapshot();
+        let mut events = Vec::new();
+        let result = crate::run::clean(
+            CleanRequest {
+                run_id: "live".to_owned(),
+                snapshot: &snapshot,
+                selection: Selection::Ids(vec!["bun".to_owned()]),
+                confirmation: Confirmation::Typed("yes".to_owned()),
+                dry_run: false,
+            },
+            &mut |event| events.push(event),
+            &CancellationToken::default(),
+        );
+        assert!(matches!(result, Err(RunError::Refused(_))));
+        assert!(matches!(events.as_slice(), [Event::Error { .. }]));
+    }
+}
