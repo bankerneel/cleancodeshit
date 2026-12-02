@@ -216,6 +216,17 @@ fn known_folder(id: &GUID) -> Result<OsString> {
     path
 }
 
+/// Total and caller-available bytes of a drive root.
+pub(super) fn volume_space(letter: u8) -> Result<(u64, u64)> {
+    let root = wide_nul(OsStr::new(&format!("{}:\\", char::from(letter))));
+    let (mut available, mut total, mut free) = (0_u64, 0_u64, 0_u64);
+    // SAFETY: root is a NUL-terminated drive root and each output is a live u64.
+    if unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut available, &mut total, &mut free) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok((total, available))
+}
+
 pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
     let drive = wide_nul(OsStr::new(&format!("{}:\\", char::from(letter))));
     // SAFETY: drive is a NUL-terminated drive root.

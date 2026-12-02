@@ -119,6 +119,18 @@ pub fn ensure_standard_user() -> Result<()> {
     Ok(())
 }
 
+/// Capacity of the filesystem that holds the account's home. This reads
+/// `statvfs` for the home path and opens nothing inside it.
+pub fn volume_space() -> Result<crate::volume::VolumeSpace> {
+    ensure_standard_user()?;
+    let home = sys::account_home(getuid().as_raw())?;
+    let stat = fs::statvfs(&home)?;
+    Ok(crate::volume::VolumeSpace {
+        total_bytes: stat.f_blocks.saturating_mul(stat.f_frsize),
+        available_bytes: stat.f_bavail.saturating_mul(stat.f_frsize),
+    })
+}
+
 pub struct UnixHome {
     root: Directory,
 }

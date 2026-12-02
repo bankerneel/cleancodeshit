@@ -10,6 +10,7 @@ pub mod elevated_delete;
 mod live;
 pub mod run;
 mod scan;
+pub mod volume;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix_fs;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
@@ -21,3 +22,4 @@ pub use catalog::{
     ActionId, BUILTIN_CATALOG, Catalog, CatalogError, Platform, Reference, Risk, RootKey,
     SCHEMA_VERSION, Source, Target, WindowsItem, WindowsStatus,
 };
+pub use volume::{VolumeSpace, home_volume_space};
