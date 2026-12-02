@@ -20,7 +20,7 @@ use crate::{ActionId, Catalog, Risk, RootKey, WindowsStatus};
 
 use super::{
     Directory, EntryKind, EntryMetadata, FileIdentity, FsError, PinnedDirectory, WindowsHome,
-    filename,
+    entries, filename,
 };
 
 const MANIFEST_VERSION: u32 = 1;
@@ -66,12 +66,21 @@ pub fn launch_windows(targets: Vec<SelectedEntry>) -> io::Result<()> {
     transport::launch(&bytes)
 }
 
-pub(crate) fn run(path: &Path) -> io::Result<()> {
+pub(crate) fn run(path: &Path, digest: &str) -> io::Result<()> {
     let request = transport::receive(path)?;
-    authorize_and_delete(&request.principal, &request.bytes)
+    authorize_and_delete(&request.principal, &request.bytes, digest)
 }
 
-fn authorize_and_delete(principal: &transport::Principal, bytes: &[u8]) -> io::Result<()> {
+fn authorize_and_delete(
+    principal: &transport::Principal,
+    bytes: &[u8],
+    digest: &str,
+) -> io::Result<()> {
+    if transport::manifest_digest(bytes)? != digest {
+        return Err(refused(
+            "manifest does not match the Windows elevation request",
+        ));
+    }
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(io::Error::other)?;
     let claimed_home = OsString::from_wide(&manifest.profile);
     if manifest.sid != principal.sid || claimed_home != principal.profile {
@@ -174,13 +183,19 @@ fn verified_parent(
         return Err(FsError::Changed);
     }
     for (name, expected) in parents.iter().zip(&target.parents[1..]) {
-        pinned = PinnedDirectory::open(&pinned, &filename(OsStr::new(name))?)?;
+        let name = filename(OsStr::new(name))?;
+        entries::lookup_exact(&pinned.handle, &name, pinned.identity.volume)?;
+        pinned = PinnedDirectory::open(&pinned, &name)?;
         if pinned.identity != *expected {
             return Err(FsError::Changed);
         }
     }
     pinned.verify_chain()?;
-    Ok((Directory { pinned }, filename(OsStr::new(leaf))?))
+    let name = filename(OsStr::new(leaf))?;
+    if entries::lookup_exact(&pinned.handle, &name, pinned.identity.volume)? != target.entry {
+        return Err(FsError::Changed);
+    }
+    Ok((Directory { pinned }, name))
 }
 
 fn has_extension(name: &str, extension: &str) -> bool {

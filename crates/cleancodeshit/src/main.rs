@@ -45,15 +45,24 @@ fn main() {
             scan_catalog(true);
         }
         Some("elevated-delete") => {
-            let (Some(flag), Some(path), None) = (args.next(), args.next(), args.next()) else {
+            let (Some(flag), Some(path), Some(digest_flag), Some(digest), None) = (
+                args.next(),
+                args.next(),
+                args.next(),
+                args.next(),
+                args.next(),
+            ) else {
                 eprintln!("cleancodeshit: invalid elevated deletion arguments");
                 std::process::exit(2);
             };
-            if flag != "--manifest" {
+            if flag != "--manifest" || digest_flag != "--sha256" {
                 eprintln!("cleancodeshit: invalid elevated deletion arguments");
                 std::process::exit(2);
             }
-            if let Err(error) = ccs_core::elevated_delete::run_helper(std::path::Path::new(&path)) {
+            if let Err(error) = ccs_core::elevated_delete::run_helper(
+                std::path::Path::new(&path),
+                digest.to_str().unwrap_or_default(),
+            ) {
                 eprintln!("cleancodeshit: elevated deletion refused or incomplete: {error}");
                 std::process::exit(1);
             }

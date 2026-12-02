@@ -361,6 +361,26 @@ pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
     Ok((logical, u64::try_from(output.AllocationSize).ok()))
 }
 
+pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: The live handle and writable buffer remain valid for this query.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            handle.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            VOLUME_NAME_GUID | FILE_NAME_NORMALIZED,
+        )
+    } as usize;
+    if length == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if length >= buffer.len() {
+        return Err(FsError::InvalidProfile);
+    }
+    Ok(OsString::from_wide(&buffer[..length]))
+}
+
 pub(super) fn disposition(handle: &OwnedHandle) -> Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: The verified handle has DELETE access and the information class

@@ -7,20 +7,21 @@ use std::io;
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, OwnedHandle, RawHandle};
 use std::path::Path;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, LocalFree, WAIT_OBJECT_0,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, LocalFree, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::Cryptography::{
-    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, BCryptHash,
 };
 use windows_sys::Win32::Security::{
     GetLengthSid, GetTokenInformation, IsWellKnownSid, RevertToSelf, SECURITY_ATTRIBUTES,
@@ -28,15 +29,16 @@ use windows_sys::Win32::Security::{
     WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_WRITE_DATA, PIPE_ACCESS_DUPLEX,
-    ReadFile, SECURITY_IMPERSONATION, WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_WRITE_DATA,
+    PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IMPERSONATION, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
     PIPE_NOWAIT, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, GetProcessId, INFINITE,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess, GetProcessId,
     OpenProcessToken, OpenThreadToken, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
@@ -51,6 +53,7 @@ const PREFIX: &str = r"\\.\pipe\ccs-elevated-";
 const SUFFIX: &str = ".json";
 const MAX_BYTES: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const COMPLETION_TIMEOUT_MS: u32 = 30_000;
 // Querying the server identity requires read attributes as well as message I/O.
 // Keep FILE_APPEND_DATA out of the client mask, since it can create instances.
 const PIPE_CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
@@ -91,15 +94,18 @@ pub(super) fn launch(bytes: &[u8]) -> io::Result<()> {
     if expected.kind != EntryKind::File {
         return Err(refused("the executable is not a verified local NTFS file"));
     }
-    let _binary_handle = pinned
+    let binary_handle = pinned
         .open_verified(&binary_name, sys::Open::Launch, expected)
         .map_err(io::Error::other)?;
     pinned.verify_chain().map_err(io::Error::other)?;
     let sid = user_sid(&process_token()?)?;
     let endpoint = new_endpoint(&sid)?;
-    let binary = wide(executable.as_os_str());
+    // The caller's DOS drive mappings can differ from the elevated account's.
+    // Ask the shell to use the volume GUID path obtained from the pinned file.
+    let binary = wide(&sys::global_path(&binary_handle).map_err(io::Error::other)?);
+    let digest = manifest_digest(bytes)?;
     let arguments = wide(OsStr::new(&format!(
-        "elevated-delete --manifest {endpoint}"
+        "elevated-delete --manifest {endpoint} --sha256 {digest}"
     )));
     let verb = wide(OsStr::new("runas"));
     let mut execute = SHELLEXECUTEINFOW {
@@ -123,7 +129,10 @@ pub(super) fn launch(bytes: &[u8]) -> io::Result<()> {
     }
     send(&endpoint, process_id, bytes)?;
     // SAFETY: process stays live through the wait and exit status query.
-    let status = unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
+    let status = unsafe { WaitForSingleObject(process.as_raw_handle(), COMPLETION_TIMEOUT_MS) };
+    if status == WAIT_TIMEOUT {
+        return Err(indeterminate());
+    }
     if status != WAIT_OBJECT_0 {
         return Err(io::Error::last_os_error());
     }
@@ -212,6 +221,7 @@ pub(super) fn send(endpoint: &str, process_id: u32, bytes: &[u8]) -> io::Result<
     let connection = loop {
         match OpenOptions::new()
             .access_mode(PIPE_CLIENT_ACCESS)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
             .security_qos_flags(SECURITY_IMPERSONATION)
             .open(endpoint)
         {
@@ -241,30 +251,72 @@ pub(super) fn send(endpoint: &str, process_id: u32, bytes: &[u8]) -> io::Result<
             "the local pipe was not created by the launched helper",
         ));
     }
-    write_message(connection.as_raw_handle(), bytes)?;
-    let mut receipt = 0;
-    let mut read = 0;
-    // SAFETY: the synchronous pipe and one-byte output buffer are live. This
-    // keeps the client connected until the server obtains its token.
-    if unsafe {
-        ReadFile(
-            connection.as_raw_handle(),
-            &mut receipt,
-            1,
-            &mut read,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+    let handle = connection.as_raw_handle();
+    let written = pipe_io_until(handle, start, |count, operation| {
+        // SAFETY: the request stays live until the overlapped operation ends.
+        unsafe { WriteFile(handle, bytes.as_ptr(), bytes.len() as u32, count, operation) }
+    })?;
+    if written as usize != bytes.len() {
+        return Err(io::Error::from(io::ErrorKind::WriteZero));
     }
+    let mut receipt = 0;
+    let read = pipe_io_until(handle, start, |count, operation| {
+        // SAFETY: the one-byte buffer stays live until the overlapped read ends.
+        unsafe { ReadFile(handle, &mut receipt, 1, count, operation) }
+    })?;
     if read != 1 || receipt != 1 {
         return Err(refused("the helper did not authenticate the local request"));
     }
     Ok(())
 }
 
-fn write_message(handle: std::os::windows::io::RawHandle, bytes: &[u8]) -> io::Result<()> {
+fn pipe_io_until(
+    handle: RawHandle,
+    started: Instant,
+    begin: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32,
+) -> io::Result<u32> {
+    // SAFETY: the event is non-inheritable and owned only by this operation.
+    let event =
+        sys::owned(unsafe { CreateEventW(null(), 1, 0, null()) }).map_err(io::Error::other)?;
+    let mut operation = OVERLAPPED {
+        hEvent: event.as_raw_handle(),
+        ..Default::default()
+    };
+    let mut count = 0;
+    if begin(&mut count, &mut operation) != 0 {
+        return Ok(count);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+        return Err(error);
+    }
+    let remaining = HANDSHAKE_TIMEOUT
+        .saturating_sub(started.elapsed())
+        .as_millis() as u32;
+    // SAFETY: the event and operation storage remain live throughout the wait.
+    let status = unsafe { WaitForSingleObject(event.as_raw_handle(), remaining) };
+    if status != WAIT_OBJECT_0 {
+        let error = if status == WAIT_TIMEOUT {
+            indeterminate()
+        } else {
+            io::Error::last_os_error()
+        };
+        // SAFETY: cancellation is asynchronous. Wait for completion before
+        // releasing the caller's buffer or the OVERLAPPED storage.
+        unsafe {
+            CancelIoEx(handle, &operation);
+            GetOverlappedResult(handle, &operation, &mut count, 1);
+        }
+        return Err(error);
+    }
+    // SAFETY: the event signalled completion and all output storage is live.
+    if unsafe { GetOverlappedResult(handle, &operation, &mut count, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(count)
+}
+
+fn write_message(handle: RawHandle, bytes: &[u8]) -> io::Result<()> {
     let mut written = 0;
     // SAFETY: bytes and the output counter are live and the pipe is synchronous.
     if unsafe {
@@ -452,13 +504,33 @@ pub(super) fn new_endpoint(sid: &[u8]) -> io::Result<String> {
             "could not create a local elevation endpoint",
         ));
     }
-    let hex = |bytes: &[u8]| {
-        bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
     Ok(format!("{PREFIX}{}-{}{SUFFIX}", hex(&nonce), hex(sid)))
+}
+
+pub(super) fn manifest_digest(bytes: &[u8]) -> io::Result<String> {
+    check_size(bytes)?;
+    let mut digest = [0u8; 32];
+    // SAFETY: the built-in SHA-256 provider requires 32 bytes of output.
+    // The input and output buffers stay live and do not overlap.
+    if unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            null(),
+            0,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            digest.as_mut_ptr(),
+            digest.len() as u32,
+        )
+    } < 0
+    {
+        return Err(io::Error::other("could not hash the elevation manifest"));
+    }
+    Ok(hex(&digest))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn parse_endpoint(path: &Path) -> io::Result<(&str, Vec<u8>)> {
@@ -536,4 +608,11 @@ fn refused(message: &'static str) -> io::Error {
 
 fn context(operation: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{operation}: {error}"))
+}
+
+fn indeterminate() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "elevated deletion may be incomplete; rescan before retrying",
+    )
 }

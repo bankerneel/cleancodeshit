@@ -154,7 +154,7 @@ try {
     $sidBytes = [byte[]]::new($account.SID.BinaryLength)
     $account.SID.GetBinaryForm($sidBytes, 0)
     $sidHex = [Convert]::ToHexString($sidBytes).ToLowerInvariant()
-    foreach ($operation in @('forged-sid', 'forged-profile', 'unapproved-item', 'delete')) {
+    foreach ($operation in @('forged-sid', 'forged-profile', 'unapproved-item', 'changed-manifest', 'delete')) {
         $fixtureEnv = @{
             CCS_WINDOWS_HELPER_PIPE = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
             CCS_WINDOWS_HELPER_OPERATION = $operation

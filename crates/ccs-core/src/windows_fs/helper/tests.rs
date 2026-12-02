@@ -52,7 +52,7 @@ fn helper_accepts_only_selected_default_catalog_actions() {
 #[test]
 fn unprivileged_process_cannot_start_elevated_helper() {
     super::super::ensure_standard_user().unwrap();
-    let error = run(Path::new(r"C:\manifest.json")).unwrap_err();
+    let error = run(Path::new(r"C:\manifest.json"), "").unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
 
@@ -72,10 +72,15 @@ fn hosted_context() -> (String, String) {
 #[ignore = "requires the elevated GitHub-hosted Windows fixture"]
 fn hosted_server() {
     let (endpoint, operation) = hosted_context();
-    let result = run(Path::new(&endpoint));
+    let request = transport::receive(Path::new(&endpoint)).unwrap();
+    let mut digest = transport::manifest_digest(&request.bytes).unwrap();
+    if operation == "changed-manifest" {
+        digest.push('0');
+    }
+    let result = authorize_and_delete(&request.principal, &request.bytes, &digest);
     match operation.as_str() {
         "delete" => result.unwrap(),
-        "forged-sid" | "forged-profile" | "unapproved-item" => {
+        "forged-sid" | "forged-profile" | "unapproved-item" | "changed-manifest" => {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         }
         _ => panic!("unknown fixture operation"),
@@ -121,7 +126,7 @@ fn hosted_client() {
         }],
     };
     match operation.as_str() {
-        "delete" => (),
+        "delete" | "changed-manifest" => (),
         "forged-sid" => request.sid[0] ^= 1,
         "forged-profile" => request.profile.push(b'x'.into()),
         "unapproved-item" => request.targets[0].item_id = "npm".into(),

@@ -110,12 +110,37 @@ impl std::iter::FusedIterator for Entries<'_> {}
 /// Recall-on-open is visible in directory records, including exact-name
 /// queries. This lookup leaves the sequential enumeration cursor untouched.
 pub(super) fn lookup(parent: &OwnedHandle, name: &[u16], volume: u64) -> Result<EntryMetadata> {
+    lookup_record(parent, name, volume, false)
+}
+
+pub(super) fn lookup_exact(
+    parent: &OwnedHandle,
+    name: &[u16],
+    volume: u64,
+) -> Result<EntryMetadata> {
+    lookup_record(parent, name, volume, true)
+}
+
+fn lookup_record(
+    parent: &OwnedHandle,
+    name: &[u16],
+    volume: u64,
+    exact: bool,
+) -> Result<EntryMetadata> {
     let mut buffer = sys::DirectoryBuffer([0; 1024]);
     let length = sys::lookup(parent, &mut buffer, name)?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     let record = Record::parse(&buffer.0[..length])?;
     if record.next.is_some() {
         return Err(FsError::InvalidDirectoryRecord);
+    }
+    if exact
+        && name
+            .iter()
+            .flat_map(|unit| unit.to_le_bytes())
+            .ne(record.name.iter().copied())
+    {
+        return Err(FsError::Changed);
     }
     record.metadata(volume).ok_or(FsError::UnsafeEntry)
 }
