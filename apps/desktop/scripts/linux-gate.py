@@ -55,6 +55,8 @@ class ProcessMeasurements:
             "idle_process_set_stable": None,
             "scan_peak_rss_bytes": None,
             "scan_rss_samples": 0,
+            "idle_end_processes": None,
+            "scan_end_processes": None,
         }
 
     def rss(self):
@@ -73,6 +75,7 @@ class ProcessMeasurements:
             elapsed = time.monotonic() - start_time
             tree = process_tree(self.root)
             stable = bool(tree) and tree.keys() == start_tree.keys()
+            self.report["idle_end_processes"] = memory_breakdown(self.root)
             self.report["idle_seconds"] = elapsed
             self.report["idle_process_set_stable"] = stable
             if stable:
@@ -83,6 +86,28 @@ class ProcessMeasurements:
         elif phase == "scan_end":
             self.rss()
             self.next_rss = None
+            self.report["scan_end_processes"] = memory_breakdown(self.root)
+
+
+def memory_breakdown(root):
+    """Per-process RSS and PSS for the app tree. PSS splits shared pages between the processes sharing them."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    processes = []
+    for pid, _ in process_tree(root):
+        base = Path("/proc", str(pid))
+        try:
+            name = (base / "comm").read_text().strip()
+            rss = int((base / "statm").read_text().split()[1]) * page
+            pss = None
+            for line in (base / "smaps_rollup").read_text().splitlines():
+                if line.startswith("Pss:"):
+                    pss = int(line.split()[1]) * 1024
+                    break
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError, IndexError):
+            continue
+        processes.append({"name": name, "rss_bytes": rss, "pss_bytes": pss})
+    processes.sort(key=lambda process: process["rss_bytes"], reverse=True)
+    return processes
 
 
 def stop_group(pid, sig):
@@ -137,6 +162,32 @@ def run(app):
         print(PROCESS_PREFIX + json.dumps(metrics.report), flush=True)
 
 
+def diagnostic_comparison(session, logs):
+    """Report the same page with WebKit accelerated compositing disabled. This run never fails the gate."""
+    log = Path(logs, f"{session}-cpu-raster.log")
+    lines = ["#### Diagnostic: WebKit accelerated compositing disabled (not gated)", ""]
+    try:
+        text = log.read_text(errors="replace").splitlines()
+        gate = [line[len(GATE_PREFIX):] for line in text if line.startswith(GATE_PREFIX)]
+        proc = [line[len(PROCESS_PREFIX):] for line in text if line.startswith(PROCESS_PREFIX)]
+        data = json.loads(gate[0])
+        process = json.loads(proc[0])
+        rss = process.get("scan_peak_rss_bytes")
+        lines += ["| Phase | Frame intervals | p50 (ms) | p95 (ms) | Main thread p50 (ms) | Main thread p95 (ms) |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: |"]
+        for name, key in (("Idle", "idle"), ("Scan and scroll", "scan_and_scroll"),
+                          ("Scroll only", "scroll_only"), ("Flush vortex", "vortex")):
+            m = data.get(key) or {}
+            lines.append(f"| {name} | {m.get('frames', 'Missing')} | {m.get('p50_ms', 'Missing')} | {m.get('p95_ms', 'Missing')} "
+                         f"| {m.get('main_p50_ms', 'Missing')} | {m.get('main_p95_ms', 'Missing')} |")
+        lines += ["", f"Peak sampled app tree RSS {'Unavailable' if rss is None else f'{rss / 2**20:.2f} MiB'}. "
+                  "This run sets WEBKIT_DISABLE_COMPOSITING_MODE=1 to separate the GL compositing path from page work. "
+                  "It is evidence only and does not change the gate."]
+    except (OSError, ValueError, IndexError, KeyError):
+        lines.append("The diagnostic run did not produce a report.")
+    return lines
+
+
 def summarize(session, logs):
     issues = []
 
@@ -181,6 +232,32 @@ def summarize(session, logs):
             issues.append(f"{name} must have at least 30 frame intervals and p95 below 16.7 ms.")
         frames.append(f"| {name} | {count} | {p50 if p50 is not None else 'Missing'} | {p95 if p95 is not None else 'Missing'} |")
 
+    def evidence_row(name, metrics):
+        if not metrics:
+            return f"| {name} | Missing | | | | | | | |"
+        histogram = " ".join(f"{ms}:{count}" for ms, count in metrics.get("histogram", []))
+        return (
+            f"| {name} | {metrics.get('mean_ms', 0):.2f} | {metrics.get('max_ms', 0):.1f} "
+            f"| {metrics.get('over_limit', 0)} | {metrics.get('over_double', 0)} "
+            f"| {metrics.get('main_p50_ms', 0):.1f} | {metrics.get('main_p95_ms', 0):.1f} "
+            f"| {metrics.get('integer_timestamps', 0):.2f} | {histogram} |"
+        )
+
+    def memory_rows(label, processes):
+        rows = []
+        for process in processes or []:
+            pss = process.get("pss_bytes")
+            rows.append(
+                f"| {label} | {process.get('name')} | {process.get('rss_bytes', 0) / 2**20:.1f} "
+                f"| {'Unavailable' if pss is None else f'{pss / 2**20:.1f}'} |"
+            )
+        if processes:
+            rss = sum(process.get("rss_bytes", 0) for process in processes)
+            known = [process["pss_bytes"] for process in processes if process.get("pss_bytes") is not None]
+            pss = f"{sum(known) / 2**20:.1f}" if len(known) == len(processes) else "Unavailable"
+            rows.append(f"| {label} | Sum | {rss / 2**20:.1f} | {pss} |")
+        return rows
+
     def format_metric(value, unit):
         if value is None or not math.isfinite(value) or value < 0:
             return "Unavailable"
@@ -218,6 +295,28 @@ def summarize(session, logs):
         "Idle CPU is unavailable if the observed process set changes between the two snapshots.",
         "Hosted software rendering measures callback pacing and excludes OS input delivery and physical display presentation.",
         "Physical 60 Hz displays and NVIDIA on X11 and Wayland require hardware testing.", "",
+        "#### Raw frame evidence", "",
+        "| Phase | Mean (ms) | Max (ms) | Over 16.7 ms | Over 33.4 ms | Main thread p50 (ms) | Main thread p95 (ms) "
+        "| Integer timestamps | Rounded interval counts (ms:count) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        evidence_row("Idle", performance.get("idle")),
+        evidence_row("Scan and scroll", performance.get("scan_and_scroll")),
+        evidence_row("Scroll only (diagnostic)", performance.get("scroll_only")),
+        evidence_row("Flush vortex", performance.get("vortex")),
+        "",
+        "Main thread time runs from the animation frame callback to the next task, so it covers script, style, layout "
+        "and paint recording but not rasterization, compositing or presentation in other threads and processes.",
+        f"Cross-origin isolated: {performance.get('cross_origin_isolated')}. "
+        f"Smallest observed performance.now() step: {format_metric(performance.get('now_resolution_ms'), 'ms')}.",
+        f"Scan click handler time {format_metric(performance.get('scan_handler_ms'), 'ms')}, "
+        f"clean click handler time {format_metric(performance.get('clean_handler_ms'), 'ms')}.", "",
+        "#### App tree memory", "",
+        "| Moment | Process | RSS (MiB) | PSS (MiB) |", "| --- | --- | ---: | ---: |",
+        *memory_rows("Idle end", process.get("idle_end_processes")),
+        *memory_rows("Scan end", process.get("scan_end_processes")),
+        "", "PSS divides shared pages among the processes that map them, so the PSS sum is a fairer total than the RSS sum. "
+        "RSS remains the budget measurement.", "",
+        *diagnostic_comparison(session, logs), "",
         *(f"- {issue}" for issue in issues), "",
     ])
     print(summary)
