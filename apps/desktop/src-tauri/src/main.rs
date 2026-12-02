@@ -11,6 +11,7 @@ use ccs_core::{ActionId, Catalog, Platform, Risk};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
+mod clean;
 mod scan;
 
 #[derive(Serialize)]
@@ -218,9 +219,12 @@ fn main() -> ExitCode {
     let result = tauri::Builder::default()
         .manage(mode)
         .manage(scan::ScanRuns::default())
+        .manage(clean::SealedScans::default())
+        .manage(clean::CleanRuns::default())
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {
                 window.state::<scan::ScanRuns>().cancel_active();
+                window.state::<clean::CleanRuns>().cancel_active();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -228,6 +232,9 @@ fn main() -> ExitCode {
             scan::start_scan,
             scan::cancel_scan,
             scan::ack_scan_batch,
+            clean::clean_plan,
+            clean::clean,
+            clean::cancel_clean,
             mark_linux_gate_phase,
             finish_linux_gate,
             open_creator_website
