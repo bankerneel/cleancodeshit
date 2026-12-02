@@ -255,6 +255,47 @@ fn hosted_mount_and_root_owned_fixtures() {
     assert_eq!(owned.inspect("file".as_ref()).unwrap().logical_bytes, 4);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the disposable hosted HFS+ volume"]
+fn hosted_hfs_protects_git_identity() {
+    let _fixture = hosted_fixture();
+    let anchor = std::env::var_os("CCS_UNIX_FIXTURE_HOME").unwrap();
+    let path = PathBuf::from(anchor).join("mounted/hfs-home");
+    fs::create_dir(&path).unwrap();
+    fs::create_dir(path.join(".git")).unwrap();
+    let alias = [".gi\u{200c}t", ".gi\u{200d}t", ".gi\u{feff}t"]
+        .into_iter()
+        .find(|name| path.join(name).is_dir())
+        .expect("the hosted HFS+ fixture must exercise equivalent lookup");
+    let home = UnixHome::open(&path).unwrap();
+    let root = home.root();
+    let stat = rustix::fs::statat(
+        &root.pinned.fd,
+        c".git",
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .unwrap();
+    let protected = super::metadata(&stat).unwrap();
+    assert!(matches!(
+        root.inspect(alias.as_ref()),
+        Err(FsError::UnsafeEntry)
+    ));
+    assert!(matches!(
+        root.open_dir(alias.as_ref()),
+        Err(FsError::UnsafeEntry)
+    ));
+    assert!(matches!(
+        UnixHome::open(&path.join(alias)),
+        Err(FsError::UnsafeEntry)
+    ));
+    assert!(matches!(
+        root.delete_verified(alias.as_ref(), protected),
+        Err(FsError::UnsafeEntry)
+    ));
+    assert!(path.join(".git").is_dir());
+}
+
 #[test]
 #[ignore = "requires native GitHub-hosted immutable-file support"]
 fn hosted_immutable_file_is_refused() {

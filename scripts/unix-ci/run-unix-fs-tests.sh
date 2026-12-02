@@ -56,6 +56,9 @@ run_fixture() {
 
 run_fixture unix_fs::tests::hosted_mount_and_root_owned_fixtures
 test "$(cat "$CCS_UNIX_FIXTURE_HOME/root-owned/file")" = data
+if [[ $(uname -s) == Darwin ]]; then
+    run_fixture unix_fs::tests::hosted_hfs_protects_git_identity
+fi
 if [[ ${CCS_UNIX_IMMUTABLE:-} == 1 ]]; then
     run_fixture unix_fs::tests::hosted_immutable_file_is_refused
     test "$(cat "$CCS_UNIX_FIXTURE_HOME/immutable")" = data

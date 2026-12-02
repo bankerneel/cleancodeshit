@@ -24,7 +24,11 @@ fn directory_flags() -> OFlags {
 }
 
 pub(super) fn directory(parent: &OwnedFd, name: &CStr, within_home: bool) -> Result<OwnedFd> {
-    open_child(parent, name, directory_flags(), within_home)
+    let child = open_child(parent, name, directory_flags(), within_home)?;
+    if !name.to_bytes().is_ascii() {
+        reject_git_alias(parent, &fs::fstat(&child)?)?;
+    }
+    Ok(child)
 }
 
 #[cfg(target_os = "linux")]
@@ -61,16 +65,23 @@ fn open_child(parent: &OwnedFd, name: &CStr, flags: OFlags, within_home: bool) -
 #[cfg(target_os = "linux")]
 pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option<OwnedFd>)> {
     let child = open_child(parent, name, OFlags::PATH | OFlags::CLOEXEC, true)?;
-    Ok((fs::fstat(&child)?, Some(child)))
+    let stat = fs::fstat(&child)?;
+    if !name.to_bytes().is_ascii() {
+        reject_git_alias(parent, &stat)?;
+    }
+    Ok((stat, Some(child)))
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option<OwnedFd>)> {
     let stat = fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    if !name.to_bytes().is_ascii() {
+        reject_git_alias(parent, &stat)?;
+    }
     if stat.st_dev != fs::fstat(parent)?.st_dev {
         return Err(FsError::MountBoundary);
     }
-    if fs::FileType::from_raw_mode(stat.st_mode.into()) == fs::FileType::Directory {
+    if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
         let opened = directory(parent, name, true)?;
         let current = fs::fstat(&opened)?;
         if current.st_dev != stat.st_dev || current.st_ino != stat.st_ino {
@@ -81,6 +92,18 @@ pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option
     // Darwin has no O_PATH. A no-follow stat avoids opening a device or FIFO
     // if it was substituted for a regular file during inspection.
     Ok((stat, None))
+}
+
+fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
+    // HFS+ case folding can ignore non-ASCII characters. Ask the filesystem
+    // for the protected identity instead of duplicating its comparison rules.
+    match fs::statat(parent, c".git", fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(git) if git.st_dev == candidate.st_dev && git.st_ino == candidate.st_ino => {
+            Err(FsError::UnsafeEntry)
+        }
+        Ok(_) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(super) fn entries(directory: &OwnedFd) -> Result<fs::Dir> {
