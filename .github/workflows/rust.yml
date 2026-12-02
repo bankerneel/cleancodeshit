@@ -36,6 +36,7 @@ jobs:
     # state survives the job. The Windows fixture user below is created and
     # removed entirely inside this single job.
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.advisory == true }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -44,9 +45,14 @@ jobs:
           - os: ubuntu-24.04
             toolchain: '1.100.0'
             host: x86_64-unknown-linux-gnu
+          - os: macos-15-intel
+            toolchain: '1.100.0'
+            host: x86_64-apple-darwin
+          # Keep native ARM Rust tests visible even when hosted capacity is unavailable.
           - os: macos-15
             toolchain: '1.100.0'
             host: aarch64-apple-darwin
+            advisory: true
           - os: windows-2025
             toolchain: '1.100.0'
             host: x86_64-pc-windows-msvc
@@ -84,7 +90,7 @@ jobs:
             cargo +"$TOOLCHAIN" test --workspace --all-targets --locked
           fi
       - name: Test Unix mount, ownership and immutable-file policy
-        if: runner.os != 'Windows'
+        if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15-intel'
         shell: bash
         run: bash scripts/unix-ci/run-unix-fs-tests.sh
       - name: Build and locate the ccs-core lib test executable
