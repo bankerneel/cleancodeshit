@@ -1,0 +1,40 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Clean Code Shit",
+  "version": "2.0.0-alpha.1",
+  "identifier": "app.cleancodeshit.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist",
+    "features": ["desktop-runtime"]
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Clean Code Shit | Simulation Preview",
+        "width": 990,
+        "height": 760,
+        "minWidth": 620,
+        "minHeight": 560
+      }
+    ],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "devCsp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src ipc: http://ipc.localhost ws://127.0.0.1:1420; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "capabilities": []
+    }
+  },
+  "bundle": {
+    "active": true,
+    "icon": ["../../../assets/brand/icon-192.png", "../../../assets/brand/icon-512.png", "../../../assets/brand/favicon.ico", "icons/icon.icns"],
+    "resources": {
+      "../../../LICENSE": "licenses/cleancodeshit.txt",
+      "../../../site/assets/fonts/LICENSE-archivo-black.txt": "licenses/archivo-black.txt",
+      "../../../site/assets/fonts/LICENSE-ibm-plex-mono.txt": "licenses/ibm-plex-mono.txt"
+    },
+    "macOS": { "minimumSystemVersion": "14.0", "signingIdentity": "-" }
+  }
+}
