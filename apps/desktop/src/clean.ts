@@ -210,7 +210,8 @@ function copy(state: Exclude<FlowState, { phase: "idle" }>): { title: string; de
       return {
         title: ["receiver_closed", "worker_failed"].includes(state.failure.kind)
           ? "Cleanup stopped" : "Nothing was removed",
-        description: state.failure.message,
+        // The message itself is on screen in the alert, so say it once.
+        description: "",
       };
   }
 }
@@ -249,6 +250,7 @@ class Sheet {
   // Failed view
   private readonly failure = el("p", "sheet-failure");
   private phase: Phase = "confirm";
+  private programmatic = false;
 
   constructor(controller: CleanController, motion: MediaQueryList, dismiss: () => void) {
     this.controller = controller;
@@ -314,6 +316,22 @@ class Sheet {
       event.preventDefault();
       dismiss();
     });
+    // Chromium can close a modal dialog on a repeated Escape even when cancel
+    // was prevented. Put the sheet back during a run, and treat any other close
+    // like the Done or Close button.
+    dialog.addEventListener("close", () => {
+      if (this.programmatic) {
+        this.programmatic = false;
+        return;
+      }
+      const phase = this.controller.current.phase;
+      if (phase === "running") {
+        dialog.showModal();
+        this.title.focus({ preventScroll: true });
+      } else if (phase !== "idle") {
+        dismiss();
+      }
+    });
     document.getElementById("simple")?.addEventListener("change", () => this.applyMotion());
     this.motion.addEventListener("change", () => this.applyMotion());
   }
@@ -329,7 +347,10 @@ class Sheet {
 
   hide(): void {
     cancelAnimationFrame(this.frame);
-    if (this.dialog.open) this.dialog.close();
+    if (this.dialog.open) {
+      this.programmatic = true;
+      this.dialog.close();
+    }
   }
 
   show(state: Exclude<FlowState, { phase: "idle" }>, changed: boolean): void {
@@ -337,6 +358,7 @@ class Sheet {
     const { title, description } = copy(state);
     setText(this.title, title);
     setText(this.description, description);
+    this.description.hidden = description === "";
     this.phase = state.phase;
     for (const [name, view] of Object.entries(this.views)) view.hidden = name !== state.phase;
     this.secondary.hidden = this.primary.hidden = false;
@@ -501,6 +523,9 @@ class Sheet {
       const item = el("li", "sheet-row");
       const name = el("span", "sheet-name");
       name.append(el("span", "sheet-label", row.label));
+      if (row.freedBytes) {
+        name.append(el("small", "", `Freed ${formatSize(row.freedBytes)}. The rest needs administrator rights.`));
+      }
       if (row.paths.length) {
         const paths = el("details", "sheet-paths");
         paths.append(el("summary", "", `Show entries${row.pathsOmitted ? ` (first ${row.paths.length})` : ""}`));
