@@ -6,6 +6,9 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounde
 
 use crate::run::{CancellationToken, Totals};
 
+#[cfg(all(test, windows))]
+mod benchmark;
+
 const MAX_DEPTH: u8 = 48;
 const POLL: Duration = Duration::from_millis(25);
 

@@ -248,26 +248,97 @@ pub fn clean(
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<CleanResult, RunError> {
-    refuse_unavailable(request.run_id, Operation::Clean, events, cancel)
+    let result = preview_clean(&request, events, cancel);
+    complete_run(request.run_id, Operation::Clean, events, result)
 }
 
-fn refuse_unavailable<T>(
+fn preview_clean(
+    request: &CleanRequest<'_>,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<CleanResult, RunError> {
+    cancel.check()?;
+    if !request.dry_run {
+        return Err(RunError::Refused(
+            "live cleanup is unavailable in this build".to_owned(),
+        ));
+    }
+    let snapshot = request.snapshot.items();
+    if let Selection::Ids(ids) = &request.selection {
+        for id in ids {
+            if !snapshot.iter().any(|item| item.info.id == *id) {
+                return Err(RunError::Refused(format!(
+                    "item absent from this scan: {id}"
+                )));
+            }
+        }
+    }
+    let mut items = Vec::new();
+    for item in snapshot {
+        cancel.check()?;
+        let selected = match &request.selection {
+            Selection::Ids(ids) => ids.iter().any(|id| *id == item.info.id),
+            Selection::Safe => item.info.id != "stale" && item.info.risk == Risk::Safe,
+            Selection::All => item.info.id != "stale" && item.info.risk != Risk::Danger,
+        };
+        if !selected {
+            continue;
+        }
+        let (outcome, detail) = if item.status == ItemStatus::Complete {
+            (
+                CleanOutcome::DryRun,
+                Some(format!(
+                    "{} logical bytes in the scan",
+                    item.totals.logical_bytes
+                )),
+            )
+        } else {
+            (CleanOutcome::Skipped, item.detail.clone())
+        };
+        let item_id = item.info.id.clone();
+        events(Event::ItemCleaned {
+            run_id: request.run_id.clone(),
+            item_id: item_id.clone(),
+            freed_bytes: None,
+            outcome,
+            detail,
+        });
+        items.push(CleanedItem {
+            item_id,
+            freed_bytes: None,
+            outcome,
+        });
+    }
+    cancel.check()?;
+    Ok(CleanResult {
+        items,
+        disk_free_before: None,
+        disk_free_after: None,
+    })
+}
+
+pub(crate) fn complete_run<T>(
     run_id: String,
     operation: Operation,
     events: &mut EventSink<'_>,
-    cancel: &CancellationToken,
+    result: Result<T, RunError>,
 ) -> Result<T, RunError> {
-    if cancel.is_cancelled() {
-        events(Event::Cancelled { run_id, operation });
-        return Err(RunError::Cancelled);
-    }
-    let message = "this operation is unavailable in this build".to_owned();
-    events(Event::Error {
-        run_id,
-        operation,
-        message: message.clone(),
+    events(match &result {
+        Ok(_) => Event::Done {
+            run_id,
+            operation,
+            disk_free_before: None,
+            disk_free_after: None,
+            freed_bytes: None,
+        },
+        Err(RunError::Cancelled) => Event::Cancelled { run_id, operation },
+        Err(RunError::Refused(message)) => Event::Error {
+            run_id,
+            operation,
+            message: message.clone(),
+        },
     });
-    Err(RunError::Refused(message))
+    result
 }
 
 #[cfg(test)]
@@ -322,5 +393,64 @@ mod tests {
                 operation: Operation::Scan,
             }]
         );
+    }
+
+    #[test]
+    fn dry_run_does_not_report_freed_bytes_or_include_danger_in_all_preset() {
+        let item = |id: &str, risk| ScannedItem {
+            info: ItemInfo {
+                id: id.to_owned(),
+                group: "test".to_owned(),
+                label: id.to_owned(),
+                risk,
+                selectable: false,
+            },
+            totals: Totals {
+                logical_bytes: 4096,
+                allocated_bytes: Some(4096),
+                entries: 1,
+            },
+            status: ItemStatus::Complete,
+            detail: None,
+        };
+        let snapshot = ScanSnapshot::new(
+            "scan".to_owned(),
+            vec![
+                item("cache", Risk::Safe),
+                item("history", Risk::Danger),
+                item("stale", Risk::Caution),
+            ],
+        );
+        let mut events = Vec::new();
+        let result = clean(
+            CleanRequest {
+                run_id: "dry-run".to_owned(),
+                snapshot: &snapshot,
+                selection: Selection::All,
+                confirmation: Confirmation::Unconfirmed,
+                dry_run: true,
+            },
+            &mut |event| events.push(event),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].item_id, "cache");
+        assert_eq!(result.items[0].freed_bytes, None);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::ItemCleaned {
+                    outcome: CleanOutcome::DryRun,
+                    freed_bytes: None,
+                    ..
+                },
+                Event::Done {
+                    operation: Operation::Clean,
+                    freed_bytes: None,
+                    ..
+                },
+            ]
+        ));
     }
 }

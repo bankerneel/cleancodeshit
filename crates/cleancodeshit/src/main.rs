@@ -1,10 +1,10 @@
 //! Preview CLI for Clean Code Shit 2.0.
 //!
-//! This milestone exposes metadata only. There is no scanner, planner,
-//! cleanup command, process invocation or filesystem mutation here; those
-//! arrive with the core API in later milestones.
-
 #![forbid(unsafe_code)]
+
+use std::io::{self, Write};
+
+use ccs_core::run::{CancellationToken, Event, ScanRequest, scan};
 
 const HELP: &str = "\
 cleancodeshit 2.0 preview
@@ -15,8 +15,11 @@ Options:
   -h, --help        Show this help and exit
   -V, --version     Show the version and exit
       --catalog     Show compiled-in catalog summary and exit
+      --scan        Scan catalog paths using the shared core
+      --json        Scan and stream one JSON event per line
 
-This preview build reports metadata only. It does not scan, plan or delete.
+Pass --scan --json to request the same JSON scan stream explicitly.
+Preview scanning is read only.
 ";
 
 fn main() {
@@ -30,11 +33,95 @@ fn main() {
         "-h" | "--help" => print!("{HELP}"),
         "-V" | "--version" => println!("cleancodeshit {}", env!("CARGO_PKG_VERSION")),
         "--catalog" => catalog_summary(),
+        "--scan" => match (args.next().as_deref(), args.next().as_deref()) {
+            (None, None) => scan_catalog(false),
+            (Some("--json"), None) => scan_catalog(true),
+            _ => invalid_scan_options(),
+        },
+        "--json" => {
+            if args.next().is_some() {
+                invalid_scan_options();
+            }
+            scan_catalog(true);
+        }
         other => {
             eprintln!("cleancodeshit: unrecognized option `{other}`\n");
             print!("{HELP}");
             std::process::exit(2);
         }
+    }
+}
+
+fn invalid_scan_options() -> ! {
+    eprintln!("cleancodeshit: expected --scan [--json] or --json");
+    std::process::exit(2);
+}
+
+fn scan_catalog(json: bool) {
+    let request = ScanRequest {
+        run_id: "cli-scan".to_owned(),
+        item_ids: Vec::new(),
+        workers: None,
+    };
+    let cancel = CancellationToken::default();
+    let mut stdout = io::stdout().lock();
+    let mut output_error = None;
+    let result = scan(
+        request,
+        &mut |event| {
+            if output_error.is_some() {
+                return;
+            }
+            let result = if json {
+                serde_json::to_vec(&event)
+                    .map_err(io::Error::other)
+                    .and_then(|line| stdout.write_all(&line))
+                    .and_then(|()| writeln!(stdout))
+                    .and_then(|()| stdout.flush())
+            } else {
+                print_scan_event(&mut stdout, event)
+            };
+            if let Err(error) = result {
+                output_error = Some(error);
+                cancel.cancel();
+            }
+        },
+        &cancel,
+    );
+    if let Some(error) = output_error {
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            eprintln!("cleancodeshit: could not write scan output: {error}");
+            std::process::exit(1);
+        }
+    } else if result.is_err() {
+        std::process::exit(1);
+    }
+}
+
+fn print_scan_event(output: &mut impl Write, event: Event) -> io::Result<()> {
+    match event {
+        Event::ItemDone {
+            item_id,
+            totals,
+            status,
+            detail,
+            ..
+        } => {
+            write!(
+                output,
+                "{item_id}: {} bytes ({status:?})",
+                totals.logical_bytes
+            )?;
+            if let Some(detail) = detail {
+                write!(output, ": {detail}")?;
+            }
+            writeln!(output)
+        }
+        Event::Error { message, .. } => {
+            eprintln!("cleancodeshit: {message}");
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 

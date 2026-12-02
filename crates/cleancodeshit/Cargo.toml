@@ -1,6 +1,6 @@
 [package]
 name = "cleancodeshit"
-description = "Preview CLI for Clean Code Shit 2.0 (metadata only)"
+description = "Read-only preview CLI for Clean Code Shit 2.0"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,3 +9,4 @@ publish.workspace = true
 
 [dependencies]
 ccs-core = { path = "../ccs-core" }
+serde_json = "1.0.154"

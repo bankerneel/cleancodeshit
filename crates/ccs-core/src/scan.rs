@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::run::{
     CancellationToken, Event, EventSink, ItemInfo, ItemStatus, Operation, RunError, ScanRequest,
-    ScanSnapshot, ScannedItem, Totals,
+    ScanSnapshot, ScannedItem, Totals, complete_run,
 };
 use crate::{ActionId, Catalog, Platform, Target, WindowsStatus};
 
@@ -38,26 +38,7 @@ pub(crate) fn scan(
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
     let result = scan_items(&request, events, cancel);
-    let run_id = request.run_id;
-    events(match &result {
-        Ok(_) => Event::Done {
-            run_id,
-            operation: Operation::Scan,
-            disk_free_before: None,
-            disk_free_after: None,
-            freed_bytes: None,
-        },
-        Err(RunError::Cancelled) => Event::Cancelled {
-            run_id,
-            operation: Operation::Scan,
-        },
-        Err(RunError::Refused(message)) => Event::Error {
-            run_id,
-            operation: Operation::Scan,
-            message: message.clone(),
-        },
-    });
-    result
+    complete_run(request.run_id, Operation::Scan, events, result)
 }
 
 fn scan_items(
