@@ -3,15 +3,24 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const title = '# Clean Code Shit: full documentation';
+const repository = 'https://github.com/bankerneel/cleancodeshit/blob/main/';
 const sourceNote = (version) => `> Generated from README.md and docs/items.md for version ${version}. Do not edit by hand.`;
+
+function resolveLinks(markdown, source) {
+  const base = new URL(source, repository);
+  return markdown.trimEnd().replace(/\]\(([^)\s]+)\)/g, (link, destination) => {
+    if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(destination)) return link;
+    return '](' + new URL(destination, base).href + ')';
+  });
+}
 
 // The source documents cite older releases on purpose, so this generated file
 // is checked against its sources rather than with the blanket site version check.
 export function llmsFullContent(version, readme, items) {
   return [
     title, '', sourceNote(version), '',
-    '## README.md', '', readme.trimEnd(), '',
-    '## docs/items.md', '', items.trimEnd(), '',
+    '## README.md', '', resolveLinks(readme, 'README.md'), '',
+    '## docs/items.md', '', resolveLinks(items, 'docs/items.md'), '',
   ].join('\n');
 }
 

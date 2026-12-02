@@ -34,6 +34,10 @@ async function checkSources() {
   const version = cliVersion(cli);
   checkSiteVersions(siteSources(site), version);
   checkLlmsFull(root, version);
+  const rules = headerRules(await contents('_headers'));
+  for (const file of ['/llms.txt', '/llms-full.txt']) {
+    assert.equal(headersFor(rules, file)['content-type'], 'text/plain; charset=utf-8', file);
+  }
   assert(html.includes('<link rel="canonical" href="' + canonical + '">'));
   for (const attr of ['property="og:image"', 'name="twitter:image"']) {
     assert(html.includes(attr + ' content="' + canonical + 'og.png"'));
@@ -142,7 +146,7 @@ async function serve(port = 0) {
     try {
       const file = await readFile(join(site, page));
       response.writeHead(status, {
-        ...policy, 'content-type': types[extname(page)], 'content-length': file.length,
+          'content-type': types[extname(page)], ...policy, 'content-length': file.length,
       });
       response.end(request.method === 'HEAD' ? undefined : file);
     } catch {

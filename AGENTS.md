@@ -4,7 +4,7 @@ This is the entry point for coding agents working in this repository. Humans sho
 
 ## What this repository is
 
-Clean Code Shit is a single Bash command, `cleancodeshit`, for macOS and Linux. It finds the caches, browser downloads, model weights, Docker objects, and AI agent logs that coding agents leave behind. It scans, reports size and risk, asks for confirmation, cleans only the selected items, and writes a private run log. Version 1.2.1 is the released CLI; the Rust crates under `crates/` are the 2.0 core in progress.
+Clean Code Shit is a single Bash command, `cleancodeshit`, for macOS and Linux. It finds the caches, browser downloads, model weights, Docker objects, and AI agent logs that coding agents leave behind. It scans, reports size and risk, asks for confirmation, cleans only the selected items, and writes a private run log. The Bash script's `VERSION` is the current 1.x release. The Rust crates under `crates/` are the 2.0 core in progress.
 
 The `site/` directory is a static site deployed to Cloudflare Pages. `site/llms.txt` is the short agent-facing guide, and `site/llms-full.txt` is generated from `README.md` and `docs/items.md`.
 
@@ -61,4 +61,3 @@ node tests/check-site.mjs --version-only
 - Do not hand edit generated files. Change the source and regenerate instead.
 
 There is no `agents.txt` standard. This `AGENTS.md` file is the convention used here.
-</think:6124c78e><tool_call:6124c78e>edit<arg_key:6124c78e>path</arg_key:6124c78e><arg_value:6124c78e>C:\Users\neelbanker\.t3\worktrees\cleancodeshit\t3-775da321-dc4b9485e7fdc628\AGENTS.md

@@ -16,7 +16,7 @@ Visit [cleancodeshit.app](https://cleancodeshit.app/) for an interactive cleanup
 
 Clean Code Shit is a local command for macOS and Linux that scans developer caches, Docker disk usage, browser downloads, model caches, and AI agent logs. It shows what each item uses and what it would do, then removes only the lines you confirm. Version 1.1.0 is the first public release; 1.0.0 was private.
 
-![Sample terminal output with fake fixture data](docs/sample-terminal.png)
+![Sample terminal output with fake fixture data](https://github.com/bankerneel/cleancodeshit/blob/main/docs/sample-terminal.png)
 
 *Sample output made with fake data. Your sizes and available items will differ. No real home directory was scanned for this image.*
 
@@ -70,7 +70,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Requirements: macOS or Linux, bash 3.2 or newer (the stock macOS bash is fine), and no root. The command refuses to run as root because it cleans the caches of the user who runs it. Tools that are not installed are simply skipped, so there is nothing else to set up.
 
-To uninstall a manual installation, remove `~/.local/bin/cleancodeshit` and delete the run logs if you no longer need them. [Homebrew tap publishing and uninstall](packaging/homebrew/README.md).
+To uninstall a manual installation, remove `~/.local/bin/cleancodeshit` and delete the run logs if you no longer need them. [Homebrew tap publishing and uninstall](https://github.com/bankerneel/cleancodeshit/blob/main/packaging/homebrew/README.md).
 
 ### Arch Linux (AUR)
 
@@ -110,7 +110,7 @@ Other flags: `--no-color` (also `NO_COLOR=1`), `--ascii` (also `CLEANCODESHIT_AS
 
 ## Items
 
-Every ID, exact path, action, and official source is listed in [docs/items.md](docs/items.md).
+Every ID, exact path, action, and official source is listed in [docs/items.md](https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md).
 
 | Group | ID | Clears | Risk | Path or Docker target |
 | --- | --- | --- | --- | --- |
@@ -176,7 +176,7 @@ The tool resolves filesystem cleanup paths inside the current user’s home dire
 | macOS Caches | `~/Library/Caches` | package and build caches |
 | macOS Logs | `~/Library/Logs/cleancodeshit` | private run logs |
 
-Docker items go through the Docker CLI rather than filesystem paths. `dk_custom` reads image patterns from `CLEANCODESHIT_DOCKER_IMAGES`, or from the `docker_images=` key in `$XDG_CONFIG_HOME/cleancodeshit/config`. See [docs/items.md](docs/items.md) for the exact path of every item and its override.
+Docker items go through the Docker CLI rather than filesystem paths. `dk_custom` reads image patterns from `CLEANCODESHIT_DOCKER_IMAGES`, or from the `docker_images=` key in `$XDG_CONFIG_HOME/cleancodeshit/config`. See [docs/items.md](https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md) for the exact path of every item and its override.
 
 ## Safety
 
@@ -208,11 +208,11 @@ Version 1.2.1 supports macOS and Linux. Windows support is next, including Windo
 
 ## Links
 
-- [Item paths and sources](docs/items.md)
-- [Changelog](CHANGELOG.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
-- [License](LICENSE)
+- [Item paths and sources](https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md)
+- [Changelog](https://github.com/bankerneel/cleancodeshit/blob/main/CHANGELOG.md)
+- [Contributing](https://github.com/bankerneel/cleancodeshit/blob/main/CONTRIBUTING.md)
+- [Security policy](https://github.com/bankerneel/cleancodeshit/blob/main/SECURITY.md)
+- [License](https://github.com/bankerneel/cleancodeshit/blob/main/LICENSE)
 
 Released under the MIT License. Copyright (c) 2026 Neel Banker.
 
