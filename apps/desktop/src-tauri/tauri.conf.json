@@ -56,7 +56,12 @@
         "installerIcon": "icons/icon.ico",
         "headerImage": "icons/nsis-header.bmp",
         "sidebarImage": "icons/nsis-sidebar.bmp",
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "languages": ["English"],
+        "customLanguageFiles": {
+          "English": "./windows/english.nsh"
+        },
+        "installerHooks": "./windows/hooks.nsh"
       }
     }
   }

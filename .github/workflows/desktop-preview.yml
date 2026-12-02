@@ -88,6 +88,9 @@ jobs:
       - name: Verify brand asset sizes and packaging config
         shell: bash
         run: node apps/desktop/scripts/verify-package-icons.mjs assets
+      - name: Verify uninstall safety configuration and hooks
+        shell: bash
+        run: node apps/desktop/scripts/verify-uninstall-cleanup.mjs static
       - name: Bundle preview with local Tauri CLI
         id: package
         working-directory: apps/desktop
@@ -159,6 +162,16 @@ jobs:
         run: |
           cargo clippy --locked --release --all-targets -p ccs-desktop \
             --features desktop-runtime --target "$CCS_TARGET" -- -D warnings
+      - name: Verify Windows uninstall safety on the disposable runner
+        if: runner.os == 'Windows' && steps.package.outcome == 'success' && !cancelled()
+        shell: bash
+        env:
+          CCS_HOSTED_DISPOSABLE_FIXTURE: '1'
+        run: |
+          set -eu
+          installers=("target/$CCS_TARGET/release/bundle/nsis/"*.exe)
+          test "${#installers[@]}" -eq 1
+          node apps/desktop/scripts/verify-uninstall-cleanup.mjs fixture "${installers[0]}"
       - name: Install Linux preview and display fixtures
         if: runner.os == 'Linux' && steps.package.outcome == 'success' && !cancelled()
         shell: bash
