@@ -134,7 +134,7 @@ release() {
   else
     expected+=$'\ndocs/sample-terminal.png'
   fi
-  expected+=$'\npackaging/homebrew/cleancodeshit.rb.in\nsite/assets/version.txt\nsite/index.html'
+  expected+=$'\npackaging/homebrew/cleancodeshit.rb.in\nsite/assets/version.txt\nsite/index.html\nsite/llms-full.txt\nsite/llms.txt'
   [ "$(git diff --name-only)" = "$expected" ]
   [ -z "$(git ls-files --others --exclude-standard)" ]
   [ -z "$(git tag --list)" ]
