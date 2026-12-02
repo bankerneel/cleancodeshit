@@ -9,7 +9,10 @@ use std::process::ExitCode;
 
 use ccs_core::{ActionId, Catalog, Platform, Risk};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{
+    AppHandle, Manager, State, WebviewWindowBuilder, WindowEvent,
+    http::{HeaderValue, header::HeaderName},
+};
 
 mod scan;
 
@@ -205,17 +208,49 @@ async fn open_creator_website() -> Result<(), PreviewError> {
         .map_err(|_| PreviewError::WebsiteOpenFailed)
 }
 
+/// Creates the main window from its configuration. The configuration sets `create: false` so that
+/// the Linux gate can ask for the own-origin isolation experiment below without a second build.
+fn open_main_window(app: &tauri::App, isolation_probe: bool) -> tauri::Result<()> {
+    let Some(config) = app.config().app.windows.first().cloned() else {
+        return Ok(());
+    };
+    let mut builder = WebviewWindowBuilder::from_config(app.handle(), &config)?;
+    if isolation_probe {
+        // Diagnostic only. These are the headers that `app.security.headers` would add to every
+        // response from the app's own `tauri://` origin, so the result also answers whether the
+        // configuration route can work. The page still has to report what WebKit actually did.
+        builder = builder.on_web_resource_request(|_request, response| {
+            let headers = response.headers_mut();
+            headers.insert(
+                HeaderName::from_static("cross-origin-opener-policy"),
+                HeaderValue::from_static("same-origin"),
+            );
+            headers.insert(
+                HeaderName::from_static("cross-origin-embedder-policy"),
+                HeaderValue::from_static("require-corp"),
+            );
+        });
+    }
+    builder.build()?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    let mode = if cfg!(target_os = "linux")
-        && std::env::var_os("CCS_DESKTOP_GATE").is_some_and(|value| value == "1")
-    {
+    let env_is_one = |name: &str| std::env::var_os(name).is_some_and(|value| value == "1");
+    let mode = if cfg!(target_os = "linux") && env_is_one("CCS_DESKTOP_GATE") {
         PreviewMode::LinuxGate
-    } else if std::env::var_os("CCS_DESKTOP_DEMO").is_some_and(|value| value == "1") {
+    } else if env_is_one("CCS_DESKTOP_DEMO") {
         PreviewMode::Demo
     } else {
         PreviewMode::Live
     };
+    let isolation_probe =
+        mode == PreviewMode::LinuxGate && env_is_one("CCS_DESKTOP_ISOLATION_PROBE");
     let result = tauri::Builder::default()
+        .setup(move |app| {
+            open_main_window(app, isolation_probe)?;
+            Ok(())
+        })
         .manage(mode)
         .manage(scan::ScanRuns::default())
         .on_window_event(|window, event| {

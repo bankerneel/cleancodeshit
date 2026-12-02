@@ -188,6 +188,34 @@ def diagnostic_comparison(session, logs):
     return lines
 
 
+def diagnostic_isolation(session, logs):
+    """Report the same page when the app's own origin serves COOP and COEP. This run never fails the gate."""
+    log = Path(logs, f"{session}-isolation-probe.log")
+    lines = ["#### Diagnostic: own-origin COOP same-origin and COEP require-corp (not gated)", ""]
+    try:
+        text = log.read_text(errors="replace").splitlines()
+        gate = [line[len(GATE_PREFIX):] for line in text if line.startswith(GATE_PREFIX)]
+        data = json.loads(gate[0])
+        resolution = data.get("now_resolution_ms")
+        lines += [f"Cross-origin isolated: {data.get('cross_origin_isolated')}. "
+                  f"Smallest observed performance.now() step: {resolution} ms. "
+                  f"Page error: {data.get('error') or 'none'}. "
+                  "A report here proves the document, its scripts, styles and fonts loaded, and that IPC calls worked, "
+                  "because the page can only publish its report through the native IPC command.", "",
+                  "| Phase | Frame intervals | p50 (ms) | p95 (ms) | Integer timestamps |",
+                  "| --- | ---: | ---: | ---: | ---: |"]
+        for name, key in (("Idle", "idle"), ("Scan and scroll", "scan_and_scroll"), ("Flush vortex", "vortex")):
+            m = data.get(key) or {}
+            lines.append(f"| {name} | {m.get('frames', 'Missing')} | {m.get('p50_ms', 'Missing')} "
+                         f"| {m.get('p95_ms', 'Missing')} | {m.get('integer_timestamps', 'Missing')} |")
+        lines += ["", "WebKit enables sub-millisecond time only in a web process created for an isolated browsing context "
+                  "group. This run reports whether serving the headers from the app's custom scheme achieved that. "
+                  "It is evidence only and no timestamp is adjusted."]
+    except (OSError, ValueError, IndexError, KeyError):
+        lines.append("The diagnostic run did not produce a report.")
+    return lines
+
+
 def summarize(session, logs):
     issues = []
 
@@ -317,6 +345,7 @@ def summarize(session, logs):
         "", "PSS divides shared pages among the processes that map them, so the PSS sum is a fairer total than the RSS sum. "
         "RSS remains the budget measurement.", "",
         *diagnostic_comparison(session, logs), "",
+        *diagnostic_isolation(session, logs), "",
         *(f"- {issue}" for issue in issues), "",
     ])
     print(summary)
