@@ -1277,9 +1277,22 @@ fn launched_for_other_user(hosted: &Hosted) {
             None => panic!("timed out connecting to the helper socket"),
         }
     };
-    assert_refused(deliver(&mut stream, &bytes, Duration::from_secs(5)));
+    // The helper drops a stranger without reading, so the closing socket can
+    // reset instead of ending cleanly. Either way no receipt arrives.
+    let result = deliver(&mut stream, &bytes, Duration::from_secs(5));
+    assert!(
+        matches!(
+            result,
+            Err(HelperError::Refused(_) | HelperError::OutcomeUnknown)
+        ),
+        "{result:?}"
+    );
     assert_eq!(
         read(&hosted.home.join(".bun/install/cache/top.bin")),
+        PAYLOAD
+    );
+    assert_eq!(
+        read(&hosted.home.join(".bun/install/cache/pkg/data.tgz")),
         PAYLOAD
     );
 }
