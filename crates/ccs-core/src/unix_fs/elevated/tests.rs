@@ -695,14 +695,10 @@ fn root_controlled_checks_refuse_user_owned_helpers_and_tools() {
     let fake_bin = space.path().join("cleancodeshit");
     fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
     fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(matches!(
-        verify_root_controlled_helper(&fake_bin),
-        Err(HelperError::Refused(_))
-    ));
-    assert!(matches!(
-        verify_root_controlled_tool(&fake_bin),
-        Err(HelperError::Refused(_))
-    ));
+    // A temporary directory is refused for one reason or another: a symlinked
+    // ancestor on macOS, or an owner that is not root.
+    assert!(verify_root_controlled_helper(&fake_bin).is_err());
+    assert!(verify_root_controlled_tool(&fake_bin).is_err());
     assert!(matches!(
         verify_root_controlled_helper(Path::new("relative/cleancodeshit")),
         Err(HelperError::Refused(_))

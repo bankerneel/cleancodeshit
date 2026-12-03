@@ -19,7 +19,11 @@ use crate::unix_fs::{FsError, component, link_count, sys};
 /// The only executable name that the helper accepts.
 pub(super) const HELPER_NAME: &str = "cleancodeshit";
 
-const NOT_ROOT_CONTROLLED: &str = "the executable is not in a root-controlled location";
+const NOT_ROOT_DIRECTORY: &str = "the executable is not in a root-controlled location: a directory above it is not root-owned or others can write it";
+const NOT_ROOT_FILE: &str = "the executable is not in a root-controlled location: the file is not a root-owned executable that only root can write";
+const NOT_SETUID: &str =
+    "the executable is not in a root-controlled location: the launch tool is not setuid";
+const NOT_PLAIN: &str = "the executable is not in a root-controlled location: it has a setuid bit, another link or an ACL";
 
 /// The launch tool gets no inherited environment. Only a fixed `PATH` remains,
 /// so no loader or interpreter variable of the user can reach a root process.
@@ -134,24 +138,24 @@ fn verify_root_controlled_inner(path: &Path, tool: bool) -> HelperResult<()> {
         || mode & 0o022 != 0
         || mode & 0o100 == 0
     {
-        return Err(HelperError::Refused(NOT_ROOT_CONTROLLED));
+        return Err(HelperError::Refused(NOT_ROOT_FILE));
     }
     if tool {
         // sudo and pkexec are setuid root. Anything else is an unknown setup.
         if mode & 0o4000 == 0 {
-            return Err(HelperError::Refused(NOT_ROOT_CONTROLLED));
+            return Err(HelperError::Refused(NOT_SETUID));
         }
         return Ok(());
     }
     if mode & 0o6000 != 0 || link_count(&stat) != 1 {
-        return Err(HelperError::Refused(NOT_ROOT_CONTROLLED));
+        return Err(HelperError::Refused(NOT_PLAIN));
     }
     let acl = match &leaf_fd {
         Some(fd) => sys::has_allow_acl(fd)?,
         None => false,
     };
     if acl {
-        return Err(HelperError::Refused(NOT_ROOT_CONTROLLED));
+        return Err(HelperError::Refused(NOT_PLAIN));
     }
     Ok(())
 }
@@ -159,7 +163,7 @@ fn verify_root_controlled_inner(path: &Path, tool: bool) -> HelperResult<()> {
 fn require_root_directory(directory: &OwnedFd) -> HelperResult<()> {
     let stat = fs::fstat(directory).map_err(FsError::from)?;
     if stat.st_uid != 0 || stat.st_mode & 0o022 != 0 || sys::has_allow_acl(directory)? {
-        return Err(HelperError::Refused(NOT_ROOT_CONTROLLED));
+        return Err(HelperError::Refused(NOT_ROOT_DIRECTORY));
     }
     Ok(())
 }

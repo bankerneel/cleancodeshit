@@ -192,6 +192,13 @@ sudo -n install -o 0 -g "$root_group" -m 0755 "$cli_exe" "$stage/cleancodeshit"
 staged_test="$stage/ccs-core-tests"
 staged_cli="$stage/cleancodeshit"
 
+# Show who owns every directory above the helper, for the log.
+if command -v namei > /dev/null 2>&1; then
+    namei -l "$staged_cli"
+else
+    ls -ld / "$stage_parent" "$stage" "$staged_cli"
+fi
+
 # Sets new_uid, new_gid and new_home for a freshly created disposable user.
 create_user() {
     local name=$1
