@@ -52,7 +52,7 @@ test("danger confirmation is exact, a dry run preserves disk free, and admin rep
   const clean: RunEvent[] = [];
   await replayClean("clean-test", items, false, "yes", batch => clean.push(...batch), controller.signal);
   assert.deepEqual(clean.find(event => event.type === "needs_elevation"), {
-    type: "needs_elevation", run_id: "clean-test", item_id: "cargo", bytes: 200, paths: [],
+    type: "needs_elevation", run_id: "clean-test", item_id: "cargo", bytes: 200, bytes_exact: true, paths: [],
   });
 });
 

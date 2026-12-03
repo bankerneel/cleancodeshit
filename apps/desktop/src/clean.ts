@@ -9,7 +9,7 @@ import { cleanRunId, tauriCleanApi } from "./clean-api.ts";
 import { CleanController } from "./clean-controller.ts";
 import type { CleanApi } from "./clean-controller.ts";
 import {
-  buttonState, countUpValue, failureFrom, formatSize, progressLabel, rowStatusText,
+  buttonState, countUpValue, failureFrom, formatHeld, formatSize, progressLabel, rowStatusText,
 } from "./clean-flow.ts";
 import type {
   CleanCandidate, CleanPlan, FlowState, ProgressRow, ResultRow, ResultSummary,
@@ -516,7 +516,7 @@ class Sheet {
     const heading = el("h3", "", needsAdmin.sentence);
     section.append(
       heading,
-      el("p", "sheet-hint", "Windows kept these entries because they need administrator rights. They are still on disk and were not counted as freed. Retrying with administrator rights is not available in this build yet."),
+      el("p", "sheet-hint", "Windows denied access to these entries. Administrator rights may be needed, but security software or Controlled folder access can also cause this. They are still on disk and were not counted as freed. Retrying with administrator rights is not available in this build yet."),
     );
     const list = el("ul", "sheet-list");
     for (const row of needsAdmin.rows) {
@@ -524,7 +524,7 @@ class Sheet {
       const name = el("span", "sheet-name");
       name.append(el("span", "sheet-label", row.label));
       if (row.freedBytes) {
-        name.append(el("small", "", `Freed ${formatSize(row.freedBytes)}. The rest needs administrator rights.`));
+        name.append(el("small", "", `Freed ${formatSize(row.freedBytes)}. Windows denied access to the rest.`));
       }
       if (row.paths.length) {
         const paths = el("details", "sheet-paths");
@@ -535,7 +535,7 @@ class Sheet {
         if (row.pathsOmitted) paths.append(el("small", "", `${plural(row.pathsOmitted, "more entry")} not listed.`));
         name.append(paths);
       }
-      item.append(name, el("span", "sheet-size", `${formatSize(row.heldBytes)} held`));
+      item.append(name, el("span", "sheet-size", `${formatHeld(row.heldBytes, row.heldExact)} held`));
       list.append(item);
     }
     section.append(list);

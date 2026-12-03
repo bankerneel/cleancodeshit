@@ -24,7 +24,7 @@ type RunEvent = { run_id: string } & (
   | { type: "item_done"; item_id: string; status: ItemStatus; detail: string | null } & Totals
   | { type: "clean_progress"; item_id: string; entries_done: number; entries_total: number | null }
   | { type: "item_cleaned"; item_id: string; freed_bytes: number | null; outcome: CleanOutcome; detail: string | null }
-  | { type: "needs_elevation"; item_id: string; paths: string[]; bytes: number }
+  | { type: "needs_elevation"; item_id: string; paths: string[]; bytes: number; bytes_exact: boolean }
   | { type: "done"; operation: Operation; disk_free_before: number | null; disk_free_after: number | null; freed_bytes: number | null }
   | { type: "cancelled"; operation: Operation }
   | { type: "error"; operation: Operation; message: string }

@@ -783,14 +783,15 @@ fn evidence_from_another_home_is_refused() {
     other_home.assert_intact(".bun/install/cache/two.bin", &[2; 4096]);
 }
 
-fn needs_elevation(events: &[Event], id: &str) -> (Vec<String>, u64) {
+fn needs_elevation(events: &[Event], id: &str) -> (Vec<String>, u64, bool) {
     let mut found = events.iter().filter_map(|event| match event {
         Event::NeedsElevation {
             item_id,
             paths,
             bytes,
+            bytes_exact,
             ..
-        } if item_id == id => Some((paths.clone(), *bytes)),
+        } if item_id == id => Some((paths.clone(), *bytes, *bytes_exact)),
         _ => None,
     });
     let first = found
@@ -823,10 +824,17 @@ fn acl_denied_entries_are_reported_as_needing_admin_and_never_counted_as_freed()
 
     let (outcome, freed, detail) = item_event(&run.events, "bun");
     assert_eq!(outcome, CleanOutcome::NeedsElevation, "{detail}");
-    assert!(detail.contains("1 denied by permissions"), "{detail}");
-    assert!(detail.contains("needs admin"), "{detail}");
+    assert!(detail.contains("1 access denied by Windows"), "{detail}");
+    assert!(
+        detail.contains("Windows denied access (administrator rights may be needed)"),
+        "{detail}"
+    );
 
-    let (paths, held) = needs_elevation(&run.events, "bun");
+    let (paths, held, exact) = needs_elevation(&run.events, "bun");
+    assert!(
+        exact,
+        "the denied file was measured, so its bytes are exact"
+    );
     assert_eq!(paths, [r".bun\install\cache\locked\denied.bin"]);
     assert!(
         held >= 8192,
@@ -1302,4 +1310,48 @@ fn skipped_entries_are_counted_in_the_scan_detail_and_the_left_in_place_tally() 
         fs::read(raw.join(".GIT").join("config")).unwrap(),
         b"[core]"
     );
+}
+
+#[test]
+fn a_directory_that_cannot_be_listed_reports_an_unknown_held_size_not_zero() {
+    let f = Fixture::new();
+    f.write(".bun/install/cache/a.bin", &[1; 8192]);
+    f.write(".bun/install/cache/zlocked/inner.bin", &[2; 8192]);
+    let snapshot = scan(&f, &["bun"]);
+
+    // The scan and the pre-cleanup measurement saw everything. Listing is
+    // refused only after the first removal, as when another program or a
+    // security tool changes the directory's access during the run.
+    let mut denials = Denials::default();
+    let denied = Cell::new(false);
+    let run = clean(
+        &f,
+        &snapshot,
+        ids(&["bun"]),
+        Confirmation::Confirmed,
+        &CancellationToken::default(),
+        |event| {
+            if matches!(event, Event::CleanProgress { .. }) && !denied.replace(true) {
+                denials.deny(f.path(".bun/install/cache/zlocked"), "RD");
+            }
+        },
+    );
+    assert!(denied.get(), "the race point was reached");
+    assert!(run.result.is_ok(), "{:?}", run.result);
+
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::NeedsElevation, "{detail}");
+    assert!(detail.contains("1 access denied by Windows"), "{detail}");
+    assert!(
+        detail.contains("an unknown size still held"),
+        "nothing inside the directory was measured: {detail}"
+    );
+    assert!(!detail.contains("0 bytes still held"), "{detail}");
+
+    let (paths, held, exact) = needs_elevation(&run.events, "bun");
+    assert_eq!(paths, [r".bun\install\cache\zlocked"]);
+    assert_eq!((held, exact), (0, false), "zero here means unknown");
+    f.assert_gone(".bun/install/cache/a.bin");
+    drop(denials);
+    f.assert_intact(".bun/install/cache/zlocked/inner.bin", &[2; 8192]);
 }

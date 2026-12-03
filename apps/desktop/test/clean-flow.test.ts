@@ -3,11 +3,11 @@ import test from "node:test";
 import { CleanController } from "../src/clean-controller.ts";
 import type { CleanApi } from "../src/clean-controller.ts";
 import {
-  buildConfirm, buttonState, consentFor, consentReady, countUpValue, failureFrom, formatSize, progressLabel,
+  buildConfirm, buttonState, consentFor, consentReady, countUpValue, failureFrom, formatHeld, formatSize, progressLabel,
   reduce, rowStatusText, summarize,
 } from "../src/clean-flow.ts";
 import type {
-  CleanCandidate, CleanPlan, CleanReport, CleanRequest, FlowState, ReportItem,
+  CleanCandidate, CleanPlan, CleanReport, CleanRequest, FlowState, ProgressRow, ReportItem,
 } from "../src/clean-flow.ts";
 import type { RunEvent } from "../src/events.ts";
 
@@ -32,6 +32,7 @@ function report(items: ReportItem[], patch: Partial<CleanReport> = {}): CleanRep
     freed_bytes: items.reduce((sum, row) => sum + (row.freed_bytes ?? 0), 0),
     freed_exact: true,
     held_bytes: items.reduce((sum, row) => sum + (row.held?.bytes ?? 0), 0),
+    held_exact: items.every(row => row.held?.bytes_exact ?? true),
     items,
     ...patch,
   };
@@ -239,26 +240,55 @@ test("needs admin items are listed with the bytes still held and are not counted
   const summary = summarize(report([
     item("cargo", {
       outcome: "needs_elevation", freed_bytes: 100,
-      held: { bytes: GiB, paths: ["a", "b"], paths_omitted: 3 },
+      held: { bytes: GiB, bytes_exact: true, paths: ["a", "b"], paths_omitted: 3 },
     }),
     item("bun", { outcome: "failed", freed_bytes: 50, detail: "some entries are in use" }),
     item("npx", { freed_bytes: 1000 }),
     item("opencode_logs", {
       outcome: "needs_elevation", freed_bytes: null,
-      held: { bytes: GiB / 2, paths: [], paths_omitted: 0 },
+      held: { bytes: GiB / 2, bytes_exact: true, paths: [], paths_omitted: 0 },
     }),
   ]));
   assert.equal(summary.freedBytes, 1150);
   assert.equal(summary.needsAdmin.count, 2);
   assert.equal(summary.needsAdmin.heldBytes, GiB * 1.5);
-  assert.equal(summary.needsAdmin.sentence, "Needs admin: 2 items, 1.5 GiB still held");
+  assert.equal(summary.needsAdmin.sentence, "Windows denied access: 2 items, 1.5 GiB still held");
   assert.deepEqual(summary.needsAdmin.rows[0].paths, ["a", "b"]);
   assert.equal(summary.needsAdmin.rows[0].pathsOmitted, 3);
   assert.deepEqual(summary.removed.map(row => row.id), ["npx"]);
   assert.deepEqual(summary.leftInPlace.map(row => [row.id, row.freedBytes]), [["bun", 50]]);
-  const one = summarize(report([item("cargo", { outcome: "needs_elevation", held: { bytes: 1024, paths: [], paths_omitted: 0 } })]));
-  assert.equal(one.needsAdmin.sentence, "Needs admin: 1 item, 1 KiB still held");
+  const one = summarize(report([item("cargo", { outcome: "needs_elevation", held: { bytes: 1024, bytes_exact: true, paths: [], paths_omitted: 0 } })]));
+  assert.equal(one.needsAdmin.sentence, "Windows denied access: 1 item, 1 KiB still held");
   assert.equal(summarize(report([item("bun")])).needsAdmin.count, 0);
+});
+
+test("held bytes from a directory that could not be listed read as a lower bound or unknown, never as zero", () => {
+  const lower = summarize(report([
+    item("cargo", { outcome: "needs_elevation", held: { bytes: 1024, bytes_exact: false, paths: [], paths_omitted: 0 } }),
+    item("bun", { outcome: "needs_elevation", held: { bytes: 2048, bytes_exact: true, paths: [], paths_omitted: 0 } }),
+  ]));
+  assert.equal(lower.needsAdmin.heldExact, false);
+  assert.equal(lower.needsAdmin.sentence, "Windows denied access: 2 items, at least 3 KiB still held");
+  assert.equal(lower.needsAdmin.rows[0].heldExact, false);
+  assert.equal(lower.needsAdmin.rows[1].heldExact, true);
+
+  const unknown = summarize(report([
+    item("cargo", { outcome: "needs_elevation", held: { bytes: 0, bytes_exact: false, paths: [], paths_omitted: 0 } }),
+  ]));
+  assert.equal(unknown.needsAdmin.sentence, "Windows denied access: 1 item, unknown size still held");
+  assert.equal(formatHeld(0, false), "unknown size");
+  assert.equal(formatHeld(0, true), "0 B");
+  assert.equal(formatHeld(4096, false), "at least 4 KiB");
+});
+
+test("a running row says Windows denied access and keeps the lower bound honest", () => {
+  const row: ProgressRow = {
+    id: "cargo", label: "cargo", status: "done", entriesDone: null, entriesTotal: null,
+    outcome: "needs_elevation", freed: null, held: null, heldExact: true,
+  };
+  assert.equal(rowStatusText({ ...row, held: 4096, heldExact: true }), "Windows denied access, 4 KiB held");
+  assert.equal(rowStatusText({ ...row, held: 4096, heldExact: false }), "Windows denied access, at least 4 KiB held");
+  assert.equal(rowStatusText({ ...row, held: 0, heldExact: false }), "Windows denied access, unknown size held");
 });
 
 test("a refusal before the run explains itself and offers a new scan only when one helps", async () => {

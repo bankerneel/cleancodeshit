@@ -485,6 +485,9 @@ pub(crate) enum ReportStatus {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct HeldEntries {
     bytes: u64,
+    /// False when a denied directory could not be listed. Then `bytes` is a
+    /// lower bound and zero means the size is unknown.
+    bytes_exact: bool,
     /// Display text for the entries permissions kept in place.
     paths: Vec<String>,
     paths_omitted: usize,
@@ -513,8 +516,11 @@ pub(crate) struct CleanReport {
     /// False when the core could not size a removal, so the real figure is at
     /// least `freed_bytes`.
     freed_exact: bool,
-    /// Bytes still held by entries that need administrator rights.
+    /// Bytes Windows denied access to and left in place, as far as measured.
     held_bytes: u64,
+    /// False when any denied directory could not be listed, so `held_bytes` is
+    /// a lower bound.
+    held_exact: bool,
     items: Vec<ReportItem>,
 }
 
@@ -546,10 +552,12 @@ impl Collector {
                 item_id,
                 paths,
                 bytes,
+                bytes_exact,
                 ..
             } => {
                 self.result_for(item_id).held = Some(HeldEntries {
                     bytes: *bytes,
+                    bytes_exact: *bytes_exact,
                     paths: paths.iter().take(MAX_HELD_PATHS).cloned().collect(),
                     paths_omitted: paths.len().saturating_sub(MAX_HELD_PATHS),
                 });
@@ -615,6 +623,7 @@ impl Collector {
         let mut freed = 0_u64;
         let mut exact = true;
         let mut held = 0_u64;
+        let mut held_exact = true;
         let mut items = Vec::with_capacity(self.results.len());
         for result in self.results {
             let Some(summary) = self.summaries.iter().find(|item| item.id == result.id) else {
@@ -630,6 +639,7 @@ impl Collector {
                 exact = false;
             }
             held = held.saturating_add(result.held.as_ref().map_or(0, |held| held.bytes));
+            held_exact &= result.held.as_ref().is_none_or(|held| held.bytes_exact);
             items.push(ReportItem {
                 id: result.id,
                 label: summary.label.clone(),
@@ -647,6 +657,7 @@ impl Collector {
             freed_bytes: freed,
             freed_exact: exact,
             held_bytes: held,
+            held_exact,
             items,
         }
     }

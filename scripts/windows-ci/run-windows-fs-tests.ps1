@@ -123,6 +123,7 @@ $standardTests = @(
     'windows_fs::tests_clean::incomplete_scan_cannot_authorize_deletion'
     'windows_fs::tests_clean::evidence_from_another_home_is_refused'
     'windows_fs::tests_clean::acl_denied_entries_are_reported_as_needing_admin_and_never_counted_as_freed'
+    'windows_fs::tests_clean::a_directory_that_cannot_be_listed_reports_an_unknown_held_size_not_zero'
     'windows_fs::tests_clean::hard_link_to_an_outside_file_removes_only_the_link_name'
     'windows_fs::tests_clean::read_only_and_system_entries_are_refused_and_left_unchanged'
     'windows_fs::tests_clean::junctions_inside_the_target_are_never_followed_or_deleted'
