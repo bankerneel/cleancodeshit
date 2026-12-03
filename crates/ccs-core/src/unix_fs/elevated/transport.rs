@@ -80,9 +80,10 @@ impl Connection {
             return true;
         }
         let mut probe = [0u8; 1];
-        match (&self.stream).read(&mut probe) {
+        // No data pending reads as WouldBlock. Data or a close both mean stop.
+        match (&self.stream).read_exact(&mut probe) {
             Err(error) => error.kind() != io::ErrorKind::WouldBlock,
-            Ok(_) => true,
+            Ok(()) => true,
         }
     }
 
