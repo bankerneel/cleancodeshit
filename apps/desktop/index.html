@@ -56,7 +56,6 @@
     </section>
     <main id="preview-view" class="shell" data-phase="scan">
       <aside class="rail" aria-label="Plan controls">
-        <div id="preview-label" class="preview">Read-only preview.</div>
         <ol class="steps" aria-label="Preview steps">
           <li data-step="scan" aria-current="step">Scan</li>
           <li data-step="review">Review</li>
@@ -80,11 +79,12 @@
         <div class="stale">
           <label class="toggle"><input id="include-stale" type="checkbox"> Include stale folders</label>
           <button type="button" id="pick-folder" disabled aria-describedby="stale-note">Choose folder</button>
-          <p id="stale-note" class="note">Opt in only. Never part of Safe or All.</p>
+          <p id="stale-note" class="note">Opt in only. Not in Safe or All.</p>
         </div>
         <p class="credit">Created by Neel Banker, based on real-life usage.</p>
       </aside>
       <section class="stage" aria-label="Scan results">
+        <div id="preview-label" class="preview">Read-only preview.</div>
         <div class="heading">
           <div>
             <h1 id="title" tabindex="-1">Scan developer caches</h1>

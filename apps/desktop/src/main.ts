@@ -154,7 +154,7 @@ export class Desktop {
       this.primary.textContent = "Start sample scan";
       this.diskTotal = sampleDiskTotal;
       this.diskFree = sampleDiskFree;
-      byId("stale-note").textContent = "Opt in only. Never part of Safe or All. Sample data.";
+      byId("stale-note").textContent = "Opt in only. Not in Safe or All.";
     } else {
       byId("preview-label").textContent = "Read-only preview. Cleanup and admin actions are disabled.";
       byId("subtitle").textContent = "Check supported cache and log locations in your home.";
@@ -165,7 +165,8 @@ export class Desktop {
       }
       // The core has no explicit project scan yet, so there is nothing to include or pick.
       this.staleBox.disabled = true;
-      byId("stale-note").textContent = "Stale folders need an explicit project scan and a native folder picker. Neither is in this build.";
+      byId("stale-note").textContent = "Needs a project scan. Not built yet.";
+      byId("pick-folder").title = "Stale folders need an explicit project scan and a native folder picker. Neither is in this build.";
     }
     this.bandWidth = byId("band").clientWidth || window.innerWidth;
     this.primary.addEventListener("click", () => {
