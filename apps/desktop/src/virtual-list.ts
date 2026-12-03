@@ -3,6 +3,7 @@ const overscan = 5;
 
 interface RowView<T> {
   node: HTMLElement;
+  setSize?: number;
   update: (row: T) => void;
 }
 
@@ -77,7 +78,10 @@ export class VirtualList<T> {
         view.node.style.top = `${index * rowHeight}px`;
         view.node.dataset.index = String(index);
         view.node.setAttribute("aria-posinset", String(index + 1));
-        view.node.setAttribute("aria-setsize", String(this.rows.length));
+        if (view.setSize !== this.rows.length) {
+          view.setSize = this.rows.length;
+          view.node.setAttribute("aria-setsize", String(this.rows.length));
+        }
         view.update(this.rows[index]);
         this.spacer.insertBefore(view.node, this.next);
         this.mounted.set(index, view);

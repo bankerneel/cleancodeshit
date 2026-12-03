@@ -12,6 +12,7 @@ pub mod run;
 mod scan;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix_fs;
+pub mod volume;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod walker;
 #[cfg(windows)]
@@ -21,3 +22,4 @@ pub use catalog::{
     ActionId, BUILTIN_CATALOG, Catalog, CatalogError, Platform, Reference, Risk, RootKey,
     SCHEMA_VERSION, Source, Target, WindowsItem, WindowsStatus,
 };
+pub use volume::{VolumeSpace, home_volume_space};

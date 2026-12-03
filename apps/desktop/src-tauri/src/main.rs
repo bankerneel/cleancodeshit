@@ -4,10 +4,11 @@
 )]
 #![deny(unsafe_code)]
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use ccs_core::{ActionId, Catalog, Platform, Risk};
+use ccs_core::{ActionId, Catalog, Platform, Risk, VolumeSpace};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
@@ -26,6 +27,9 @@ struct SampleItem {
 #[derive(Serialize)]
 struct Preview {
     items: Vec<SampleItem>,
+    /// The documented target text for each item id, such as `~/.npm/_cacache`.
+    /// It is display text from the cited catalog and never resolves a path.
+    paths: HashMap<String, String>,
     mode: PreviewMode,
 }
 
@@ -60,50 +64,77 @@ fn availability(action: ActionId) -> Option<&'static str> {
 #[tauri::command]
 async fn preview_catalog(mode: State<'_, PreviewMode>) -> Result<Preview, PreviewError> {
     let mode = *mode.inner();
-    let items = if mode == PreviewMode::Live {
-        Vec::new()
-    } else {
-        tauri::async_runtime::spawn_blocking(sample_items)
-            .await
-            .map_err(|_| PreviewError::WorkerFailed)??
-    };
-    Ok(Preview { items, mode })
+    let (items, paths) = tauri::async_runtime::spawn_blocking(move || catalog_view(mode))
+        .await
+        .map_err(|_| PreviewError::WorkerFailed)??;
+    Ok(Preview { items, paths, mode })
 }
 
-fn sample_items() -> Result<Vec<SampleItem>, PreviewError> {
+/// Capacity of the volume that holds the home, or null when the platform
+/// cannot report it. Only the live window asks the system.
+#[tauri::command]
+async fn disk_space(mode: State<'_, PreviewMode>) -> Result<Option<VolumeSpace>, PreviewError> {
+    if *mode.inner() != PreviewMode::Live {
+        return Ok(None);
+    }
+    tauri::async_runtime::spawn_blocking(ccs_core::home_volume_space)
+        .await
+        .map_err(|_| PreviewError::WorkerFailed)
+}
+
+const MAX_PATH_CHARS: usize = 200;
+
+fn display_path(text: &str) -> String {
+    text.chars()
+        .filter(|&c| c != '`')
+        .take(MAX_PATH_CHARS)
+        .collect()
+}
+
+fn catalog_view(
+    mode: PreviewMode,
+) -> Result<(Vec<SampleItem>, HashMap<String, String>), PreviewError> {
     let catalog = Catalog::builtin().map_err(|_| PreviewError::CatalogUnavailable)?;
-    let items = if cfg!(target_os = "windows") {
-        catalog
-            .windows
-            .into_iter()
-            .map(|item| SampleItem {
-                id: item.id,
-                group: item.group,
-                label: item.label,
-                risk: item.risk,
-                availability: availability(item.action_id),
-            })
-            .collect()
+    let sample = mode != PreviewMode::Live;
+    let mut items = Vec::new();
+    let mut paths = HashMap::new();
+    if cfg!(target_os = "windows") {
+        for item in catalog.windows {
+            paths.insert(item.id.clone(), display_path(&item.docs.path));
+            if sample {
+                items.push(SampleItem {
+                    id: item.id,
+                    group: item.group,
+                    label: item.label,
+                    risk: item.risk,
+                    availability: availability(item.action_id),
+                });
+            }
+        }
     } else {
         let platform = if cfg!(target_os = "macos") {
             Platform::Macos
         } else {
             Platform::Linux
         };
-        catalog
+        for item in catalog
             .items
             .into_iter()
             .filter(|item| item.platforms.contains(&platform))
-            .map(|item| SampleItem {
-                id: item.id,
-                group: item.group,
-                label: item.label,
-                risk: item.risk,
-                availability: availability(item.action_id),
-            })
-            .collect()
-    };
-    Ok(items)
+        {
+            paths.insert(item.id.clone(), display_path(&item.docs.path));
+            if sample {
+                items.push(SampleItem {
+                    id: item.id,
+                    group: item.group,
+                    label: item.label,
+                    risk: item.risk,
+                    availability: availability(item.action_id),
+                });
+            }
+        }
+    }
+    Ok((items, paths))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -229,6 +260,7 @@ fn main() -> ExitCode {
         })
         .invoke_handler(tauri::generate_handler![
             preview_catalog,
+            disk_space,
             scan::start_scan,
             scan::cancel_scan,
             scan::ack_scan_batch,
@@ -246,5 +278,22 @@ fn main() -> ExitCode {
             eprintln!("Could not start the desktop preview: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_paths_drop_markup_and_stay_bounded() {
+        assert_eq!(
+            display_path("`$(npm config get cache)/_cacache`, default `~/.npm/_cacache`"),
+            "$(npm config get cache)/_cacache, default ~/.npm/_cacache"
+        );
+        assert_eq!(
+            display_path(&"a".repeat(500)).chars().count(),
+            MAX_PATH_CHARS
+        );
     }
 }

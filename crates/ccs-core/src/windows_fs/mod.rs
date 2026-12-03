@@ -182,6 +182,25 @@ pub fn current_principal() -> Result<Principal> {
     sys::user_sid().map(Principal)
 }
 
+/// Capacity of the local drive that holds the profile. This asks Windows for
+/// the drive's free space and opens nothing inside the profile.
+pub fn volume_space() -> Result<crate::volume::VolumeSpace> {
+    ensure_standard_user()?;
+    let profile: Vec<_> = sys::profile()?.encode_wide().collect();
+    let [drive, COLON, BACKSLASH, ..] = profile.as_slice() else {
+        return Err(FsError::InvalidProfile);
+    };
+    let drive = u8::try_from(*drive)
+        .ok()
+        .filter(u8::is_ascii_alphabetic)
+        .ok_or(FsError::InvalidProfile)?;
+    let (total_bytes, available_bytes) = sys::volume_space(drive)?;
+    Ok(crate::volume::VolumeSpace {
+        total_bytes,
+        available_bytes,
+    })
+}
+
 pub struct WindowsHome {
     root: Directory,
     profile: PathBuf,

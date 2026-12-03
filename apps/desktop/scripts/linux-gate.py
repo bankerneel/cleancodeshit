@@ -270,7 +270,9 @@ def summarize(session, logs):
 
     rss = process.get("scan_peak_rss_bytes")
     summary = "\n".join([
-        f"### Linux desktop gate ({session})", "", "| Phase | Frame intervals | p50 (ms) | p95 (ms) |",
+        f"### Linux desktop gate ({session})", "",
+        "Experimental Linux preview under hosted software rendering (informational; hardware X11/Wayland and NVIDIA require physical testing).", "",
+        "| Phase | Frame intervals | p50 (ms) | p95 (ms) |",
         "| --- | ---: | ---: | ---: |", *frames, "",
         "Intervals use consecutive, unfiltered WebKit requestAnimationFrame timestamps with nearest-rank percentiles.",
         "WebKit can quantize these timestamps. Idle is a diagnostic baseline.",
