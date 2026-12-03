@@ -52,6 +52,21 @@ impl<'a> Entries<'a> {
         result.transpose()
     }
 
+    /// Read the next record that is safe to hand out.
+    ///
+    /// A record is dropped, never returned, when its attributes mark it as a
+    /// reparse point, offline data or a recall placeholder, when its name fails
+    /// [`validate_name`], or when opening it by that name proves it unsafe.
+    /// `validate_name` rejects `.git` in any ASCII case, a disk image extension,
+    /// a trailing dot or space, a DOS device name and any reserved character.
+    /// This is the one place that keeps every `.git` out of a cleanup: the
+    /// cleaner can only act on entries this iterator returns, and
+    /// [`lookup`] refuses a `.git` record again if one is asked for by name.
+    ///
+    /// An entry that vanishes between its directory record and the verified
+    /// open was deleted or renamed by someone else. It is skipped, because there
+    /// is nothing left to clean and the caller's fresh listing confirms the
+    /// directory is empty.
     fn next_entry(&mut self, stop: &dyn Fn() -> bool) -> Result<Option<DirectoryEntry>> {
         loop {
             if stop() {
@@ -88,6 +103,9 @@ impl<'a> Entries<'a> {
                 match self.directory.measure_component(&name, true) {
                     Ok(measured) => measured,
                     Err(FsError::UnsafeEntry) => continue,
+                    Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 };
             if actual != expected {

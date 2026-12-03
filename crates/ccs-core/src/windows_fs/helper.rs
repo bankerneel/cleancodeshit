@@ -127,12 +127,10 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
             ));
         }
         for name in &target.components {
+            // `filename` applies the handle layer's one name policy, which
+            // includes the shared disk image list, so a privileged request
+            // refuses exactly the images the unprivileged scan never lists.
             filename(OsStr::new(name))?;
-            if has_extension(name, "vhdx") || has_extension(name, "vhd") {
-                return Err(HelperError::Refused(
-                    "virtual disks are outside elevated deletion scope",
-                ));
-            }
         }
         let item = catalog
             .windows

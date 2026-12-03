@@ -1154,3 +1154,76 @@ fn a_second_run_on_the_same_home_is_refused_while_the_first_holds_it() {
     let after = confirmed(&f, &snapshot, ids(&["bun"]));
     assert!(after.result.is_ok(), "{:?}", after.result);
 }
+
+#[test]
+fn a_hard_link_to_a_git_file_never_deletes_its_content_and_a_git_directory_stays() {
+    let f = Fixture::new();
+    f.write(".bun/install/cache/plain.bin", &[1; 8192]);
+    // A gitfile, as a worktree or submodule keeps, and a second name for it.
+    f.write(".bun/install/cache/.git", b"gitdir: ../elsewhere");
+    fs::hard_link(
+        f.path(".bun/install/cache/.git"),
+        f.path(".bun/install/cache/linked-git"),
+    )
+    .expect("hard link the git file under another name");
+    f.write(".bun/install/cache/sub/.GIT/config", b"[core]");
+    f.write(".bun/install/cache/sub/other.bin", &[2; 4096]);
+    let snapshot = scan(&f, &["bun"]);
+    assert_eq!(scanned(&snapshot, "bun").status, ItemStatus::Complete);
+
+    let run = confirmed(&f, &snapshot, ids(&["bun"]));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+    assert!(detail.starts_with("partial: "), "{detail}");
+
+    // Every .git entry keeps its content, in any case, and so does its parent.
+    f.assert_intact(".bun/install/cache/.git", b"gitdir: ../elsewhere");
+    f.assert_intact(".bun/install/cache/sub/.GIT/config", b"[core]");
+    f.assert_present(".bun/install/cache");
+    f.assert_present(".bun/install/cache/sub");
+    // Ordinary neighbours are removed.
+    f.assert_gone(".bun/install/cache/plain.bin");
+    f.assert_gone(".bun/install/cache/sub/other.bin");
+    // The extra name is only a name. Removing it may not touch the content, and
+    // keeping it must leave the same bytes.
+    let link = f.path(".bun/install/cache/linked-git");
+    if link.exists() {
+        assert_eq!(fs::read(&link).unwrap(), b"gitdir: ../elsewhere");
+    }
+}
+
+#[test]
+fn a_file_that_vanishes_mid_clean_does_not_abort_its_directory() {
+    let f = Fixture::new();
+    for index in 0..30 {
+        f.write(&format!(".bun/install/cache/f{index:02}.bin"), &[1; 4096]);
+    }
+    f.write(".bun/install/cache/sub/inner.bin", &[2; 4096]);
+    f.write(".bun/keep.txt", b"sibling");
+    let snapshot = scan(&f, &["bun"]);
+
+    let vanished = Cell::new(false);
+    let run = clean(
+        &f,
+        &snapshot,
+        ids(&["bun"]),
+        Confirmation::Confirmed,
+        &CancellationToken::default(),
+        |event| {
+            // The first removal has happened, so the directory's records were
+            // already read. Someone else deletes a file that is still listed.
+            if matches!(event, Event::CleanProgress { .. }) && !vanished.replace(true) {
+                fs::remove_file(f.path(".bun/install/cache/f20.bin"))
+                    .expect("another process deletes a listed file");
+            }
+        },
+    );
+    assert!(vanished.get(), "the race point was reached");
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Cleaned, "{detail}");
+    assert!(!detail.starts_with("partial"), "{detail}");
+    f.assert_gone(".bun/install/cache");
+    f.assert_intact(".bun/keep.txt", b"sibling");
+}

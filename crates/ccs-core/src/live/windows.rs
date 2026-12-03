@@ -16,8 +16,11 @@
 //! never changed, and the disposition is the plain one with no flag that
 //! overrides a protection. Reparse points (links, junctions, mounts), cloud
 //! placeholders and offline data are opened without being followed and are
-//! never enumerated. `.vhdx` disk images and names Windows would reinterpret
-//! are left alone too, and the tree keeps every `.git` entry. A directory that
+//! never enumerated. Disk images (`.vhd`, `.vhdx`, `.avhd`, `.avhdx`, `.vmdk`,
+//! `.vdi`, `.qcow2`, `.iso`) and names Windows would reinterpret are left alone
+//! too, and the tree keeps every `.git` entry. All of these are kept the same
+//! way: the enumeration drops any record whose name fails the handle layer's
+//! name policy, so the cleaner is never handed the entry. A directory that
 //! still holds one of these cannot be deleted, so the root stays and the item
 //! reports a partial result.
 //!
@@ -718,12 +721,6 @@ fn clear_dir(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> bool {
 /// counted once. Cancellation is asked before every directory record the
 /// enumeration reads, not only between entries.
 fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
-    // NTFS compares names with its own case table. The identity of the entry
-    // that answers to ".git" also protects any spelling this check misses.
-    let git = dir
-        .inspect(OsStr::new(".git"))
-        .ok()
-        .map(|meta| meta.identity);
     let mut entries = match dir.entries() {
         Ok(entries) => entries,
         Err(error) => {
@@ -758,7 +755,11 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
                 };
             }
         };
-        if is_git(&entry.name) || git == Some(entry.identity) {
+        // The enumeration never returns a `.git` name, because it drops every
+        // name that fails the handle layer's name policy (see
+        // `Entries::next_entry`). This only checks that contract again at the
+        // point of deletion.
+        if is_git(&entry.name) {
             ctx.tally.protected += 1;
             left += 1;
             continue;

@@ -442,6 +442,37 @@ fn enumeration_asks_for_cancellation_for_every_record_including_skipped_ones() {
 }
 
 #[test]
+fn an_entry_deleted_or_renamed_after_its_record_was_read_is_skipped_not_an_error() {
+    let (_temp, home) = fixture();
+    for index in 0..60 {
+        fs::write(home.join(format!("a{index:02}.bin")), [1u8; 64]).unwrap();
+    }
+    let mut handle = pin(&home);
+    let mut entries = handle.root_mut().entries().unwrap();
+    // The first call reads the whole batch of directory records.
+    let first = entries.next().expect("an entry").expect("a verified entry");
+    assert_eq!(first.name, "a00.bin");
+    fs::remove_file(home.join("a30.bin")).unwrap();
+    fs::rename(home.join("a31.bin"), home.join("zz-renamed.bin")).unwrap();
+
+    let rest = entries
+        .collect::<Result<Vec<_>>>()
+        .expect("a vanished entry is skipped, not an error for the directory");
+    let names: Vec<_> = rest
+        .iter()
+        .map(|entry| entry.name.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 57, "60 entries minus the first and two gone");
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == "a30.bin" || name == "a31.bin")
+    );
+    assert!(names.iter().any(|name| name == "a29.bin"));
+    assert!(names.iter().any(|name| name == "a32.bin"));
+}
+
+#[test]
 fn the_per_home_cleanup_lock_is_exclusive_and_released_on_drop() {
     let (temp, home) = fixture();
     let other = temp.path().join("other-home");

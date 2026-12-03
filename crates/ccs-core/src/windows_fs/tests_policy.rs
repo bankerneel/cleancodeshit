@@ -400,6 +400,80 @@ fn sizes_only_verified_files_and_excludes_windows_disk_images() {
     );
 }
 #[test]
+fn every_disk_image_extension_is_refused_in_any_case_and_lookalikes_are_not() {
+    let wide = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
+    assert_eq!(
+        DISK_IMAGE_EXTENSIONS,
+        [
+            "vhd", "vhdx", "avhd", "avhdx", "vmdk", "vdi", "qcow2", "iso"
+        ]
+    );
+    for extension in DISK_IMAGE_EXTENSIONS {
+        for name in [
+            format!("disk.{extension}"),
+            format!("DISK.{}", extension.to_ascii_uppercase()),
+            format!("a.b.{extension}"),
+            format!(".{extension}"),
+        ] {
+            assert!(
+                matches!(validate_name(&wide(&name)), Err(FsError::UnsafeEntry)),
+                "{name}"
+            );
+            assert!(
+                matches!(filename(OsStr::new(&name)), Err(FsError::UnsafeEntry)),
+                "{name}"
+            );
+        }
+    }
+    for name in [
+        "vhd",
+        "iso",
+        "disk.vhd.txt",
+        "disk.isox",
+        "disk.vhdxx",
+        "isolate.txt",
+        "disk.qcow",
+        "disk.vdi2",
+    ] {
+        expect_ok(validate_name(&wide(name)), name);
+    }
+}
+
+#[test]
+fn enumeration_never_lists_any_disk_image() {
+    let temp = tempfile::tempdir().unwrap();
+    for extension in DISK_IMAGE_EXTENSIONS {
+        std::fs::write(temp.path().join(format!("image.{extension}")), [1; 4096]).unwrap();
+        std::fs::write(
+            temp.path()
+                .join(format!("UPPER.{}", extension.to_ascii_uppercase())),
+            [1; 4096],
+        )
+        .unwrap();
+    }
+    std::fs::write(temp.path().join("plain.txt"), [1; 4096]).unwrap();
+
+    let mut home = WindowsHome::open_fixture(temp.path()).unwrap();
+    let names: Vec<_> = home
+        .root_mut()
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().name)
+        .collect();
+    assert_eq!(names, [OsString::from("plain.txt")]);
+    for extension in DISK_IMAGE_EXTENSIONS {
+        let name = format!("image.{extension}");
+        assert!(
+            matches!(
+                home.root().inspect(OsStr::new(&name)),
+                Err(FsError::UnsafeEntry)
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn native_catalog_walker_scans_only_the_fixture_cache() {
     crate::scan::assert_native_fixture();
 }

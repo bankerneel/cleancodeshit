@@ -51,6 +51,25 @@ fn helper_accepts_only_selected_default_catalog_actions() {
 }
 
 #[test]
+fn helper_refuses_every_disk_image_extension_the_handle_layer_refuses() {
+    for extension in super::super::DISK_IMAGE_EXTENSIONS {
+        for leaf in [
+            format!("disk.{extension}"),
+            format!("DISK.{}", extension.to_ascii_uppercase()),
+        ] {
+            let path = [".bun", "install", "cache", leaf.as_str()];
+            let request = manifest(selected("bun", &path, EntryKind::File));
+            assert!(
+                validate_manifest(&request).is_err(),
+                "{leaf} must be outside elevated deletion scope"
+            );
+        }
+    }
+    let plain = [".bun", "install", "cache", "disk.vhdx.txt"];
+    assert!(validate_manifest(&manifest(selected("bun", &plain, EntryKind::File))).is_ok());
+}
+
+#[test]
 fn helper_preflight_and_disposition_require_stored_names() {
     let fixture = tempfile::tempdir().unwrap();
     let cache_path = fixture.path().join(".bun/install/cache");
