@@ -162,6 +162,14 @@ jobs:
         run: |
           cargo clippy --locked --release --all-targets -p ccs-desktop \
             --features desktop-runtime --target "$CCS_TARGET" -- -D warnings
+      - name: Test enabled desktop runtime
+        # The cleanup tests use a fake scan and cannot delete. The x64 macOS job
+        # builds on an Arm runner, so it skips this native test run.
+        if: matrix.label != 'macos-x64'
+        shell: bash
+        run: |
+          cargo test --locked --release -p ccs-desktop \
+            --features desktop-runtime --target "$CCS_TARGET"
       - name: Verify Windows uninstall safety on the disposable runner
         if: runner.os == 'Windows' && steps.package.outcome == 'success' && !cancelled()
         shell: bash

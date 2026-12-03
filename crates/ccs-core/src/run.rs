@@ -197,6 +197,14 @@ impl ScanSnapshot {
     pub fn items(&self) -> &[ScannedItem] {
         &self.items
     }
+
+    /// For each scanned item, why a live clean would skip it, or `None` when
+    /// it would go to the platform adapter. Read only. It does not check
+    /// consent or the snapshot's age: [`clean`] still enforces both. Callers
+    /// use it to offer only items a run can act on.
+    pub fn live_blockers(&self) -> Vec<(String, Option<String>)> {
+        crate::live::blockers(self)
+    }
 }
 
 #[derive(Debug)]

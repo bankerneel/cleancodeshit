@@ -8,6 +8,7 @@ use serde::Serialize;
 use tauri::{State, ipc::Channel};
 
 use crate::PreviewMode;
+use crate::clean::SealedScans;
 
 const MAX_BATCH: usize = 16;
 const BATCH_INTERVAL: Duration = Duration::from_millis(32);
@@ -139,6 +140,7 @@ pub(crate) enum ScanError {
 pub(crate) async fn start_scan(
     mode: State<'_, PreviewMode>,
     runs: State<'_, ScanRuns>,
+    scans: State<'_, SealedScans>,
     run_id: String,
     events: Channel<ScanBatch>,
 ) -> Result<(), ScanError> {
@@ -146,19 +148,32 @@ pub(crate) async fn start_scan(
         return Err(ScanError::LiveScanDisabled);
     }
     let lease = runs.begin(run_id)?;
+    // A new scan retires the old one, so cleanup can only run from the scan
+    // the user is looking at.
+    let scans = scans.inner().clone();
+    scans.clear();
     tauri::async_runtime::spawn_blocking(move || {
         let request = ScanRequest {
             run_id: lease.id.clone(),
             item_ids: Vec::new(),
             workers: None,
         };
-        stream_scan(
+        let mut sealed = None;
+        let streamed = stream_scan(
             &lease,
             |events, cancel| {
-                let _ = scan(request, events, cancel);
+                sealed = scan(request, events, cancel).ok();
             },
             |batch| events.send(batch).map_err(|_| ScanError::ReceiverClosed),
-        )
+        );
+        // Stored before this command resolves, so the window can ask for the
+        // cleanup plan as soon as the scan call returns.
+        if streamed.is_ok()
+            && let Some(snapshot) = sealed
+        {
+            scans.store(snapshot);
+        }
+        streamed
     })
     .await
     .map_err(|_| ScanError::WorkerFailed)?

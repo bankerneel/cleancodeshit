@@ -432,6 +432,56 @@ fn decide(item: &ScannedItem, rule: Rule<'_>, bound: bool) -> Option<String> {
     None
 }
 
+/// Why a live clean would skip each scanned item, or `None` for an item it
+/// would hand to the platform adapter. Read only: it checks the same rules as
+/// [`plan`] but says nothing about consent or snapshot age, which `clean`
+/// still enforces.
+pub(crate) fn blockers(snapshot: &crate::run::ScanSnapshot) -> Vec<(String, Option<String>)> {
+    blockers_with::<Native>(snapshot, snapshot.sealed())
+}
+
+fn blockers_with<B: LiveBackend>(
+    snapshot: &crate::run::ScanSnapshot,
+    sealed: Option<&Sealed<B::Evidence>>,
+) -> Vec<(String, Option<String>)> {
+    let items = snapshot.items();
+    let all = |reason: String| {
+        items
+            .iter()
+            .map(|item| (item.info.id.clone(), Some(reason.clone())))
+            .collect()
+    };
+    if let Err(error) = B::available() {
+        return all(error.to_string());
+    }
+    let Some(sealed) = sealed else {
+        return all("this scan carries no verified target evidence; scan again".to_owned());
+    };
+    let catalog = match Catalog::builtin() {
+        Ok(catalog) => catalog,
+        Err(error) => return all(error.to_string()),
+    };
+    let platform = match crate::scan::current_platform() {
+        Ok(platform) => platform,
+        Err(error) => return all(error.to_string()),
+    };
+    let rules = rules(&catalog, platform);
+    items
+        .iter()
+        .map(|item| {
+            let id = item.info.id.as_str();
+            let reason = match rules.get(id).copied() {
+                None => Some(format!("scanned item is not in the catalog: {id}")),
+                Some(rule) if item.info.risk != rule.risk => {
+                    Some("scanned risk does not match the catalog; scan again".to_owned())
+                }
+                Some(rule) => decide(item, rule, B::is_bound(sealed.evidence(), id)),
+            };
+            (item.info.id.clone(), reason)
+        })
+        .collect()
+}
+
 /// Execute a selection of live items for the current platform.
 pub(crate) fn clean(
     request: &CleanRequest<'_>,
@@ -924,6 +974,52 @@ mod tests {
             .map(|(id, _)| id)
             .collect();
         assert!(!seen.contains(&"playwright"), "caution is not safe");
+    }
+
+    #[test]
+    fn blockers_match_the_reasons_a_live_run_would_skip_with() {
+        let snapshot = snapshot();
+        let fresh = fresh();
+        let blockers: HashMap<_, _> = blockers_with::<Mock<'_>>(&snapshot, fresh.as_ref())
+            .into_iter()
+            .collect();
+        for id in ["bun", "playwright"] {
+            assert_eq!(blockers[id], None, "{id} goes to the adapter");
+        }
+        assert!(blockers["npm"].as_deref().unwrap().contains("tool-driven"));
+        assert!(
+            blockers["codex_logs"]
+                .as_deref()
+                .unwrap()
+                .contains("did not bind")
+        );
+        assert!(
+            blockers["copilot_logs"]
+                .as_deref()
+                .unwrap()
+                .contains("nothing was found")
+        );
+        assert!(blockers["stale"].is_some());
+        assert!(blockers["claude_history"].is_some());
+        // Every blocker agrees with what a confirmed live run does.
+        let all: Vec<String> = blockers.keys().cloned().collect();
+        let outcome = run_simple(Selection::Ids(all), Confirmation::Typed("yes".to_owned()));
+        let attempted: HashSet<&str> = outcome.calls.iter().map(String::as_str).collect();
+        for (id, reason) in &blockers {
+            assert_eq!(
+                attempted.contains(id.as_str()),
+                reason.is_none(),
+                "{id} blocker disagrees with the run"
+            );
+        }
+    }
+
+    #[test]
+    fn blockers_without_sealed_evidence_block_every_item() {
+        let snapshot = snapshot();
+        let blockers = blockers_with::<Mock<'_>>(&snapshot, None);
+        assert_eq!(blockers.len(), snapshot.items().len());
+        assert!(blockers.iter().all(|(_, reason)| reason.is_some()));
     }
 
     #[test]

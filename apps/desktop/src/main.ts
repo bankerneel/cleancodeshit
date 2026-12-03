@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { CleanOutcome, ItemInfo, ItemStatus, RunEvent, Totals } from "./events.ts";
+import { LiveClean } from "./clean.ts";
 import { liveRunId, scanLive } from "./live.ts";
 import { gateCatalog, isPresetItem, replayClean, replayScan, sampleDiskFree, sampleDiskTotal } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
@@ -133,6 +134,8 @@ export class Desktop {
 
   // The native scan and the gate fixture share one row layout and one size accounting path.
   private readonly detailed: boolean;
+  // Live cleanup. Null in the sample and gate modes, which never remove anything.
+  private readonly live: LiveClean | null;
   private allocatedSum = 0;
   private allocatedKnown = 0;
   private allocatedUnknown = 0;
@@ -143,6 +146,7 @@ export class Desktop {
 
   constructor(private readonly catalog: SampleItem[] | null, gate = false, paths: Record<string, string> = {}) {
     this.detailed = catalog === null || gate;
+    this.live = catalog === null ? new LiveClean({ onRescan: () => { this.lastAction = this.scan(); } }) : null;
     for (const [id, text] of Object.entries(paths)) this.paths.set(id, text);
     const sample = catalog !== null;
     byId("term-mode").textContent = sample ? "sample" : "live";
@@ -156,9 +160,8 @@ export class Desktop {
       this.diskFree = sampleDiskFree;
       byId("stale-note").textContent = "Opt in only. Not in Safe or All.";
     } else {
-      byId("preview-label").textContent = "Read-only preview. Cleanup and admin actions are disabled.";
+      byId("preview-label").textContent = "Scans are read only. Nothing is removed until you review a scan and confirm.";
       byId("subtitle").textContent = "Check supported cache and log locations in your home.";
-      byId("plan-note").textContent = "Plan only. Cleanup stays disabled in this build.";
       byId("dry-run-label").hidden = true;
       for (const step of document.querySelectorAll<HTMLElement>("[data-step=clean], [data-step=result]")) {
         step.hidden = true;
@@ -200,6 +203,11 @@ export class Desktop {
     this.renderSummary();
     this.primary.disabled = false;
     if (!sample) void this.loadDisk();
+  }
+
+  // Sample mode always selects. Live mode selects once the backend says a cleanup can run.
+  private get interactive(): boolean {
+    return this.catalog !== null || this.live?.active === true;
   }
 
   settled(): Promise<void> {
@@ -246,7 +254,7 @@ export class Desktop {
   }
 
   private presetItem(info: ItemInfo, preset: "safe" | "all"): boolean {
-    return isPresetItem(info, preset, this.catalog === null);
+    return isPresetItem(info, preset, !this.interactive);
   }
 
   private previews(id: string, preset: "safe" | "all"): boolean {
@@ -294,18 +302,14 @@ export class Desktop {
       if (step.dataset.step === phase) step.setAttribute("aria-current", "step");
       else step.removeAttribute("aria-current");
     });
-    byId("review").hidden = phase !== "review";
-    byId("clean").hidden = !this.catalog || phase !== "clean";
-    byId("result").hidden = !this.catalog || phase !== "result";
+    // Live mode has no sample clean or result screen. It shows the review toolbar once a cleanup can run.
+    for (const screen of ["review", "clean", "result"]) {
+      byId(screen).hidden = phase !== screen || !(this.catalog || (screen === "review" && this.live?.active));
+    }
     this.syncViewport();
     this.list.viewport.setAttribute("aria-label", `${phase} items`);
     byId("selection").hidden = phase !== "review";
-    byId("confirmation").hidden = phase !== "review" || !this.typedNeeded;
-    byId("metric").hidden = phase === "clean" && this.dry.checked;
-    const ready = phase === "review";
-    this.safeButton.disabled = !ready;
-    this.allButton.disabled = !ready;
-    this.renderSummary();
+    byId("confirmation").hidden = !this.catalog || phase !== "review" || !this.typedNeeded;
   }
 
   private startRun(operation: "scan" | "clean"): Run {
@@ -679,6 +683,7 @@ export class Desktop {
     this.terminal.clear();
     this.recount();
     this.refreshPile();
+    this.live?.reset();
     const sample = this.catalog !== null;
     this.setPhase("scan", sample ? "Scanning sample caches" : "Scanning developer caches",
       sample ? "Sample sizes update as items are checked." : "Checking supported locations in your home.");
@@ -692,6 +697,11 @@ export class Desktop {
     if (this.recountTimer) {
       clearTimeout(this.recountTimer);
       this.recountTimer = 0;
+    }
+    if (terminal?.type === "done" && this.live) {
+      // The backend keeps this scan sealed. Ask which items a cleanup can act on.
+      const cleanable = await this.live.load(run.id);
+      for (const item of this.items.values()) item.info.selectable = cleanable.has(item.info.id);
     }
     if (terminal?.type === "done") {
       this.setPhase("review", sample ? "Review sample items" : "Review scan results",
@@ -732,7 +742,8 @@ export class Desktop {
       this.terminal.write(`  ${plural(plan.count, "item")}, ${formatBytes(plan.bytes)} measured`, "ok");
       this.terminal.write(this.catalog
         ? "  Simulation only. Danger items are never in a preset."
-        : "  Plan only. Cleanup is disabled in this build.", "mute");
+        : this.live?.active ? "  Danger items are never in a preset. Review, then press Clean."
+          : "  Plan only. Cleanup is not available here.", "mute");
     }
   }
 
@@ -740,7 +751,7 @@ export class Desktop {
     this.typedNeeded = false;
     this.selectedIds.clear();
     for (const item of this.selected) {
-      if (item.info.risk === "danger") this.typedNeeded = true;
+      if (item.info.risk === "danger" && this.catalog) this.typedNeeded = true;
       this.selectedIds.add(item.info.id);
     }
     const plan = summarizePlan(this.selected);
@@ -749,6 +760,10 @@ export class Desktop {
     this.updateConfirmation();
     setText(byId("stat-selected"), `${plural(plan.count, "item")} selected, ${formatBytes(plan.bytes)}`);
     this.applyMark();
+    this.live?.setSelection([...this.selected].map(item => ({
+      id: item.info.id, label: item.info.label, group: item.info.group,
+      risk: item.info.risk, bytes: measured(item.totals),
+    })));
     this.list.invalidate();
   }
 
@@ -901,7 +916,7 @@ export class Desktop {
         held = updated.held;
         stale = this.includeStale;
         const hidden = this.phase !== "review";
-        const disabled = (this.catalog !== null && !updated.info.selectable) || updated.status !== "complete"
+        const disabled = (this.interactive && !updated.info.selectable) || updated.status !== "complete"
           || (updated.kind === "stale" && !this.includeStale);
         if (lastCheckHidden !== hidden) {
           lastCheckHidden = hidden;
