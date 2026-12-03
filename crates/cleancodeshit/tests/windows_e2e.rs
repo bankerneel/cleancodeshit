@@ -131,6 +131,15 @@ mod windows_e2e {
             run(&self.cli, args)
         }
 
+        /// Run logs written since `before`. The account's log folder is shared
+        /// by every test, so a test compares against what it found at the start.
+        fn new_logs(&self, before: &[PathBuf]) -> Vec<PathBuf> {
+            self.logs()
+                .into_iter()
+                .filter(|log| !before.contains(log))
+                .collect()
+        }
+
         fn logs(&self) -> Vec<PathBuf> {
             let dir = self.path(r"AppData\Local\cleancodeshit\logs");
             let mut files: Vec<PathBuf> = fs::read_dir(dir)
@@ -202,6 +211,7 @@ mod windows_e2e {
     #[ignore = "run by the hosted Windows harness as a disposable standard account"]
     fn list_dry_run_and_json_change_nothing_in_the_account_profile() {
         let account = disposable();
+        let logs_before = account.logs();
         let sentinel = account.sentinel();
         account.write(".copilot/logs/session.log", &[7; 8192]);
         account.write(".copilot/logs/nested/more.log", &[8; 4096]);
@@ -239,7 +249,7 @@ mod windows_e2e {
         assert!(account.path(".copilot/logs/session.log").is_file());
         assert!(account.path(".copilot/logs/nested/more.log").is_file());
         assert!(
-            account.logs().is_empty(),
+            account.new_logs(&logs_before).is_empty(),
             "list and dry run write no run log"
         );
         assert!(sentinel.is_file());
@@ -263,6 +273,7 @@ mod windows_e2e {
     #[ignore = "run by the hosted Windows harness as a disposable standard account"]
     fn select_yes_cleans_a_fixture_item_and_logs_ids_and_bytes_only() {
         let account = disposable();
+        let logs_before = account.logs();
         account.sentinel();
         account.write(".bun/install/cache/a.bin", &[1; 8192]);
         account.write(".bun/install/cache/nested/b.bin", &[2; 8192]);
@@ -291,7 +302,7 @@ mod windows_e2e {
         );
         account.assert_sentinel();
 
-        let logs = account.logs();
+        let logs = account.new_logs(&logs_before);
         assert_eq!(logs.len(), 1, "{logs:?}");
         let log = fs::read_to_string(&logs[0]).expect("read the log");
         assert!(log.contains("selected: bun\n"), "{log}");
@@ -321,6 +332,7 @@ mod windows_e2e {
     #[ignore = "run by the hosted Windows harness as a disposable standard account"]
     fn denied_entries_are_reported_as_needing_admin_and_left_in_place() {
         let account = disposable();
+        let logs_before = account.logs();
         account.sentinel();
         account.write(".cargo/registry/cache/ok.crate", &[1; 8192]);
         account.write(".cargo/registry/cache/locked/denied.crate", &[3; 8192]);
@@ -365,9 +377,9 @@ mod windows_e2e {
         );
         account.assert_sentinel();
 
-        let logs = account.logs();
-        let log =
-            fs::read_to_string(logs.last().expect("a log was written")).expect("read the log");
+        let logs = account.new_logs(&logs_before);
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        let log = fs::read_to_string(&logs[0]).expect("read the log");
         assert!(log.contains("needs admin: freed "), "{log}");
         assert!(
             !log.contains("denied.crate"),
@@ -379,6 +391,7 @@ mod windows_e2e {
     #[ignore = "run by the hosted Windows harness as a disposable standard account"]
     fn bad_input_and_missing_terminals_exit_2_before_anything_is_cleaned() {
         let account = disposable();
+        let logs_before = account.logs();
         account.sentinel();
         account.write(".codex/log/today.log", &[5; 4096]);
         // Yarn's cache is found but not cleanable here: it needs an entry
@@ -421,7 +434,7 @@ mod windows_e2e {
                 .path(r"AppData\Local\Yarn\Cache\v6\package.bin")
                 .is_file()
         );
-        assert!(account.logs().is_empty());
+        assert!(account.new_logs(&logs_before).is_empty());
         account.assert_sentinel();
     }
 }

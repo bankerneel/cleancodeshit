@@ -125,13 +125,18 @@ fn unknown(option: &str) -> UsageError {
 /// unusual falls back to `cleancodeshit`.
 pub fn program_name(argv0: Option<&OsString>) -> String {
     const FALLBACK: &str = "cleancodeshit";
-    let Some(stem) = argv0.and_then(|arg| {
-        std::path::Path::new(arg)
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-    }) else {
+    let Some(argv0) = argv0 else {
         return FALLBACK.to_owned();
     };
+    // Split on both separators, so the result does not depend on the platform
+    // the program was started from, and drop one trailing `.exe`.
+    let text = argv0.to_string_lossy();
+    let name = text.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = match name.rsplit_once('.') {
+        Some((stem, extension)) if extension.eq_ignore_ascii_case("exe") => stem,
+        _ => name,
+    }
+    .to_owned();
     let plain = !stem.is_empty()
         && stem.len() <= 32
         && stem
