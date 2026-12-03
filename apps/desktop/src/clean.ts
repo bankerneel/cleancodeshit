@@ -195,7 +195,7 @@ function copy(state: Exclude<FlowState, { phase: "idle" }>): { title: string; de
     case "confirm":
       return {
         title: `Clean ${plural(state.plan.rows.length, "item")}?`,
-        description: "These are deleted for good, not moved to the Recycle Bin. Check the list, then confirm.",
+        description: "Each item's whole folder is deleted for good, with everything inside it, not moved to the Recycle Bin. Links, .git folders, disk images and other protected entries are left in place. Check the list, then confirm.",
       };
     case "running":
       return state.cancelling
