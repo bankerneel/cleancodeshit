@@ -300,22 +300,38 @@ pub(super) fn inspect_root_binary(
     Ok((current, Some(opened)))
 }
 
+/// Whether the filesystem behind this descriptor is a known local type. A
+/// network, FUSE or unlisted type is not, so unknown types fail closed.
 #[cfg(target_os = "linux")]
-pub(super) fn check_privileged_leaf_flags(_stat: &fs::Stat) -> Result<()> {
-    Ok(())
+#[allow(clippy::unnecessary_fallible_conversions)] // The magic field type differs by target.
+pub(super) fn is_local_filesystem(fd: &OwnedFd) -> Result<bool> {
+    // Magic numbers from <linux/magic.h>: ext2 to ext4, xfs, btrfs, f2fs,
+    // tmpfs, overlayfs and zfs.
+    const LOCAL: [u32; 7] = [
+        0xEF53,
+        0x5846_5342,
+        0x9123_683E,
+        0xF2F5_2010,
+        0x0102_1994,
+        0x794C_7630,
+        0x2FC1_2FC1,
+    ];
+    let stat = fs::fstatfs(fd)?;
+    Ok(u32::try_from(stat.f_type).is_ok_and(|magic| LOCAL.contains(&magic)))
 }
 
+/// Whether the filesystem behind this descriptor is a known local type. A
+/// network or unlisted type is not, so unknown types fail closed.
 #[cfg(target_os = "macos")]
-pub(super) fn check_privileged_leaf_flags(stat: &fs::Stat) -> Result<()> {
-    let blocked = libc::UF_IMMUTABLE
-        | libc::SF_IMMUTABLE
-        | libc::UF_APPEND
-        | libc::SF_APPEND
-        | libc::SF_NOUNLINK;
-    if stat.st_flags & blocked != 0 {
-        return Err(FsError::NeedsElevation);
-    }
-    Ok(())
+pub(super) fn is_local_filesystem(fd: &OwnedFd) -> Result<bool> {
+    let stat = fs::fstatfs(fd)?;
+    let name: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte as u8)
+        .collect();
+    Ok(matches!(name.as_slice(), b"apfs" | b"hfs"))
 }
 
 /// Replace the process file creation mask and return the previous mask.

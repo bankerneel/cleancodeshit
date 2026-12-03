@@ -2,28 +2,35 @@
 //!
 //! This module is the only code that applies the Unix adapter's descriptor
 //! checks with root authority. It is a separate path from the ordinary adapter,
-//! which still refuses root.
+//! which still refuses root. The main process is never elevated: a small helper,
+//! the installed `cleancodeshit` binary, runs as root and removes only the
+//! entries the user selected.
 //!
-//! Security model and current gate:
+//! Security model:
 //!
 //! * The unprivileged launcher describes exact entries with the ordinary
-//!   adapter, writes a versioned, bounded manifest, and validates the
-//!   installed `cleancodeshit` binary and launch tool in a root-controlled
-//!   chain.
+//!   adapter, writes a versioned, bounded manifest, and checks that the helper
+//!   binary and the launch tool sit in a chain that only root can change.
 //! * The helper never trusts argv, the environment, the process tree, or the
 //!   manifest for the invoking user. It serves a one-use socket in a root-owned
 //!   run directory, reads the client's effective user ID from the kernel, and
 //!   derives the home directory from the account database for that ID. The
-//!   launcher independently verifies the endpoint socket and server kernel
-//!   credential (`uid == 0`). `SUDO_UID` and `PKEXEC_UID` are checked only as
-//!   supplementary consistency guards.
-//! * Containment requires proving the entire bound directory chain, leaf, and
-//!   mount/ACL/flag constraints through disposition. A root-owned immediate
-//!   parent does not protect a chain containing a user-writable ancestor such
-//!   as a standard user's home directory, because `unlinkat` is not atomic with
-//!   chain validation. Therefore all Unix launchers (`sudo`, `pkexec`, and the
-//!   macOS administrator prompt) and `run_helper` remain disabled until
-//!   full-chain containment through disposition is established.
+//!   launcher independently checks the socket owner and the server's kernel
+//!   credential (`uid == 0`). `SUDO_UID` or `PKEXEC_UID` must name the same
+//!   user. `HOME`, `SUDO_USER` and `PATH` are never read.
+//! * Every directory is reopened from the pinned home descriptor with
+//!   `openat2` (`RESOLVE_BENEATH`, `NO_SYMLINKS`, `NO_XDEV`) on Linux, or
+//!   `openat` with `O_NOFOLLOW`, `O_DIRECTORY` and a mount comparison on macOS.
+//!   Each opened descriptor must carry the identity (device and inode) that the
+//!   user approved, and the same device as the home.
+//! * Removal acts on the pinned parent descriptor, so renaming an ancestor
+//!   cannot redirect it. The leaf is verified again just before `unlinkat`. A
+//!   leaf that changes in that window can only be replaced by something that
+//!   the principal could already remove from a directory the principal can
+//!   write, so the helper removes at most one name there and never follows a
+//!   link. A hard linked file loses only the approved name.
+//! * Refusal is the default. The whole request is verified before the first
+//!   removal, and a refused request removes nothing.
 
 mod launcher;
 mod sha256;
@@ -32,7 +39,6 @@ mod transport;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
 use std::path::Path;
 use std::process::{Child, ExitStatus};
@@ -47,16 +53,17 @@ use super::{
     UnixHome, component, sys,
 };
 use crate::elevated_delete::{HelperError, HelperResult};
+use crate::protected::is_protected_name;
 use crate::run::CancellationToken;
 use crate::{ActionId, Catalog, Platform, Risk, RootKey};
 
 pub use launcher::Launcher;
 
 const MANIFEST_VERSION: u32 = 1;
-const MAX_TARGETS: usize = 128;
+const MAX_TARGETS: usize = 4096;
 const MAX_COMPONENTS: usize = 32;
 const MAX_NAME_BYTES: usize = 255;
-const MAX_MANIFEST_BYTES: usize = 128 * 1024;
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 /// How long the helper waits for the intended client after it starts.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long the launcher waits for the password or consent dialog.
@@ -64,21 +71,20 @@ const CONSENT_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long the launcher waits for the helper to exit after the receipt.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
-/// Privileged removal requires the entire bound directory chain to be owned
-/// by root with no write access by others.
-const CLOSED_OWNER: u32 = 0;
 
-/// One exact entry that the user selected. Order a directory after every
-/// selected entry below it. `parents` starts with the pinned home and holds
-/// the identity of each directory in `components`, so it has one element per
-/// component.
+/// One exact entry that the user selected. It is built only by
+/// [`SelectedEntry::describe`], from the identities that the pinned adapter
+/// reports, so a caller cannot invent an identity. Order a directory after
+/// every selected entry below it. `parents` starts with the pinned home and
+/// holds the identity of each directory in `components`, so it has one element
+/// per component.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedEntry {
-    pub item_id: String,
-    pub components: Vec<String>,
-    pub parents: Vec<FileIdentity>,
-    pub entry: EntryMetadata,
+    item_id: String,
+    components: Vec<String>,
+    parents: Vec<FileIdentity>,
+    entry: EntryMetadata,
 }
 
 impl SelectedEntry {
@@ -107,6 +113,16 @@ impl SelectedEntry {
             parents: identities,
             entry,
         })
+    }
+
+    /// The catalog item that the entry belongs to.
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+
+    /// The names from the home down to the entry.
+    pub fn components(&self) -> &[String] {
+        &self.components
     }
 }
 
@@ -184,16 +200,6 @@ fn current_platform() -> Platform {
     }
 }
 
-fn any_launcher_enabled() -> bool {
-    [
-        Launcher::Sudo,
-        Launcher::Pkexec,
-        Launcher::MacAdministratorPrompt,
-    ]
-    .into_iter()
-    .any(Launcher::is_enabled)
-}
-
 fn manifest_name(name: &str) -> HelperResult<CString> {
     if name.len() > MAX_NAME_BYTES {
         return Err(HelperError::Refused("an entry name is too long"));
@@ -238,6 +244,9 @@ fn authorize_scope(catalog: &Catalog, target: &SelectedEntry) -> HelperResult<()
     {
         return Err(refused());
     }
+    if suffix.iter().any(|name| is_protected_name(name)) {
+        return Err(refused());
+    }
     let allowed = match scope.shape {
         Shape::AtOrBelow => !suffix.is_empty() || target.entry.kind == EntryKind::Directory,
         Shape::CrateArchives => matches!(
@@ -261,22 +270,21 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
         ));
     }
     let catalog = Catalog::builtin().map_err(HelperError::Catalog)?;
-    let mut identities = HashSet::new();
     for (index, target) in manifest.targets.iter().enumerate() {
         if !(1..=MAX_COMPONENTS).contains(&target.components.len())
             || target.components.len() != target.parents.len()
             || target.parents.contains(&target.entry.identity)
-            || !identities.insert(target.entry.identity)
         {
             return Err(HelperError::Refused(
-                "invalid entry components, parent identities or duplicate identities",
+                "invalid entry components or parent identities",
             ));
         }
         for name in &target.components {
             manifest_name(name)?;
         }
         authorize_scope(&catalog, target)?;
-        // An entry's descendants must precede the directory that holds them.
+        // An entry's descendants must precede the directory that holds them,
+        // and no path may appear twice.
         let earlier = &manifest.targets[..index];
         if earlier.iter().any(|before| {
             before.components == target.components
@@ -291,8 +299,18 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
     Ok(())
 }
 
+/// What a removal must prove. Production demands the exact approved size and
+/// a root-owned entry or directory.
+fn production_authority(principal: u32) -> Authority {
+    Authority {
+        principal,
+        exact_size: true,
+        root_owned_only: true,
+    }
+}
+
 /// Reopen the parent chain by name from the pinned home. Every directory must
-/// have the identity that the user approved.
+/// have the identity that the user approved and stay on the home's volume.
 fn verified_parent(home: &UnixHome, target: &SelectedEntry) -> super::Result<(Directory, CString)> {
     let (leaf, parents) = target.components.split_last().ok_or(FsError::InvalidName)?;
     let (root, expected_parents) = target.parents.split_first().ok_or(FsError::Changed)?;
@@ -300,11 +318,25 @@ fn verified_parent(home: &UnixHome, target: &SelectedEntry) -> super::Result<(Di
     if pinned.identity != *root || parents.len() != expected_parents.len() {
         return Err(FsError::Changed);
     }
+    let device = pinned.identity.device;
     for (name, expected) in parents.iter().zip(expected_parents) {
         let name = component(OsStr::new(name))?;
         pinned = PinnedDirectory::open(&pinned, name, true, Some(*expected))?;
+        if pinned.identity.device != device {
+            return Err(FsError::MountBoundary);
+        }
     }
     Ok((Directory { pinned }, component(OsStr::new(leaf))?))
+}
+
+/// The home must sit on a known local filesystem. Everything below it is
+/// confined to the same volume.
+fn require_local_home(home: &UnixHome) -> super::Result<()> {
+    if sys::is_local_filesystem(&home.root.pinned.fd)? {
+        Ok(())
+    } else {
+        Err(FsError::UnsupportedFilesystem)
+    }
 }
 
 /// Verify every entry without changing anything.
@@ -349,17 +381,19 @@ fn bind_principal(peer_uid: u32, manifest: &Manifest) -> HelperResult<UnixHome> 
             "manifest home does not match the account database",
         ));
     }
-    Ok(UnixHome::pin(&account_home, peer_uid)?)
+    let home = UnixHome::pin(&account_home, peer_uid)?;
+    require_local_home(&home)?;
+    Ok(home)
 }
 
-/// Authenticate and verify a request without changing anything. `closed_owner`
-/// is root in production. Only tests of the non-elevated engine pass another
-/// owner when checking protocol and scope enforcement.
+/// Authenticate and verify a request without changing anything.
+/// `root_owned_only` is true in production. Only tests of the engine, which
+/// cannot create root-owned fixtures, pass false.
 fn authorize(
     bytes: &[u8],
     digest: &str,
     peer_uid: u32,
-    closed_owner: u32,
+    root_owned_only: bool,
 ) -> HelperResult<(UnixHome, Manifest)> {
     if bytes.is_empty() || bytes.len() > MAX_MANIFEST_BYTES {
         return Err(HelperError::Refused(
@@ -374,8 +408,8 @@ fn authorize(
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(HelperError::Manifest)?;
     let home = bind_principal(peer_uid, &manifest)?;
     let authority = Authority {
-        principal: peer_uid,
-        closed_owner: Some(closed_owner),
+        root_owned_only,
+        ..production_authority(peer_uid)
     };
     preflight(&home, &manifest, authority)?;
     Ok((home, manifest))
@@ -401,60 +435,90 @@ fn ensure_root_process() -> HelperResult<()> {
     }
 }
 
-/// `sudo` and `pkexec` record who authenticated. That never selects the
-/// principal, but a disagreement with the kernel-authenticated client means
-/// someone other than the approver answered, so the helper refuses.
-fn cross_check_launcher_environment(principal: u32) -> HelperResult<()> {
-    for name in ["SUDO_UID", "PKEXEC_UID"] {
-        if let Some(value) = std::env::var_os(name) {
-            let claimed = value
-                .to_str()
-                .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|text| text.parse::<u32>().ok());
-            if claimed != Some(principal) {
-                return Err(HelperError::Refused(
-                    "the launcher user disagrees with the authenticated client",
-                ));
-            }
-        }
-    }
-    Ok(())
+/// A numeric user ID from a launcher variable.
+fn parse_launcher_uid(value: &OsStr) -> HelperResult<u32> {
+    value
+        .to_str()
+        .filter(|text| !text.is_empty() && text.len() <= 10)
+        .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|text| text.parse::<u32>().ok())
+        .ok_or(HelperError::Refused(
+            "the launcher user is not a numeric user ID",
+        ))
 }
 
-/// The hidden helper. Remains disabled until full-chain containment through
-/// disposition is established on Unix.
+fn launcher_uid(name: &str) -> HelperResult<Option<u32>> {
+    std::env::var_os(name)
+        .map(|value| parse_launcher_uid(&value))
+        .transpose()
+}
+
+/// The user that `sudo` or `pkexec` says it started the helper for. That
+/// never selects the principal, but the kernel-authenticated client must be
+/// the same user. A helper that neither launcher started is refused.
+fn launched_user(sudo: Option<u32>, pkexec: Option<u32>) -> HelperResult<u32> {
+    match (sudo, pkexec) {
+        (Some(uid), None) | (None, Some(uid)) => Ok(uid),
+        (Some(sudo), Some(pkexec)) if sudo == pkexec => Ok(sudo),
+        (Some(_), Some(_)) => Err(HelperError::Refused(
+            "the launcher variables name different users",
+        )),
+        (None, None) => Err(HelperError::Refused(
+            "the helper was not started by sudo or pkexec",
+        )),
+    }
+}
+
+/// Read one request from the intended client. Any failure refuses it.
+fn accept_request(
+    connection: &mut transport::Connection,
+    deadline: Instant,
+    digest: &str,
+) -> HelperResult<(UnixHome, Manifest)> {
+    let bytes = connection.read_message(deadline)?;
+    let request = authorize(&bytes, digest, connection.peer_uid, true)?;
+    connection.send_receipt()?;
+    Ok(request)
+}
+
+/// The hidden helper. It runs only as root, only from a root-controlled
+/// install, and only for the user that `sudo` or `pkexec` started it for.
 pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
-    if !any_launcher_enabled() {
-        return Err(HelperError::UnsupportedPlatform);
-    }
-    run_checked(endpoint, digest)
-}
-
-fn run_checked(endpoint: &Path, digest: &str) -> HelperResult<()> {
     ensure_root_process()?;
     // A helper that a user could replace would run that user's code as root.
     launcher::verify_root_controlled_helper(&std::env::current_exe()?)?;
     let digest = parse_digest(digest)?;
-    let (connection, (home, manifest)) =
+    let expected_uid = launched_user(launcher_uid("SUDO_UID")?, launcher_uid("PKEXEC_UID")?)?;
+    let mut refusal = None;
+    let (connection, request) =
         transport::serve(endpoint, HANDSHAKE_TIMEOUT, |connection, deadline| {
-            let bytes = connection.read_message(deadline)?;
-            cross_check_launcher_environment(connection.peer_uid)?;
-            let request = authorize(&bytes, digest, connection.peer_uid, CLOSED_OWNER)?;
-            connection.send_receipt()?;
-            Ok(request)
+            // Another local user may connect. Drop it and keep listening.
+            if connection.peer_uid != expected_uid {
+                return Err(HelperError::Refused(
+                    "the connecting user is not the user the launcher started the helper for",
+                ));
+            }
+            // The intended user sent a bad request. Stop at once.
+            match accept_request(connection, deadline, digest) {
+                Ok(request) => Ok(Some(request)),
+                Err(error) => {
+                    refusal = Some(error);
+                    Ok(None)
+                }
+            }
         })?;
-    let authority = Authority {
-        principal: manifest.uid,
-        closed_owner: Some(CLOSED_OWNER),
+    let Some((home, manifest)) = request else {
+        return Err(refusal.unwrap_or(HelperError::Refused("the request was refused")));
     };
-    execute(&home, &manifest, authority, || {
+    execute(&home, &manifest, production_authority(manifest.uid), || {
         !connection.launcher_stopped()
     })
 }
 
-/// Request elevation for `targets` via `launcher`. Currently disabled on
-/// Linux and macOS because full-chain containment through disposition is not
-/// yet established.
+/// Request elevation for `targets` via `launcher`. The route must be fully
+/// qualified on this machine, or the call returns a typed refusal and starts
+/// nothing. The helper is the running `cleancodeshit` binary, which must be
+/// installed where only root can change it.
 pub fn launch_unix(
     targets: Vec<SelectedEntry>,
     launcher: Launcher,
@@ -463,24 +527,29 @@ pub fn launch_unix(
     if cancel.is_cancelled() {
         return Err(HelperError::Cancelled);
     }
-    if !launcher.is_enabled() {
-        return Err(launcher.availability_error());
-    }
-    launch_unix_checked(targets, launcher, cancel)
+    launcher.availability()?;
+    let helper = std::env::current_exe()?;
+    let bytes = build_request(targets)?;
+    send_request(
+        &helper,
+        launcher,
+        launcher::Prompt::Interactive,
+        &bytes,
+        cancel,
+    )
 }
 
-fn launch_unix_checked(
-    targets: Vec<SelectedEntry>,
-    launcher: Launcher,
-    cancel: &CancellationToken,
-) -> HelperResult<()> {
+/// Describe and verify the request as the unprivileged user, then encode it.
+/// The helper verifies it again.
+fn build_request(targets: Vec<SelectedEntry>) -> HelperResult<Vec<u8>> {
+    if !(1..=MAX_TARGETS).contains(&targets.len()) {
+        return Err(HelperError::Refused(
+            "unsupported manifest version, user or entry count",
+        ));
+    }
     super::ensure_standard_user()?;
-    let tool = launcher.tool()?;
-    let helper = std::env::current_exe()?;
-    launcher::verify_root_controlled_helper(&helper)?;
-    launcher::verify_root_controlled_tool(tool)?;
-
     let home = UnixHome::open_current()?;
+    require_local_home(&home)?;
     let uid = getuid().as_raw();
     let account_home = sys::account_home(uid)?;
     let manifest = Manifest {
@@ -492,23 +561,36 @@ fn launch_unix_checked(
             .to_owned(),
         targets,
     };
-    let authority = Authority {
-        principal: uid,
-        closed_owner: Some(CLOSED_OWNER),
-    };
-    preflight(&home, &manifest, authority)?;
-    let bytes = serde_json::to_vec(&manifest).map_err(HelperError::Manifest)?;
+    preflight(&home, &manifest, production_authority(uid))?;
+    encode(&manifest)
+}
+
+fn encode(manifest: &Manifest) -> HelperResult<Vec<u8>> {
+    let bytes = serde_json::to_vec(manifest).map_err(HelperError::Manifest)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(HelperError::Refused(
             "the elevation manifest has an unsupported size",
         ));
     }
+    Ok(bytes)
+}
 
+/// Start the launch tool and deliver `bytes` to the helper it starts.
+fn send_request(
+    helper: &Path,
+    launcher: Launcher,
+    prompt: launcher::Prompt,
+    bytes: &[u8],
+    cancel: &CancellationToken,
+) -> HelperResult<()> {
+    launcher.availability()?;
+    let tool = launcher.tool()?;
+    launcher::verify_root_controlled_helper(helper)?;
     let endpoint = transport::new_endpoint()?;
-    let digest = sha256::hex_digest(&bytes);
-    let arguments = launcher::arguments(launcher, &helper, &endpoint, &digest);
-    let mut child = launcher::spawn(launcher, tool, &arguments)?;
-    session(&mut child, launcher, &endpoint, &bytes, cancel)
+    let digest = sha256::hex_digest(bytes);
+    let arguments = launcher::arguments(launcher, prompt, helper, &endpoint, &digest);
+    let mut child = launcher::spawn(tool, &arguments)?;
+    session(&mut child, launcher, &endpoint, bytes, cancel)
 }
 
 /// Stop a launch tool that has not delivered the request yet.
@@ -531,7 +613,7 @@ fn session(
             return Err(abandon(child, HelperError::Cancelled));
         }
         if let Some(status) = child.try_wait()? {
-            return Err(launcher::exit_error(launcher, status, child));
+            return Err(launcher::exit_error(launcher, status));
         }
         if Instant::now() >= consent_deadline {
             return Err(abandon(child, HelperError::ConsentTimedOut));
