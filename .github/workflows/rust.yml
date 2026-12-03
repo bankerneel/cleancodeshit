@@ -134,15 +134,45 @@ jobs:
             throw "Cargo-reported test executable does not exist: $($found[0])"
           }
           "path=$($found[0])" >> $env:GITHUB_OUTPUT
-      - name: Assert elevated refusal and run standard-user filesystem tests
+      - name: Build and locate the CLI end-to-end test and the CLI
+        if: runner.os == 'Windows'
+        id: cli-exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolchain = "+$env:TOOLCHAIN"
+          $json = Join-Path $env:RUNNER_TEMP 'ccs-cli-test.json'
+          & cargo $toolchain test -p cleancodeshit --test windows_e2e --no-run --locked --message-format=json-render-diagnostics 1> $json
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo test --no-run failed with exit code $LASTEXITCODE"
+          }
+          $messages = @(
+            Get-Content -LiteralPath $json | ForEach-Object {
+              if ([string]::IsNullOrWhiteSpace($_)) { return }
+              try { $message = $_ | ConvertFrom-Json } catch { return }
+              if ($message.reason -ne 'compiler-artifact') { return }
+              if ([string]::IsNullOrEmpty($message.executable)) { return }
+              $message
+            }
+          )
+          $tests = @($messages | Where-Object { $_.target.name -eq 'windows_e2e' -and $_.profile.test } | ForEach-Object { $_.executable } | Select-Object -Unique)
+          $clis = @($messages | Where-Object { $_.target.name -eq 'cleancodeshit' -and ($_.target.kind -contains 'bin') -and -not $_.profile.test } | ForEach-Object { $_.executable } | Select-Object -Unique)
+          if ($tests.Count -ne 1 -or $clis.Count -ne 1) {
+            throw "Expected one CLI test executable and one CLI; found $($tests.Count) and $($clis.Count)."
+          }
+          "test=$($tests[0])" >> $env:GITHUB_OUTPUT
+          "cli=$($clis[0])" >> $env:GITHUB_OUTPUT
+      - name: Assert elevated refusal and run standard-user filesystem and CLI tests
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           TEST_EXE: ${{ steps.test-exe.outputs.path }}
+          CLI_TEST_EXE: ${{ steps.cli-exe.outputs.test }}
+          CLI_EXE: ${{ steps.cli-exe.outputs.cli }}
         run: |
           $ErrorActionPreference = 'Stop'
           try {
-            & ./scripts/windows-ci/run-windows-fs-tests.ps1 -TestExecutable $env:TEST_EXE
+            & ./scripts/windows-ci/run-windows-fs-tests.ps1 -TestExecutable $env:TEST_EXE -CliTestExecutable $env:CLI_TEST_EXE -CliExecutable $env:CLI_EXE
           } catch {
             Write-Error $_
             exit 1
