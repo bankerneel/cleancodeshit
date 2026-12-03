@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { CleanOutcome, ItemInfo, ItemStatus, Risk, RunEvent, Totals } from "./events.ts";
+import { LiveClean } from "./clean.ts";
 import { liveRunId, scanLive } from "./live.ts";
 import { gateCatalog, isPresetItem, replayClean, replayScan } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
@@ -89,19 +90,22 @@ export class Desktop {
 
   // The native scan and the gate fixture share one row layout and one size accounting path.
   private readonly detailed: boolean;
+  // Live cleanup. Null in the sample and gate modes, which never remove anything.
+  private readonly live: LiveClean | null;
   private allocatedSum = 0;
   private allocatedKnown = 0;
   private allocatedUnknown = 0;
 
   constructor(private readonly catalog: SampleItem[] | null, gate = false) {
     this.detailed = catalog === null || gate;
+    this.live = catalog === null ? new LiveClean({ onRescan: () => { this.lastAction = this.scan(); } }) : null;
     if (catalog) {
       byId("preview-label").textContent = "Simulation preview. Uses sample data and leaves your files untouched.";
       byId("title").textContent = "Scan sample caches";
       byId("subtitle").textContent = "Replay a scan of developer caches.";
       this.primary.textContent = "Start sample scan";
     } else {
-      byId("preview-label").textContent = "Read-only preview. Cleanup and admin actions are disabled.";
+      byId("preview-label").textContent = "Scans are read only. Nothing is removed until you review a scan and confirm.";
       byId("subtitle").textContent = "Check supported cache and log locations in your home.";
       for (const step of document.querySelectorAll<HTMLElement>("[data-step=clean], [data-step=result]")) {
         step.hidden = true;
@@ -119,6 +123,11 @@ export class Desktop {
     this.simple.addEventListener("change", () => this.updateMotion());
     this.mediaPreference.addEventListener("change", () => this.updateMotion());
     this.primary.disabled = false;
+  }
+
+  // Sample mode always selects. Live mode selects once the backend says a cleanup can run.
+  private get interactive(): boolean {
+    return this.catalog !== null || this.live?.active === true;
   }
 
   settled(): Promise<void> {
@@ -150,10 +159,13 @@ export class Desktop {
       if (step.dataset.step === phase) step.setAttribute("aria-current", "step");
       else step.removeAttribute("aria-current");
     });
-    for (const screen of ["review", "clean", "result"]) byId(screen).hidden = !this.catalog || phase !== screen;
+    // Live mode has no sample clean or result screen. It shows the review toolbar once a cleanup can run.
+    for (const screen of ["review", "clean", "result"]) {
+      byId(screen).hidden = phase !== screen || !(this.catalog || (screen === "review" && this.live?.active));
+    }
     this.list.viewport.hidden = phase === "clean";
     this.list.viewport.setAttribute("aria-label", `${phase} items`);
-    byId("selection").hidden = !this.catalog || phase !== "review";
+    byId("selection").hidden = !this.interactive || phase !== "review";
     byId("confirmation").hidden = !this.catalog || phase !== "review" || !this.typedNeeded;
     byId("metric").hidden = phase === "clean";
   }
@@ -292,6 +304,7 @@ export class Desktop {
     this.allocatedSum = this.allocatedKnown = this.allocatedUnknown = 0;
     this.diskBefore = null;
     this.diskAfter = null;
+    this.live?.reset();
     const sample = this.catalog !== null;
     this.setPhase("scan", sample ? "Scanning sample caches" : "Scanning developer caches",
       sample ? "Sample sizes update as items are checked." : "Checking supported locations in your home.");
@@ -303,6 +316,11 @@ export class Desktop {
     if (this.catalog) await replayScan(run.id, this.catalog, this.receive, run.control.signal);
     else await scanLive(run.id, this.receive, run.control.signal);
     const terminal = run.terminal;
+    if (terminal?.type === "done" && this.live) {
+      // The backend keeps this scan sealed. Ask which items a cleanup can act on.
+      const cleanable = await this.live.load(run.id);
+      for (const item of this.items.values()) item.info.selectable = cleanable.has(item.info.id);
+    }
     if (terminal?.type === "done") {
       this.setPhase("review", sample ? "Review sample items" : "Review scan results",
         sample ? "All selects available safe and caution items. Select danger items individually."
@@ -344,17 +362,22 @@ export class Desktop {
     this.typedNeeded = false;
     let estimated = 0;
     for (const item of this.selected) {
-      if (item.info.risk === "danger") this.typedNeeded = true;
+      if (item.info.risk === "danger" && this.catalog) this.typedNeeded = true;
       estimated += measured(item.totals);
     }
     this.danger.value = "";
     byId("confirmation").hidden = !this.typedNeeded;
     byId("selection").textContent = `${this.selected.size} selected · ${bytes(estimated)} estimated`;
     this.updateConfirmation();
+    this.live?.setSelection([...this.selected].map(item => ({
+      id: item.info.id, label: item.info.label, group: item.info.group,
+      risk: item.info.risk, bytes: measured(item.totals),
+    })));
     this.list.invalidate();
   }
 
   private updateConfirmation(): void {
+    if (!this.catalog) return;
     this.primary.disabled = !this.selected.size || (this.typedNeeded && this.danger.value !== "yes");
     this.primary.textContent = this.dry.checked ? "Preview cleanup" : "Simulate cleanup";
   }
@@ -459,7 +482,7 @@ export class Desktop {
         totals = updated.totals;
         outcome = updated.outcome;
         held = updated.held;
-        const hidden = !this.catalog || this.phase !== "review";
+        const hidden = !this.interactive || this.phase !== "review";
         const disabled = !updated.info.selectable || updated.status !== "complete";
         if (check.hidden !== hidden) check.hidden = hidden;
         if (check.disabled !== disabled) check.disabled = disabled;

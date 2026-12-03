@@ -1,0 +1,128 @@
+/* Live cleanup: the Clean button and the confirm, progress and result sheet.
+   Colors, fonts and risk treatments come from the palette in styles.css. */
+
+.clean-action { font-weight: 700; }
+.clean-note { color: var(--soft); font-size: 11px; max-width: 46ch; text-align: right; }
+.clean-note:empty { display: none; }
+
+dialog.sheet {
+  width: min(660px, calc(100vw - 32px));
+  max-height: min(90vh, 760px);
+  padding: 0;
+  color: var(--paper);
+  background: var(--ink2);
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  overflow: hidden;
+}
+dialog.sheet::backdrop { background: rgb(8 8 10 / 72%); }
+dialog.sheet[data-phase="running"] { border-color: var(--yellow); }
+
+.sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: min(90vh, 760px);
+  padding: 22px 24px 20px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.sheet h2 { font: 400 clamp(20px, 3.4vw, 28px) / 1.1 var(--display); text-transform: uppercase; }
+.sheet h2:focus { outline: none; }
+.sheet h2:focus-visible { outline: 2px solid var(--yellow); outline-offset: 4px; }
+.sheet h3 { margin: 0; color: var(--yellow); font-size: 14px; }
+.sheet-description, .sheet-hint, .sheet-total { color: var(--soft); font-size: 12px; }
+.sheet-view { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+
+.sheet-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.sheet-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 9px 2px;
+  border-bottom: 1px solid var(--line);
+}
+.sheet-steps .sheet-row { grid-template-columns: minmax(0, 1fr) auto; transition: opacity .18s ease; }
+.sheet-steps [data-status="waiting"] { opacity: .62; }
+.sheet-steps [data-status="active"] { box-shadow: inset 3px 0 0 var(--yellow); padding-left: 10px; }
+.sheet-name { display: flex; flex-direction: column; min-width: 0; }
+.sheet-label { overflow-wrap: anywhere; }
+.sheet-name small, .sheet-status { color: var(--soft); font-size: 11px; }
+.sheet-size { justify-self: end; font-weight: 700; white-space: nowrap; }
+.sheet-view:not([hidden]) > .sheet-list { max-height: min(40vh, 320px); overflow: auto; }
+
+.sheet-chip {
+  justify-self: start;
+  padding: 2px 7px;
+  border-radius: 3px;
+  font-size: 11px;
+  text-transform: uppercase;
+}
+.sheet-chip.safe { background: var(--paper); color: var(--ink); }
+.sheet-chip.caution { background: var(--yellow); color: var(--ink); }
+.sheet-chip.danger { border: 1px solid var(--red); background: #341a1e; color: var(--paper); }
+.sheet-chip.danger::before { content: "!"; margin-right: 5px; padding: 0 4px; color: var(--ink); background: var(--red); }
+
+.sheet-danger {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--red);
+  border-radius: 4px;
+  background: repeating-linear-gradient(-45deg, var(--ink) 0 6px, #2a171a 6px 12px);
+}
+.sheet-danger .sheet-hint { flex-basis: 100%; }
+.sheet-danger strong { color: var(--yellow); }
+.sheet-danger input {
+  width: 72px;
+  padding: 4px 6px;
+  color: var(--paper);
+  background: var(--ink2);
+  border: 1px solid var(--red);
+  border-radius: 4px;
+}
+.sheet-notice, .sheet-failure { padding: 8px 10px; border: 1px solid var(--red); border-radius: 4px; }
+
+.sheet progress { width: 100%; height: 12px; accent-color: var(--yellow); }
+
+.sheet-result { display: flex; flex-direction: column; gap: 14px; }
+.sheet-freed { display: flex; flex-direction: column; gap: 4px; padding: 6px 0 2px; }
+.sheet-lead { color: var(--soft); font-size: 14px; }
+.sheet-figure {
+  color: var(--yellow);
+  font: 400 clamp(44px, 12vw, 84px) / 1 var(--display);
+  font-variant-numeric: tabular-nums;
+}
+.sheet-group { padding-top: 6px; }
+.sheet-group summary { cursor: pointer; padding: 4px 0; font-weight: 700; }
+.sheet-admin { padding: 10px 12px; border: 1px solid var(--yellow); border-radius: 4px; }
+.sheet-paths { margin-top: 4px; font-size: 11px; color: var(--soft); }
+.sheet-paths ul { margin: 4px 0 0; padding-left: 16px; max-height: 140px; overflow: auto; overflow-wrap: anywhere; }
+
+.sheet-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; padding-top: 4px; }
+.sheet-actions [hidden] { display: none; }
+.sheet-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Calm mode: the system preference, or the Simple rendering switch. */
+@media (prefers-reduced-motion: reduce) {
+  dialog.sheet *, dialog.sheet { transition: none !important; animation: none !important; }
+}
+dialog.sheet[data-calm="true"] *, dialog.sheet[data-calm="true"] { transition: none !important; animation: none !important; }
+
+@media (max-width: 520px) {
+  .sheet-body { padding: 16px; }
+  .sheet-actions > button { flex: 1 1 140px; }
+}
