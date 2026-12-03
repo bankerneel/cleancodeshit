@@ -170,7 +170,7 @@ fi
 
 if [[ $os_name == Linux ]]; then
     root_group=root
-    stage_parent=/opt
+    stage_parent=/usr/lib
     run_dir=/run
 else
     root_group=wheel
@@ -335,22 +335,24 @@ fx_mount() {
     fi
 }
 
+# A failed scenario or assertion is recorded, and the rest still run, so one
+# hosted run reports every problem.
+failed=0
+fail() {
+    echo "FAILED: $*" >&2
+    failed=1
+}
 assert_payload() {
-    if ! sudo -n cmp -s "$payload" "$1"; then
-        echo "Expected the fixture payload in $1" >&2
-        exit 1
-    fi
+    sudo -n cmp -s "$payload" "$1" || fail "expected the fixture payload in $1"
 }
 assert_absent() {
     if sudo -n test -e "$1" || sudo -n test -L "$1"; then
-        echo "Expected $1 to be removed" >&2
-        exit 1
+        fail "expected $1 to be removed"
     fi
 }
 assert_present() {
     if ! sudo -n test -e "$1" && ! sudo -n test -L "$1"; then
-        echo "Expected $1 to remain" >&2
-        exit 1
+        fail "expected $1 to remain"
     fi
 }
 
@@ -377,10 +379,10 @@ run_scenario() {
         > "$log" 2>&1 || status=$?
     cat "$log"
     if [[ $status -ne 0 ]]; then
-        echo "Scenario $scenario failed with status $status" >&2
-        exit 1
+        fail "scenario $scenario exited with status $status"
+    elif ! grep -Fx 'test unix_fs::elevated::tests::hosted_scenario ... ok' "$log" > /dev/null; then
+        fail "scenario $scenario did not report success"
     fi
-    grep -Fx 'test unix_fs::elevated::tests::hosted_scenario ... ok' "$log"
 }
 
 home=$disposable_home
@@ -394,32 +396,41 @@ assert_absent "$cache"
 assert_present "$home/.bun/install"
 assert_payload "$home/outside-sentinel.txt"
 
-# The directory is swapped for a symlink after the scan.
+# A user-owned directory above the cache is swapped for a symlink after the
+# scan. The link leads to a root-owned copy of the same tree, so a helper that
+# followed it would remove real entries.
 fx_standard
 fx_user_dir victim 0755
-fx_user_file victim/data.tgz
+fx_root_dir victim/cache 0755
+fx_root_dir victim/cache/pkg 0755
+fx_root_file victim/cache/pkg/data.tgz
+fx_root_file victim/cache/top.bin
 run_scenario symlink-swap-dir "$disposable_user" "$disposable_uid" "$disposable_home"
-assert_payload "$home/victim/data.tgz"
-assert_payload "$home/.bun/install/cache.moved/pkg/data.tgz"
-assert_payload "$home/.bun/install/cache.moved/top.bin"
+assert_payload "$home/victim/cache/pkg/data.tgz"
+assert_payload "$home/victim/cache/top.bin"
+assert_payload "$home/.bun/install.moved/cache/pkg/data.tgz"
+assert_payload "$home/.bun/install.moved/cache/top.bin"
 
 # The leaf is swapped for a symlink after the scan.
 fx_user_cache
 run_scenario symlink-swap-leaf "$disposable_user" "$disposable_uid" "$disposable_home"
 assert_payload "$home/victim.txt"
 
-# The cache directory is replaced after the scan.
+# A user-owned directory above the cache is replaced after the scan.
 fx_standard
 run_scenario dir-replaced "$disposable_user" "$disposable_uid" "$disposable_home"
 assert_payload "$cache/pkg/data.tgz"
 assert_payload "$cache/top.bin"
-assert_payload "$home/.bun/install/cache.moved/pkg/data.tgz"
+assert_payload "$home/.bun/install.moved/cache/pkg/data.tgz"
+assert_payload "$home/.bun/install.moved/cache/top.bin"
 
-# A directory below the cache is replaced after the scan.
+# The user-owned cache directory is replaced after the scan.
 fx_user_cache
 run_scenario leaf-dir-replaced "$disposable_user" "$disposable_uid" "$disposable_home"
 assert_payload "$cache/pkg/data.tgz"
-assert_payload "$cache/pkg.moved/data.tgz"
+assert_payload "$cache/top.bin"
+assert_payload "$home/.bun/install/cache.moved/pkg/data.tgz"
+assert_payload "$home/.bun/install/cache.moved/top.bin"
 
 # A mount point and a file inside a mount are refused.
 fx_mount
@@ -520,4 +531,9 @@ grep -F 'not in a root-controlled location' "$space/cli-unstaged.log"
 assert_payload "$cache/top.bin"
 assert_payload "$cache/pkg/data.tgz"
 assert_payload "$home/outside-sentinel.txt"
+
+if [[ $failed -ne 0 ]]; then
+    echo 'One or more Unix elevation scenarios failed.' >&2
+    exit 1
+fi
 echo 'Unix elevation fixtures passed.'

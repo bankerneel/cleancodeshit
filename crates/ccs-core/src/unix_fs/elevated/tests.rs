@@ -976,13 +976,18 @@ fn delete_root_owned(hosted: &Hosted) {
 fn symlink_swap_dir(hosted: &Hosted) {
     let home = UnixHome::open_current().unwrap();
     let targets = standard_targets(&home);
-    let install = hosted.home.join(".bun/install");
-    fs::rename(install.join("cache"), install.join("cache.moved")).unwrap();
-    symlink(hosted.home.join("victim"), install.join("cache")).unwrap();
+    // The user owns `.bun/install`, so the user can move it and put a link in
+    // its place. The link leads to a root-owned copy of the same tree.
+    let bun = hosted.home.join(".bun");
+    fs::rename(bun.join("install"), bun.join("install.moved")).unwrap();
+    symlink(hosted.home.join("victim"), bun.join("install")).unwrap();
     assert_refused(launch_forged(hosted, &manifest_for(hosted, targets)));
-    assert_eq!(read(&hosted.home.join("victim/data.tgz")), PAYLOAD);
-    assert_eq!(read(&install.join("cache.moved/pkg/data.tgz")), PAYLOAD);
-    assert_eq!(read(&install.join("cache.moved/top.bin")), PAYLOAD);
+    assert_eq!(
+        read(&hosted.home.join("victim/cache/pkg/data.tgz")),
+        PAYLOAD
+    );
+    assert_eq!(read(&hosted.home.join("victim/cache/top.bin")), PAYLOAD);
+    assert_eq!(read(&bun.join("install.moved/cache/top.bin")), PAYLOAD);
 }
 
 fn symlink_swap_leaf(hosted: &Hosted) {
@@ -1006,6 +1011,23 @@ fn symlink_swap_leaf(hosted: &Hosted) {
 fn dir_replaced(hosted: &Hosted) {
     let home = UnixHome::open_current().unwrap();
     let targets = standard_targets(&home);
+    let bun = hosted.home.join(".bun");
+    fs::rename(bun.join("install"), bun.join("install.moved")).unwrap();
+    let cache = bun.join("install/cache");
+    fs::create_dir_all(cache.join("pkg")).unwrap();
+    fs::write(cache.join("pkg/data.tgz"), PAYLOAD).unwrap();
+    fs::write(cache.join("top.bin"), PAYLOAD).unwrap();
+    assert_refused(launch_forged(hosted, &manifest_for(hosted, targets)));
+    assert_eq!(read(&cache.join("pkg/data.tgz")), PAYLOAD);
+    assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
+    assert_eq!(read(&bun.join("install.moved/cache/pkg/data.tgz")), PAYLOAD);
+}
+
+fn leaf_dir_replaced(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let targets = standard_targets(&home);
+    // The user owns the cache directory in this fixture, so the user can move
+    // it and create a new one with the same names.
     let install = hosted.home.join(".bun/install");
     let cache = install.join("cache");
     fs::rename(&cache, install.join("cache.moved")).unwrap();
@@ -1016,30 +1038,7 @@ fn dir_replaced(hosted: &Hosted) {
     assert_eq!(read(&cache.join("pkg/data.tgz")), PAYLOAD);
     assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
     assert_eq!(read(&install.join("cache.moved/pkg/data.tgz")), PAYLOAD);
-}
-
-fn leaf_dir_replaced(hosted: &Hosted) {
-    let home = UnixHome::open_current().unwrap();
-    let base = [".bun", "install", "cache"];
-    let inside = SelectedEntry::describe(
-        &home,
-        "bun",
-        &[base[0], base[1], base[2], "pkg", "data.tgz"],
-    )
-    .unwrap();
-    let directory =
-        SelectedEntry::describe(&home, "bun", &[base[0], base[1], base[2], "pkg"]).unwrap();
-    let cache = hosted.home.join(".bun/install/cache");
-    // The cache directory belongs to the user, so the user can replace `pkg`.
-    fs::rename(cache.join("pkg"), cache.join("pkg.moved")).unwrap();
-    fs::create_dir(cache.join("pkg")).unwrap();
-    fs::write(cache.join("pkg/data.tgz"), PAYLOAD).unwrap();
-    assert_refused(launch_forged(
-        hosted,
-        &manifest_for(hosted, vec![inside, directory]),
-    ));
-    assert_eq!(read(&cache.join("pkg/data.tgz")), PAYLOAD);
-    assert_eq!(read(&cache.join("pkg.moved/data.tgz")), PAYLOAD);
+    assert_eq!(read(&install.join("cache.moved/top.bin")), PAYLOAD);
 }
 
 fn mount_point(hosted: &Hosted) {
