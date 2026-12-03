@@ -23,8 +23,10 @@
 //!   `NeedsElevation` event lists display paths and the verified bytes those
 //!   entries still hold. They are never counted as freed.
 //! - `Failed`: some entries remain, because they are in use, read only,
-//!   system, protected (links, placeholders, `.git`, disk images) or changed
-//!   during the run. Everything else under the root was still removed.
+//!   system, protected or skipped (links, placeholders, `.git`, disk images,
+//!   unsupported names) or changed during the run. Everything else under the
+//!   root was still removed. A scan reports how many such entries its size
+//!   leaves out, and the clean counts the same ones as left in place.
 //! - `Cancelled`: cancellation was observed inside the item or before it began,
 //!   including inside a directory enumeration and immediately before a
 //!   disposition. Entries already removed stay removed and are reported.

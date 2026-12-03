@@ -29,6 +29,13 @@ pub(crate) trait WalkEntries: Iterator<Item = Result<Self::Entry, Self::Error>> 
     fn kind(entry: &Self::Entry) -> Kind;
 
     fn open_dir(&self, entry: &Self::Entry) -> Result<Self::Directory, Self::Error>;
+
+    /// How many entries this listing left out on purpose, such as links,
+    /// protected names and disk images. They are not sized and stay in place.
+    /// Listings that skip nothing keep the default.
+    fn skipped(&self) -> u64 {
+        0
+    }
 }
 
 pub(crate) enum Kind {
@@ -43,6 +50,8 @@ pub(crate) enum Kind {
 pub(crate) struct Report {
     pub totals: Totals,
     pub problem: Option<String>,
+    /// Entries the listings left out on purpose. They are not in `totals`.
+    pub skipped: u64,
 }
 
 impl Default for Report {
@@ -53,6 +62,7 @@ impl Default for Report {
                 ..Totals::default()
             },
             problem: None,
+            skipped: 0,
         }
     }
 }
@@ -60,6 +70,10 @@ impl Default for Report {
 impl Report {
     pub(crate) fn add(&mut self, totals: Totals) {
         self.totals = sum(self.totals, totals);
+    }
+
+    pub(crate) fn skip(&mut self, count: u64) {
+        self.skipped = self.skipped.saturating_add(count);
     }
 
     pub(crate) fn note(&mut self, message: impl std::fmt::Display) {
@@ -233,6 +247,7 @@ impl<D: WalkDirectory> Walker<'_, D> {
                 }
             }
         }
+        self.report().skip(entries.skipped());
     }
 
     fn dispatch(&self, work: Work<D>) {

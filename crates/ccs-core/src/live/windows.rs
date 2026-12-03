@@ -458,6 +458,9 @@ struct Tally {
     in_use: u64,
     read_only: u64,
     protected: u64,
+    /// Entries the enumeration never handed out: links, placeholders, `.git`,
+    /// disk images and names Windows would reinterpret. They are untouched.
+    skipped: u64,
     changed: u64,
     denied: u64,
     other: u64,
@@ -693,6 +696,8 @@ impl<'a, 'c> Ctx<'a, 'c> {
 
 struct Sweep {
     left: u64,
+    /// Entries this pass's enumeration dropped on purpose.
+    skipped: u64,
     finished: bool,
 }
 
@@ -704,17 +709,25 @@ fn clear_dir(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> bool {
         ctx.note("directory depth limit reached");
         return false;
     }
-    for _ in 0..MAX_VERIFY_PASSES {
-        let before = ctx.removed;
-        let swept = sweep(dir, depth, ctx);
-        if !swept.finished || swept.left > 0 {
-            return false;
+    let mut skipped = 0;
+    let cleared = 'passes: {
+        for _ in 0..MAX_VERIFY_PASSES {
+            let before = ctx.removed;
+            let swept = sweep(dir, depth, ctx);
+            // Every pass lists the same untouched entries again, so only the
+            // last pass is counted. That keeps each one counted once.
+            skipped = swept.skipped;
+            if !swept.finished || swept.left > 0 {
+                break 'passes false;
+            }
+            if ctx.removed == before {
+                break 'passes true;
+            }
         }
-        if ctx.removed == before {
-            return true;
-        }
-    }
-    false
+        false
+    };
+    ctx.tally.skipped = ctx.tally.skipped.saturating_add(skipped);
+    cleared
 }
 
 /// One enumeration pass. Each entry is visited once, so every refusal is
@@ -727,6 +740,7 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
             ctx.refused(&error, None, 0);
             return Sweep {
                 left: 1,
+                skipped: 0,
                 finished: false,
             };
         }
@@ -736,6 +750,7 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
         if ctx.halted() {
             return Sweep {
                 left,
+                skipped: entries.skipped(),
                 finished: false,
             };
         }
@@ -743,6 +758,7 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
             None => {
                 return Sweep {
                     left,
+                    skipped: entries.skipped(),
                     finished: true,
                 };
             }
@@ -751,6 +767,7 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
                 ctx.refused(&error, None, 0);
                 return Sweep {
                     left: left + 1,
+                    skipped: entries.skipped(),
                     finished: false,
                 };
             }
@@ -821,6 +838,7 @@ impl ItemState {
         self.tally.in_use += summary.tally.in_use;
         self.tally.read_only += summary.tally.read_only;
         self.tally.protected += summary.tally.protected;
+        self.tally.skipped += summary.tally.skipped;
         self.tally.changed += summary.tally.changed;
         self.tally.denied += summary.tally.denied;
         self.tally.other += summary.tally.other;
@@ -884,8 +902,8 @@ impl ItemState {
             ("in use", self.tally.in_use),
             ("read-only", self.tally.read_only),
             (
-                "protected (links, placeholders, system entries, .git or disk images)",
-                self.tally.protected,
+                "protected or skipped (links, placeholders, system, .git, disk images, unsupported names)",
+                self.tally.protected.saturating_add(self.tally.skipped),
             ),
             ("changed during cleanup", self.tally.changed),
             ("denied by permissions", self.tally.denied),

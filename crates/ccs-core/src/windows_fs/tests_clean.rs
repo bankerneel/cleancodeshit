@@ -439,7 +439,9 @@ fn direct_clean_removes_only_verified_roots_and_preserves_protected_entries() {
     let (outcome, freed, detail) = item_event(&run.events, "copilot_logs");
     assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
     assert!(detail.starts_with("partial: removed 4 entries"), "{detail}");
-    assert!(detail.contains("1 protected"), "{detail}");
+    // The `.git` directory and the junction are never handed out, and the
+    // logs directory stays because it still holds them.
+    assert!(detail.contains("3 protected or skipped"), "{detail}");
     assert!(freed.is_some_and(|bytes| bytes >= 3 * 8192), "{freed:?}");
     f.assert_gone(".copilot/logs/a.log");
     f.assert_gone(".copilot/logs/sub");
@@ -1226,4 +1228,78 @@ fn a_file_that_vanishes_mid_clean_does_not_abort_its_directory() {
     assert!(!detail.starts_with("partial"), "{detail}");
     f.assert_gone(".bun/install/cache");
     f.assert_intact(".bun/keep.txt", b"sibling");
+}
+
+#[test]
+fn skipped_entries_are_counted_in_the_scan_detail_and_the_left_in_place_tally() {
+    let f = Fixture::new();
+    let cache = f.path(".bun/install/cache");
+    let raw = extended_path(&cache);
+    fs::create_dir_all(raw.join("sub")).unwrap();
+    fs::write(raw.join("plain.bin"), [1; 8192]).unwrap();
+    // A hidden stream is not a directory record. It is removed with its file.
+    fs::write(raw.join("ads.bin"), [1; 8192]).unwrap();
+    fs::write(raw.join("ads.bin:hidden"), b"stream").unwrap();
+    for name in ["trailing.", "trailing ", "CON", "big.VHDX"] {
+        fs::write(raw.join(name), [1; 8192]).unwrap();
+    }
+    fs::create_dir(raw.join(".GIT")).unwrap();
+    fs::write(raw.join(".GIT").join("config"), b"[core]").unwrap();
+    fs::write(raw.join("sub").join("plain2.bin"), [1; 8192]).unwrap();
+    fs::write(raw.join("sub").join("nested."), [1; 8192]).unwrap();
+
+    let snapshot = scan(&f, &["bun"]);
+    let scanned = scanned(&snapshot, "bun");
+    assert_eq!(scanned.status, ItemStatus::Complete);
+    // The size covers the entries the cleaner can act on and nothing else.
+    assert_eq!(
+        scanned.totals.entries, 4,
+        "plain.bin, ads.bin, sub, plain2.bin"
+    );
+    assert_eq!(scanned.totals.logical_bytes, 3 * 8192);
+    // Five are skipped in the cache and one in `sub`.
+    assert_eq!(
+        scanned.detail.as_deref(),
+        Some("6 protected or skipped entries are not counted and stay in place")
+    );
+
+    let run = confirmed(&f, &snapshot, ids(&["bun"]));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+    assert!(detail.starts_with("partial: removed 3 entries"), "{detail}");
+    // Six were never handed out and `sub` stays because it holds one of them.
+    assert!(
+        detail.contains("left in place: 7 protected or skipped"),
+        "{detail}"
+    );
+
+    for gone in [
+        raw.join("plain.bin"),
+        raw.join("ads.bin"),
+        raw.join("sub").join("plain2.bin"),
+    ] {
+        assert!(
+            !gone.exists(),
+            "{} should have been removed",
+            gone.display()
+        );
+    }
+    for kept in [
+        raw.join("trailing."),
+        raw.join("trailing "),
+        raw.join("CON"),
+        raw.join("big.VHDX"),
+        raw.join("sub").join("nested."),
+    ] {
+        assert!(
+            fs::symlink_metadata(&kept).is_ok(),
+            "{} should have been preserved",
+            kept.display()
+        );
+    }
+    assert_eq!(
+        fs::read(raw.join(".GIT").join("config")).unwrap(),
+        b"[core]"
+    );
 }

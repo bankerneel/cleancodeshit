@@ -473,6 +473,40 @@ fn enumeration_never_lists_any_disk_image() {
     }
 }
 
+/// Create the entries a cleanup must leave alone, plus two it may remove. The
+/// names that Win32 would rewrite are made through the extended-length prefix,
+/// for fixture construction only.
+fn write_untouchable_entries(directory: &Path) {
+    let raw = extended_path(directory);
+    std::fs::write(raw.join("plain.bin"), [1; 4096]).unwrap();
+    // A hidden stream is not a directory record. It goes with its file.
+    std::fs::write(raw.join("ads.bin"), [1; 4096]).unwrap();
+    std::fs::write(raw.join("ads.bin:hidden"), b"stream").unwrap();
+    for name in ["trailing.", "trailing ", "CON", "big.VHDX"] {
+        std::fs::write(raw.join(name), [1; 4096]).unwrap();
+    }
+    std::fs::create_dir(raw.join(".GIT")).unwrap();
+    std::fs::write(raw.join(".GIT").join("config"), b"[core]").unwrap();
+}
+
+#[test]
+fn enumeration_counts_every_entry_it_skips_and_never_the_dot_records() {
+    let temp = tempfile::tempdir().unwrap();
+    write_untouchable_entries(temp.path());
+
+    let mut home = WindowsHome::open_fixture(temp.path()).unwrap();
+    let mut entries = home.root_mut().entries().unwrap();
+    assert_eq!(entries.skipped(), 0, "nothing is skipped before reading");
+    let names: Vec<_> = entries.by_ref().map(|entry| entry.unwrap().name).collect();
+    assert_eq!(
+        names,
+        [OsString::from("ads.bin"), OsString::from("plain.bin")]
+    );
+    // trailing dot, trailing space, a DOS device name, a disk image and .GIT.
+    // The `.` and `..` records are not entries and are never counted.
+    assert_eq!(entries.skipped(), 5);
+}
+
 #[test]
 fn native_catalog_walker_scans_only_the_fixture_cache() {
     crate::scan::assert_native_fixture();

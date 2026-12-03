@@ -86,6 +86,7 @@ impl Backend {
                                 progress(walker::sum(report.totals, current));
                             });
                             report.add(walked.totals);
+                            report.skip(walked.skipped);
                             if let Some(problem) = walked.problem {
                                 report.note(problem);
                             }
@@ -108,10 +109,17 @@ impl Backend {
         let evidence = (direct && status == ItemStatus::Complete)
             .then(|| ItemEvidence::new(bindings))
             .flatten();
+        // A complete scan still leaves out what the cleaner must not touch, so
+        // the size it reports and what a clean can free exclude those entries.
+        let detail = report.problem.or_else(|| {
+            (status == ItemStatus::Complete)
+                .then(|| skipped_note(report.skipped))
+                .flatten()
+        });
         Probe {
             totals: report.totals,
             status,
-            detail: report.problem,
+            detail,
             evidence,
         }
     }
@@ -188,6 +196,18 @@ impl Backend {
             RootKey::NugetCache => Ok(self.home.app_data(false)?.join("NuGet")),
             _ => Err(FsError::InvalidProfile),
         }
+    }
+}
+
+/// What a complete scan says about the entries it left out, or `None` when it
+/// left none out. The sizes it reports do not include them.
+fn skipped_note(count: u64) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 protected or skipped entry is not counted and stays in place".to_owned()),
+        count => Some(format!(
+            "{count} protected or skipped entries are not counted and stay in place"
+        )),
     }
 }
 
@@ -269,6 +289,10 @@ impl WalkEntries for Entries<'_> {
     fn open_dir(&self, entry: &Self::Entry) -> Result<Self::Directory, Self::Error> {
         self.open_verified_dir(entry)
     }
+
+    fn skipped(&self) -> u64 {
+        Entries::skipped(self)
+    }
 }
 
 #[cfg(test)]
@@ -296,7 +320,11 @@ pub(crate) fn assert_native_fixture() {
         snapshots.push(totals);
     });
     assert_eq!(result.status, ItemStatus::Complete);
-    assert_eq!(result.detail, None);
+    assert_eq!(
+        result.detail.as_deref(),
+        Some("1 protected or skipped entry is not counted and stays in place"),
+        "the disk image is left out of the size and said so"
+    );
     assert!(
         result.evidence.is_some(),
         "a complete direct-deletion scan binds its root identities"
