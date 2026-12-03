@@ -8,6 +8,8 @@
 pub mod catalog;
 pub mod elevated_delete;
 mod live;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod protected;
 pub mod run;
 mod scan;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

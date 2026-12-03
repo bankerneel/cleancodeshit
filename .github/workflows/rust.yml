@@ -85,7 +85,7 @@ jobs:
           else
             cargo +"$TOOLCHAIN" test --workspace --all-targets --locked
           fi
-      - name: Test Unix mount, ownership and immutable-file policy
+      - name: Test Unix mount, ownership, immutable-file and elevation policy
         if: matrix.os == 'ubuntu-24.04' || matrix.os == 'macos-15-intel'
         shell: bash
         run: bash scripts/unix-ci/run-unix-fs-tests.sh

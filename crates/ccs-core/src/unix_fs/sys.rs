@@ -213,3 +213,129 @@ pub(super) fn account_home(uid: u32) -> Result<PathBuf> {
         return Ok(std::ffi::OsStr::from_bytes(directory.to_bytes()).into());
     }
 }
+
+/// Effective user ID of the process that connected this stream socket. The
+/// kernel records it when the peer connects, so the peer cannot choose it.
+#[cfg(target_os = "linux")]
+pub(super) fn peer_uid(socket: &impl std::os::fd::AsRawFd) -> Result<u32> {
+    let mut credentials = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the socket descriptor is live and the output structure is
+    // writable. The reported length describes that structure exactly.
+    let code = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut credentials).cast(),
+            &mut length,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if length as usize != std::mem::size_of::<libc::ucred>() || credentials.uid == libc::uid_t::MAX
+    {
+        return Err(FsError::Changed);
+    }
+    Ok(credentials.uid)
+}
+
+/// Effective user ID of the process that connected this stream socket. The
+/// kernel records it when the peer connects, so the peer cannot choose it.
+#[cfg(target_os = "macos")]
+pub(super) fn peer_uid(socket: &impl std::os::fd::AsRawFd) -> Result<u32> {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: the socket descriptor is live and both outputs are writable.
+    let code = unsafe { libc::getpeereid(socket.as_raw_fd(), &mut euid, &mut egid) };
+    if code != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if euid == libc::uid_t::MAX {
+        return Err(FsError::Changed);
+    }
+    Ok(euid)
+}
+
+/// Inspect a root-controlled binary without following symlinks. Opens the
+/// binary descriptor when requested so ACL checks run on the pinned file.
+#[cfg(target_os = "linux")]
+pub(super) fn inspect_root_binary(
+    parent: &OwnedFd,
+    name: &CStr,
+    open_for_acl: bool,
+) -> Result<(fs::Stat, Option<OwnedFd>)> {
+    let _ = open_for_acl;
+    let child = open_child(parent, name, OFlags::PATH | OFlags::CLOEXEC, false)?;
+    let stat = fs::fstat(&child)?;
+    Ok((stat, Some(child)))
+}
+
+/// Inspect a root-controlled binary without following symlinks. Opens the
+/// binary descriptor when requested so ACL checks run on the pinned file.
+#[cfg(target_os = "macos")]
+pub(super) fn inspect_root_binary(
+    parent: &OwnedFd,
+    name: &CStr,
+    open_for_acl: bool,
+) -> Result<(fs::Stat, Option<OwnedFd>)> {
+    let stat = fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    if !open_for_acl {
+        return Ok((stat, None));
+    }
+    if fs::FileType::from_raw_mode(stat.st_mode) != fs::FileType::RegularFile {
+        return Err(FsError::UnsafeEntry);
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let opened = fs::openat(parent, name, flags, Mode::empty())?;
+    let current = fs::fstat(&opened)?;
+    if current.st_dev != stat.st_dev || current.st_ino != stat.st_ino {
+        return Err(FsError::Changed);
+    }
+    Ok((current, Some(opened)))
+}
+
+/// Whether the filesystem behind this descriptor is a known local type. A
+/// network, FUSE or unlisted type is not, so unknown types fail closed.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_fallible_conversions)] // The magic field type differs by target.
+pub(super) fn is_local_filesystem(fd: &OwnedFd) -> Result<bool> {
+    // Magic numbers from <linux/magic.h>: ext2 to ext4, xfs, btrfs, f2fs,
+    // tmpfs, overlayfs and zfs.
+    const LOCAL: [u32; 7] = [
+        0xEF53,
+        0x5846_5342,
+        0x9123_683E,
+        0xF2F5_2010,
+        0x0102_1994,
+        0x794C_7630,
+        0x2FC1_2FC1,
+    ];
+    let stat = fs::fstatfs(fd)?;
+    Ok(u32::try_from(stat.f_type).is_ok_and(|magic| LOCAL.contains(&magic)))
+}
+
+/// Whether the filesystem behind this descriptor is a known local type. A
+/// network or unlisted type is not, so unknown types fail closed.
+#[cfg(target_os = "macos")]
+pub(super) fn is_local_filesystem(fd: &OwnedFd) -> Result<bool> {
+    let stat = fs::fstatfs(fd)?;
+    let name: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte as u8)
+        .collect();
+    Ok(matches!(name.as_slice(), b"apfs" | b"hfs"))
+}
+
+/// Replace the process file creation mask and return the previous mask.
+pub(super) fn set_umask(mask: libc::mode_t) -> libc::mode_t {
+    // SAFETY: umask only changes this process's creation mask and cannot fail.
+    unsafe { libc::umask(mask) }
+}

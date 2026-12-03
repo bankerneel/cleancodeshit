@@ -2,7 +2,11 @@
 //!
 //! Callers authorize each entry against their plan. The adapter opens and
 //! deletes one component at a time and never performs recursive deletion.
+//!
+//! The ordinary adapter refuses a root process. The separate [`elevated`]
+//! module is the only code that reuses these primitives with root authority.
 
+pub(crate) mod elevated;
 #[allow(unsafe_code)]
 mod sys;
 
@@ -20,6 +24,7 @@ use std::sync::Arc;
 use rustix::fs::{self, AtFlags, FileType};
 use rustix::io::Errno;
 use rustix::process::{geteuid, getuid};
+use serde::{Deserialize, Serialize};
 
 const MAX_DEPTH: usize = 256;
 
@@ -37,6 +42,9 @@ pub enum FsError {
     UnsupportedFilesystem,
     Changed,
     NeedsElevation,
+    /// The entry and its directory both belong to the principal, who can
+    /// remove it without privileges. Privileged removal is refused.
+    NoElevationNeeded,
     Io(io::Error),
 }
 
@@ -53,6 +61,7 @@ impl fmt::Display for FsError {
             Self::UnsupportedFilesystem => "safe descriptor-relative opens are unavailable",
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
+            Self::NoElevationNeeded => "the user can remove this entry without elevation",
             Self::Io(error) => return error.fmt(formatter),
         })
     }
@@ -84,19 +93,22 @@ impl From<io::Error> for FsError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileIdentity {
     device: u64,
     inode: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     File,
     Directory,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntryMetadata {
     pub identity: FileIdentity,
     pub kind: EntryKind,
@@ -227,13 +239,19 @@ impl PinnedDirectory {
     }
 
     fn verify_chain(&self, deleting: bool) -> Result<()> {
+        self.verify_chain_as(deleting, getuid().as_raw())
+    }
+
+    /// Re-resolve every pinned ancestor by name. When deleting, each directory
+    /// must belong to root or to `principal` and must not be shared writable.
+    fn verify_chain_as(&self, deleting: bool, principal: u32) -> Result<()> {
         let mut child = self;
         let mut within_home = true;
         let mut trusted_child_owner = false;
         loop {
             if deleting {
                 let stat = fs::fstat(&child.fd)?;
-                let trusted_owner = stat.st_uid == 0 || stat.st_uid == getuid().as_raw();
+                let trusted_owner = stat.st_uid == 0 || stat.st_uid == principal;
                 let sticky_system_ancestor = !within_home
                     && stat.st_uid == 0
                     && stat.st_mode & 0o1000 != 0
@@ -258,6 +276,23 @@ impl PinnedDirectory {
             child = &parent.directory;
         }
     }
+}
+
+/// Who removes an entry and what the removal must prove first.
+///
+/// Every removal acts on a pinned directory descriptor, so a rename of its
+/// ancestors cannot redirect it. The leaf is the only thing a race can change,
+/// and `unlinkat` then removes only that one name from the pinned directory.
+#[derive(Clone, Copy)]
+struct Authority {
+    /// The user the removal is for. Every directory in the bound chain must
+    /// belong to this user or to root.
+    principal: u32,
+    /// The leaf must still match the approved size as well as identity and type.
+    exact_size: bool,
+    /// Refuse an entry that the principal could remove without privileges: the
+    /// entry and its directory both belong to the principal.
+    root_owned_only: bool,
 }
 
 pub struct Directory {
@@ -298,22 +333,54 @@ impl Directory {
     pub(crate) fn delete_verified(&self, name: &OsStr, expected: EntryMetadata) -> Result<()> {
         let name = component(name)?;
         ensure_standard_user()?;
-        self.pinned.verify_chain(true)?;
-        let (stat, _leaf) = sys::inspect(&self.pinned.fd, &name).map_err(changed_if_missing)?;
+        let authority = Authority {
+            principal: getuid().as_raw(),
+            exact_size: false,
+            root_owned_only: false,
+        };
+        self.delete_with(&name, expected, authority)
+    }
+
+    /// Check the whole chain and the leaf. The leaf must still have the
+    /// identity and type that the caller approved, and stay on this volume.
+    fn verify_delete_target(
+        &self,
+        name: &CStr,
+        expected: EntryMetadata,
+        authority: Authority,
+    ) -> Result<EntryMetadata> {
+        self.pinned.verify_chain_as(true, authority.principal)?;
+        let (stat, _leaf) = sys::inspect(&self.pinned.fd, name).map_err(changed_if_missing)?;
         let actual = metadata(&stat)?;
         if actual.identity != expected.identity || actual.kind != expected.kind {
             return Err(FsError::Changed);
         }
-        self.pinned.verify_chain(true)?;
-        let current = self.inspect_component(&name).map_err(changed_if_missing)?;
-        if current.identity != actual.identity || current.kind != actual.kind {
+        let parent = fs::fstat(&self.pinned.fd)?;
+        if actual.identity.device != metadata_device(&parent) {
+            return Err(FsError::MountBoundary);
+        }
+        if authority.exact_size && actual.logical_bytes != expected.logical_bytes {
             return Err(FsError::Changed);
         }
-        let flags = match actual.kind {
+        if authority.root_owned_only && stat.st_uid != 0 && parent.st_uid != 0 {
+            return Err(FsError::NoElevationNeeded);
+        }
+        Ok(actual)
+    }
+
+    fn delete_with(
+        &self,
+        name: &CStr,
+        expected: EntryMetadata,
+        authority: Authority,
+    ) -> Result<()> {
+        let actual = self.verify_delete_target(name, expected, authority)?;
+        let current = self.verify_delete_target(name, actual, authority)?;
+        let flags = match current.kind {
             EntryKind::Directory => AtFlags::REMOVEDIR,
             EntryKind::File => AtFlags::empty(),
         };
-        Ok(fs::unlinkat(&self.pinned.fd, &name, flags)?)
+        Ok(fs::unlinkat(&self.pinned.fd, name, flags)?)
     }
 
     /// Stream entries with bounded memory. Links, special entries and mount
@@ -414,16 +481,30 @@ fn changed_if_missing(error: FsError) -> FsError {
 }
 
 #[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
+fn link_count(stat: &fs::Stat) -> u64 {
+    u64::from(stat.st_nlink)
+}
+
+#[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
+fn metadata_device(stat: &fs::Stat) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        u64::from(stat.st_dev)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        stat.st_dev as u64
+    }
+}
+
+#[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
 fn metadata(stat: &fs::Stat) -> Result<EntryMetadata> {
     let kind = match FileType::from_raw_mode(stat.st_mode.into()) {
         FileType::RegularFile => EntryKind::File,
         FileType::Directory => EntryKind::Directory,
         _ => return Err(FsError::UnsafeEntry),
     };
-    #[cfg(target_os = "linux")]
-    let device = u64::from(stat.st_dev);
-    #[cfg(target_os = "macos")]
-    let device = stat.st_dev as u64;
+    let device = metadata_device(stat);
     let (logical_bytes, allocated_bytes) = match kind {
         EntryKind::Directory => (0, Some(0)),
         EntryKind::File => (
