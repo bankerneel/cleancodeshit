@@ -1404,30 +1404,29 @@
   var rollwrap = document.getElementById('rollwrap');
   var rollEl = rollwrap ? rollwrap.querySelector('.roll') : null;
   var sheetsEl = rollwrap ? rollwrap.querySelector('.sheets') : null;
-  var supportsViewTimeline = typeof CSS !== 'undefined' && CSS.supports &&
-    CSS.supports('animation-timeline', 'view()') &&
-    CSS.supports('timeline-scope', '--roll-tl') &&
-    CSS.supports('animation-range', 'cover 14% cover 68%');
-  var rollStartY = 0, rollEndY = 1, rollRaf = 0, rollResizeT = 0;
+  // The paper's leading edge stays at EDGE of the viewport height while it
+  // unrolls, so the reader sees it come down (and roll back up) with the
+  // scroll. Each frame does one layout read (the stage box), then writes one
+  // custom property, so there is no read-after-write thrash.
+  var EDGE = 0.8;
+  var stageEl = rollwrap ? rollwrap.querySelector('.sheets-stage') : null;
+  var rollRaf = 0, rollResizeT = 0, rollTurns = '';
 
   function measureRoll() {
-    if (!rollwrap || !rollEl || !sheetsEl) return;
-    var vh = window.innerHeight;
-    var y = window.scrollY;
-    var rollDocTop = rollwrap.getBoundingClientRect().top + y;
-    var sheetsH = sheetsEl.offsetHeight;
-    var rollD = rollEl.offsetHeight || 84;
-    var turns = sheetsH / (Math.PI * rollD);
-    rollwrap.style.setProperty('--roll-turns', turns.toFixed(4) + 'turn');
-    rollStartY = rollDocTop - vh * 0.85;
-    rollEndY = Math.min(rollDocTop - vh * 0.25, Math.max(rollStartY + 1, document.documentElement.scrollHeight - vh));
+    scheduleRoll();
   }
 
   function paintRoll() {
     rollRaf = 0;
-    if (!rollwrap) return;
-    var p = (window.scrollY - rollStartY) / Math.max(1, rollEndY - rollStartY);
+    if (!rollwrap || !rollEl || !sheetsEl || !stageEl) return;
+    // Reads first, then writes.
+    var top = stageEl.getBoundingClientRect().top;
+    var sheetsH = Math.max(1, sheetsEl.offsetHeight);
+    var rollD = rollEl.offsetHeight || 84;
+    var p = (window.innerHeight * EDGE - top) / sheetsH;
     if (p < 0) p = 0; else if (p > 1) p = 1;
+    var turns = (sheetsH / (Math.PI * rollD)).toFixed(3) + 'turn';
+    if (turns !== rollTurns) { rollTurns = turns; rollwrap.style.setProperty('--roll-turns', turns); }
     rollwrap.style.setProperty('--roll-p', p.toFixed(4));
   }
 
@@ -1435,20 +1434,19 @@
     if (!rollRaf) rollRaf = requestAnimationFrame(paintRoll);
   }
 
-  if (!reduce && rollwrap && rollEl && sheetsEl) {
-    if (supportsViewTimeline) {
-      rollwrap.setAttribute('data-roll-css', '1');
-    } else {
-      rollwrap.setAttribute('data-roll-js', '1');
-      window.addEventListener('scroll', scheduleRoll, { passive: true });
-    }
-    window.addEventListener('resize', function () {
-      clearTimeout(rollResizeT);
-      rollResizeT = setTimeout(function () {
-        measureRoll();
-        if (!supportsViewTimeline) paintRoll();
-      }, 160);
-    }, { passive: true });
+  function remeasureRoll() {
+    clearTimeout(rollResizeT);
+    rollResizeT = setTimeout(scheduleRoll, 60);
+  }
+
+  if (!reduce && rollwrap && rollEl && sheetsEl && stageEl) {
+    paintRoll();
+    rollwrap.setAttribute('data-roll-js', '1');
+    window.addEventListener('scroll', scheduleRoll, { passive: true });
+    window.addEventListener('resize', remeasureRoll, { passive: true });
+    window.addEventListener('load', remeasureRoll);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(remeasureRoll);
+    if (typeof ResizeObserver === 'function') new ResizeObserver(remeasureRoll).observe(document.body);
   }
 
   /* copy buttons */
@@ -1484,13 +1482,13 @@
       origRefresh();
       if (!reduce && rollwrap && rollEl && sheetsEl) {
         measureRoll();
-        if (!supportsViewTimeline) paintRoll();
+        paintRoll();
       }
     };
     controls = createFlushControls({ pile: pile, setUsed: setUsed, showToast: showToast });
     if (!reduce && rollwrap && rollEl && sheetsEl) {
       measureRoll();
-      if (!supportsViewTimeline) paintRoll();
+      paintRoll();
     }
   });
 })();

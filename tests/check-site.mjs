@@ -394,20 +394,27 @@ async function checkGeometry(origin, version) {
         const rollEnd = rollwrap.querySelector('.roll__end');
         const rollEdge = rollwrap.querySelector('.roll-edge');
         const sheetEls = Array.from(rollwrap.querySelectorAll('.sheet'));
-        const rollDocTop = rollwrap.getBoundingClientRect().top + window.scrollY;
+        const stage = rollwrap.querySelector('.sheets-stage');
+        const stageDocTop = stage.getBoundingClientRect().top + window.scrollY;
+        const paperH = sheetsEl.offsetHeight;
         const vh = window.innerHeight;
         const rollStates = [];
-        for (const frac of [0.92, 0.55, 0.20]) {
-          window.scrollTo({ top: Math.round(rollDocTop - vh * frac), behavior: 'instant' });
+        // Stage top positions: before entry, half unrolled, fully unrolled.
+        for (const stageTop of [vh * 0.95, vh * 0.8 - paperH / 2, vh * 0.8 - paperH - 40]) {
+          window.scrollTo({ top: Math.round(stageDocTop - stageTop), behavior: 'instant' });
           await raf2();
           const cs = getComputedStyle(sheetsEl);
           const re = getComputedStyle(rollEnd);
           const edge = getComputedStyle(rollEdge);
+          const parts = (cs.clipPath || '').startsWith('inset(') ? cs.clipPath.slice(6).replace(')', '').split(' ').filter(Boolean) : [];
+          const raw = parts[2] || '0';
+          const insetPx = raw.endsWith('%') ? parseFloat(raw) / 100 * paperH : parseFloat(raw) || 0;
           rollStates.push({
-            frac,
             clipPath: cs.clipPath,
             rollTransform: re.transform,
             edgeOpacity: parseFloat(edge.opacity),
+            edgeY: stage.getBoundingClientRect().top + paperH - insetPx,
+            vh,
             sheetTransforms: sheetEls.map(s => getComputedStyle(s).transform),
           });
         }
@@ -486,6 +493,7 @@ async function checkGeometry(origin, version) {
       assert(midInset > 5 && midInset < 95, `${tag} roll mid-scroll clipPath unexpected: ${midRoll.clipPath}`);
       assert(midRoll.rollTransform !== 'none' && midRoll.rollTransform !== 'matrix(1, 0, 0, 1, 0, 0)', `${tag} roll end did not spin mid-scroll`);
       assert(midRoll.edgeOpacity > 0.2, `${tag} leading edge shadow missing mid-scroll: ${midRoll.edgeOpacity}`);
+      assert(Math.abs(midRoll.edgeY - midRoll.vh * 0.8) <= 6, `${tag} paper edge not visible near 80% of the viewport mid-unroll: ${Math.round(midRoll.edgeY)} of ${midRoll.vh} clip=${midRoll.clipPath} all=${JSON.stringify(report.rollStates.map(r=>[Math.round(r.edgeY),r.clipPath]))}`);
       assert(bottomInset(afterRoll.clipPath) <= 0.5, `${tag} roll not fully unrolled at end: ${afterRoll.clipPath}`);
       assert(afterRoll.edgeOpacity <= 0.05, `${tag} edge shadow still visible after unroll: ${afterRoll.edgeOpacity}`);
       for (const tr of afterRoll.sheetTransforms) {
@@ -511,7 +519,7 @@ async function checkGeometry(origin, version) {
     assert.equal(reduced.rollTransform, 'none', 'reduced-motion roll end must not transform');
     assert.equal(reduced.edgeDisplay, 'none', 'reduced-motion edge shadow must be hidden');
 
-    // JS-fallback roll check (browsers without animation-timeline: view())
+    // Roll check with animation-timeline reported as unsupported (the roll must not depend on it)
     await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
     await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
     const { identifier: overrideId } = await send('Page.addScriptToEvaluateOnNewDocument', {
@@ -526,11 +534,13 @@ async function checkGeometry(origin, version) {
       const rollEnd = rw.querySelector('.roll__end');
       const edge = rw.querySelector('.roll-edge');
       const sheetEls = Array.from(rw.querySelectorAll('.sheet'));
-      const rollDocTop = rw.getBoundingClientRect().top + window.scrollY;
+      const stage = rw.querySelector('.sheets-stage');
+      const stageDocTop = stage.getBoundingClientRect().top + window.scrollY;
+      const paperH = sheets.offsetHeight;
       const vh = window.innerHeight;
       const states = [];
-      for (const frac of [0.92, 0.55, 0.20]) {
-        window.scrollTo({ top: Math.round(rollDocTop - vh * frac), behavior: 'instant' });
+      for (const [frac, stageTop] of [[0.92, vh * 0.95], [0.55, vh * 0.8 - paperH / 2], [0.20, vh * 0.8 - paperH - 40]]) {
+        window.scrollTo({ top: Math.round(stageDocTop - stageTop), behavior: 'instant' });
         await raf2();
         states.push({
           frac,

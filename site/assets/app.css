@@ -211,7 +211,6 @@ h1,h2{font-family:var(--display);font-weight:400;text-transform:uppercase;letter
     repeating-conic-gradient(from 0deg,rgba(17,18,22,.10) 0deg 14deg,rgba(255,255,255,.32) 14deg 28deg,rgba(17,18,22,.03) 28deg 45deg),
     radial-gradient(circle,#D5DAE0 38%,#EEF1F5 65%,#C4C9D2 100%);
   box-shadow:inset 0 0 0 1px rgba(17,18,22,.18);will-change:transform}
-.roll::after{content:"";position:absolute;right:-36px;top:36px;width:72px;height:12px;border-radius:6px;background:linear-gradient(180deg,#9EA3AC,#6B6F78)}
 .sheets-stage{position:relative;z-index:1;width:calc(100% - 64px);margin:-34px auto 0}
 .sheets{width:100%;position:relative;will-change:clip-path}
 .sheet{background:var(--paper);color:var(--ink);padding:26px 26px 24px;position:relative;
@@ -232,30 +231,14 @@ h1,h2{font-family:var(--display);font-weight:400;text-transform:uppercase;letter
 .roll-edge{position:absolute;inset:0;pointer-events:none;user-select:none;opacity:0;will-change:transform,opacity}
 .roll-edge::after{content:"";position:absolute;left:0;right:0;bottom:-18px;height:22px;background:linear-gradient(180deg,rgba(17,18,22,.16) 0 4px,rgba(0,0,0,.48) 4px,transparent 100%);border-radius:0 0 6px 6px}
 
-@keyframes roll-unroll{from{clip-path:inset(0 0 100% 0)}to{clip-path:inset(0 0 0% 0)}}
-@keyframes roll-spin{from{transform:rotate(0turn)}to{transform:rotate(var(--roll-turns,2.2turn))}}
-@keyframes roll-edge-move{0%{transform:translateY(-100%);opacity:0}6%{opacity:1}90%{opacity:1}100%{transform:translateY(0%);opacity:0}}
-@keyframes roll-settle-1{0%,28%{transform:translateY(-2px)}36%,100%{transform:translateY(0)}}
-@keyframes roll-settle-2{0%,60%{transform:translateY(-2px)}68%,100%{transform:translateY(0)}}
-@keyframes roll-settle-3{0%,90%{transform:translateY(-2px)}100%{transform:translateY(0)}}
 
 @media (prefers-reduced-motion:no-preference){
-  @supports (animation-timeline:view()) and (timeline-scope:--roll-tl){
-    .rollwrap[data-roll-css]{timeline-scope:--roll-tl}
-    .rollwrap[data-roll-css] .roll{view-timeline:--roll-tl block}
-    .rollwrap[data-roll-css] .sheets{animation:roll-unroll linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .rollwrap[data-roll-css] .roll__end{animation:roll-spin linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .rollwrap[data-roll-css] .roll-edge{animation:roll-edge-move linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .rollwrap[data-roll-css] .sheet:nth-child(1){animation:roll-settle-1 linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .rollwrap[data-roll-css] .sheet:nth-child(2){animation:roll-settle-2 linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-    .rollwrap[data-roll-css] .sheet:nth-child(3){animation:roll-settle-3 linear both;animation-timeline:--roll-tl;animation-range:cover 14% cover 68%}
-  }
   .rollwrap[data-roll-js="1"] .sheets{clip-path:inset(0 0 calc((1 - var(--roll-p,1)) * 100%) 0)}
   .rollwrap[data-roll-js="1"] .roll__end{transform:rotate(calc(var(--roll-p,1) * var(--roll-turns,2.2turn)))}
   .rollwrap[data-roll-js="1"] .roll-edge{transform:translateY(calc((var(--roll-p,1) - 1) * 100%));opacity:clamp(0,min(var(--roll-p,1) * 14,(1 - var(--roll-p,1)) * 10),1)}
   .rollwrap[data-roll-js="1"] .sheet:nth-child(1){--settle:clamp(0,(var(--roll-p,1) - .28) / .08,1);transform:translateY(calc((1 - var(--settle)) * -2px))}
   .rollwrap[data-roll-js="1"] .sheet:nth-child(2){--settle:clamp(0,(var(--roll-p,1) - .60) / .08,1);transform:translateY(calc((1 - var(--settle)) * -2px))}
-  .rollwrap[data-roll-js="1"] .sheet:nth-child(3){--settle:clamp(0,(var(--roll-p,1) - .90) / .10,1);transform:translateY(calc((1 - var(--settle)) * -2px))}
+  .rollwrap[data-roll-js="1"] .sheet:nth-child(3){--settle:clamp(0,(var(--roll-p,1) - .88) / .08,1);transform:translateY(calc((1 - var(--settle)) * -2px))}
   .rollwrap:focus-within .sheets{animation:none;clip-path:none}
   .rollwrap:focus-within .roll-edge{display:none}
 }
@@ -294,7 +277,6 @@ body.quake main{animation:quake .5s cubic-bezier(.36,.07,.19,.97)}
   .sheets-stage{width:calc(100% - 28px)}
   .sheet{padding:22px 18px 20px}
   .sheet pre{font-size:11.5px}
-  .roll::after{display:none}
   .sec{padding:88px 0}
   .hero{padding-top:104px;padding-bottom:22svh}
   .step{padding:12svh 0 24svh}
