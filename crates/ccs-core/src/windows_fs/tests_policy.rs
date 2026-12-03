@@ -508,6 +508,21 @@ fn enumeration_counts_every_entry_it_skips_and_never_the_dot_records() {
 }
 
 #[test]
+fn the_process_token_check_runs_once_and_not_for_every_entry() {
+    use std::sync::atomic::Ordering;
+
+    expect_ok(ensure_standard_user(), "the first check");
+    let before = sys::PROCESS_TOKEN_CHECKS.load(Ordering::Relaxed);
+    for _ in 0..1000 {
+        expect_ok(ensure_standard_user(), "a repeated check");
+    }
+    // Tests run in parallel, so another thread's first check may land here.
+    // Repeating the full check on every call would add a thousand.
+    let repeated = sys::PROCESS_TOKEN_CHECKS.load(Ordering::Relaxed) - before;
+    assert!(repeated < 100, "the full check ran {repeated} more times");
+}
+
+#[test]
 fn native_catalog_walker_scans_only_the_fixture_cache() {
     crate::scan::assert_native_fixture();
 }

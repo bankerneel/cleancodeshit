@@ -173,8 +173,24 @@ pub fn ensure_standard_user() -> Result<()> {
 }
 
 /// The security identifier of the standard account running this process.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Principal(Box<[u8]>);
+
+/// An account identifier never reaches a log or a panic message through
+/// `{:?}`, so this prints no bytes.
+impl fmt::Debug for Principal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Principal(<redacted>)")
+    }
+}
+
+#[cfg(test)]
+impl Principal {
+    /// A stand-in account for tests that never ask Windows who is running.
+    pub(crate) fn test_value(bytes: &[u8]) -> Self {
+        Self(bytes.into())
+    }
+}
 
 /// Refuse elevated and impersonating tokens, then read the account identity.
 pub fn current_principal() -> Result<Principal> {

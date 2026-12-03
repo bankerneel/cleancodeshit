@@ -93,6 +93,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $elevatedTest = 'windows_fs::tests_policy::refuses_elevated_process'
 $standardTests = @(
     'windows_fs::tests_policy::allows_standard_process'
+    'windows_fs::tests_policy::the_process_token_check_runs_once_and_not_for_every_entry'
     'windows_fs::tests_policy::fixture_rejects_dangerous_component_names'
     'windows_fs::tests_policy::fixture_traverses_deep_unicode_names_beyond_max_path'
     'windows_fs::tests_policy::every_disk_image_extension_is_refused_in_any_case_and_lookalikes_are_not'

@@ -76,12 +76,23 @@ const MAX_DISPLAY_CHARS: usize = 240;
 const MAX_MEASURE_WORKERS: usize = 4;
 
 /// The principal, home and root identities a scan sealed into its snapshot.
-#[derive(Debug)]
 pub(crate) struct Evidence {
     principal: Principal,
     profile: PathBuf,
     home: FileIdentity,
     items: HashMap<String, ItemEvidence>,
+}
+
+/// The evidence holds the account identifier and the profile path, and a
+/// snapshot that embeds it can reach a log or a panic message through `{:?}`.
+/// Neither is printed. Only the number of bound items is.
+impl std::fmt::Debug for Evidence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Evidence")
+            .field("items", &self.items.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Evidence {
@@ -1200,6 +1211,28 @@ mod tests {
         assert!(ItemEvidence::new(vec![]).is_none());
         assert!(ItemEvidence::new(vec![root(), None]).is_none());
         assert!(ItemEvidence::new((0..=MAX_ROOTS_PER_ITEM).map(|_| root()).collect()).is_none());
+    }
+
+    #[test]
+    fn debug_output_never_carries_the_account_or_the_profile_path() {
+        let evidence = Evidence::new(
+            Principal::test_value(&[1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 171, 172, 173]),
+            PathBuf::from(r"D:\fixture-home\profile-marker"),
+            FileIdentity::test_value(7),
+            HashMap::new(),
+        );
+        let snapshot = crate::run::ScanSnapshot::new("scan".to_owned(), Vec::new())
+            .with_sealed(crate::live::Sealed::new(evidence));
+        for shown in [format!("{snapshot:?}"), format!("{snapshot:#?}")] {
+            assert!(shown.contains("Evidence"), "{shown}");
+            assert!(!shown.contains("profile-marker"), "{shown}");
+            assert!(!shown.contains("fixture-home"), "{shown}");
+            assert!(!shown.contains("171"), "{shown}");
+        }
+        assert_eq!(
+            format!("{:?}", Principal::test_value(&[1, 2, 3])),
+            "Principal(<redacted>)"
+        );
     }
 
     #[test]
