@@ -156,8 +156,8 @@ impl From<FsError> for HelperError {
 }
 
 /// Run the internal helper against a local, authenticated manifest transport.
-/// No supported transport or verified containment means no elevation and no
-/// filesystem access.
+/// No supported transport or a process that is not root started by an approved
+/// launcher means no filesystem access.
 pub fn run_helper(manifest: &Path, digest: &str) -> Result<(), HelperError> {
     #[cfg(windows)]
     {
@@ -174,14 +174,17 @@ pub fn run_helper(manifest: &Path, digest: &str) -> Result<(), HelperError> {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[test]
-fn disabled_helper_leaves_untrusted_manifest_and_fixture_untouched() {
+fn unelevated_helper_leaves_untrusted_manifest_and_fixture_untouched() {
     let fixture = tempfile::tempdir().unwrap();
     let manifest = fixture.path().join("manifest.json");
     let contents = br#"{"uid":0,"profile":"/","targets":[".bun/install/cache"]}"#;
     std::fs::write(&manifest, contents).unwrap();
     let result = run_helper(&manifest, "");
-    assert!(matches!(result, Err(HelperError::UnsupportedPlatform)));
+    assert!(matches!(
+        result,
+        Err(HelperError::NotElevated | HelperError::Refused(_))
+    ));
     assert_eq!(std::fs::read(manifest).unwrap(), contents);
 }

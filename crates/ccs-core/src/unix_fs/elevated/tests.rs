@@ -1,40 +1,38 @@
-use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
-
-use rustix::process::{geteuid, getuid};
-
-use crate::elevated_delete::HelperError;
-use crate::run::CancellationToken;
-use crate::unix_fs::{EntryKind, EntryMetadata, FileIdentity, FsError, UnixHome, sys};
 
 use super::launcher::{
-    arguments, exit_error, verify_root_controlled_helper, verify_root_controlled_tool,
+    Prompt, arguments, command, exit_error, verify_root_controlled_helper,
+    verify_root_controlled_tool,
 };
 use super::sha256::hex_digest;
 use super::transport::{
-    deliver, new_endpoint, serve, test_connect_in_dir, test_serve_in_dir, try_connect,
-    validate_endpoint,
+    deliver, new_endpoint, test_connect_in_dir, test_serve_in_dir, try_connect, validate_endpoint,
 };
 use super::*;
 
+const PAYLOAD: &[u8] = b"ccs-elevation-payload";
+
 fn sample_entry(item_id: &str, names: &[&str], kind: EntryKind) -> SelectedEntry {
-    let identity = FileIdentity {
-        device: 1,
-        inode: 100,
-    };
+    let parents = (0..names.len())
+        .map(|index| FileIdentity {
+            device: 1,
+            inode: 1 + index as u64,
+        })
+        .collect();
     SelectedEntry {
         item_id: item_id.to_owned(),
         components: names.iter().map(|name| (*name).to_owned()).collect(),
-        parents: vec![identity; names.len()],
+        parents,
         entry: EntryMetadata {
-            identity,
+            identity: FileIdentity {
+                device: 1,
+                inode: 1000,
+            },
             kind,
             logical_bytes: if kind == EntryKind::Directory { 0 } else { 4 },
             allocated_bytes: Some(if kind == EntryKind::Directory {
@@ -63,18 +61,60 @@ fn fixture_home() -> (tempfile::TempDir, PathBuf, UnixHome) {
     (space, home_path, home)
 }
 
+/// The engine as the test user, who cannot create root-owned fixtures.
+fn engine_authority() -> Authority {
+    Authority {
+        principal: getuid().as_raw(),
+        exact_size: true,
+        root_owned_only: false,
+    }
+}
+
+fn cache_fixture() -> (tempfile::TempDir, PathBuf, UnixHome) {
+    let (space, home_path, home) = fixture_home();
+    fs::create_dir_all(home_path.join(".bun/install/cache")).unwrap();
+    (space, home_path, home)
+}
+
+fn bun_entry(home: &UnixHome, names: &[&str]) -> SelectedEntry {
+    let mut path = vec![".bun", "install", "cache"];
+    path.extend_from_slice(names);
+    SelectedEntry::describe(home, "bun", &path).unwrap()
+}
+
+fn manifest_of(home_path: &Path, targets: Vec<SelectedEntry>) -> Manifest {
+    sample_manifest(getuid().as_raw(), home_path.to_str().unwrap(), targets)
+}
+
 #[test]
-fn launchers_and_helper_remain_disabled_until_containment_is_proven() {
+fn unqualified_routes_return_typed_refusals() {
+    assert!(matches!(
+        Launcher::MacAdministratorPrompt.availability(),
+        Err(HelperError::LauncherUnavailable(_))
+    ));
+    if cfg!(target_os = "macos") {
+        assert!(matches!(
+            Launcher::Pkexec.availability(),
+            Err(HelperError::LauncherUnavailable(_))
+        ));
+    }
+    for launcher in [Launcher::Sudo, Launcher::Pkexec] {
+        assert!(matches!(
+            launcher.availability(),
+            Ok(()) | Err(HelperError::LauncherUnavailable(_))
+        ));
+    }
+
+    // An empty request is refused before any launch tool starts.
     let cancel = CancellationToken::default();
     for launcher in [
         Launcher::Sudo,
         Launcher::Pkexec,
         Launcher::MacAdministratorPrompt,
     ] {
-        assert!(!launcher.is_enabled());
         assert!(matches!(
             launch_unix(Vec::new(), launcher, &cancel),
-            Err(HelperError::LauncherUnavailable(_))
+            Err(HelperError::LauncherUnavailable(_) | HelperError::Refused(_))
         ));
     }
     cancel.cancel();
@@ -82,36 +122,56 @@ fn launchers_and_helper_remain_disabled_until_containment_is_proven() {
         launch_unix(Vec::new(), Launcher::Sudo, &cancel),
         Err(HelperError::Cancelled)
     ));
+}
 
+#[test]
+fn the_helper_refuses_to_run_unelevated() {
+    if getuid().is_root() {
+        return;
+    }
     let endpoint = new_endpoint().unwrap();
+    let digest = "0".repeat(64);
     assert!(matches!(
-        run(&endpoint, &"0".repeat(64)),
-        Err(HelperError::UnsupportedPlatform)
+        run(&endpoint, &digest),
+        Err(HelperError::NotElevated)
     ));
     assert!(matches!(
-        crate::elevated_delete::run_helper(&endpoint, &"0".repeat(64)),
-        Err(HelperError::UnsupportedPlatform)
+        crate::elevated_delete::run_helper(&endpoint, &digest),
+        Err(HelperError::NotElevated)
     ));
+}
 
-    assert_eq!(Launcher::Sudo.tool().unwrap(), Path::new("/usr/bin/sudo"));
-    if cfg!(target_os = "linux") {
-        assert_eq!(
-            Launcher::Pkexec.tool().unwrap(),
-            Path::new("/usr/bin/pkexec")
+#[test]
+fn launcher_user_comes_from_one_consistent_source() {
+    assert_eq!(launched_user(Some(1000), None).unwrap(), 1000);
+    assert_eq!(launched_user(None, Some(1000)).unwrap(), 1000);
+    assert_eq!(launched_user(Some(1000), Some(1000)).unwrap(), 1000);
+    assert!(matches!(
+        launched_user(Some(1000), Some(1001)),
+        Err(HelperError::Refused(_))
+    ));
+    assert!(matches!(
+        launched_user(None, None),
+        Err(HelperError::Refused(_))
+    ));
+    assert_eq!(parse_launcher_uid(OsStr::new("1000")).unwrap(), 1000);
+    for bad in [
+        "",
+        "-1",
+        "+5",
+        "1e3",
+        "abc",
+        "01 ",
+        "4294967296",
+        "99999999999",
+    ] {
+        assert!(
+            matches!(
+                parse_launcher_uid(OsStr::new(bad)),
+                Err(HelperError::Refused(_))
+            ),
+            "{bad}"
         );
-        assert!(matches!(
-            Launcher::MacAdministratorPrompt.tool(),
-            Err(HelperError::LauncherUnavailable(_))
-        ));
-    } else if cfg!(target_os = "macos") {
-        assert_eq!(
-            Launcher::MacAdministratorPrompt.tool().unwrap(),
-            Path::new("/usr/bin/osascript")
-        );
-        assert!(matches!(
-            Launcher::Pkexec.tool(),
-            Err(HelperError::LauncherUnavailable(_))
-        ));
     }
 }
 
@@ -173,13 +233,11 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
 
     let many = (0..=MAX_TARGETS)
         .map(|i| {
-            let mut entry = sample_entry(
+            sample_entry(
                 "bun",
                 &[".bun", "install", "cache", &format!("f-{i}")],
                 EntryKind::File,
-            );
-            entry.entry.identity.inode = 200 + i as u64;
-            entry
+            )
         })
         .collect();
     assert!(matches!(
@@ -187,7 +245,8 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         Err(HelperError::Refused(_))
     ));
 
-    // Unapproved items, risks, must_close, and non-matching roots/extensions.
+    // Unapproved items, risks, must_close, protected names and non-matching
+    // roots or extensions.
     let rejected = [
         ("brew", &[".cache", "Homebrew", "pkg"][..], EntryKind::File),
         (
@@ -199,6 +258,7 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         ("uv", &[".cache", "uv", "archive"], EntryKind::File),
         ("bun", &[".bun", "install", "cache"], EntryKind::File),
         ("bun", &[".bun", "install", "other", "x"], EntryKind::File),
+        ("bun", &[".bun"], EntryKind::Directory),
         (
             "cargo",
             &[".cargo", "registry", "cache"],
@@ -231,7 +291,24 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
             &[".bun", "install", "cache", ".git"],
             EntryKind::File,
         ),
+        (
+            "bun",
+            &[".bun", "install", "cache", "pkg", ".GIT"],
+            EntryKind::Directory,
+        ),
         ("bun", &[".bun", "install", "cache", ".."], EntryKind::File),
+        ("bun", &[".bun", "install", "cache", "a/b"], EntryKind::File),
+        (
+            "bun",
+            &[".bun", "install", "cache", "disk.VMDK"],
+            EntryKind::File,
+        ),
+        (
+            "bun",
+            &[".bun", "install", "cache", "images.dmg", "x"],
+            EntryKind::File,
+        ),
+        ("bun", &[], EntryKind::File),
     ];
     for (item, path, kind) in rejected {
         let manifest = sample_manifest(uid, home, vec![sample_entry(item, path, kind)]);
@@ -240,6 +317,15 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
             "expected refusal for {item} {path:?}"
         );
     }
+
+    // Parent identities must match the components and cannot include the entry.
+    let mut short_parents =
+        sample_entry("bun", &[".bun", "install", "cache", "a"], EntryKind::File);
+    short_parents.parents.pop();
+    assert!(validate_manifest(&sample_manifest(uid, home, vec![short_parents])).is_err());
+    let mut self_parent = sample_entry("bun", &[".bun", "install", "cache", "a"], EntryKind::File);
+    self_parent.parents[3] = self_parent.entry.identity;
+    assert!(validate_manifest(&sample_manifest(uid, home, vec![self_parent])).is_err());
 
     // Overlong component name.
     let long_name = "a".repeat(MAX_NAME_BYTES + 1);
@@ -257,15 +343,13 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         Err(HelperError::Refused(_))
     ));
 
-    // Parent must follow child, not precede it, and duplicates are rejected.
-    let mut parent = sample_entry("bun", &[".bun", "install", "cache"], EntryKind::Directory);
-    parent.entry.identity.inode = 101;
-    let mut child = sample_entry(
+    // A directory must follow what it holds, and no path may repeat.
+    let parent = sample_entry("bun", &[".bun", "install", "cache"], EntryKind::Directory);
+    let child = sample_entry(
         "bun",
         &[".bun", "install", "cache", "leaf"],
         EntryKind::File,
     );
-    child.entry.identity.inode = 102;
     assert!(
         validate_manifest(&sample_manifest(
             uid,
@@ -278,10 +362,8 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         validate_manifest(&sample_manifest(uid, home, vec![parent, child.clone()])),
         Err(HelperError::Refused(_))
     ));
-    let mut same_path_new_ino = child.clone();
-    same_path_new_ino.entry.identity.inode = 103;
     assert!(matches!(
-        validate_manifest(&sample_manifest(uid, home, vec![child, same_path_new_ino])),
+        validate_manifest(&sample_manifest(uid, home, vec![child.clone(), child])),
         Err(HelperError::Refused(_))
     ));
 }
@@ -317,25 +399,25 @@ fn digest_principal_and_json_binding_reject_tampering() {
     let digest = hex_digest(&bytes);
 
     assert!(matches!(
-        authorize(b"", &hex_digest(b""), uid, uid),
+        authorize(b"", &hex_digest(b""), uid, true),
         Err(HelperError::Refused(_))
     ));
     assert!(matches!(
-        authorize(&vec![b' '; MAX_MANIFEST_BYTES + 1], &digest, uid, uid),
+        authorize(&vec![b' '; MAX_MANIFEST_BYTES + 1], &digest, uid, true),
         Err(HelperError::Refused(_))
     ));
     let mut tampered = bytes.clone();
     tampered.push(b' ');
     assert!(matches!(
-        authorize(&tampered, &digest, uid, uid),
+        authorize(&tampered, &digest, uid, true),
         Err(HelperError::Refused(_))
     ));
     assert!(matches!(
-        authorize(&bytes, &digest, 0, 0),
+        authorize(&bytes, &digest, 0, true),
         Err(HelperError::Refused(_))
     ));
     assert!(matches!(
-        authorize(&bytes, &digest, uid + 1, uid),
+        authorize(&bytes, &digest, uid + 1, true),
         Err(HelperError::Refused(_))
     ));
 
@@ -350,7 +432,7 @@ fn digest_principal_and_json_binding_reject_tampering() {
     );
     let wrong_home_bytes = serde_json::to_vec(&wrong_home).unwrap();
     assert!(matches!(
-        authorize(&wrong_home_bytes, &hex_digest(&wrong_home_bytes), uid, uid),
+        authorize(&wrong_home_bytes, &hex_digest(&wrong_home_bytes), uid, true),
         Err(HelperError::Refused(_))
     ));
 
@@ -359,211 +441,266 @@ fn digest_principal_and_json_binding_reject_tampering() {
         format!(r#"{{"version":1,"uid":{uid},"home":{home_json},"targets":[],"extra":true}}"#);
     let unknown_bytes = unknown_field.as_bytes();
     assert!(matches!(
-        authorize(unknown_bytes, &hex_digest(unknown_bytes), uid, uid),
+        authorize(unknown_bytes, &hex_digest(unknown_bytes), uid, true),
         Err(HelperError::Manifest(_))
     ));
 }
 
 #[test]
-fn containment_rejects_user_writable_ancestors_hard_links_and_size_drift() {
-    let (_space, home_path, home) = fixture_home();
-    let cache_dir = home_path.join(".bun/install/cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-    let leaf = cache_dir.join("entry.bin");
-    fs::write(&leaf, b"data").unwrap();
-    let other_link = cache_dir.join("alias.bin");
+fn removes_selected_entries_children_first_up_to_the_cache_root() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::create_dir(cache.join("pkg")).unwrap();
+    fs::write(cache.join("pkg/data.tgz"), b"data").unwrap();
+    fs::write(cache.join("top.bin"), b"top").unwrap();
+    let manifest = manifest_of(
+        &home_path,
+        vec![
+            bun_entry(&home, &["pkg", "data.tgz"]),
+            bun_entry(&home, &["pkg"]),
+            bun_entry(&home, &["top.bin"]),
+            bun_entry(&home, &[]),
+        ],
+    );
+    preflight(&home, &manifest, engine_authority()).unwrap();
+    execute(&home, &manifest, engine_authority(), || true).unwrap();
+    assert!(!cache.exists());
+    assert!(home_path.join(".bun/install").is_dir());
+}
 
-    let entry =
-        SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", "entry.bin"]).unwrap();
-    let uid = getuid().as_raw();
-    let manifest = sample_manifest(uid, home_path.to_str().unwrap(), vec![entry]);
+#[test]
+fn a_hard_linked_file_loses_only_the_approved_name() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::write(cache.join("a.bin"), b"shared").unwrap();
+    fs::hard_link(cache.join("a.bin"), cache.join("b.bin")).unwrap();
+    let outside = home_path.join("outside-link.bin");
+    fs::hard_link(cache.join("a.bin"), &outside).unwrap();
+    assert_eq!(fs::metadata(&outside).unwrap().nlink(), 3);
 
-    // Root-closed policy must reject any chain with a user-owned ancestor (such as `home_path`).
+    let manifest = manifest_of(&home_path, vec![bun_entry(&home, &["a.bin"])]);
+    execute(&home, &manifest, engine_authority(), || true).unwrap();
+    assert!(!cache.join("a.bin").exists());
+    assert_eq!(fs::read(cache.join("b.bin")).unwrap(), b"shared");
+    assert_eq!(fs::read(&outside).unwrap(), b"shared");
+    assert_eq!(fs::metadata(&outside).unwrap().nlink(), 2);
+}
+
+#[test]
+fn a_changed_size_refuses_the_whole_request_and_removes_nothing() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::write(cache.join("keep.bin"), b"data").unwrap();
+    fs::write(cache.join("other.bin"), b"data").unwrap();
+    let manifest = manifest_of(
+        &home_path,
+        vec![
+            bun_entry(&home, &["other.bin"]),
+            bun_entry(&home, &["keep.bin"]),
+        ],
+    );
+    preflight(&home, &manifest, engine_authority()).unwrap();
+    fs::write(cache.join("keep.bin"), b"different-size").unwrap();
     assert!(matches!(
-        preflight(
-            &home,
-            &manifest,
-            Authority {
-                principal: uid,
-                closed_owner: Some(0),
-            }
-        ),
-        Err(HelperError::Filesystem(FsError::UnprivilegedParent))
-    ));
-
-    // When checking against the test user's own closed ownership (without root),
-    // verify leaf size drift, hard-link aliases, and symlink replacement are all caught.
-    preflight(
-        &home,
-        &manifest,
-        Authority {
-            principal: uid,
-            closed_owner: Some(uid),
-        },
-    )
-    .unwrap();
-
-    fs::write(&leaf, b"different-size").unwrap();
-    assert!(matches!(
-        preflight(
-            &home,
-            &manifest,
-            Authority {
-                principal: uid,
-                closed_owner: Some(uid),
-            }
-        ),
+        preflight(&home, &manifest, engine_authority()),
         Err(HelperError::Filesystem(FsError::Changed))
     ));
-    fs::write(&leaf, b"data").unwrap();
+    assert!(cache.join("other.bin").exists());
+    assert!(cache.join("keep.bin").exists());
+}
 
-    fs::hard_link(&leaf, &other_link).unwrap();
+#[test]
+fn a_leaf_swapped_for_a_symlink_is_refused_and_the_target_survives() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::write(cache.join("entry.bin"), b"data").unwrap();
+    let victim = home_path.join("victim.txt");
+    fs::write(&victim, b"victim").unwrap();
+    let manifest = manifest_of(&home_path, vec![bun_entry(&home, &["entry.bin"])]);
+    fs::remove_file(cache.join("entry.bin")).unwrap();
+    symlink(&victim, cache.join("entry.bin")).unwrap();
     assert!(matches!(
-        preflight(
-            &home,
-            &manifest,
-            Authority {
-                principal: uid,
-                closed_owner: Some(uid),
-            }
-        ),
+        preflight(&home, &manifest, engine_authority()),
         Err(HelperError::Filesystem(FsError::UnsafeEntry))
     ));
-    fs::remove_file(&other_link).unwrap();
-
-    // Shared-writable cache directory fails closed.
-    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o777)).unwrap();
     assert!(matches!(
-        preflight(
-            &home,
-            &manifest,
-            Authority {
-                principal: uid,
-                closed_owner: Some(uid),
-            }
-        ),
-        Err(HelperError::Filesystem(FsError::SharedWritableDirectory))
+        execute(&home, &manifest, engine_authority(), || true),
+        Err(HelperError::Filesystem(FsError::UnsafeEntry))
     ));
-    fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(fs::read(&victim).unwrap(), b"victim");
+    assert!(fs::symlink_metadata(cache.join("entry.bin")).is_ok());
+}
 
-    // Cancelled execution removes nothing.
+#[test]
+fn a_directory_replaced_after_the_scan_is_refused() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::write(cache.join("keep.bin"), b"data").unwrap();
+    let manifest = manifest_of(&home_path, vec![bun_entry(&home, &["keep.bin"])]);
+    let install = home_path.join(".bun/install");
+    fs::rename(&cache, install.join("cache.moved")).unwrap();
+    fs::create_dir(&cache).unwrap();
+    fs::write(cache.join("keep.bin"), b"data").unwrap();
     assert!(matches!(
-        execute(
-            &home,
-            &manifest,
-            Authority {
-                principal: uid,
-                closed_owner: Some(uid),
-            },
-            || false
-        ),
-        Err(HelperError::Cancelled)
+        execute(&home, &manifest, engine_authority(), || true),
+        Err(HelperError::Filesystem(FsError::Changed))
     ));
-    assert_eq!(fs::read(&leaf).unwrap(), b"data");
+    assert!(cache.join("keep.bin").exists());
+    assert!(install.join("cache.moved/keep.bin").exists());
+}
 
-    // Symlink swap in parent chain fails closed.
+#[test]
+fn a_directory_swapped_for_a_symlink_is_refused_and_the_target_survives() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::write(cache.join("keep.bin"), b"data").unwrap();
+    let manifest = manifest_of(&home_path, vec![bun_entry(&home, &["keep.bin"])]);
     let outside = home_path.join("outside");
     fs::create_dir(&outside).unwrap();
-    fs::remove_file(&leaf).unwrap();
-    fs::remove_dir(&cache_dir).unwrap();
-    symlink(&outside, &cache_dir).unwrap();
+    fs::write(outside.join("keep.bin"), b"outside").unwrap();
+    let install = home_path.join(".bun/install");
+    fs::rename(&cache, install.join("cache.moved")).unwrap();
+    symlink(&outside, &cache).unwrap();
+    assert!(preflight(&home, &manifest, engine_authority()).is_err());
+    assert!(execute(&home, &manifest, engine_authority(), || true).is_err());
+    assert_eq!(fs::read(outside.join("keep.bin")).unwrap(), b"outside");
+    assert!(install.join("cache.moved/keep.bin").exists());
+}
+
+#[test]
+fn a_shared_writable_directory_is_refused() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::write(cache.join("entry.bin"), b"data").unwrap();
+    let manifest = manifest_of(&home_path, vec![bun_entry(&home, &["entry.bin"])]);
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o777)).unwrap();
+    let result = preflight(&home, &manifest, engine_authority());
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(
-        preflight(
-            &home,
-            &manifest,
-            Authority {
-                principal: uid,
-                closed_owner: Some(uid),
-            }
-        ),
-        Err(HelperError::Filesystem(FsError::UnsafeEntry))
+        result,
+        Err(HelperError::Filesystem(FsError::SharedWritableDirectory))
+    ));
+    assert!(cache.join("entry.bin").exists());
+}
+
+#[test]
+fn entries_the_user_can_remove_unprivileged_are_refused_in_production() {
+    if getuid().is_root() {
+        return;
+    }
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::write(cache.join("entry.bin"), b"data").unwrap();
+    let manifest = manifest_of(&home_path, vec![bun_entry(&home, &["entry.bin"])]);
+    let production = Authority {
+        root_owned_only: true,
+        ..engine_authority()
+    };
+    assert!(matches!(
+        preflight(&home, &manifest, production),
+        Err(HelperError::Filesystem(FsError::NoElevationNeeded))
+    ));
+    assert!(cache.join("entry.bin").exists());
+}
+
+#[test]
+fn cancellation_stops_before_the_next_entry() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::write(cache.join("a.bin"), b"data").unwrap();
+    fs::write(cache.join("b.bin"), b"data").unwrap();
+    let manifest = manifest_of(
+        &home_path,
+        vec![bun_entry(&home, &["a.bin"]), bun_entry(&home, &["b.bin"])],
+    );
+    let mut calls = 0;
+    let result = execute(&home, &manifest, engine_authority(), || {
+        calls += 1;
+        calls == 1
+    });
+    assert!(matches!(result, Err(HelperError::Cancelled)));
+    assert!(!cache.join("a.bin").exists());
+    assert!(cache.join("b.bin").exists());
+}
+
+#[test]
+fn launcher_arguments_scrubbed_environment_and_exit_codes() {
+    let helper = Path::new("/usr/local/bin/cleancodeshit");
+    let endpoint = new_endpoint().unwrap();
+    assert!(validate_endpoint(&endpoint).is_ok());
+    let digest = "b".repeat(64);
+    let strings = |launcher, prompt| -> Vec<String> {
+        arguments(launcher, prompt, helper, &endpoint, &digest)
+            .iter()
+            .map(|argument| argument.to_str().unwrap().to_owned())
+            .collect()
+    };
+    let tail = [
+        "/usr/local/bin/cleancodeshit",
+        "elevated-delete",
+        "--manifest",
+        endpoint.to_str().unwrap(),
+        "--sha256",
+        digest.as_str(),
+    ];
+
+    let mut expected: Vec<String> = ["-k", "--"].iter().map(|text| (*text).to_owned()).collect();
+    expected.extend(tail.iter().map(|text| (*text).to_owned()));
+    assert_eq!(strings(Launcher::Sudo, Prompt::Interactive), expected);
+    expected.insert(0, "-n".to_owned());
+    assert_eq!(strings(Launcher::Sudo, Prompt::Never), expected);
+    let plain: Vec<String> = tail.iter().map(|text| (*text).to_owned()).collect();
+    assert_eq!(strings(Launcher::Pkexec, Prompt::Interactive), plain);
+
+    // Nothing of the caller's environment reaches the launch tool.
+    let output = command(Path::new("/usr/bin/env"), &[]).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.lines()
+            .any(|line| line == "PATH=/usr/bin:/bin:/usr/sbin:/sbin"),
+        "{text}"
+    );
+    for line in text.lines() {
+        assert!(
+            ["HOME=", "USER=", "SUDO_", "LD_", "DYLD_"]
+                .iter()
+                .all(|prefix| !line.starts_with(prefix)),
+            "{line}"
+        );
+    }
+
+    let status = |code: &str| {
+        Command::new("/bin/sh")
+            .args(["-c", &format!("exit {code}")])
+            .status()
+            .unwrap()
+    };
+    assert!(matches!(
+        exit_error(Launcher::Pkexec, status("126")),
+        HelperError::ConsentCancelled
+    ));
+    assert!(matches!(
+        exit_error(Launcher::Pkexec, status("127")),
+        HelperError::LauncherExited(127)
+    ));
+    assert!(matches!(
+        exit_error(Launcher::Sudo, status("1")),
+        HelperError::LauncherExited(1)
     ));
 }
 
 #[test]
-fn launcher_arguments_exit_codes_and_root_controlled_checks() {
-    let helper = Path::new("/usr/local/bin/cleancodeshit");
-    let endpoint = new_endpoint().unwrap();
-    assert!(validate_endpoint(&endpoint).is_ok());
-    let digest = &"b".repeat(64);
-
-    let sudo_args = arguments(Launcher::Sudo, helper, &endpoint, digest);
-    let sudo_strs: Vec<_> = sudo_args.iter().map(|s| s.to_str().unwrap()).collect();
-    assert_eq!(
-        sudo_strs,
-        vec![
-            "--",
-            "/usr/local/bin/cleancodeshit",
-            "elevated-delete",
-            "--manifest",
-            endpoint.to_str().unwrap(),
-            "--sha256",
-            digest,
-        ]
-    );
-
-    let pkexec_args = arguments(Launcher::Pkexec, helper, &endpoint, digest);
-    let pkexec_strs: Vec<_> = pkexec_args.iter().map(|s| s.to_str().unwrap()).collect();
-    assert_eq!(
-        pkexec_strs,
-        vec![
-            "/usr/local/bin/cleancodeshit",
-            "elevated-delete",
-            "--manifest",
-            endpoint.to_str().unwrap(),
-            "--sha256",
-            digest,
-        ]
-    );
-
-    let mac_args = arguments(Launcher::MacAdministratorPrompt, helper, &endpoint, digest);
-    assert_eq!(mac_args.len(), 9);
-    assert_eq!(mac_args[6], helper.as_os_str());
-    assert_eq!(mac_args[7], endpoint.as_os_str());
-    assert_eq!(mac_args[8], OsStr::new(digest));
-
-    let mut cancelled_pkexec = Command::new("/bin/sh")
-        .args(["-c", "exit 126"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let status = cancelled_pkexec.wait().unwrap();
-    assert!(matches!(
-        exit_error(Launcher::Pkexec, status, &mut cancelled_pkexec),
-        HelperError::ConsentCancelled
-    ));
-
-    let mut cancelled_mac = Command::new("/bin/sh")
-        .args([
-            "-c",
-            "echo 'execution error: User canceled. (-128)' >&2; exit 1",
-        ])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let status = cancelled_mac.wait().unwrap();
-    assert!(matches!(
-        exit_error(Launcher::MacAdministratorPrompt, status, &mut cancelled_mac),
-        HelperError::ConsentCancelled
-    ));
-
-    let mut failed_sudo = Command::new("/bin/sh")
-        .args(["-c", "exit 3"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let status = failed_sudo.wait().unwrap();
-    assert!(matches!(
-        exit_error(Launcher::Sudo, status, &mut failed_sudo),
-        HelperError::LauncherExited(3)
-    ));
-
+fn root_controlled_checks_refuse_user_owned_helpers_and_tools() {
     let space = tempfile::tempdir().unwrap();
     let fake_bin = space.path().join("cleancodeshit");
     fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
     fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(
         verify_root_controlled_helper(&fake_bin),
+        Err(HelperError::Refused(_))
+    ));
+    assert!(matches!(
+        verify_root_controlled_tool(&fake_bin),
         Err(HelperError::Refused(_))
     ));
     assert!(matches!(
@@ -574,8 +711,11 @@ fn launcher_arguments_exit_codes_and_root_controlled_checks() {
         verify_root_controlled_helper(Path::new("/usr/local/bin/other")),
         Err(HelperError::Refused(_))
     ));
+    // A root-owned tool without the setuid bit is an unknown setup.
+    assert!(verify_root_controlled_tool(Path::new("/bin/sh")).is_err());
     if Path::new("/usr/bin/sudo").exists() {
         verify_root_controlled_tool(Path::new("/usr/bin/sudo")).unwrap();
+        Launcher::Sudo.availability().unwrap();
     }
 }
 
@@ -683,101 +823,137 @@ fn transport_validates_endpoints_peer_credentials_and_receipt_timeouts() {
     });
 }
 
-fn hosted_context() -> (PathBuf, String, u32, String) {
+// ---------------------------------------------------------------------------
+// Hosted fixtures. The CI script creates a disposable user, a root-controlled
+// install of the CLI helper and a sudoers rule that allows only that helper.
+// Each scenario runs here as the disposable user and launches the real helper
+// through the real `sudo`. Nothing here runs outside a disposable runner.
+// ---------------------------------------------------------------------------
+
+struct Hosted {
+    scenario: String,
+    helper: PathBuf,
+    uid: u32,
+    home: PathBuf,
+    other_uid: u32,
+    other_home: String,
+}
+
+fn hosted() -> Hosted {
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     assert_eq!(
         std::env::var("RUNNER_ENVIRONMENT").as_deref(),
         Ok("github-hosted")
     );
-    (
-        PathBuf::from(std::env::var("CCS_UNIX_HELPER_SOCKET").unwrap()),
-        std::env::var("CCS_UNIX_HELPER_OPERATION").unwrap(),
-        std::env::var("CCS_UNIX_DISPOSABLE_UID")
-            .unwrap()
-            .parse()
-            .unwrap(),
-        std::env::var("CCS_UNIX_DISPOSABLE_HOME").unwrap(),
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is required"));
+    let hosted = Hosted {
+        scenario: var("CCS_UNIX_SCENARIO"),
+        helper: PathBuf::from(var("CCS_UNIX_HELPER")),
+        uid: var("CCS_UNIX_DISPOSABLE_UID").parse().unwrap(),
+        home: PathBuf::from(var("CCS_UNIX_DISPOSABLE_HOME")),
+        other_uid: var("CCS_UNIX_OTHER_UID").parse().unwrap(),
+        other_home: var("CCS_UNIX_OTHER_HOME"),
+    };
+    assert_eq!(getuid().as_raw(), hosted.uid);
+    assert_ne!(hosted.uid, 0);
+    // The account database, not the environment, names the home.
+    let account_home = sys::account_home(hosted.uid).unwrap();
+    assert_eq!(account_home, hosted.home);
+    hosted
+}
+
+fn manifest_for(hosted: &Hosted, targets: Vec<SelectedEntry>) -> Manifest {
+    sample_manifest(hosted.uid, hosted.home.to_str().unwrap(), targets)
+}
+
+/// Verify and launch the way the product does: the user-side preflight runs
+/// first, then the real `sudo` starts the real helper.
+fn launch_real(hosted: &Hosted, targets: Vec<SelectedEntry>) -> HelperResult<()> {
+    let bytes = build_request(targets)?;
+    send_request(
+        &hosted.helper,
+        Launcher::Sudo,
+        Prompt::Never,
+        &bytes,
+        &CancellationToken::default(),
     )
+}
+
+/// Skip the user-side preflight so that the helper's own checks are the ones
+/// that refuse.
+fn launch_forged(hosted: &Hosted, manifest: &Manifest) -> HelperResult<()> {
+    let bytes = encode(manifest).unwrap();
+    send_request(
+        &hosted.helper,
+        Launcher::Sudo,
+        Prompt::Never,
+        &bytes,
+        &CancellationToken::default(),
+    )
+}
+
+fn assert_refused(result: HelperResult<()>) {
+    assert!(matches!(result, Err(HelperError::Refused(_))), "{result:?}");
+}
+
+fn cache_chain(home: &UnixHome) -> Vec<FileIdentity> {
+    let bun = home.root().open_dir(OsStr::new(".bun")).unwrap();
+    let install = bun.open_dir(OsStr::new("install")).unwrap();
+    let cache = install.open_dir(OsStr::new("cache")).unwrap();
+    vec![
+        home.root().identity(),
+        bun.identity(),
+        install.identity(),
+        cache.identity(),
+    ]
+}
+
+/// The entries of the standard fixture, each directory after what it holds.
+fn standard_targets(home: &UnixHome) -> Vec<SelectedEntry> {
+    let base = [".bun", "install", "cache"];
+    let entry = |names: &[&str]| {
+        let mut path = base.to_vec();
+        path.extend_from_slice(names);
+        SelectedEntry::describe(home, "bun", &path).unwrap()
+    };
+    vec![
+        entry(&["pkg", "data.tgz"]),
+        entry(&["pkg"]),
+        entry(&["top.bin"]),
+        entry(&[]),
+    ]
+}
+
+fn read(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap()
 }
 
 #[test]
 #[ignore = "requires the elevated GitHub-hosted Unix disposable-user fixture"]
-fn hosted_server() {
-    let (endpoint, operation, expected_uid, expected_home) = hosted_context();
-    assert!(getuid().is_root() && geteuid().is_root());
-    verify_root_controlled_tool(Path::new("/usr/bin/sudo")).unwrap();
-
-    let mut observed: Option<HelperError> = None;
-    let (connection, _) = serve(
-        &endpoint,
-        Duration::from_secs(10),
-        |connection, deadline| {
-            if connection.peer_uid != expected_uid {
-                return Err(HelperError::Refused("unexpected test peer"));
-            }
-            let bytes = connection.read_message(deadline)?;
-            let digest = if operation == "changed-manifest" {
-                let trimmed = bytes.strip_suffix(b" ").unwrap();
-                hex_digest(trimmed)
-            } else {
-                hex_digest(&bytes)
-            };
-            let outcome = cross_check_launcher_environment(connection.peer_uid)
-                .and_then(|()| authorize(&bytes, &digest, connection.peer_uid, CLOSED_OWNER));
-            match outcome {
-                Ok(request) => {
-                    connection.send_receipt()?;
-                    Ok(Some(request))
-                }
-                Err(error) => {
-                    observed = Some(error);
-                    Ok(None)
-                }
-            }
-        },
-    )
-    .expect("hosted serve failed");
-    drop(connection);
-    let result = observed.expect("expected observed refusal");
-
-    match operation.as_str() {
-        "writable-ancestor" => assert!(
-            matches!(result, HelperError::Filesystem(FsError::UnprivilegedParent)),
-            "expected UnprivilegedParent for user-writable ancestor chain, got {result:?}"
-        ),
-        "forged-uid" | "forged-home" | "unapproved-item" | "changed-manifest"
-        | "sudo-uid-mismatch" => {
-            assert!(
-                matches!(result, HelperError::Refused(_)),
-                "expected Refused for {operation}, got {result:?}"
-            );
-        }
-        "hard-link" => assert!(
-            matches!(
-                result,
-                HelperError::Filesystem(FsError::UnsafeEntry | FsError::UnprivilegedParent)
-            ),
-            "expected UnsafeEntry or UnprivilegedParent for hard-link, got {result:?}"
-        ),
-        _ => panic!("unknown hosted fixture operation: {operation}"),
+fn hosted_scenario() {
+    let hosted = hosted();
+    match hosted.scenario.as_str() {
+        "delete-root-owned" => delete_root_owned(&hosted),
+        "symlink-swap-dir" => symlink_swap_dir(&hosted),
+        "symlink-swap-leaf" => symlink_swap_leaf(&hosted),
+        "dir-replaced" => dir_replaced(&hosted),
+        "leaf-dir-replaced" => leaf_dir_replaced(&hosted),
+        "mount-point" => mount_point(&hosted),
+        "outside-home" => outside_home(&hosted),
+        "wrong-principal" => wrong_principal(&hosted),
+        "hard-link" => hard_link(&hosted),
+        "user-owned-entry" => user_owned_entry(&hosted),
+        "no-sudo-rule" => no_sudo_rule(&hosted),
+        "user-owned-helper" => user_owned_helper(&hosted),
+        "launched-for-other-user" => launched_for_other_user(&hosted),
+        other => panic!("unknown hosted scenario: {other}"),
     }
-    let account_home = sys::account_home(expected_uid).unwrap();
-    assert_eq!(account_home.to_str(), Some(expected_home.as_str()));
 }
 
-#[test]
-#[ignore = "requires the unprivileged GitHub-hosted Unix disposable-user fixture"]
-fn hosted_client() {
-    let (endpoint, operation, expected_uid, expected_home) = hosted_context();
-    let uid = getuid().as_raw();
-    assert_eq!(uid, expected_uid);
-
-    // Derive home strictly from account DB (never $HOME).
+fn delete_root_owned(hosted: &Hosted) {
     let home = UnixHome::open_current().unwrap();
-    let account_home = sys::account_home(uid).unwrap();
-    assert_eq!(account_home.to_str(), Some(expected_home.as_str()));
-
-    let cache = home
+    let cache = hosted.home.join(".bun/install/cache");
+    let directory = home
         .root()
         .open_dir(OsStr::new(".bun"))
         .unwrap()
@@ -785,71 +961,330 @@ fn hosted_client() {
         .unwrap()
         .open_dir(OsStr::new("cache"))
         .unwrap();
-    let file_name = if operation == "hard-link" {
-        "aliased.txt"
-    } else {
-        "blocked.txt"
-    };
-    let expected = cache.inspect(OsStr::new(file_name)).unwrap();
+    // The ordinary adapter and plain file operations cannot remove the entry.
+    let top = directory.inspect(OsStr::new("top.bin")).unwrap();
     assert!(matches!(
-        cache.delete_verified(OsStr::new(file_name), expected),
+        directory.delete_verified(OsStr::new("top.bin"), top),
         Err(FsError::NeedsElevation)
     ));
+    assert!(fs::remove_file(cache.join("top.bin")).is_err());
+    assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
 
-    // All three launchers must remain disabled even for a real permission-denied entry.
-    let cancel = CancellationToken::default();
-    for launcher in [
-        Launcher::Sudo,
-        Launcher::Pkexec,
-        Launcher::MacAdministratorPrompt,
-    ] {
-        assert!(matches!(
-            launch_unix(Vec::new(), launcher, &cancel),
-            Err(HelperError::LauncherUnavailable(_))
-        ));
-    }
+    // The environment of this process is hostile. It must not matter.
+    launch_real(hosted, standard_targets(&home)).unwrap();
+    assert!(!cache.exists());
+    assert!(hosted.home.join(".bun/install").is_dir());
+    assert_eq!(read(&hosted.home.join("outside-sentinel.txt")), PAYLOAD);
+}
 
-    let mut target =
-        SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", file_name]).unwrap();
-    let mut manifest = Manifest {
-        version: MANIFEST_VERSION,
-        uid,
-        home: expected_home,
-        targets: vec![target.clone()],
+fn symlink_swap_dir(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let targets = standard_targets(&home);
+    let install = hosted.home.join(".bun/install");
+    fs::rename(install.join("cache"), install.join("cache.moved")).unwrap();
+    symlink(hosted.home.join("victim"), install.join("cache")).unwrap();
+    assert_refused(launch_forged(hosted, &manifest_for(hosted, targets)));
+    assert_eq!(read(&hosted.home.join("victim/data.tgz")), PAYLOAD);
+    assert_eq!(read(&install.join("cache.moved/pkg/data.tgz")), PAYLOAD);
+    assert_eq!(read(&install.join("cache.moved/top.bin")), PAYLOAD);
+}
+
+fn symlink_swap_leaf(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let target =
+        SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", "top.bin"]).unwrap();
+    let leaf = hosted.home.join(".bun/install/cache/top.bin");
+    // The cache directory belongs to the user, so the user can swap the leaf.
+    fs::remove_file(&leaf).unwrap();
+    symlink(hosted.home.join("victim.txt"), &leaf).unwrap();
+    assert_refused(launch_forged(hosted, &manifest_for(hosted, vec![target])));
+    assert_eq!(read(&hosted.home.join("victim.txt")), PAYLOAD);
+    assert!(
+        fs::symlink_metadata(&leaf)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+fn dir_replaced(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let targets = standard_targets(&home);
+    let install = hosted.home.join(".bun/install");
+    let cache = install.join("cache");
+    fs::rename(&cache, install.join("cache.moved")).unwrap();
+    fs::create_dir_all(cache.join("pkg")).unwrap();
+    fs::write(cache.join("pkg/data.tgz"), PAYLOAD).unwrap();
+    fs::write(cache.join("top.bin"), PAYLOAD).unwrap();
+    assert_refused(launch_forged(hosted, &manifest_for(hosted, targets)));
+    assert_eq!(read(&cache.join("pkg/data.tgz")), PAYLOAD);
+    assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
+    assert_eq!(read(&install.join("cache.moved/pkg/data.tgz")), PAYLOAD);
+}
+
+fn leaf_dir_replaced(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let base = [".bun", "install", "cache"];
+    let inside = SelectedEntry::describe(
+        &home,
+        "bun",
+        &[base[0], base[1], base[2], "pkg", "data.tgz"],
+    )
+    .unwrap();
+    let directory =
+        SelectedEntry::describe(&home, "bun", &[base[0], base[1], base[2], "pkg"]).unwrap();
+    let cache = hosted.home.join(".bun/install/cache");
+    // The cache directory belongs to the user, so the user can replace `pkg`.
+    fs::rename(cache.join("pkg"), cache.join("pkg.moved")).unwrap();
+    fs::create_dir(cache.join("pkg")).unwrap();
+    fs::write(cache.join("pkg/data.tgz"), PAYLOAD).unwrap();
+    assert_refused(launch_forged(
+        hosted,
+        &manifest_for(hosted, vec![inside, directory]),
+    ));
+    assert_eq!(read(&cache.join("pkg/data.tgz")), PAYLOAD);
+    assert_eq!(read(&cache.join("pkg.moved/data.tgz")), PAYLOAD);
+}
+
+fn mount_point(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let plain = SelectedEntry::describe(&home, "npx", &[".npm", "_npx", "plain.txt"]).unwrap();
+    let mount = hosted.home.join(".npm/_npx/mnt");
+    let mounted = fs::metadata(&mount).unwrap();
+    let mount_identity = FileIdentity {
+        device: mounted.dev(),
+        inode: mounted.ino(),
     };
-    match operation.as_str() {
-        "writable-ancestor" | "changed-manifest" | "sudo-uid-mismatch" | "hard-link" => (),
-        "forged-uid" => manifest.uid += 1,
-        "forged-home" => manifest.home = "/tmp/wrong-home".to_owned(),
-        "unapproved-item" => {
-            target.item_id = "uv".to_owned();
-            manifest.targets = vec![target];
-        }
-        _ => panic!("unknown hosted fixture operation: {operation}"),
+    // The mount point itself, then a file that lives inside the mount.
+    let mount_entry = SelectedEntry {
+        item_id: "npx".to_owned(),
+        components: vec![".npm".to_owned(), "_npx".to_owned(), "mnt".to_owned()],
+        parents: plain.parents.clone(),
+        entry: EntryMetadata {
+            identity: mount_identity,
+            kind: EntryKind::Directory,
+            logical_bytes: 0,
+            allocated_bytes: Some(0),
+        },
+    };
+    let inside_metadata = fs::metadata(mount.join("inside.txt")).unwrap();
+    let mut inside_parents = plain.parents.clone();
+    inside_parents.push(mount_identity);
+    let inside_entry = SelectedEntry {
+        item_id: "npx".to_owned(),
+        components: vec![
+            ".npm".to_owned(),
+            "_npx".to_owned(),
+            "mnt".to_owned(),
+            "inside.txt".to_owned(),
+        ],
+        parents: inside_parents,
+        entry: EntryMetadata {
+            identity: FileIdentity {
+                device: inside_metadata.dev(),
+                inode: inside_metadata.ino(),
+            },
+            kind: EntryKind::File,
+            logical_bytes: inside_metadata.len(),
+            allocated_bytes: None,
+        },
+    };
+    for targets in [
+        vec![plain.clone(), mount_entry],
+        vec![plain.clone(), inside_entry],
+    ] {
+        assert_refused(launch_forged(hosted, &manifest_for(hosted, targets)));
     }
-    let mut bytes = serde_json::to_vec(&manifest).unwrap();
-    if operation == "changed-manifest" {
-        bytes.push(b' ');
-    }
+    // A refused request removes nothing, including its valid entries.
+    assert_eq!(read(&hosted.home.join(".npm/_npx/plain.txt")), PAYLOAD);
+    assert_eq!(read(&mount.join("inside.txt")), PAYLOAD);
+}
 
-    if let Ok(expected_sha) = std::env::var("CCS_EXPECTED_SHA256") {
-        if operation == "writable-ancestor" {
-            assert_eq!(hex_digest(b"ccs-sha256-cross-check"), expected_sha);
-        }
-    }
+fn outside_home(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let chain = cache_chain(&home);
+    let directory = |identity: FileIdentity| EntryMetadata {
+        identity,
+        kind: EntryKind::Directory,
+        logical_bytes: 0,
+        allocated_bytes: Some(0),
+    };
+    let forged = |components: &[&str], parents: Vec<FileIdentity>, entry: EntryMetadata| {
+        manifest_for(
+            hosted,
+            vec![SelectedEntry {
+                item_id: "bun".to_owned(),
+                components: components.iter().map(|name| (*name).to_owned()).collect(),
+                parents,
+                entry,
+            }],
+        )
+    };
 
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut stream: UnixStream = loop {
+    // A real user file outside every approved scope.
+    let sentinel = SelectedEntry::describe(&home, "bun", &["outside-sentinel.txt"]).unwrap();
+    assert_refused(launch_forged(hosted, &manifest_for(hosted, vec![sentinel])));
+
+    // A symlink to /etc where a cache entry would be. Its target identity is
+    // the real /etc, so only the no-follow open stands between it and removal.
+    let etc = fs::metadata("/etc").unwrap();
+    let etc_identity = FileIdentity {
+        device: etc.dev(),
+        inode: etc.ino(),
+    };
+    assert_refused(launch_forged(
+        hosted,
+        &forged(
+            &[".bun", "install", "cache", "escape"],
+            chain.clone(),
+            directory(etc_identity),
+        ),
+    ));
+
+    // Traversal and absolute components never reach the filesystem.
+    let mut long_chain = chain.clone();
+    long_chain.extend(chain.iter().copied());
+    assert_refused(launch_forged(
+        hosted,
+        &forged(
+            &[
+                ".bun",
+                "install",
+                "cache",
+                "..",
+                "..",
+                "..",
+                "outside-sentinel.txt",
+            ],
+            long_chain,
+            directory(etc_identity),
+        ),
+    ));
+    assert_refused(launch_forged(
+        hosted,
+        &forged(&["/etc/passwd"], vec![chain[0]], directory(etc_identity)),
+    ));
+
+    assert_eq!(read(&hosted.home.join("outside-sentinel.txt")), PAYLOAD);
+    assert!(fs::symlink_metadata(hosted.home.join(".bun/install/cache/escape")).is_ok());
+    assert!(Path::new("/etc/passwd").exists());
+}
+
+fn wrong_principal(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let target =
+        SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", "top.bin"]).unwrap();
+    let base = manifest_for(hosted, vec![target]);
+    let with = |uid: u32, home: &str| Manifest {
+        version: base.version,
+        uid,
+        home: home.to_owned(),
+        targets: base.targets.clone(),
+    };
+    let own_home = hosted.home.to_str().unwrap();
+    for manifest in [
+        // Another user's ID with this user's home.
+        with(hosted.other_uid, own_home),
+        // This user's ID with another user's home.
+        with(hosted.uid, &hosted.other_home),
+        // Another user's ID and home.
+        with(hosted.other_uid, &hosted.other_home),
+        // Root and its home.
+        with(0, "/root"),
+        // A home that is not the account database's entry.
+        with(hosted.uid, "/tmp"),
+    ] {
+        assert_refused(launch_forged(hosted, &manifest));
+    }
+    assert_eq!(
+        read(&hosted.home.join(".bun/install/cache/top.bin")),
+        PAYLOAD
+    );
+}
+
+fn hard_link(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let target =
+        SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", "linked.bin"]).unwrap();
+    let cache = hosted.home.join(".bun/install/cache");
+    let outside = hosted.home.join("keep/outside-link.bin");
+    assert_eq!(fs::metadata(&outside).unwrap().nlink(), 3);
+    launch_real(hosted, vec![target]).unwrap();
+    assert!(!cache.join("linked.bin").exists());
+    assert_eq!(read(&cache.join("linked-other.bin")), PAYLOAD);
+    assert_eq!(read(&outside), PAYLOAD);
+    assert_eq!(fs::metadata(&outside).unwrap().nlink(), 2);
+}
+
+fn user_owned_entry(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let target =
+        SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", "mine.bin"]).unwrap();
+    // The user-side preflight refuses first.
+    assert!(matches!(
+        launch_real(hosted, vec![target.clone()]),
+        Err(HelperError::Filesystem(FsError::NoElevationNeeded))
+    ));
+    // The helper refuses on its own.
+    assert_refused(launch_forged(hosted, &manifest_for(hosted, vec![target])));
+    assert_eq!(
+        read(&hosted.home.join(".bun/install/cache/mine.bin")),
+        PAYLOAD
+    );
+}
+
+fn no_sudo_rule(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    // This user has no sudoers rule, so sudo fails before the helper starts.
+    let result = launch_real(hosted, standard_targets(&home));
+    assert!(
+        matches!(result, Err(HelperError::LauncherExited(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        read(&hosted.home.join(".bun/install/cache/top.bin")),
+        PAYLOAD
+    );
+}
+
+fn user_owned_helper(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let copy = hosted.home.join("bin/cleancodeshit");
+    fs::create_dir(hosted.home.join("bin")).unwrap();
+    fs::copy(&hosted.helper, &copy).unwrap();
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+    let bytes = build_request(standard_targets(&home)).unwrap();
+    let result = send_request(
+        &copy,
+        Launcher::Sudo,
+        Prompt::Never,
+        &bytes,
+        &CancellationToken::default(),
+    );
+    assert_refused(result);
+    assert_eq!(
+        read(&hosted.home.join(".bun/install/cache/top.bin")),
+        PAYLOAD
+    );
+}
+
+/// The script started the helper for a different user. This user connects
+/// anyway with a valid request. The helper must refuse.
+fn launched_for_other_user(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let bytes = build_request(standard_targets(&home)).unwrap();
+    let endpoint = PathBuf::from(std::env::var("CCS_UNIX_HELPER_SOCKET").unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
         match try_connect(&endpoint).unwrap() {
             Some(stream) => break stream,
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
-            None => panic!("timed out connecting to hosted helper socket"),
+            None => panic!("timed out connecting to the helper socket"),
         }
     };
-    // Every hosted operation must be refused by the server before RECEIPT.
-    let delivery = deliver(&mut stream, &bytes, Duration::from_secs(5));
-    assert!(
-        matches!(delivery, Err(HelperError::Refused(_))),
-        "expected Refused on client for {operation}, got {delivery:?}"
+    assert_refused(deliver(&mut stream, &bytes, Duration::from_secs(5)));
+    assert_eq!(
+        read(&hosted.home.join(".bun/install/cache/top.bin")),
+        PAYLOAD
     );
 }

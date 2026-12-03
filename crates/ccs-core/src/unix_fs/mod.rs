@@ -42,9 +42,9 @@ pub enum FsError {
     UnsupportedFilesystem,
     Changed,
     NeedsElevation,
-    /// The containing directory can be changed by the principal, so
-    /// privileged removal would race that principal and is not needed.
-    UnprivilegedParent,
+    /// The entry and its directory both belong to the principal, who can
+    /// remove it without privileges. Privileged removal is refused.
+    NoElevationNeeded,
     Io(io::Error),
 }
 
@@ -61,7 +61,7 @@ impl fmt::Display for FsError {
             Self::UnsupportedFilesystem => "safe descriptor-relative opens are unavailable",
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
-            Self::UnprivilegedParent => "the bound directory chain is not closed to the principal",
+            Self::NoElevationNeeded => "the user can remove this entry without elevation",
             Self::Io(error) => return error.fmt(formatter),
         })
     }
@@ -276,36 +276,23 @@ impl PinnedDirectory {
             child = &parent.directory;
         }
     }
-
-    /// Every directory in the bound chain from the root down to this directory
-    /// must belong to `owner`, must not be group- or world-writable (without
-    /// sticky exemptions), and must carry no allow ACLs.
-    fn require_closed_chain(&self, owner: u32) -> Result<()> {
-        let mut current = Some(self);
-        while let Some(directory) = current {
-            let stat = fs::fstat(&directory.fd)?;
-            if stat.st_uid != owner
-                || stat.st_mode & 0o022 != 0
-                || sys::has_allow_acl(&directory.fd)?
-            {
-                return Err(FsError::UnprivilegedParent);
-            }
-            current = directory
-                .parent
-                .as_ref()
-                .map(|parent| parent.directory.as_ref());
-        }
-        Ok(())
-    }
 }
 
-/// Who may delete, and which directories count as closed to the principal.
+/// Who removes an entry and what the removal must prove first.
+///
+/// Every removal acts on a pinned directory descriptor, so a rename of its
+/// ancestors cannot redirect it. The leaf is the only thing a race can change,
+/// and `unlinkat` then removes only that one name from the pinned directory.
 #[derive(Clone, Copy)]
 struct Authority {
+    /// The user the removal is for. Every directory in the bound chain must
+    /// belong to this user or to root.
     principal: u32,
-    /// Required owner of the directory that holds the removed entry. The
-    /// ordinary adapter sets none. The elevated helper sets root.
-    closed_owner: Option<u32>,
+    /// The leaf must still match the approved size as well as identity and type.
+    exact_size: bool,
+    /// Refuse an entry that the principal could remove without privileges: the
+    /// entry and its directory both belong to the principal.
+    root_owned_only: bool,
 }
 
 pub struct Directory {
@@ -348,13 +335,14 @@ impl Directory {
         ensure_standard_user()?;
         let authority = Authority {
             principal: getuid().as_raw(),
-            closed_owner: None,
+            exact_size: false,
+            root_owned_only: false,
         };
         self.delete_with(&name, expected, authority)
     }
 
-    /// Check the whole chain, the closed-parent rule and the leaf. The leaf
-    /// must still have the identity and type that the caller approved.
+    /// Check the whole chain and the leaf. The leaf must still have the
+    /// identity and type that the caller approved, and stay on this volume.
     fn verify_delete_target(
         &self,
         name: &CStr,
@@ -362,28 +350,20 @@ impl Directory {
         authority: Authority,
     ) -> Result<EntryMetadata> {
         self.pinned.verify_chain_as(true, authority.principal)?;
-        if let Some(owner) = authority.closed_owner {
-            self.pinned.require_closed_chain(owner)?;
-        }
-        let (stat, leaf_fd) = sys::inspect(&self.pinned.fd, name).map_err(changed_if_missing)?;
+        let (stat, _leaf) = sys::inspect(&self.pinned.fd, name).map_err(changed_if_missing)?;
         let actual = metadata(&stat)?;
         if actual.identity != expected.identity || actual.kind != expected.kind {
             return Err(FsError::Changed);
         }
-        if authority.closed_owner.is_some() {
-            if actual != expected {
-                return Err(FsError::Changed);
-            }
-            // A file with another name is an alias. Privileged removal refuses it.
-            if actual.kind == EntryKind::File && link_count(&stat) != 1 {
-                return Err(FsError::UnsafeEntry);
-            }
-            if let Some(ref fd) = leaf_fd {
-                if sys::has_allow_acl(fd)? {
-                    return Err(FsError::SharedWritableDirectory);
-                }
-            }
-            sys::check_privileged_leaf_flags(&stat)?;
+        let parent = fs::fstat(&self.pinned.fd)?;
+        if actual.identity.device != metadata_device(&parent) {
+            return Err(FsError::MountBoundary);
+        }
+        if authority.exact_size && actual.logical_bytes != expected.logical_bytes {
+            return Err(FsError::Changed);
+        }
+        if authority.root_owned_only && stat.st_uid != 0 && parent.st_uid != 0 {
+            return Err(FsError::NoElevationNeeded);
         }
         Ok(actual)
     }
@@ -506,16 +486,25 @@ fn link_count(stat: &fs::Stat) -> u64 {
 }
 
 #[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
+fn metadata_device(stat: &fs::Stat) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        u64::from(stat.st_dev)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        stat.st_dev as u64
+    }
+}
+
+#[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
 fn metadata(stat: &fs::Stat) -> Result<EntryMetadata> {
     let kind = match FileType::from_raw_mode(stat.st_mode.into()) {
         FileType::RegularFile => EntryKind::File,
         FileType::Directory => EntryKind::Directory,
         _ => return Err(FsError::UnsafeEntry),
     };
-    #[cfg(target_os = "linux")]
-    let device = u64::from(stat.st_dev);
-    #[cfg(target_os = "macos")]
-    let device = stat.st_dev as u64;
+    let device = metadata_device(stat);
     let (logical_bytes, allocated_bytes) = match kind {
         EntryKind::Directory => (0, Some(0)),
         EntryKind::File => (
