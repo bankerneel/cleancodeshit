@@ -173,8 +173,24 @@ pub fn ensure_standard_user() -> Result<()> {
 }
 
 /// The security identifier of the standard account running this process.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Principal(Box<[u8]>);
+
+/// An account identifier never reaches a log or a panic message through
+/// `{:?}`, so this prints no bytes.
+impl fmt::Debug for Principal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Principal(<redacted>)")
+    }
+}
+
+#[cfg(test)]
+impl Principal {
+    /// A stand-in account for tests that never ask Windows who is running.
+    pub(crate) fn test_value(bytes: &[u8]) -> Self {
+        Self(bytes.into())
+    }
+}
 
 /// Refuse elevated and impersonating tokens, then read the account identity.
 pub fn current_principal() -> Result<Principal> {
@@ -745,6 +761,18 @@ fn refuses_delete_access(error: &FsError) -> bool {
 
 /// Read-only and system entries are protected for files and directories
 /// alike. Nothing here clears an attribute to get past one.
+///
+/// The two checks differ in who enforces them. The plain delete disposition
+/// has no flag that ignores the read-only attribute, so Windows itself refuses
+/// a read-only entry at the disposition and that check is only a clearer
+/// reason. Windows does not refuse a system entry at the disposition, so the
+/// system check is read-then-act: the attributes are read on the open handle,
+/// then the cancellation hook runs, then the disposition is set, and an
+/// attribute set in between is not seen. The window is a few calls on one
+/// handle. It is accepted because the identity bound to that handle already
+/// rules out a swap for another object, and the worst case is removing an
+/// entry that was marked system a moment earlier, which the same account
+/// could always remove itself.
 fn refuse_protected(attributes: u32) -> Result<()> {
     if attributes & FILE_ATTRIBUTE_READONLY != 0 {
         return Err(FsError::ReadOnly);
@@ -802,12 +830,34 @@ fn filename(name: &OsStr) -> Result<Vec<u16>> {
     Ok(wide)
 }
 
+/// Extensions of virtual and optical disk images. The handle layer never sizes,
+/// lists or deletes these. Every name goes through [`validate_name`], so the
+/// enumeration, the open-by-name entry points and the scoped elevated helper
+/// all refuse exactly this list.
+const DISK_IMAGE_EXTENSIONS: &[&str] = &[
+    "vhd", "vhdx", "avhd", "avhdx", "vmdk", "vdi", "qcow2", "iso",
+];
+
+/// Whether the name ends in a disk image extension, compared as ASCII without
+/// regard to case. A name that is only the extension counts too.
+fn is_disk_image(name: &[u16]) -> bool {
+    let Some(dot) = name.iter().rposition(|&unit| unit == DOT) else {
+        return false;
+    };
+    let extension = &name[dot + 1..];
+    DISK_IMAGE_EXTENSIONS.iter().any(|candidate| {
+        extension.len() == candidate.len()
+            && extension
+                .iter()
+                .zip(candidate.bytes())
+                .all(|(&unit, byte)| {
+                    u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte))
+                })
+    })
+}
+
 fn validate_name(name: &[u16]) -> Result<()> {
-    if name.last_chunk::<5>().is_some_and(|suffix| {
-        suffix.iter().zip(b".vhdx").all(|(&unit, &byte)| {
-            u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte))
-        })
-    }) {
+    if is_disk_image(name) {
         return Err(FsError::UnsafeEntry);
     }
     if name.is_empty()

@@ -16,19 +16,25 @@
 //! never changed, and the disposition is the plain one with no flag that
 //! overrides a protection. Reparse points (links, junctions, mounts), cloud
 //! placeholders and offline data are opened without being followed and are
-//! never enumerated. `.vhdx` disk images and names Windows would reinterpret
-//! are left alone too, and the tree keeps every `.git` entry. A directory that
+//! never enumerated. Disk images (`.vhd`, `.vhdx`, `.avhd`, `.avhdx`, `.vmdk`,
+//! `.vdi`, `.qcow2`, `.iso`) and names Windows would reinterpret are left alone
+//! too, and the tree keeps every `.git` entry. All of these are kept the same
+//! way: the enumeration drops any record whose name fails the handle layer's
+//! name policy, so the cleaner is never handed the entry. A directory that
 //! still holds one of these cannot be deleted, so the root stays and the item
 //! reports a partial result.
 //!
 //! The bytes an item frees are summed from the allocation read on each handle
 //! that was disposed and whose name was then confirmed gone. A name that
 //! another hard link keeps alive frees nothing. Entries Windows refused for
-//! permission are never counted as freed. They are reported as needing
-//! elevation together with the bytes they still hold. Those bytes are the
-//! allocation the handle layer measured for each denied file. A directory
-//! Windows will not let this account list has no measured contents, so it adds
-//! its path and no bytes.
+//! access are never counted as freed. They are reported as denied, with the
+//! bytes they still hold, and the report says administrator rights may be
+//! needed rather than that they are, because Controlled folder access or
+//! security software can deny access too. Those bytes are the allocation the
+//! handle layer measured for each denied file. A directory Windows will not let
+//! this account list has no measured contents, so it adds its path and no
+//! bytes, and the held figure is then reported as a lower bound, or as unknown
+//! when nothing was measured, never as an exact zero.
 //!
 //! Cancellation is asked inside every directory enumeration, before every
 //! entry and immediately before every disposition. An item cancelled part way
@@ -73,12 +79,23 @@ const MAX_DISPLAY_CHARS: usize = 240;
 const MAX_MEASURE_WORKERS: usize = 4;
 
 /// The principal, home and root identities a scan sealed into its snapshot.
-#[derive(Debug)]
 pub(crate) struct Evidence {
     principal: Principal,
     profile: PathBuf,
     home: FileIdentity,
     items: HashMap<String, ItemEvidence>,
+}
+
+/// The evidence holds the account identifier and the profile path, and a
+/// snapshot that embeds it can reach a log or a panic message through `{:?}`.
+/// Neither is printed. Only the number of bound items is.
+impl std::fmt::Debug for Evidence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Evidence")
+            .field("items", &self.items.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Evidence {
@@ -455,6 +472,9 @@ struct Tally {
     in_use: u64,
     read_only: u64,
     protected: u64,
+    /// Entries the enumeration never handed out: links, placeholders, `.git`,
+    /// disk images and names Windows would reinterpret. They are untouched.
+    skipped: u64,
     changed: u64,
     denied: u64,
     other: u64,
@@ -486,6 +506,9 @@ struct Summary {
     root: Disposal,
     tally: Tally,
     denied_bytes: u64,
+    /// A denied directory could not be listed, so `denied_bytes` is a lower
+    /// bound and zero means the size is unknown.
+    denied_unmeasured: bool,
     denied_paths: Vec<String>,
     problem: Option<String>,
     cancelled: bool,
@@ -510,6 +533,7 @@ struct Ctx<'a, 'c> {
     root: Disposal,
     tally: Tally,
     denied_bytes: u64,
+    denied_unmeasured: bool,
     denied_paths: Vec<String>,
     problem: Option<String>,
     cancelled: bool,
@@ -528,6 +552,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
             root: Disposal::Kept,
             tally: Tally::default(),
             denied_bytes: 0,
+            denied_unmeasured: false,
             denied_paths: Vec::new(),
             problem: None,
             cancelled: false,
@@ -561,8 +586,9 @@ impl<'a, 'c> Ctx<'a, 'c> {
     }
 
     /// Record why an entry stayed. `bytes` is what the handle layer verified
-    /// the denied entry still holds.
-    fn refused(&mut self, error: &FsError, name: Option<&OsStr>, bytes: u64) {
+    /// the denied entry still holds, or `None` when it could not be measured,
+    /// as for a directory this account may not list.
+    fn refused(&mut self, error: &FsError, name: Option<&OsStr>, bytes: Option<u64>) {
         match classify(error) {
             Refusal::Gone => {}
             Refusal::InUse => self.tally.in_use += 1,
@@ -572,7 +598,10 @@ impl<'a, 'c> Ctx<'a, 'c> {
             Refusal::Cancelled => self.cancelled = true,
             Refusal::Denied => {
                 self.tally.denied += 1;
-                self.denied_bytes = self.denied_bytes.saturating_add(bytes);
+                match bytes {
+                    Some(bytes) => self.denied_bytes = self.denied_bytes.saturating_add(bytes),
+                    None => self.denied_unmeasured = true,
+                }
                 if self.denied_paths.len() < MAX_DISPLAY_PATHS {
                     let path = self.display(name);
                     self.denied_paths.push(path);
@@ -599,7 +628,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
         &mut self,
         result: Result<Removed, FsError>,
         name: Option<&OsStr>,
-        bytes: u64,
+        bytes: Option<u64>,
     ) -> Disposal {
         match result {
             Ok(removed) => {
@@ -621,7 +650,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
     /// the disposition.
     fn remove_file(&mut self, entries: &Entries<'_>, entry: &DirectoryEntry) -> bool {
         let result = entries.remove_file(entry, &|| self.control.cancelled());
-        self.settle(result, Some(&entry.name), held_bytes(entry))
+        self.settle(result, Some(&entry.name), Some(held_bytes(entry)))
             .is_gone()
     }
 
@@ -634,11 +663,13 @@ impl<'a, 'c> Ctx<'a, 'c> {
     ) -> Disposal {
         if let Some(error) = blocked {
             drop(dir);
-            self.refused(&error, name, 0);
+            // The directory was emptied through a list-only handle, so it holds
+            // no bytes of its own.
+            self.refused(&error, name, Some(0));
             return Disposal::Kept;
         }
         let result = dir.remove_self(&|| self.control.cancelled());
-        self.settle(result, name, 0)
+        self.settle(result, name, Some(0))
     }
 
     /// Clear and remove the bound root. `held` is what a denied file root
@@ -654,7 +685,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
             EntryKind::File => {
                 let result =
                     parent.remove_file(leaf, expected, false, &|| self.control.cancelled());
-                self.settle(result, None, held)
+                self.settle(result, None, Some(held))
             }
             EntryKind::Directory => match parent.open_removable(leaf, expected, false) {
                 Ok(Opened {
@@ -668,7 +699,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
                         Disposal::Kept
                     }
                 }
-                Err(error) => self.settle(Err(error), None, 0),
+                Err(error) => self.settle(Err(error), None, None),
             },
         };
     }
@@ -681,6 +712,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
             root: self.root,
             tally: self.tally,
             denied_bytes: self.denied_bytes,
+            denied_unmeasured: self.denied_unmeasured,
             denied_paths: self.denied_paths,
             problem: self.problem,
             cancelled: self.cancelled,
@@ -690,6 +722,8 @@ impl<'a, 'c> Ctx<'a, 'c> {
 
 struct Sweep {
     left: u64,
+    /// Entries this pass's enumeration dropped on purpose.
+    skipped: u64,
     finished: bool,
 }
 
@@ -701,35 +735,38 @@ fn clear_dir(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> bool {
         ctx.note("directory depth limit reached");
         return false;
     }
-    for _ in 0..MAX_VERIFY_PASSES {
-        let before = ctx.removed;
-        let swept = sweep(dir, depth, ctx);
-        if !swept.finished || swept.left > 0 {
-            return false;
+    let mut skipped = 0;
+    let cleared = 'passes: {
+        for _ in 0..MAX_VERIFY_PASSES {
+            let before = ctx.removed;
+            let swept = sweep(dir, depth, ctx);
+            // Every pass lists the same untouched entries again, so only the
+            // last pass is counted. That keeps each one counted once.
+            skipped = swept.skipped;
+            if !swept.finished || swept.left > 0 {
+                break 'passes false;
+            }
+            if ctx.removed == before {
+                break 'passes true;
+            }
         }
-        if ctx.removed == before {
-            return true;
-        }
-    }
-    false
+        false
+    };
+    ctx.tally.skipped = ctx.tally.skipped.saturating_add(skipped);
+    cleared
 }
 
 /// One enumeration pass. Each entry is visited once, so every refusal is
 /// counted once. Cancellation is asked before every directory record the
 /// enumeration reads, not only between entries.
 fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
-    // NTFS compares names with its own case table. The identity of the entry
-    // that answers to ".git" also protects any spelling this check misses.
-    let git = dir
-        .inspect(OsStr::new(".git"))
-        .ok()
-        .map(|meta| meta.identity);
     let mut entries = match dir.entries() {
         Ok(entries) => entries,
         Err(error) => {
-            ctx.refused(&error, None, 0);
+            ctx.refused(&error, None, None);
             return Sweep {
                 left: 1,
+                skipped: 0,
                 finished: false,
             };
         }
@@ -739,6 +776,7 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
         if ctx.halted() {
             return Sweep {
                 left,
+                skipped: entries.skipped(),
                 finished: false,
             };
         }
@@ -746,19 +784,25 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
             None => {
                 return Sweep {
                     left,
+                    skipped: entries.skipped(),
                     finished: true,
                 };
             }
             Some(Ok(entry)) => entry,
             Some(Err(error)) => {
-                ctx.refused(&error, None, 0);
+                ctx.refused(&error, None, None);
                 return Sweep {
                     left: left + 1,
+                    skipped: entries.skipped(),
                     finished: false,
                 };
             }
         };
-        if is_git(&entry.name) || git == Some(entry.identity) {
+        // The enumeration never returns a `.git` name, because it drops every
+        // name that fails the handle layer's name policy (see
+        // `Entries::next_entry`). This only checks that contract again at the
+        // point of deletion.
+        if is_git(&entry.name) {
             ctx.tally.protected += 1;
             left += 1;
             continue;
@@ -780,12 +824,27 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
                         false
                     }
                 }
-                Err(error) => ctx.settle(Err(error), Some(&entry.name), 0).is_gone(),
+                Err(error) => ctx.settle(Err(error), Some(&entry.name), None).is_gone(),
             },
         };
         if !gone {
             left += 1;
         }
+    }
+}
+
+/// The bytes still held, said as measured. A directory this account could not
+/// list may hold more than was measured, so then the figure is a lower bound,
+/// and with nothing measured the size is unknown rather than zero.
+fn held_text(bytes: u64, exact: bool) -> String {
+    let size = match bytes {
+        1 => "1 byte".to_owned(),
+        bytes => format!("{bytes} bytes"),
+    };
+    match (exact, bytes) {
+        (true, _) => size,
+        (false, 0) => "an unknown size".to_owned(),
+        (false, _) => format!("at least {size}"),
     }
 }
 
@@ -802,6 +861,7 @@ struct ItemState {
     freed_unverified: bool,
     tally: Tally,
     denied_bytes: u64,
+    denied_unmeasured: bool,
     denied_paths: Vec<String>,
     problem: Option<String>,
 }
@@ -820,10 +880,12 @@ impl ItemState {
         self.tally.in_use += summary.tally.in_use;
         self.tally.read_only += summary.tally.read_only;
         self.tally.protected += summary.tally.protected;
+        self.tally.skipped += summary.tally.skipped;
         self.tally.changed += summary.tally.changed;
         self.tally.denied += summary.tally.denied;
         self.tally.other += summary.tally.other;
         self.denied_bytes = self.denied_bytes.saturating_add(summary.denied_bytes);
+        self.denied_unmeasured |= summary.denied_unmeasured;
         for path in &summary.denied_paths {
             if self.denied_paths.len() < MAX_DISPLAY_PATHS {
                 self.denied_paths.push(path.clone());
@@ -883,11 +945,11 @@ impl ItemState {
             ("in use", self.tally.in_use),
             ("read-only", self.tally.read_only),
             (
-                "protected (links, placeholders, system entries, .git or disk images)",
-                self.tally.protected,
+                "protected or skipped (links, placeholders, system, .git, disk images, unsupported names)",
+                self.tally.protected.saturating_add(self.tally.skipped),
             ),
             ("changed during cleanup", self.tally.changed),
-            ("denied by permissions", self.tally.denied),
+            ("access denied by Windows", self.tally.denied),
             ("failed", self.tally.other),
         ]
         .into_iter()
@@ -908,12 +970,11 @@ impl ItemState {
             parts.push("a root is still present after cleanup".to_owned());
         }
         if self.tally.denied > 0 {
+            // Controlled folder access or security software can also deny
+            // access, so this does not claim that administrator rights fix it.
             parts.push(format!(
-                "needs admin: {} still held",
-                match self.denied_bytes {
-                    1 => "1 byte".to_owned(),
-                    bytes => format!("{bytes} bytes"),
-                }
+                "Windows denied access (administrator rights may be needed): {} still held",
+                held_text(self.denied_bytes, !self.denied_unmeasured)
             ));
         }
         if let Some(reason) = self.skipped.first() {
@@ -944,6 +1005,7 @@ impl ItemState {
             elevation: (self.tally.denied > 0).then_some(Elevation {
                 paths: self.denied_paths,
                 bytes: self.denied_bytes,
+                bytes_exact: !self.denied_unmeasured,
             }),
         }
     }
@@ -1004,6 +1066,7 @@ mod tests {
             root,
             tally: Tally::default(),
             denied_bytes: 0,
+            denied_unmeasured: false,
             denied_paths: Vec::new(),
             problem: None,
             cancelled: false,
@@ -1021,15 +1084,15 @@ mod tests {
             ctx.refused(
                 &identity_error(ERROR_ACCESS_DENIED),
                 Some(OsStr::new(&format!("f{index}"))),
-                100,
+                Some(100),
             );
         }
-        ctx.refused(&FsError::ReadOnly, Some(OsStr::new("ro")), 5_000);
-        ctx.refused(&FsError::SystemEntry, Some(OsStr::new("sys")), 5_000);
+        ctx.refused(&FsError::ReadOnly, Some(OsStr::new("ro")), Some(5_000));
+        ctx.refused(&FsError::SystemEntry, Some(OsStr::new("sys")), Some(5_000));
         ctx.refused(
             &identity_error(ERROR_SHARING_VIOLATION),
             Some(OsStr::new("busy")),
-            5_000,
+            Some(5_000),
         );
         // One verified removal frees its own bytes and nothing else.
         ctx.record(Removed {
@@ -1054,9 +1117,73 @@ mod tests {
         assert_eq!(report.freed_bytes, Some(4096));
         let elevation = report.elevation.expect("held bytes are reported");
         assert_eq!(elevation.bytes, 100 * (MAX_DISPLAY_PATHS as u64 + 4));
+        assert!(elevation.bytes_exact, "every denied file was measured");
         let detail = report.detail.unwrap();
         assert!(detail.starts_with("partial: removed 1 entry"), "{detail}");
-        assert!(detail.contains("needs admin"), "{detail}");
+        assert!(
+            detail.contains(
+                "Windows denied access (administrator rights may be needed): 1200 bytes still held"
+            ),
+            "{detail}"
+        );
+        assert!(detail.contains("12 access denied by Windows"), "{detail}");
+    }
+
+    fn denied_report(denied_bytes: u64, unmeasured: bool) -> ItemReport {
+        let mut progress = |_: u64, _: Option<u64>| {};
+        let cancel = CancellationToken::default();
+        let mut control = Control::new(&cancel, &mut progress);
+        let mut ctx = Ctx::new(&mut control, "root".to_owned(), None);
+        if denied_bytes > 0 {
+            ctx.refused(
+                &identity_error(ERROR_ACCESS_DENIED),
+                Some(OsStr::new("file")),
+                Some(denied_bytes),
+            );
+        }
+        if unmeasured {
+            // A directory this account may not list holds an unknown size.
+            ctx.refused(
+                &identity_error(ERROR_ACCESS_DENIED),
+                Some(OsStr::new("dir")),
+                None,
+            );
+        }
+        let mut state = ItemState::default();
+        state.absorb(&Summary {
+            root: Disposal::Kept,
+            ..ctx.finish()
+        });
+        state.report()
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_listed_makes_the_held_bytes_a_lower_bound_or_unknown() {
+        let measured = denied_report(4096, false);
+        let elevation = measured.elevation.expect("denied entries are reported");
+        assert_eq!((elevation.bytes, elevation.bytes_exact), (4096, true));
+        assert!(
+            measured.detail.unwrap().contains(": 4096 bytes still held"),
+            "an exact figure is stated plainly"
+        );
+
+        let lower = denied_report(4096, true);
+        let elevation = lower.elevation.expect("denied entries are reported");
+        assert_eq!((elevation.bytes, elevation.bytes_exact), (4096, false));
+        assert!(
+            lower
+                .detail
+                .unwrap()
+                .contains(": at least 4096 bytes still held"),
+            "a lower bound says so"
+        );
+
+        let unknown = denied_report(0, true);
+        let elevation = unknown.elevation.expect("denied entries are reported");
+        assert_eq!((elevation.bytes, elevation.bytes_exact), (0, false));
+        let detail = unknown.detail.unwrap();
+        assert!(detail.contains(": an unknown size still held"), "{detail}");
+        assert!(!detail.contains("0 bytes"), "{detail}");
     }
 
     #[test]
@@ -1153,7 +1280,7 @@ mod tests {
         let cancel = CancellationToken::default();
         let mut control = Control::new(&cancel, &mut progress);
         let mut ctx = Ctx::new(&mut control, "root".to_owned(), None);
-        ctx.refused(&FsError::Cancelled, None, 0);
+        ctx.refused(&FsError::Cancelled, None, Some(0));
         assert!(ctx.halted(), "a cancelled disposition stops the item");
         assert_eq!(ctx.removed, 0, "a refused disposition removes nothing");
     }
@@ -1181,6 +1308,28 @@ mod tests {
         assert!(ItemEvidence::new(vec![]).is_none());
         assert!(ItemEvidence::new(vec![root(), None]).is_none());
         assert!(ItemEvidence::new((0..=MAX_ROOTS_PER_ITEM).map(|_| root()).collect()).is_none());
+    }
+
+    #[test]
+    fn debug_output_never_carries_the_account_or_the_profile_path() {
+        let evidence = Evidence::new(
+            Principal::test_value(&[1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 171, 172, 173]),
+            PathBuf::from(r"D:\fixture-home\profile-marker"),
+            FileIdentity::test_value(7),
+            HashMap::new(),
+        );
+        let snapshot = crate::run::ScanSnapshot::new("scan".to_owned(), Vec::new())
+            .with_sealed(crate::live::Sealed::new(evidence));
+        for shown in [format!("{snapshot:?}"), format!("{snapshot:#?}")] {
+            assert!(shown.contains("Evidence"), "{shown}");
+            assert!(!shown.contains("profile-marker"), "{shown}");
+            assert!(!shown.contains("fixture-home"), "{shown}");
+            assert!(!shown.contains("171"), "{shown}");
+        }
+        assert_eq!(
+            format!("{:?}", Principal::test_value(&[1, 2, 3])),
+            "Principal(<redacted>)"
+        );
     }
 
     #[test]

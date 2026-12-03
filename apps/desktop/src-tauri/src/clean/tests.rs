@@ -389,6 +389,10 @@ fn the_report_sums_what_the_core_freed_and_flags_unsized_removals() {
     assert_eq!(report.freed_bytes, 3500);
     assert!(report.freed_exact);
     assert_eq!(report.held_bytes, 0);
+    assert!(
+        report.held_exact,
+        "nothing was denied, so nothing is unknown"
+    );
     let bun = &report.items[0];
     assert_eq!((bun.id.as_str(), bun.label.as_str()), ("bun", "BUN"));
     assert_eq!(bun.scanned_bytes, 4096);
@@ -419,6 +423,7 @@ fn needs_admin_entries_are_reported_with_bounded_display_paths_and_never_counted
             item_id: "cargo".to_owned(),
             paths: paths.clone(),
             bytes: 7777,
+            bytes_exact: false,
         });
         events(cleaned("cargo", Some(100), CleanOutcome::NeedsElevation));
         Ok(())
@@ -427,8 +432,10 @@ fn needs_admin_entries_are_reported_with_bounded_display_paths_and_never_counted
     let report = result.unwrap();
     assert_eq!(report.freed_bytes, 100);
     assert_eq!(report.held_bytes, 7777);
+    assert!(!report.held_exact, "a lower bound stays a lower bound");
     let held = report.items[0].held.as_ref().unwrap();
     assert_eq!(held.bytes, 7777);
+    assert!(!held.bytes_exact);
     assert_eq!(held.paths.len(), MAX_HELD_PATHS);
     assert_eq!(held.paths_omitted, 7);
     assert_eq!(report.items[0].outcome, CleanOutcome::NeedsElevation);

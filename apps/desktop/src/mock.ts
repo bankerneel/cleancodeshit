@@ -111,7 +111,7 @@ export async function replayClean(
       const held = !dryRun && item_id === "cargo";
       const bytes = totals.allocated_bytes ?? totals.logical_bytes;
       events.push({ type: "clean_progress", run_id, item_id, entries_done: totals.entries, entries_total: totals.entries });
-      if (held) events.push({ type: "needs_elevation", run_id, item_id, bytes, paths: [] });
+      if (held) events.push({ type: "needs_elevation", run_id, item_id, bytes, bytes_exact: true, paths: [] });
       const freed_bytes = held || dryRun ? 0 : bytes;
       freed += freed_bytes;
       events.push({

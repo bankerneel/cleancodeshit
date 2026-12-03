@@ -19,12 +19,18 @@
 //! - `Cleaned`: every bound root was removed and each removed name was
 //!   confirmed gone after its handle closed.
 //! - `Skipped`: nothing was touched. The detail names the reason.
-//! - `NeedsElevation`: Windows denied permission for at least one entry. The
+//! - `NeedsElevation`: Windows denied access to at least one entry. Controlled
+//!   folder access or security software can cause that as well as permissions,
+//!   so it is not proof that administrator rights would help. The
 //!   `NeedsElevation` event lists display paths and the verified bytes those
-//!   entries still hold. They are never counted as freed.
+//!   entries still hold. They are never counted as freed. A directory this
+//!   account cannot list has no measured contents, so then `bytes_exact` is
+//!   false and `bytes` is a lower bound, with zero meaning unknown.
 //! - `Failed`: some entries remain, because they are in use, read only,
-//!   system, protected (links, placeholders, `.git`, disk images) or changed
-//!   during the run. Everything else under the root was still removed.
+//!   system, protected or skipped (links, placeholders, `.git`, disk images,
+//!   unsupported names) or changed during the run. Everything else under the
+//!   root was still removed. A scan reports how many such entries its size
+//!   leaves out, and the clean counts the same ones as left in place.
 //! - `Cancelled`: cancellation was observed inside the item or before it began,
 //!   including inside a directory enumeration and immediately before a
 //!   disposition. Entries already removed stay removed and are reported.
@@ -206,6 +212,9 @@ impl ItemReport {
 pub(crate) struct Elevation {
     pub paths: Vec<String>,
     pub bytes: u64,
+    /// False when a denied directory could not be listed, so `bytes` is a
+    /// lower bound and zero means the size is unknown.
+    pub bytes_exact: bool,
 }
 
 fn refused(message: &str) -> RunError {
@@ -560,12 +569,18 @@ fn execute<B: LiveBackend>(
             detail,
             elevation,
         } = report;
-        if let Some(Elevation { paths, bytes }) = elevation {
+        if let Some(Elevation {
+            paths,
+            bytes,
+            bytes_exact,
+        }) = elevation
+        {
             events(Event::NeedsElevation {
                 run_id: run_id.to_owned(),
                 item_id: item_id.clone(),
                 paths,
                 bytes,
+                bytes_exact,
             });
         }
         events(Event::ItemCleaned {
@@ -1130,6 +1145,7 @@ mod tests {
                 elevation: Some(Elevation {
                     paths: vec!["AppData\\x".to_owned()],
                     bytes: 4096,
+                    bytes_exact: false,
                 }),
             }
         }
@@ -1146,7 +1162,11 @@ mod tests {
         assert!(matches!(
             outcome.events.as_slice(),
             [
-                Event::NeedsElevation { bytes: 4096, .. },
+                Event::NeedsElevation {
+                    bytes: 4096,
+                    bytes_exact: false,
+                    ..
+                },
                 Event::ItemCleaned {
                     outcome: CleanOutcome::NeedsElevation,
                     freed_bytes: Some(8192),

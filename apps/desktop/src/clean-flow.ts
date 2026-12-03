@@ -14,6 +14,13 @@ export function formatSize(value: number | null | undefined): string {
   return `${sizeFormat.format(value / 1024 ** unit)} ${units[unit]}`;
 }
 
+// Bytes Windows denied access to. A denied directory this account could not list was never
+// measured, so the figure is a lower bound, and with nothing measured the size is unknown.
+export function formatHeld(bytes: number, exact: boolean): string {
+  if (exact) return formatSize(bytes);
+  return bytes > 0 ? `at least ${formatSize(bytes)}` : "unknown size";
+}
+
 // What the backend reports. Mirrors src-tauri/src/clean.rs.
 export interface PlanItem { id: string; cleanable: boolean; reason: string | null }
 export interface CleanPlan {
@@ -24,7 +31,9 @@ export interface CleanPlan {
 }
 export interface Consent { confirmed: boolean; typed: string | null }
 export interface CleanRequest { scan_id: string; run_id: string; item_ids: string[]; consent: Consent }
-export interface HeldEntries { bytes: number; paths: string[]; paths_omitted: number }
+// `bytes_exact` is false when a denied directory could not be listed, so `bytes` is a lower bound
+// and zero means the size is unknown.
+export interface HeldEntries { bytes: number; bytes_exact: boolean; paths: string[]; paths_omitted: number }
 export interface ReportItem {
   id: string;
   label: string;
@@ -41,6 +50,7 @@ export interface CleanReport {
   freed_bytes: number;
   freed_exact: boolean;
   held_bytes: number;
+  held_exact: boolean;
   items: ReportItem[];
 }
 export interface CleanFailure { kind: string; message: string; rescan: boolean }
@@ -107,6 +117,7 @@ export interface ProgressRow {
   outcome: CleanOutcome | null;
   freed: number | null;
   held: number | null;
+  heldExact: boolean;
 }
 
 export interface ResultRow {
@@ -122,6 +133,7 @@ export interface ResultRow {
 
 export interface AdminRow extends ResultRow {
   heldBytes: number;
+  heldExact: boolean;
   paths: string[];
   pathsOmitted: number;
 }
@@ -138,7 +150,7 @@ export interface ResultSummary {
   headline: string;
   removed: ResultRow[];
   leftInPlace: ResultRow[];
-  needsAdmin: { rows: AdminRow[]; count: number; heldBytes: number; sentence: string };
+  needsAdmin: { rows: AdminRow[]; count: number; heldBytes: number; heldExact: boolean; sentence: string };
 }
 
 function resultRow(item: ReportItem): ResultRow {
@@ -157,7 +169,7 @@ export function summarize(report: CleanReport): ResultSummary {
   for (const item of report.items) {
     if (item.held || item.outcome === "needs_elevation") {
       admin.push({
-        ...resultRow(item), heldBytes: item.held?.bytes ?? 0,
+        ...resultRow(item), heldBytes: item.held?.bytes ?? 0, heldExact: item.held?.bytes_exact ?? false,
         paths: item.held?.paths ?? [], pathsOmitted: item.held?.paths_omitted ?? 0,
       });
     } else if (item.outcome === "cleaned") {
@@ -175,12 +187,13 @@ export function summarize(report: CleanReport): ResultSummary {
   const figure = none ? null : freedText;
   const headline = figure === null ? lead : `${lead} ${figure}`;
   const heldBytes = admin.reduce((sum, row) => sum + row.heldBytes, 0);
+  const heldExact = admin.every(row => row.heldExact);
   return {
     cancelled, freedBytes: report.freed_bytes, freedExact: report.freed_exact, freedText, lead, figure, headline,
     removed, leftInPlace,
     needsAdmin: {
-      rows: admin, count: admin.length, heldBytes,
-      sentence: `Needs admin: ${admin.length} item${admin.length === 1 ? "" : "s"}, ${formatSize(heldBytes)} still held`,
+      rows: admin, count: admin.length, heldBytes, heldExact,
+      sentence: `Windows denied access: ${admin.length} item${admin.length === 1 ? "" : "s"}, ${formatHeld(heldBytes, heldExact)} still held`,
     },
   };
 }
@@ -210,7 +223,7 @@ export const idle: FlowState = { phase: "idle" };
 function startRows(plan: ConfirmPlan): ProgressRow[] {
   return plan.rows.map(row => ({
     id: row.id, label: row.label, status: "waiting", entriesDone: null, entriesTotal: null,
-    outcome: null, freed: null, held: null,
+    outcome: null, freed: null, held: null, heldExact: true,
   }));
 }
 
@@ -229,7 +242,10 @@ function applyEvents(state: Extract<FlowState, { phase: "running" }>, events: re
       current = row.id;
     } else if (event.type === "needs_elevation") {
       const row = find(event.item_id);
-      if (row) row.held = event.bytes;
+      if (row) {
+        row.held = event.bytes;
+        row.heldExact = event.bytes_exact;
+      }
     } else if (event.type === "item_cleaned") {
       const row = find(event.item_id);
       if (!row || row.status === "done") continue;
@@ -297,7 +313,7 @@ export function rowStatusText(row: ProgressRow): string {
   }
   switch (row.outcome) {
     case "cleaned": return row.freed === null ? "Cleaned" : `Freed ${formatSize(row.freed)}`;
-    case "needs_elevation": return `Needs admin, ${formatSize(row.held)} held`;
+    case "needs_elevation": return `Windows denied access, ${formatHeld(row.held ?? 0, row.heldExact)} held`;
     case "cancelled": return "Not cleaned";
     case "failed": return "Some entries left in place";
     default: return "Left in place";

@@ -1015,7 +1015,7 @@ roots = [{ root = "npm_cache", path = "_npx", overrides = ["npm_config_cache"] }
 [windows.docs]
 section = "Windows planning group: package, build and browser caches"
 path = '%LOCALAPPDATA%\npm-cache\_npx. The npm cache setting or npm_config_cache can select another approved root inside the home'
-action = 'Remove only the verified _npx downloaded-tool folder'
+action = 'Remove the whole _npx downloaded-tool folder with everything in it, as the Bash cleaner does with rm -rf'
 sources = [
   { label = "npm cache", url = "https://docs.npmjs.com/cli/v11/commands/npm-cache" },
   { label = "npm cache configuration", url = "https://docs.npmjs.com/cli/v11/using-npm/config#cache" },
@@ -1069,7 +1069,7 @@ roots = [{ root = "home", path = ".bun/install/cache", overrides = ["BUN_INSTALL
 [windows.docs]
 section = "Windows planning group: package, build and browser caches"
 path = '%USERPROFILE%\.bun\install\cache. BUN_INSTALL_CACHE_DIR can select another approved root'
-action = 'Remove the verified global install cache only'
+action = 'Remove the whole global install cache folder with everything in it, as the Bash cleaner does with rm -rf'
 sources = [
   { label = "Bun global cache", url = "https://bun.com/docs/pm/global-cache" },
 ]
@@ -1154,7 +1154,7 @@ roots = [{ root = "local_app_data", path = "ms-playwright", overrides = ["PLAYWR
 [windows.docs]
 section = "Windows planning group: package, build and browser caches"
 path = '%LOCALAPPDATA%\ms-playwright. PLAYWRIGHT_BROWSERS_PATH can select another approved global root'
-action = 'Remove known downloaded browser revisions under the verified global root only. Project-local installs are outside this item'
+action = 'Remove the whole global browser folder with everything in it, as the Bash cleaner does with rm -rf. Project-local installs are outside this item'
 sources = [
   { label = "Playwright browser locations", url = "https://playwright.dev/docs/browsers#managing-browser-binaries" },
 ]
@@ -1242,7 +1242,7 @@ roots = [{ root = "home", path = ".cargo/registry/cache", overrides = ["CARGO_HO
 [windows.docs]
 section = "Windows planning group: package, build and browser caches"
 path = '%USERPROFILE%\.cargo\registry\cache. CARGO_HOME can relocate the root inside the home'
-action = 'Remove crate archives only. Preserve registry sources, binaries and credentials'
+action = 'Remove the whole registry cache folder with everything in it, as the Bash cleaner does with rm -rf. Preserve registry sources, binaries and credentials, which live outside it'
 sources = [
   { label = "Cargo home", url = "https://doc.rust-lang.org/cargo/guide/cargo-home.html" },
 ]
@@ -1541,7 +1541,7 @@ roots = [{ root = "home", path = ".codex/log", overrides = ["CODEX_HOME"] }]
 [windows.docs]
 section = "Windows planning group: editors, agents, models and system storage"
 path = '%USERPROFILE%\.codex\log or CODEX_HOME\log'
-action = 'Remove CLI log files only. Preserve auth, SQLite state, memories, skills and config'
+action = 'Remove the whole log folder with everything in it, as the Bash cleaner does with rm -rf. Preserve auth, SQLite state, memories, skills and config, which live outside it'
 sources = [
   { label = "Codex environment variables", url = "https://developers.openai.com/codex/config-file/environment-variables/" },
   { label = "Codex advanced configuration", url = "https://developers.openai.com/codex/config-advanced/" },
@@ -1598,7 +1598,7 @@ roots = [{ root = "home", path = ".copilot/logs", overrides = ["COPILOT_HOME"] }
 [windows.docs]
 section = "Windows planning group: editors, agents, models and system storage"
 path = '%USERPROFILE%\.copilot\logs or COPILOT_HOME\logs'
-action = 'Remove process and extension logs only. Preserve session state and databases'
+action = 'Remove the whole logs folder with everything in it, as the Bash cleaner does with rm -rf. Preserve session state and databases, which live outside it'
 sources = [
   { label = "Copilot CLI configuration directory", url = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference" },
 ]
@@ -1615,7 +1615,7 @@ roots = [{ root = "data_home", path = "opencode/log" }]
 [windows.docs]
 section = "Windows planning group: editors, agents, models and system storage"
 path = '%USERPROFILE%\.local\share\opencode\log under the approved home. Validate the Windows root before enabling'
-action = 'Remove log files only after review. Preserve opencode.db, auth, config and state'
+action = 'Remove the whole log folder with everything in it, as the Bash cleaner does with rm -rf. Preserve opencode.db, auth, config and state, which live outside it'
 sources = [
   { label = "OpenCode troubleshooting", url = "https://opencode.ai/docs/troubleshooting/" },
 ]

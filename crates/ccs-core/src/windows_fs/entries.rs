@@ -6,7 +6,7 @@ use std::os::windows::io::OwnedHandle;
 use crate::run::CancellationToken;
 
 use super::{
-    Directory, DirectoryEntry, EntryMetadata, FileIdentity, FsError, Opened, Removed, Result,
+    DOT, Directory, DirectoryEntry, EntryMetadata, FileIdentity, FsError, Opened, Removed, Result,
     ensure_standard_user, entry_kind, is_git_component, is_unsafe_attributes, sys, validate_name,
 };
 
@@ -20,6 +20,8 @@ pub struct Entries<'a> {
     offset: Option<usize>,
     restart: bool,
     finished: bool,
+    /// Records this enumeration dropped on purpose. See [`Entries::skipped`].
+    skipped: u64,
 }
 
 impl<'a> Entries<'a> {
@@ -31,7 +33,20 @@ impl<'a> Entries<'a> {
             offset: None,
             restart: true,
             finished: false,
+            skipped: 0,
         }
+    }
+
+    /// How many directory records this enumeration dropped so far because the
+    /// cleaner must not touch them: reparse points, offline data and
+    /// placeholders, names that fail the name policy (`.git`, disk images,
+    /// trailing dots or spaces, DOS device names) and entries that proved
+    /// unsafe when opened. The `.` and `..` records and entries that vanished
+    /// are not counted. These entries are in the directory but are neither
+    /// sized nor returned, so a caller can tell the size it measured leaves them
+    /// out and that they stay in place.
+    pub(crate) fn skipped(&self) -> u64 {
+        self.skipped
     }
 
     /// The next entry, asking `stop` before every directory record and before
@@ -52,6 +67,21 @@ impl<'a> Entries<'a> {
         result.transpose()
     }
 
+    /// Read the next record that is safe to hand out.
+    ///
+    /// A record is dropped, never returned, when its attributes mark it as a
+    /// reparse point, offline data or a recall placeholder, when its name fails
+    /// [`validate_name`], or when opening it by that name proves it unsafe.
+    /// `validate_name` rejects `.git` in any ASCII case, a disk image extension,
+    /// a trailing dot or space, a DOS device name and any reserved character.
+    /// This is the one place that keeps every `.git` out of a cleanup: the
+    /// cleaner can only act on entries this iterator returns, and
+    /// [`lookup`] refuses a `.git` record again if one is asked for by name.
+    ///
+    /// An entry that vanishes between its directory record and the verified
+    /// open was deleted or renamed by someone else. It is skipped, because there
+    /// is nothing left to clean and the caller's fresh listing confirms the
+    /// directory is empty.
     fn next_entry(&mut self, stop: &dyn Fn() -> bool) -> Result<Option<DirectoryEntry>> {
         loop {
             if stop() {
@@ -77,17 +107,28 @@ impl<'a> Entries<'a> {
                 .ok_or(FsError::InvalidDirectoryRecord)?;
             let record = Record::parse(batch)?;
             self.offset = record.next.map(|next| offset + next);
+            let name: Vec<_> = record.name_units().collect();
+            if matches!(name.as_slice(), [DOT] | [DOT, DOT]) {
+                continue;
+            }
             let Some(expected) = record.metadata(self.directory.identity().volume) else {
+                self.skipped = self.skipped.saturating_add(1);
                 continue;
             };
-            let name: Vec<_> = record.name_units().collect();
             if validate_name(&name).is_err() {
+                self.skipped = self.skipped.saturating_add(1);
                 continue;
             }
             let (actual, logical_bytes, allocated_bytes) =
                 match self.directory.measure_component(&name, true) {
                     Ok(measured) => measured,
-                    Err(FsError::UnsafeEntry) => continue,
+                    Err(FsError::UnsafeEntry) => {
+                        self.skipped = self.skipped.saturating_add(1);
+                        continue;
+                    }
+                    Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 };
             if actual != expected {

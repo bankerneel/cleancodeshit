@@ -117,7 +117,12 @@ pub enum Event {
         run_id: String,
         item_id: String,
         paths: Vec<String>,
+        /// Bytes the denied entries still hold, as far as they were measured.
         bytes: u64,
+        /// False when a denied directory could not be listed. Then `bytes` is
+        /// a lower bound, and zero means the size is unknown.
+        #[serde(default)]
+        bytes_exact: bool,
     },
     Done {
         run_id: String,

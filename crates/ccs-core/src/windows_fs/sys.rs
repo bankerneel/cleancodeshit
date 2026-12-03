@@ -6,6 +6,7 @@ use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -46,7 +47,35 @@ const SL_RESTART_SCAN: u32 = 0x01;
 const SL_RETURN_ON_DISK_ENTRIES_ONLY: u32 = 0x08;
 const SL_NO_CURSOR_UPDATE_QUERY: u32 = 0x10;
 
+/// Set once the process token passed every check in [`check_process_token`].
+/// That token's elevation, type, user and group membership are fixed when the
+/// process starts, so one pass holds for the life of the process. Only a pass is
+/// remembered, so a refusal is asked again every time.
+static PROCESS_TOKEN_STANDARD: AtomicBool = AtomicBool::new(false);
+
+/// How many times the full process token check ran. Tests use it to show the
+/// check is not repeated for every entry.
+#[cfg(test)]
+pub(super) static PROCESS_TOKEN_CHECKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Refuse an elevated, system or impersonating caller.
+///
+/// Impersonation belongs to a thread and can start at any time, so it is asked
+/// on every call. The process token cannot change, so the longer check of it
+/// runs once and its pass is remembered, which keeps a cleanup of a very large
+/// tree from repeating it for every entry.
 pub(super) fn standard_user() -> Result<()> {
+    reject_impersonation()?;
+    if PROCESS_TOKEN_STANDARD.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    check_process_token()?;
+    PROCESS_TOKEN_STANDARD.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn reject_impersonation() -> Result<()> {
     let mut token = null_mut();
     // SAFETY: The pseudo-handles are valid for the current process/thread. Each
     // output is a writable HANDLE and a successful call gives us ownership.
@@ -58,6 +87,13 @@ pub(super) fn standard_user() -> Result<()> {
     if error.raw_os_error() != Some(ERROR_NO_TOKEN as i32) {
         return Err(error.into());
     }
+    Ok(())
+}
+
+fn check_process_token() -> Result<()> {
+    #[cfg(test)]
+    PROCESS_TOKEN_CHECKS.fetch_add(1, Ordering::Relaxed);
+    let mut token = null_mut();
     // SAFETY: The process pseudo-handle is valid and token is a writable output.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error().into());

@@ -439,7 +439,9 @@ fn direct_clean_removes_only_verified_roots_and_preserves_protected_entries() {
     let (outcome, freed, detail) = item_event(&run.events, "copilot_logs");
     assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
     assert!(detail.starts_with("partial: removed 4 entries"), "{detail}");
-    assert!(detail.contains("1 protected"), "{detail}");
+    // The `.git` directory and the junction are never handed out, and the
+    // logs directory stays because it still holds them.
+    assert!(detail.contains("3 protected or skipped"), "{detail}");
     assert!(freed.is_some_and(|bytes| bytes >= 3 * 8192), "{freed:?}");
     f.assert_gone(".copilot/logs/a.log");
     f.assert_gone(".copilot/logs/sub");
@@ -781,14 +783,15 @@ fn evidence_from_another_home_is_refused() {
     other_home.assert_intact(".bun/install/cache/two.bin", &[2; 4096]);
 }
 
-fn needs_elevation(events: &[Event], id: &str) -> (Vec<String>, u64) {
+fn needs_elevation(events: &[Event], id: &str) -> (Vec<String>, u64, bool) {
     let mut found = events.iter().filter_map(|event| match event {
         Event::NeedsElevation {
             item_id,
             paths,
             bytes,
+            bytes_exact,
             ..
-        } if item_id == id => Some((paths.clone(), *bytes)),
+        } if item_id == id => Some((paths.clone(), *bytes, *bytes_exact)),
         _ => None,
     });
     let first = found
@@ -821,10 +824,17 @@ fn acl_denied_entries_are_reported_as_needing_admin_and_never_counted_as_freed()
 
     let (outcome, freed, detail) = item_event(&run.events, "bun");
     assert_eq!(outcome, CleanOutcome::NeedsElevation, "{detail}");
-    assert!(detail.contains("1 denied by permissions"), "{detail}");
-    assert!(detail.contains("needs admin"), "{detail}");
+    assert!(detail.contains("1 access denied by Windows"), "{detail}");
+    assert!(
+        detail.contains("Windows denied access (administrator rights may be needed)"),
+        "{detail}"
+    );
 
-    let (paths, held) = needs_elevation(&run.events, "bun");
+    let (paths, held, exact) = needs_elevation(&run.events, "bun");
+    assert!(
+        exact,
+        "the denied file was measured, so its bytes are exact"
+    );
     assert_eq!(paths, [r".bun\install\cache\locked\denied.bin"]);
     assert!(
         held >= 8192,
@@ -1153,4 +1163,195 @@ fn a_second_run_on_the_same_home_is_refused_while_the_first_holds_it() {
     // The lock is gone with the first run.
     let after = confirmed(&f, &snapshot, ids(&["bun"]));
     assert!(after.result.is_ok(), "{:?}", after.result);
+}
+
+#[test]
+fn a_hard_link_to_a_git_file_never_deletes_its_content_and_a_git_directory_stays() {
+    let f = Fixture::new();
+    f.write(".bun/install/cache/plain.bin", &[1; 8192]);
+    // A gitfile, as a worktree or submodule keeps, and a second name for it.
+    f.write(".bun/install/cache/.git", b"gitdir: ../elsewhere");
+    fs::hard_link(
+        f.path(".bun/install/cache/.git"),
+        f.path(".bun/install/cache/linked-git"),
+    )
+    .expect("hard link the git file under another name");
+    f.write(".bun/install/cache/sub/.GIT/config", b"[core]");
+    f.write(".bun/install/cache/sub/other.bin", &[2; 4096]);
+    let snapshot = scan(&f, &["bun"]);
+    assert_eq!(scanned(&snapshot, "bun").status, ItemStatus::Complete);
+
+    let run = confirmed(&f, &snapshot, ids(&["bun"]));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+    assert!(detail.starts_with("partial: "), "{detail}");
+
+    // Every .git entry keeps its content, in any case, and so does its parent.
+    f.assert_intact(".bun/install/cache/.git", b"gitdir: ../elsewhere");
+    f.assert_intact(".bun/install/cache/sub/.GIT/config", b"[core]");
+    f.assert_present(".bun/install/cache");
+    f.assert_present(".bun/install/cache/sub");
+    // Ordinary neighbours are removed.
+    f.assert_gone(".bun/install/cache/plain.bin");
+    f.assert_gone(".bun/install/cache/sub/other.bin");
+    // The extra name is only a name. Removing it may not touch the content, and
+    // keeping it must leave the same bytes.
+    let link = f.path(".bun/install/cache/linked-git");
+    if link.exists() {
+        assert_eq!(fs::read(&link).unwrap(), b"gitdir: ../elsewhere");
+    }
+}
+
+#[test]
+fn a_file_that_vanishes_mid_clean_does_not_abort_its_directory() {
+    let f = Fixture::new();
+    for index in 0..30 {
+        f.write(&format!(".bun/install/cache/f{index:02}.bin"), &[1; 4096]);
+    }
+    f.write(".bun/install/cache/sub/inner.bin", &[2; 4096]);
+    f.write(".bun/keep.txt", b"sibling");
+    let snapshot = scan(&f, &["bun"]);
+
+    let vanished = Cell::new(false);
+    let run = clean(
+        &f,
+        &snapshot,
+        ids(&["bun"]),
+        Confirmation::Confirmed,
+        &CancellationToken::default(),
+        |event| {
+            // The first removal has happened, so the directory's records were
+            // already read. Someone else deletes a file that is still listed.
+            if matches!(event, Event::CleanProgress { .. }) && !vanished.replace(true) {
+                fs::remove_file(f.path(".bun/install/cache/f20.bin"))
+                    .expect("another process deletes a listed file");
+            }
+        },
+    );
+    assert!(vanished.get(), "the race point was reached");
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Cleaned, "{detail}");
+    assert!(!detail.starts_with("partial"), "{detail}");
+    f.assert_gone(".bun/install/cache");
+    f.assert_intact(".bun/keep.txt", b"sibling");
+}
+
+#[test]
+fn skipped_entries_are_counted_in_the_scan_detail_and_the_left_in_place_tally() {
+    let f = Fixture::new();
+    let cache = f.path(".bun/install/cache");
+    let raw = extended_path(&cache);
+    fs::create_dir_all(raw.join("sub")).unwrap();
+    fs::write(raw.join("plain.bin"), [1; 8192]).unwrap();
+    // A hidden stream is not a directory record. It is removed with its file.
+    fs::write(raw.join("ads.bin"), [1; 8192]).unwrap();
+    fs::write(raw.join("ads.bin:hidden"), b"stream").unwrap();
+    for name in ["trailing.", "trailing ", "CON", "big.VHDX"] {
+        fs::write(raw.join(name), [1; 8192]).unwrap();
+    }
+    fs::create_dir(raw.join(".GIT")).unwrap();
+    fs::write(raw.join(".GIT").join("config"), b"[core]").unwrap();
+    fs::write(raw.join("sub").join("plain2.bin"), [1; 8192]).unwrap();
+    fs::write(raw.join("sub").join("nested."), [1; 8192]).unwrap();
+
+    let snapshot = scan(&f, &["bun"]);
+    let scanned = scanned(&snapshot, "bun");
+    assert_eq!(scanned.status, ItemStatus::Complete);
+    // The size covers the entries the cleaner can act on and nothing else.
+    assert_eq!(
+        scanned.totals.entries, 4,
+        "plain.bin, ads.bin, sub, plain2.bin"
+    );
+    assert_eq!(scanned.totals.logical_bytes, 3 * 8192);
+    // Five are skipped in the cache and one in `sub`.
+    assert_eq!(
+        scanned.detail.as_deref(),
+        Some("6 protected or skipped entries are not counted and stay in place")
+    );
+
+    let run = confirmed(&f, &snapshot, ids(&["bun"]));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+    assert!(detail.starts_with("partial: removed 3 entries"), "{detail}");
+    // Six were never handed out and `sub` stays because it holds one of them.
+    assert!(
+        detail.contains("left in place: 7 protected or skipped"),
+        "{detail}"
+    );
+
+    for gone in [
+        raw.join("plain.bin"),
+        raw.join("ads.bin"),
+        raw.join("sub").join("plain2.bin"),
+    ] {
+        assert!(
+            !gone.exists(),
+            "{} should have been removed",
+            gone.display()
+        );
+    }
+    for kept in [
+        raw.join("trailing."),
+        raw.join("trailing "),
+        raw.join("CON"),
+        raw.join("big.VHDX"),
+        raw.join("sub").join("nested."),
+    ] {
+        assert!(
+            fs::symlink_metadata(&kept).is_ok(),
+            "{} should have been preserved",
+            kept.display()
+        );
+    }
+    assert_eq!(
+        fs::read(raw.join(".GIT").join("config")).unwrap(),
+        b"[core]"
+    );
+}
+
+#[test]
+fn a_directory_that_cannot_be_listed_reports_an_unknown_held_size_not_zero() {
+    let f = Fixture::new();
+    f.write(".bun/install/cache/a.bin", &[1; 8192]);
+    f.write(".bun/install/cache/zlocked/inner.bin", &[2; 8192]);
+    let snapshot = scan(&f, &["bun"]);
+
+    // The scan and the pre-cleanup measurement saw everything. Listing is
+    // refused only after the first removal, as when another program or a
+    // security tool changes the directory's access during the run.
+    let mut denials = Denials::default();
+    let denied = Cell::new(false);
+    let run = clean(
+        &f,
+        &snapshot,
+        ids(&["bun"]),
+        Confirmation::Confirmed,
+        &CancellationToken::default(),
+        |event| {
+            if matches!(event, Event::CleanProgress { .. }) && !denied.replace(true) {
+                denials.deny(f.path(".bun/install/cache/zlocked"), "RD");
+            }
+        },
+    );
+    assert!(denied.get(), "the race point was reached");
+    assert!(run.result.is_ok(), "{:?}", run.result);
+
+    let (outcome, _, detail) = item_event(&run.events, "bun");
+    assert_eq!(outcome, CleanOutcome::NeedsElevation, "{detail}");
+    assert!(detail.contains("1 access denied by Windows"), "{detail}");
+    assert!(
+        detail.contains("an unknown size still held"),
+        "nothing inside the directory was measured: {detail}"
+    );
+    assert!(!detail.contains("0 bytes still held"), "{detail}");
+
+    let (paths, held, exact) = needs_elevation(&run.events, "bun");
+    assert_eq!(paths, [r".bun\install\cache\zlocked"]);
+    assert_eq!((held, exact), (0, false), "zero here means unknown");
+    f.assert_gone(".bun/install/cache/a.bin");
+    drop(denials);
+    f.assert_intact(".bun/install/cache/zlocked/inner.bin", &[2; 8192]);
 }
