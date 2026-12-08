@@ -684,6 +684,32 @@ fn a_message_split_across_reads_is_reassembled() {
 }
 
 #[test]
+fn a_message_sent_just_before_the_helper_exits_is_still_read() {
+    // A helper that refuses a request sends the verdict and exits at once. The
+    // launcher polls later and must still read it, even where the socket
+    // option calls fail after the peer has closed.
+    let (mut launcher_side, mut helper_side) = UnixStream::pair().unwrap();
+    helper_side
+        .write_all(&frame(&Message::Refused {
+            reason: Refusal::Busy,
+        }))
+        .unwrap();
+    drop(helper_side);
+    thread::sleep(Duration::from_millis(100));
+    let mut reader = FrameReader::default();
+    assert!(matches!(
+        reader.poll(&mut launcher_side, Duration::from_millis(25)),
+        Ok(transport::Poll::Message(Message::Refused {
+            reason: Refusal::Busy
+        }))
+    ));
+    assert!(matches!(
+        reader.poll(&mut launcher_side, Duration::from_millis(25)),
+        Ok(transport::Poll::Closed)
+    ));
+}
+
+#[test]
 fn cancelling_half_closes_the_connection_and_keeps_reading_the_report() {
     let cancel = CancellationToken::default();
     cancel.cancel();

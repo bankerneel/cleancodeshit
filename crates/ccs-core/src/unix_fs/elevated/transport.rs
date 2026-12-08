@@ -213,14 +213,28 @@ fn serve_with_dir<T>(
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
-                let peer_uid = sys::peer_uid(&stream)?;
+                // A client that has already gone cannot be set up. Drop it and
+                // keep listening, as for any other stray connection.
+                let peer_uid = match sys::peer_uid(&stream) {
+                    Ok(uid) => uid,
+                    Err(error) => {
+                        last_refusal = Some(error.into());
+                        continue;
+                    }
+                };
                 if peer_uid == 0 {
                     last_refusal = Some(HelperError::Refused(
                         "root cannot act as the unprivileged elevation client",
                     ));
                     continue;
                 }
-                let mut connection = Connection::new(stream, peer_uid)?;
+                let mut connection = match Connection::new(stream, peer_uid) {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        last_refusal = Some(error.into());
+                        continue;
+                    }
+                };
                 match handler(&mut connection, deadline) {
                     Ok(value) => return Ok((connection, value)),
                     Err(error) => last_refusal = Some(error),
@@ -335,6 +349,7 @@ pub(super) enum Poll {
 #[derive(Debug, Default)]
 pub(super) struct FrameReader {
     buffer: Vec<u8>,
+    timeout: Option<Duration>,
 }
 
 impl FrameReader {
@@ -343,7 +358,18 @@ impl FrameReader {
         if let Some(message) = self.take()? {
             return Ok(Poll::Message(message));
         }
-        stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        let wait = wait.max(Duration::from_millis(1));
+        if self.timeout != Some(wait) {
+            match stream.set_read_timeout(Some(wait)) {
+                Ok(()) => self.timeout = Some(wait),
+                // macOS rejects the option once the peer has closed. The read
+                // below then returns what is still queued, or the end of the
+                // stream, without waiting, so nothing the helper sent just
+                // before it exited is lost.
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let mut chunk = [0u8; 4096];
         match stream.read(&mut chunk) {
             Ok(0) => Ok(Poll::Closed),
@@ -408,7 +434,7 @@ pub(super) fn deliver(
         if remaining.is_zero() {
             return Err(HelperError::OutcomeUnknown);
         }
-        match reader.poll(stream, remaining.min(POLL_INTERVAL)) {
+        match reader.poll(stream, POLL_INTERVAL) {
             Ok(Poll::Message(Message::Accepted)) => return Ok(reader),
             Ok(Poll::Message(Message::Refused { reason })) => {
                 return Err(super::refusal_error(reason));
