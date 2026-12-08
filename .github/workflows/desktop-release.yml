@@ -3,6 +3,12 @@ name: Desktop release
 on:
   push:
     tags: ['desktop-v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop-release.yml'
+      - 'apps/desktop/CHANGELOG.md'
+      - 'apps/desktop/scripts/release-metadata.mjs'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -51,7 +57,7 @@ jobs:
             printf 'Tag release `%s` verified against desktop version `%s`.\n' "$GITHUB_REF_NAME" "$version" >> "$GITHUB_STEP_SUMMARY"
           else
             version=$(node apps/desktop/scripts/release-metadata.mjs verify-branch "$notes")
-            echo 'Dry run (workflow_dispatch): workflow artifacts only; no release or tag will be created or published.' >> "$GITHUB_STEP_SUMMARY"
+            echo "Dry run (${GITHUB_EVENT_NAME}): workflow artifacts only; no release or tag will be created or published." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Upload release notes
