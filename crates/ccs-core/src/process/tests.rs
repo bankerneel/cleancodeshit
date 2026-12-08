@@ -241,6 +241,15 @@ pub(crate) fn fake_binary() -> &'static Path {
     static BIN: OnceLock<FakeBin> = OnceLock::new();
     &BIN.get_or_init(|| {
         let dir = TempDir::new().expect("create temp dir for fake helper binary");
+        if let Some(prebuilt) = std::env::var_os("CCS_TEST_FAKE_BINARY") {
+            let path = PathBuf::from(prebuilt);
+            if path.is_file() {
+                return FakeBin {
+                    _dir: dir,
+                    exe: path,
+                };
+            }
+        }
         let src = dir.path().join("fake_tool.rs");
         let exe_name = if cfg!(windows) {
             "fake_tool.exe"
@@ -457,7 +466,7 @@ fn cancellation_kills_entire_process_tree() {
     let mut env = base_env(&[("CCS_TEST_MODE", "tree_hang")]);
 
     #[cfg(unix)]
-    let mut conn = {
+    let conn = {
         use std::os::unix::net::UnixListener;
         let sock = dir.path().join("cancel.sock");
         let l = UnixListener::bind(&sock).unwrap();
@@ -602,4 +611,27 @@ fn relative_executable_is_refused() {
     };
     let err = run(&spec, &CancellationToken::default()).unwrap_err();
     assert!(matches!(err, ProcessError::InvalidExecutable(_)), "{err:?}");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an elevated process; run explicitly in the elevated CI job"]
+fn refuses_elevated_process() {
+    let exe = fake_binary();
+    if let Some(out) = std::env::var_os("CCS_TEST_FAKE_BINARY_OUT") {
+        fs::copy(exe, out).expect("export fake helper binary for standard-user CI");
+    }
+    let dir = TempDir::new().unwrap();
+    let spec = ProcessSpec {
+        executable: exe.to_path_buf(),
+        args: vec![],
+        cwd: dir.path().to_path_buf(),
+        env: vec![],
+        timeout: Duration::from_secs(5),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+    };
+    assert!(matches!(
+        run(&spec, &CancellationToken::default()),
+        Err(ProcessError::Elevated)
+    ));
 }

@@ -95,7 +95,7 @@ jobs:
           set -eu
           if [ "$RUNNER_OS" = "Windows" ]; then
             # The dedicated Windows step runs these fixtures with their required tokens.
-            cargo +"$TOOLCHAIN" test --workspace --all-targets --locked -- --skip windows_fs::
+            cargo +"$TOOLCHAIN" test --workspace --all-targets --locked -- --skip windows_fs:: --skip process::tests:: --skip tool::tests::
           else
             cargo +"$TOOLCHAIN" test --workspace --all-targets --locked
           fi

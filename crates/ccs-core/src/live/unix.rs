@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 use super::{Control, ItemReport, LiveBackend};
 use crate::run::{CancellationToken, RunError, Totals};

@@ -78,10 +78,11 @@ function Invoke-LibTest {
         [string] $Executable,
         [string[]] $Arguments,
         [string[]] $ExpectedTest,
-        [pscredential] $Credential
+        [pscredential] $Credential,
+        [hashtable] $FixtureEnvironment = @{}
     )
 
-    $process = Start-LibTest -Executable $Executable -Arguments $Arguments -Credential $Credential
+    $process = Start-LibTest -Executable $Executable -Arguments $Arguments -Credential $Credential -FixtureEnvironment $FixtureEnvironment
     Wait-LibTest -Process $process -ExpectedTest $ExpectedTest
 }
 
@@ -151,11 +152,34 @@ $standardTests = @(
     'windows_fs::tests_removal::the_per_home_cleanup_lock_is_exclusive_and_released_on_drop'
     'windows_fs::tests_removal::a_cancel_token_travels_with_a_directory_and_stops_its_own_iterator'
 )
+$processElevatedTest = 'process::tests::refuses_elevated_process'
+$processStandardTests = @(
+    'process::tests::captures_bounded_output_and_inherits_only_allowlisted_env'
+    'process::tests::env_clear_prevents_inheriting_unlisted_parent_env'
+    'process::tests::timeout_kills_entire_process_tree'
+    'process::tests::cancellation_kills_entire_process_tree'
+    'process::tests::windows_batch_scripts_reject_unsafe_cmd_characters'
+    'process::tests::relative_executable_is_refused'
+)
+$toolStandardTests = @(
+    'tool::tests::resolves_tool_from_path_ignoring_relative_and_cache_entries'
+    'tool::tests::windows_cmd_shim_resolves_and_rejects_unsafe_cache_paths'
+    'tool::tests::outside_home_override_is_unavailable'
+    'tool::tests::uv_lock_timeout_triggers_single_force_retry_and_respects_older_uv_and_nonzero_exit'
+    'tool::tests::freed_bytes_never_negative_and_eacces_maps_to_needs_elevation'
+    'tool::tests::force_flag_parser_matches_bash_rules'
+    'tool::tests::e2e_all_platform_tool_items_scan_blockers_and_clean_with_exact_args'
+    'tool::tests::e2e_missing_cache_missing_tool_and_changed_binary_blockers'
+    'tool::tests::e2e_uv_lock_timeout_and_tree_kill_on_timeout_and_cancel'
+    'tool::tests::e2e_windows_unsafe_batch_arg_and_access_denied_map_correctly'
+    'tool::tests::e2e_env_overrides_and_npm_config_discovery'
+)
 $helperServer = 'windows_fs::helper::tests::hosted_server'
 $helperClient = 'windows_fs::helper::tests::hosted_client'
 $source = (Resolve-Path -LiteralPath $TestExecutable).Path
 $stage = Join-Path $env:ProgramData ('ccs-windows-fs-' + [guid]::NewGuid().ToString('N'))
 $executable = Join-Path $stage 'ccs-core-tests.exe'
+$fakeExe = Join-Path $stage 'fake_tool.exe'
 $accountSid = Join-Path $stage 'account.sid'
 $links = Join-Path $stage 'ccs-ci-links'
 $target = Join-Path $links 'target.txt'
@@ -176,6 +200,7 @@ $account = $null
 try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     Invoke-LibTest -Executable $source -Arguments @('--ignored', '--exact', $elevatedTest) -ExpectedTest $elevatedTest
+    Invoke-LibTest -Executable $source -Arguments @('--ignored', '--exact', $processElevatedTest) -ExpectedTest $processElevatedTest -FixtureEnvironment @{ CCS_TEST_FAKE_BINARY_OUT = $fakeExe }
 
     $account = New-LocalUser -Name $name -Password $password
     $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
@@ -211,6 +236,8 @@ try {
     }
 
     Invoke-LibTest -Executable $executable -Arguments @('windows_fs::', '--include-ignored', '--skip', $elevatedTest, '--skip', 'windows_fs::helper::tests::hosted_') -ExpectedTest $standardTests -Credential $credential
+    Invoke-LibTest -Executable $executable -Arguments @('process::tests::', '--skip', $processElevatedTest) -ExpectedTest $processStandardTests -Credential $credential -FixtureEnvironment @{ CCS_TEST_FAKE_BINARY = $fakeExe }
+    Invoke-LibTest -Executable $executable -Arguments @('tool::tests::') -ExpectedTest $toolStandardTests -Credential $credential -FixtureEnvironment @{ CCS_TEST_FAKE_BINARY = $fakeExe }
 
     # Exercise the real pipe authentication and NTFS deletion with a different
     # standard-user SID. The hosted session cannot display the UAC consent UI.
@@ -281,6 +308,9 @@ finally {
             [System.IO.Directory]::Delete($links)
         }
         if ([System.IO.Directory]::Exists($stage)) {
+            if ([System.IO.File]::Exists($fakeExe)) {
+                [System.IO.File]::Delete($fakeExe)
+            }
             [System.IO.File]::Delete($accountSid)
             [System.IO.File]::Delete($executable)
             [System.IO.Directory]::Delete($stage)

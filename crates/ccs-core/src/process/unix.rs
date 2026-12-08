@@ -19,9 +19,9 @@ fn kill_group(child: &mut Child, pgid: Pid) {
     // Send SIGTERM to the entire process group first while the leader is
     // un-reaped so the PGID cannot be reused, allow a short grace window,
     // then SIGKILL the group and reap the direct child.
-    let _ = kill_process_group(pgid, Signal::Term);
+    let _ = kill_process_group(pgid, Signal::TERM);
     std::thread::sleep(GRACE_INTERVAL);
-    let _ = kill_process_group(pgid, Signal::Kill);
+    let _ = kill_process_group(pgid, Signal::KILL);
     let _ = child.wait();
 }
 
