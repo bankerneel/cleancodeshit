@@ -6,12 +6,22 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - 'AGENTS.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'README.md'
+      - 'SECURITY.md'
       - 'cleancodeshit'
+      - 'cleancodeshit.sha256'
+      - 'docs/**'
       - 'install.sh'
+      - 'packaging/**'
       - 'scripts/**'
+      - 'site/llms*.txt'
+      - 'site/assets/version.txt'
+      - 'site/index.html'
       - 'tests/**'
       - 'tools/readme-shot/**'
-      - 'packaging/**'
       - '.github/workflows/ci.yml'
 
 permissions:
