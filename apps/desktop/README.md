@@ -16,7 +16,7 @@ npm test
 npm run tauri -- dev
 ```
 
-The pull request workflow publishes an unsigned Windows x64 NSIS installer, ad-hoc signed macOS arm64 and x64 DMGs, and unsigned Linux x64 AppImage and Debian packages. The desktop toolchain is pinned in that workflow. Tauri 2.13 requires Rust 1.92 or newer. The core and CLI keep the workspace's Rust 1.85 floor.
+The pull request workflow publishes an unsigned Windows x64 NSIS installer, ad-hoc signed macOS arm64 and x64 DMGs, and unsigned Linux x64 AppImage and Debian packages. The desktop toolchain is pinned in that workflow. Tauri 2.13 requires Rust 1.92 or newer. The core and CLI keep the workspace's Rust 1.88 floor.
 
 Desktop icons come from `assets/brand/logo-mark.svg`. `src-tauri/icons/app-icon.png` is its 1024 px render, and the PNG, ICO and ICNS set that `tauri.conf.json` lists was generated from it with the pinned local Tauri CLI. The NSIS header (150x57) and sidebar (164x314) bitmaps and the 660x400 DMG background use the brand colors. The window title is exactly `Clean Code Shit`. The workflow runs `scripts/verify-package-icons.mjs` on the asset sizes, then compares the icon resources in the built Windows executable and installer, and the app icon, Info.plist and background inside the macOS DMG, against these files. It reads headers and bytes only and renders nothing.
 
