@@ -366,7 +366,10 @@ jobs:
     name: Installer on ${{ matrix.os }}
     needs: windows-package
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The installer test starts Windows PowerShell once per case. A start takes
+    # about a second on x64 and about 22 seconds on the ARM64 runner, whatever
+    # the script does, so the ARM64 job needs the longer limit.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

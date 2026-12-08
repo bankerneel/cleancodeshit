@@ -131,57 +131,64 @@ $script:InvalidHandle = New-Object IntPtr ([long] -1)
 # ---- Native calls -----------------------------------------------------------
 #
 # A handful of Win32 calls are defined in memory with Reflection.Emit instead of
-# being compiled from C#. Compiling costs seconds on every run (more than 20
-# seconds on Windows PowerShell for ARM64), and this needs no compiler at all.
-# Every call takes and returns plain integers, pointers and strings.
+# being compiled from C#. Compiling costs seconds on every run, and this needs
+# no compiler at all. Every call takes and returns plain integers, pointers and
+# strings. None of them depends on GetLastError: what a failure means is worked
+# out by asking the file system, so the same code runs on Windows PowerShell and
+# on PowerShell 7.
 
 function Initialize-Native {
     if ($null -ne $script:Win32) { return }
-    $assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
-        (New-Object Reflection.AssemblyName 'CleanCodeShitNative'),
-        [Reflection.Emit.AssemblyBuilderAccess]::Run)
+    $name = New-Object Reflection.AssemblyName 'CleanCodeShitNative'
+    $access = [Reflection.Emit.AssemblyBuilderAccess]::Run
+    $builder = [Reflection.Emit.AssemblyBuilder]
+    if ($null -ne $builder.GetMethod('DefineDynamicAssembly', [Type[]] @([Reflection.AssemblyName], [Reflection.Emit.AssemblyBuilderAccess]))) {
+        # PowerShell 7 and newer Windows PowerShell builds.
+        $assembly = $builder::DefineDynamicAssembly($name, $access)
+    } else {
+        $assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly($name, $access)
+    }
     $module = $assembly.DefineDynamicModule('CleanCodeShitNative')
     $type = $module.DefineType('Win32', [Reflection.TypeAttributes] 'Public, Abstract, Sealed')
-    $import = [Runtime.InteropServices.DllImportAttribute]
-    $constructor = $import.GetConstructor([Type[]] @([string]))
     $calls = @(
-        @('kernel32.dll', 'CreateFileW', [IntPtr], @([string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr]), $true),
-        @('kernel32.dll', 'GetFileInformationByHandle', [bool], @([IntPtr], [IntPtr]), $true),
-        @('kernel32.dll', 'SetFileInformationByHandle', [bool], @([IntPtr], [int], [IntPtr], [uint32]), $true),
-        @('kernel32.dll', 'CreateDirectoryW', [bool], @([string], [IntPtr]), $true),
-        @('kernel32.dll', 'MoveFileExW', [bool], @([string], [string], [uint32]), $true),
-        @('kernel32.dll', 'LocalFree', [IntPtr], @([IntPtr]), $false),
-        @('advapi32.dll', 'ConvertStringSecurityDescriptorToSecurityDescriptorW', [bool], @([string], [uint32], [IntPtr].MakeByRefType(), [IntPtr]), $true),
-        @('user32.dll', 'SendMessageTimeoutW', [IntPtr], @([IntPtr], [uint32], [UIntPtr], [string], [uint32], [uint32], [UIntPtr].MakeByRefType()), $false)
+        @('kernel32.dll', 'CreateFileW', [IntPtr], @([string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr])),
+        @('kernel32.dll', 'GetFileInformationByHandle', [bool], @([IntPtr], [IntPtr])),
+        @('kernel32.dll', 'SetFileInformationByHandle', [bool], @([IntPtr], [int], [IntPtr], [uint32])),
+        @('kernel32.dll', 'CreateDirectoryW', [bool], @([string], [IntPtr])),
+        @('kernel32.dll', 'MoveFileExW', [bool], @([string], [string], [uint32])),
+        @('kernel32.dll', 'LocalFree', [IntPtr], @([IntPtr])),
+        @('advapi32.dll', 'ConvertStringSecurityDescriptorToSecurityDescriptorW', [bool], @([string], [uint32], [IntPtr].MakeByRefType(), [IntPtr])),
+        @('user32.dll', 'SendMessageTimeoutW', [IntPtr], @([IntPtr], [uint32], [UIntPtr], [string], [uint32], [uint32], [UIntPtr].MakeByRefType()))
     )
-    # A method with a DllImport attribute, not DefinePInvokeMethod: only this
-    # form lets SetLastError take effect, so GetLastWin32Error is reliable.
-    $fields = [Reflection.FieldInfo[]] @($import.GetField('EntryPoint'), $import.GetField('SetLastError'), $import.GetField('CharSet'))
     foreach ($call in $calls) {
-        $method = $type.DefineMethod($call[1], [Reflection.MethodAttributes] 'Public, Static', $call[2], [Type[]] $call[3])
-        $values = [object[]] @($call[1], [bool] $call[4], [Runtime.InteropServices.CharSet]::Unicode)
-        $method.SetCustomAttribute((New-Object Reflection.Emit.CustomAttributeBuilder($constructor, [object[]] @($call[0]), $fields, $values)))
+        $method = $type.DefinePInvokeMethod(
+            $call[1], $call[0],
+            [Reflection.MethodAttributes] 'Public, Static, PinvokeImpl',
+            [Reflection.CallingConventions]::Standard,
+            $call[2], [Type[]] $call[3],
+            [Runtime.InteropServices.CallingConvention]::Winapi,
+            [Runtime.InteropServices.CharSet]::Unicode)
         $method.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
     }
     $script:Win32 = $type.CreateType()
 }
 
-function New-Win32Error([int] $Code, [string] $What) {
-    return (New-Object ComponentModel.Win32Exception($Code, $What))
+function Test-Present([string] $Path) {
+    # Whether the name exists, without following a link at its last component.
+    try {
+        [void] [IO.File]::GetAttributes($Path)
+        return $true
+    } catch {
+        return $false
+    }
 }
-
-# The Windows error of the last native call is read inline, in the statement right
-# after the call, with [Runtime.InteropServices.Marshal]::GetLastWin32Error().
-# Reading it through a function call lets PowerShell's own work overwrite it.
 
 function Get-HandleInfo([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle, [string] $Path) {
     # The attributes and the identity (volume and file index) of an open handle.
     $buffer = [Runtime.InteropServices.Marshal]::AllocHGlobal(52)
     try {
-        $read = $script:Win32::GetFileInformationByHandle($Handle.DangerousGetHandle(), $buffer)
-        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        if (-not $read) {
-            throw (New-Win32Error $code ('Could not read ' + $Path))
+        if (-not $script:Win32::GetFileInformationByHandle($Handle.DangerousGetHandle(), $buffer)) {
+            throw (New-Object IO.IOException ('Could not read ' + $Path + '.'))
         }
         $attributes = [Runtime.InteropServices.Marshal]::ReadInt32($buffer, 0)
         $volume = [Runtime.InteropServices.Marshal]::ReadInt32($buffer, 28)
@@ -198,14 +205,11 @@ function Get-HandleInfo([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle, [s
 
 function Set-DeleteOnClose([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle) {
     # Marks the open handle's file or empty folder for deletion when it closes.
-    # Returns 0 on success, otherwise the Windows error code.
+    # Returns whether Windows accepted it. A folder that is not empty is refused.
     $buffer = [Runtime.InteropServices.Marshal]::AllocHGlobal(1)
     try {
         [Runtime.InteropServices.Marshal]::WriteByte($buffer, 0, 1)
-        $set = $script:Win32::SetFileInformationByHandle($Handle.DangerousGetHandle(), 4, $buffer, 1)
-        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        if ($set) { return 0 }
-        return $code
+        return [bool] $script:Win32::SetFileInformationByHandle($Handle.DangerousGetHandle(), 4, $buffer, 1)
     } finally {
         [Runtime.InteropServices.Marshal]::FreeHGlobal($buffer)
     }
@@ -223,10 +227,9 @@ function Open-PinnedDirectory([string] $Path) {
     # FILE_READ_ATTRIBUTES | SYNCHRONIZE, share read and write,
     # BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
     $raw = $script:Win32::CreateFileW('\\?\' + $Path, [uint32] 0x100080, [uint32] 3, [IntPtr]::Zero, [uint32] 3, [uint32] 0x02200000, [IntPtr]::Zero)
-    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
     if ($raw -eq $script:InvalidHandle) {
-        if (($code -eq 2) -or ($code -eq 3)) { return $null }
-        throw (New-Win32Error $code ('Could not open ' + $Path))
+        if (-not (Test-Present $Path)) { return $null }
+        throw (New-Object IO.IOException ('Could not open ' + $Path + '.'))
     }
     $handle = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle($raw, $true)
     try {
@@ -261,10 +264,8 @@ function New-PrivateDirectory([string] $Path, [string] $Sddl) {
     # Creates one folder with a protected access list that is not inherited from
     # its parent. $true when created, $false when it already existed.
     $descriptor = [IntPtr]::Zero
-    $converted = $script:Win32::ConvertStringSecurityDescriptorToSecurityDescriptorW($Sddl, [uint32] 1, [ref] $descriptor, [IntPtr]::Zero)
-    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-    if (-not $converted) {
-        throw (New-Win32Error $code 'Could not build the access list.')
+    if (-not $script:Win32::ConvertStringSecurityDescriptorToSecurityDescriptorW($Sddl, [uint32] 1, [ref] $descriptor, [IntPtr]::Zero)) {
+        throw (New-Object IO.IOException 'Could not build the access list for a new folder.')
     }
     $size = 3 * [IntPtr]::Size
     $attributes = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
@@ -273,11 +274,9 @@ function New-PrivateDirectory([string] $Path, [string] $Sddl) {
         [Runtime.InteropServices.Marshal]::WriteInt32($attributes, 0, $size)
         [Runtime.InteropServices.Marshal]::WriteIntPtr($attributes, [IntPtr]::Size, $descriptor)
         [Runtime.InteropServices.Marshal]::WriteInt32($attributes, 2 * [IntPtr]::Size, 0)
-        $created = $script:Win32::CreateDirectoryW('\\?\' + $Path, $attributes)
-        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        if ($created) { return $true }
-        if ($code -eq 183) { return $false }
-        throw (New-Win32Error $code ('Could not create ' + $Path))
+        if ($script:Win32::CreateDirectoryW('\\?\' + $Path, $attributes)) { return $true }
+        if (Test-Present $Path) { return $false }
+        throw (New-Object IO.IOException ('Could not create ' + $Path + '.'))
     } finally {
         [Runtime.InteropServices.Marshal]::FreeHGlobal($attributes)
         [void] $script:Win32::LocalFree($descriptor)
@@ -286,13 +285,12 @@ function New-PrivateDirectory([string] $Path, [string] $Sddl) {
 
 function Open-PlainFile([string] $Path, [uint32] $Access, [uint32] $Share) {
     # Opens a plain file without following a link. Status is 'open', 'missing',
-    # 'denied' (with the Windows error code) or 'notplain' for a link or folder.
+    # 'denied' (in use, or Windows refused) or 'notplain' for a link or folder.
     # Flags: OPEN_EXISTING with OPEN_REPARSE_POINT, plus FILE_READ_ATTRIBUTES.
     $raw = $script:Win32::CreateFileW('\\?\' + $Path, [uint32] ($Access -bor 0x80), $Share, [IntPtr]::Zero, [uint32] 3, [uint32] 0x00200000, [IntPtr]::Zero)
-    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
     if ($raw -eq $script:InvalidHandle) {
-        $status = if (($code -eq 2) -or ($code -eq 3)) { 'missing' } else { 'denied' }
-        return [pscustomobject]@{ Status = $status; Handle = $null; Code = $code }
+        $status = if (Test-Present $Path) { 'denied' } else { 'missing' }
+        return [pscustomobject]@{ Status = $status; Handle = $null }
     }
     $handle = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle($raw, $true)
     try {
@@ -303,9 +301,9 @@ function Open-PlainFile([string] $Path, [uint32] $Access, [uint32] $Share) {
     }
     if (($info.Attributes -band 0x410) -ne 0) {
         $handle.Dispose()
-        return [pscustomobject]@{ Status = 'notplain'; Handle = $null; Code = 0 }
+        return [pscustomobject]@{ Status = 'notplain'; Handle = $null }
     }
-    return [pscustomobject]@{ Status = 'open'; Handle = $handle; Code = 0 }
+    return [pscustomobject]@{ Status = 'open'; Handle = $handle }
 }
 
 function Get-PlainFileHash([string] $Path) {
@@ -314,7 +312,7 @@ function Get-PlainFileHash([string] $Path) {
     $opened = Open-PlainFile $Path ([uint32] 2147483648) ([uint32] 1)
     if ($opened.Status -eq 'missing') { return $null }
     if ($opened.Status -eq 'notplain') { throw (New-Object IO.IOException ($Path + ' is not a plain file.')) }
-    if ($opened.Status -eq 'denied') { throw (New-Win32Error $opened.Code ('Could not open ' + $Path)) }
+    if ($opened.Status -eq 'denied') { throw (New-Object IO.IOException ('Could not open ' + $Path + '.')) }
     $stream = New-Object IO.FileStream($opened.Handle, [IO.FileAccess]::Read, 4096, $false)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
@@ -330,7 +328,7 @@ function Read-PlainFile([string] $Path) {
     $opened = Open-PlainFile $Path ([uint32] 2147483648) ([uint32] 1)
     if ($opened.Status -eq 'missing') { return $null }
     if ($opened.Status -eq 'notplain') { throw (New-Object IO.IOException ($Path + ' is not a plain file.')) }
-    if ($opened.Status -eq 'denied') { throw (New-Win32Error $opened.Code ('Could not open ' + $Path)) }
+    if ($opened.Status -eq 'denied') { throw (New-Object IO.IOException ('Could not open ' + $Path + '.')) }
     $stream = New-Object IO.FileStream($opened.Handle, [IO.FileAccess]::Read, 4096, $false)
     try {
         if ($stream.Length -gt 1048576) { throw (New-Object IO.IOException ($Path + ' is too large to be an install record.')) }
@@ -346,14 +344,11 @@ function Remove-PlainFile([string] $Path, [string] $ExpectedHash) {
     # Deletes a plain file through the same handle that proved what it is. With a
     # hash (null or empty means none) the file is hashed on that handle first and
     # kept when it differs. 0 deleted, 1 missing, 2 changed, 3 not a plain file,
-    # 4 in use. Access: GENERIC_READ | DELETE, share read.
+    # 4 in use or refused. Access: GENERIC_READ | DELETE, share read.
     $opened = Open-PlainFile $Path ([uint32] 2147549184) ([uint32] 1)
     if ($opened.Status -eq 'missing') { return 1 }
     if ($opened.Status -eq 'notplain') { return 3 }
-    if ($opened.Status -eq 'denied') {
-        if (($opened.Code -eq 32) -or ($opened.Code -eq 5)) { return 4 }
-        throw (New-Win32Error $opened.Code ('Could not remove ' + $Path))
-    }
+    if ($opened.Status -eq 'denied') { return 4 }
     $stream = New-Object IO.FileStream($opened.Handle, [IO.FileAccess]::Read, 4096, $false)
     try {
         if ($ExpectedHash) {
@@ -365,8 +360,7 @@ function Remove-PlainFile([string] $Path, [string] $ExpectedHash) {
             }
             if ($actual -ine $ExpectedHash) { return 2 }
         }
-        $code = Set-DeleteOnClose $opened.Handle
-        if ($code -ne 0) { throw (New-Win32Error $code ('Could not remove ' + $Path)) }
+        if (-not (Set-DeleteOnClose $opened.Handle)) { return 4 }
         return 0
     } finally {
         # Closing the last handle is what deletes the file.
@@ -376,22 +370,16 @@ function Remove-PlainFile([string] $Path, [string] $ExpectedHash) {
 
 function Remove-PlainDirectory([string] $Path) {
     # Removes a folder only when it is a real folder, not a link, and empty.
-    # DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, share all,
+    # Anything else, or a folder Windows will not remove, is left and reported as
+    # $false. DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, share all,
     # BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
     $raw = $script:Win32::CreateFileW('\\?\' + $Path, [uint32] 0x110080, [uint32] 7, [IntPtr]::Zero, [uint32] 3, [uint32] 0x02200000, [IntPtr]::Zero)
-    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-    if ($raw -eq $script:InvalidHandle) {
-        if (@(2, 3, 5, 32) -contains $code) { return $false }
-        throw (New-Win32Error $code ('Could not open ' + $Path))
-    }
+    if ($raw -eq $script:InvalidHandle) { return $false }
     $handle = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle($raw, $true)
     try {
         $info = Get-HandleInfo $handle $Path
         if ((($info.Attributes -band 0x400) -ne 0) -or (($info.Attributes -band 0x10) -eq 0)) { return $false }
-        $code = Set-DeleteOnClose $handle
-        if ($code -eq 145) { return $false }
-        if ($code -ne 0) { throw (New-Win32Error $code ('Could not remove ' + $Path)) }
-        return $true
+        return (Set-DeleteOnClose $handle)
     } finally {
         $handle.Dispose()
     }
@@ -404,10 +392,8 @@ function Move-NewFile([string] $From, [string] $To) {
 
 function Move-ReplaceFile([string] $From, [string] $To) {
     # Moves a file over an existing one: MOVEFILE_REPLACE_EXISTING | WRITE_THROUGH.
-    $moved = $script:Win32::MoveFileExW($From, $To, [uint32] 9)
-    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-    if (-not $moved) {
-        throw (New-Win32Error $code ('Could not replace ' + $To))
+    if (-not $script:Win32::MoveFileExW($From, $To, [uint32] 9)) {
+        throw (New-Object IO.IOException ('Could not replace ' + $To + '.'))
     }
 }
 
@@ -421,7 +407,6 @@ function Send-EnvironmentChange {
         # Best effort. A new sign-in always picks the change up.
     }
 }
-
 
 function Write-Step([string] $Text) {
     Write-Host ('  ' + $Text)
