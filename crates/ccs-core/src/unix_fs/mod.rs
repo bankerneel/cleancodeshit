@@ -13,15 +13,16 @@ mod sys;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use rustix::fs::{self, AtFlags, FileType};
+use rustix::fs::{self, AtFlags, FileType, FlockOperation};
 use rustix::io::Errno;
 use rustix::process::{geteuid, getuid};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,7 @@ pub enum FsError {
     UnsupportedFilesystem,
     Changed,
     NeedsElevation,
+    Busy,
     /// The entry's directory belongs to the principal, who can remove the
     /// entry without privileges. Privileged removal is refused.
     NoElevationNeeded,
@@ -64,6 +66,7 @@ impl fmt::Display for FsError {
             Self::UnsupportedFilesystem => "safe descriptor-relative opens are unavailable",
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
+            Self::Busy => "another cleanup is already running for this home",
             Self::NoElevationNeeded => "not elevated work: your account can remove this itself",
             Self::NotRootControlled => {
                 "a directory below the first root-owned one is not owned by root"
@@ -161,6 +164,8 @@ pub fn volume_space() -> Result<crate::volume::VolumeSpace> {
     })
 }
 
+static ACTIVE_HOME_LOCKS: Mutex<Option<HashSet<FileIdentity>>> = Mutex::new(None);
+
 pub struct UnixHome {
     root: Directory,
 }
@@ -181,6 +186,38 @@ impl UnixHome {
 
     pub fn root(&self) -> &Directory {
         &self.root
+    }
+
+    /// Take the exclusive cleanup lock for this home without waiting.
+    /// Contends both within the current process and across processes via `flock`.
+    ///
+    /// Every cleanup of a home, standard or elevated, takes this one lock on the
+    /// home directory itself. A caller that holds it must drop it before it
+    /// launches the elevated helper, which takes it for the elevated run.
+    pub(crate) fn lock_cleanup(&self) -> Result<CleanLock> {
+        let identity = self.root.identity();
+        {
+            let mut active = ACTIVE_HOME_LOCKS
+                .lock()
+                .map_err(|_| io::Error::other("cleanup lock state poisoned"))?;
+            let set = active.get_or_insert_with(HashSet::new);
+            if !set.insert(identity) {
+                return Err(FsError::Busy);
+            }
+        }
+        let guard = LockEntryGuard(Some(identity));
+        let lock_fd = sys::readable_self(&self.root.pinned.fd)?;
+        if directory_identity(&fs::fstat(&lock_fd)?)? != identity {
+            return Err(FsError::Changed);
+        }
+        match fs::flock(&lock_fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(CleanLock {
+                _entry: guard,
+                _fd: lock_fd,
+            }),
+            Err(Errno::WOULDBLOCK) => Err(FsError::Busy),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn pin(path: &Path, owner: u32) -> Result<Self> {
@@ -214,6 +251,25 @@ impl UnixHome {
             root: Directory { pinned },
         })
     }
+}
+
+struct LockEntryGuard(Option<FileIdentity>);
+
+impl Drop for LockEntryGuard {
+    fn drop(&mut self) {
+        if let Some(identity) = self.0.take() {
+            if let Ok(mut active) = ACTIVE_HOME_LOCKS.lock() {
+                if let Some(set) = active.as_mut() {
+                    set.remove(&identity);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct CleanLock {
+    _entry: LockEntryGuard,
+    _fd: OwnedFd,
 }
 
 struct PinnedDirectory {

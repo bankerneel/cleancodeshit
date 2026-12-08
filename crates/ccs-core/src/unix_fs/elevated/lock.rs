@@ -1,5 +1,9 @@
 //! One elevated run at a time for each home.
 //!
+//! This is the helper's own lock. It also takes the flock on the home directory
+//! that every standard cleanup takes (`UnixHome::lock_cleanup`), so an elevated
+//! run and a standard run cannot overlap either.
+//!
 //! The helper takes an exclusive, non-blocking `flock` on a root-owned file in
 //! the root-controlled runtime directory. The file name carries the home's
 //! device and inode, so every route to the same home contends for the same

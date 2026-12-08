@@ -145,10 +145,13 @@ fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
     }
 }
 
-pub(super) fn entries(directory: &OwnedFd) -> Result<fs::Dir> {
+pub(super) fn readable_self(directory: &OwnedFd) -> Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let readable = open_child(directory, c".", flags, true)?;
-    Ok(fs::Dir::new(readable)?)
+    open_child(directory, c".", flags, true)
+}
+
+pub(super) fn entries(directory: &OwnedFd) -> Result<fs::Dir> {
+    Ok(fs::Dir::new(readable_self(directory)?)?)
 }
 
 #[cfg(target_os = "linux")]

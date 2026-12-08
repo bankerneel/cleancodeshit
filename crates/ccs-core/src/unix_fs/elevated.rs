@@ -25,10 +25,13 @@
 //!   launcher independently checks the socket owner and the server's kernel
 //!   credential (`uid == 0`). `SUDO_UID` or `PKEXEC_UID` must name the same
 //!   user. `HOME`, `SUDO_USER` and `PATH` are never read.
-//! * One helper at a time may act on a home. It takes an exclusive `flock` on a
-//!   root-owned file keyed by the home's device and inode, so a direct
-//!   invocation and a launcher contend for the same lock and a second helper is
-//!   refused with `Busy` before it touches anything.
+//! * One cleanup at a time may act on a home. The helper takes two exclusive,
+//!   non-blocking `flock`s before it touches anything: one on a root-owned file
+//!   keyed by the home's device and inode, so a direct invocation and a
+//!   launcher contend for the same lock, and one on the home directory itself,
+//!   the lock that every standard cleanup of the home takes. Either one held
+//!   elsewhere is `Busy`. A caller that holds the home directory's lock for a
+//!   standard cleanup must drop it before it launches the helper.
 //! * Every directory is reopened from the pinned home descriptor with
 //!   `openat2` (`RESOLVE_BENEATH`, `NO_SYMLINKS`, `NO_XDEV`) on Linux, or
 //!   `openat` with `O_NOFOLLOW`, `O_DIRECTORY` and a mount comparison on macOS.
@@ -88,8 +91,8 @@ use rustix::process::{geteuid, getuid};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Authority, Directory, EntryKind, EntryMetadata, FileIdentity, FsError, PinnedDirectory,
-    RemoveError, UnixHome, changed_if_missing, component, sys,
+    Authority, CleanLock, Directory, EntryKind, EntryMetadata, FileIdentity, FsError,
+    PinnedDirectory, RemoveError, UnixHome, changed_if_missing, component, sys,
 };
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::protected::is_protected_name;
@@ -403,6 +406,7 @@ fn refusal_of(error: &FsError) -> Refusal {
         FsError::NoElevationNeeded => Refusal::NotElevatedWork,
         FsError::NotRootControlled => Refusal::ParentNotRootControlled,
         FsError::SharedWritableDirectory => Refusal::SharedWritable,
+        FsError::Busy => Refusal::Busy,
         FsError::Changed => Refusal::Changed,
         FsError::MountBoundary => Refusal::MountBoundary,
         FsError::UnsafeEntry => Refusal::Unsafe,
@@ -549,22 +553,36 @@ fn authenticate(
     Ok((home, manifest))
 }
 
-/// A request that passed every check, with the lock that keeps it alone.
+/// A request that passed every check, with the locks that keep it alone.
 struct Accepted {
     home: UnixHome,
     manifest: Manifest,
     lock: lock::HomeLock,
+    home_lock: CleanLock,
 }
 
-/// Authenticate, take the home's lock, then verify every entry under it.
+/// Take both locks for the home without waiting: the root-owned file that
+/// keeps elevated helpers apart, and the flock on the home directory that every
+/// standard cleanup takes. Either one held elsewhere means `Busy`.
+fn lock_home(home: &UnixHome) -> HelperResult<(lock::HomeLock, CleanLock)> {
+    let runtime = lock::acquire(home.root().identity())?;
+    let directory = home.lock_cleanup().map_err(|error| match error {
+        FsError::Busy => HelperError::Busy,
+        other => other.into(),
+    })?;
+    Ok((runtime, directory))
+}
+
+/// Authenticate, take the home's locks, then verify every entry under them.
 fn admit(bytes: &[u8], digest: &str, peer_uid: u32) -> HelperResult<Accepted> {
     let (home, manifest) = authenticate(bytes, digest, peer_uid, consent::unix_now()?)?;
-    let lock = lock::acquire(home.root().identity())?;
+    let (lock, home_lock) = lock_home(&home)?;
     preflight(&home, &manifest, production_authority(peer_uid))?;
     Ok(Accepted {
         home,
         manifest,
         lock,
+        home_lock,
     })
 }
 
@@ -692,11 +710,12 @@ pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
     let Some(accepted) = request else {
         return Err(refusal.unwrap_or(HelperError::Refused("the request was refused")));
     };
-    // The lock stays held until the helper exits.
+    // The locks stay held until the helper exits.
     let Accepted {
         home,
         manifest,
         lock: _lock,
+        home_lock: _home_lock,
     } = accepted;
     let execution = execute(
         &home,

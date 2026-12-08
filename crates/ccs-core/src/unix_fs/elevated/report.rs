@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
-    /// Another elevated run already holds this home.
+    /// Another cleanup, standard or elevated, already holds this home.
     Busy,
     /// The consent record is missing, expired or does not cover the request.
     Consent,
@@ -37,7 +37,7 @@ impl Refusal {
     /// A fixed description that is safe to show to the user.
     pub fn describe(self) -> &'static str {
         match self {
-            Self::Busy => "another elevated cleanup is already running for this home",
+            Self::Busy => "another cleanup is already running for this home",
             Self::Consent => "the consent record is missing, expired or does not cover the request",
             Self::NotElevatedWork => "not elevated work: your account can remove this itself",
             Self::ParentNotRootControlled => {

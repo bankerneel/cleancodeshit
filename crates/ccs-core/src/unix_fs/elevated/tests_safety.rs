@@ -15,13 +15,13 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{FlockOperation, Mode, OFlags};
 
 use super::consent::unix_now;
 use super::tests::{
     Hosted, PAYLOAD, Script, assert_refused, bun_entry, cache_fixture, engine_authority,
-    launch_forged, launch_real, manifest_for, manifest_of, read, removed, request_of, run_all,
-    sample_entry, sample_manifest, standard_targets, validate,
+    fixture_home, launch_forged, launch_real, manifest_for, manifest_of, read, removed, request_of,
+    run_all, sample_entry, sample_manifest, standard_targets, validate,
 };
 use super::transport::{FrameReader, RUN_DIRECTORY};
 use super::*;
@@ -448,6 +448,40 @@ fn a_second_helper_for_the_same_home_is_busy_until_the_first_ends() {
         lock::file_name(home),
         "ccs-elevated-home-0000000000000007-0000000000001092.lock"
     );
+}
+
+#[test]
+fn the_home_flock_is_shared_with_every_other_holder_of_the_home_directory() {
+    let (_space, home_path, home) = fixture_home();
+    // A holder that knows nothing of this module, as a standard cleanup in
+    // another process would be.
+    let outsider = fs::File::open(&home_path).unwrap();
+    rustix::fs::flock(&outsider, FlockOperation::NonBlockingLockExclusive).unwrap();
+    assert!(matches!(home.lock_cleanup(), Err(FsError::Busy)));
+    drop(outsider);
+
+    let first = home.lock_cleanup().unwrap();
+    // The same home pinned a second time contends too.
+    let again = UnixHome::open(&home_path).unwrap();
+    assert!(matches!(again.lock_cleanup(), Err(FsError::Busy)));
+    // And so does a holder that arrives after the lock is taken.
+    let late = fs::File::open(&home_path).unwrap();
+    assert!(rustix::fs::flock(&late, FlockOperation::NonBlockingLockExclusive).is_err());
+    drop(first);
+    again.lock_cleanup().unwrap();
+}
+
+#[test]
+fn a_busy_home_is_a_busy_refusal_for_the_launcher() {
+    assert_eq!(
+        refusal_of(&FsError::Busy),
+        Refusal::Busy,
+        "a contended home flock reports the same refusal as a contended helper lock"
+    );
+    assert!(matches!(
+        refusal_error(refusal_of(&FsError::Busy)),
+        HelperError::Busy
+    ));
 }
 
 #[test]
@@ -900,6 +934,7 @@ pub(super) fn hosted(hosted: &Hosted, name: &str) -> bool {
         "acl-write" => acl_write(hosted),
         "user-owned-below-anchor" => user_owned_below_anchor(hosted),
         "consent-refusals" => consent_refusals(hosted),
+        "home-flock-busy" => home_flock_busy(hosted),
         "lock-path" => lock_path(),
         "second-helper-busy" => second_helper_busy(hosted),
         "mid-run-failure" => mid_run_failure(hosted),
@@ -1039,6 +1074,25 @@ fn consent_refusals(hosted: &Hosted) {
     let cache = hosted.home.join(".bun/install/cache");
     assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
     assert_eq!(read(&cache.join("pkg/data.tgz")), PAYLOAD);
+}
+
+/// A standard cleanup holds the home directory's flock, as the standard path
+/// does. The helper must be refused as busy and remove nothing, then proceed
+/// once the holder lets go.
+fn home_flock_busy(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let held = home.lock_cleanup().unwrap();
+    let result = launch_real(hosted, standard_targets(&home));
+    assert!(matches!(result, Err(HelperError::Busy)), "{result:?}");
+    let cache = hosted.home.join(".bun/install/cache");
+    assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
+    assert_eq!(read(&cache.join("pkg/data.tgz")), PAYLOAD);
+
+    drop(held);
+    let report = launch_real(hosted, standard_targets(&home)).unwrap();
+    assert!(report.all_removed(), "{report:?}");
+    assert!(!cache.join("top.bin").exists());
+    assert!(!cache.join("pkg").exists());
 }
 
 /// Print the lock file that the helper takes for this home, so that the CI

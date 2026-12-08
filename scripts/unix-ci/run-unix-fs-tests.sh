@@ -520,6 +520,13 @@ run_scenario consent-refusals "$disposable_user" "$disposable_uid" "$disposable_
 assert_payload "$cache/top.bin"
 assert_payload "$cache/pkg/data.tgz"
 
+# A standard cleanup that holds the home directory's flock makes the helper
+# return Busy, and the helper proceeds once the holder lets go.
+fx_standard
+run_scenario home-flock-busy "$disposable_user" "$disposable_uid" "$disposable_home"
+assert_absent "$cache/top.bin"
+assert_absent "$cache/pkg"
+
 # A second helper for the same home is refused while the first holds the lock.
 # Root holds the lock file that the helper would take, then the scenario asks
 # for a real helper run.

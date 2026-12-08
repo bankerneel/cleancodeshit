@@ -68,7 +68,7 @@ pub enum HelperError {
     LauncherUnavailable(&'static str),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LauncherExited(i32),
-    /// Another elevated cleanup holds this home. Nothing was touched.
+    /// Another cleanup, standard or elevated, holds this home. Nothing was touched.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     Busy,
     /// The consent record is missing, expired or does not cover the request.
@@ -136,7 +136,7 @@ impl fmt::Display for HelperError {
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Busy => formatter
-                .write_str("another elevated cleanup is already running for this home; nothing was cleaned"),
+                .write_str("another cleanup is already running for this home; nothing was cleaned"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Consent(reason) => formatter.write_str(reason),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
