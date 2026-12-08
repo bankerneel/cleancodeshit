@@ -5,7 +5,7 @@ members = ["apps/desktop/src-tauri", "crates/ccs-core", "crates/cleancodeshit"]
 [workspace.package]
 version = "2.0.0-alpha.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 publish = false
 
