@@ -2,6 +2,13 @@
 
 All notable changes to Clean Code Shit are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Windows preview terminal cleaner (`crates/cleancodeshit`): scans and cleans verified Windows paths through `ccs-core` with the Bash CLI flow (`--list`, `--dry-run`, `--select`, `--yes` refusing danger items, `--json`, `--no-color`, `--ascii`, `--help`, `--version`, Ctrl+C partial results, `needs admin` reporting without elevation, and private run logs under `%LOCALAPPDATA%\cleancodeshit\logs` containing item IDs, outcomes, and byte counts only). On macOS and Linux, the Rust CLI refuses cleaning runs and points to the Bash cleaner.
+- Windows user-local installer (`packaging/windows/install.ps1`) with SHA-256 verification against `SHA256SUMS`, user `PATH` registration only, conditional `ccsh.exe` installation, and `-Uninstall` (`-RemoveLogs`), plus pre-release Windows x64 and ARM64 ZIP packaging in `.github/workflows/release.yml`.
+
 ## [1.4.0] - 2026-12-08
 
 ### Added

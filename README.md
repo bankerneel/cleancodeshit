@@ -230,9 +230,39 @@ Docker items go through the Docker CLI rather than filesystem paths. `dk_custom`
 
 **Which Docker endpoint does it use?** The scan uses your configured Docker context or host and carries that selection into cleanup.
 
-## Windows next
+## Windows (preview)
 
-Version 1.4.0 supports macOS and Linux. Windows support is next, including Windows cache paths, file safety checks, and a native installer.
+A preview of the Clean Code Shit 2.0 Rust CLI (`cleancodeshit.exe` and `ccsh.exe`) is available for Windows 11 (x64 and ARM64) on the [GitHub releases page](https://github.com/bankerneel/cleancodeshit/releases). macOS and Linux keep the Bash cleaner; on those platforms, the Rust CLI refuses cleaning runs and points to the Bash CLI.
+
+### Install on Windows (preview)
+
+Download `install.ps1` from a Windows preview pre-release, read it, and run it in PowerShell as your normal user:
+
+```powershell
+.\install.ps1
+```
+
+The installer verifies the release ZIP against `SHA256SUMS`, extracts only the expected files to `%LOCALAPPDATA%\Programs\cleancodeshit\bin`, installs `ccsh.exe` unless another `ccsh` command already exists, and adds that folder to your user `PATH` only (never the machine `PATH`). To uninstall, run `.\install.ps1 -Uninstall` (add `-RemoveLogs` to also remove run logs under `%LOCALAPPDATA%\cleancodeshit\logs`).
+
+For a manual ZIP install, download the ZIP for your architecture (`x86_64` or `aarch64`) and `SHA256SUMS` from the pre-release, then verify the checksum first:
+
+```powershell
+(Get-FileHash .\cleancodeshit-<version>-windows-<arch>.zip -Algorithm SHA256).Hash
+```
+
+Optional provenance check with the GitHub CLI:
+
+```powershell
+gh attestation verify .\cleancodeshit-<version>-windows-<arch>.zip --repo bankerneel/cleancodeshit
+```
+
+Preview builds are unsigned. A ZIP downloaded in a browser carries an internet-zone mark. After the checksum matches, run `Unblock-File .\cleancodeshit-<version>-windows-<arch>.zip` before extracting, or choose "More info" then "Run anyway" in Windows SmartScreen. Never unblock or run an archive before its checksum matches.
+
+### Usage and safety on Windows
+
+The Windows CLI follows the Bash cleaner flow (scan, review table, selection, confirm, clean, freed summary) with `--list`, `--dry-run`, `--select safe|all|IDS`, `--yes` (refuses danger items; danger items require typing `yes`), `--json`, `--no-color`, `--ascii`, `--help`, and `--version`. `--version` always prints `cleancodeshit X.Y.Z`, while `--help` shows the invoked command name (`ccsh` when invoked as `ccsh.exe`).
+
+The preview refuses to run in an elevated (administrator) terminal and never requests elevation. Entries Windows denies access to are reported as `needs admin` with `at least` or `an unknown size` wording and left in place. Ctrl+C cancels cleanly and prints the exact partial result. Private run logs are written under `%LOCALAPPDATA%\cleancodeshit\logs` with item IDs, outcomes, and byte counts only.
 
 ## Links
 
