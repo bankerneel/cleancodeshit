@@ -2,14 +2,34 @@ name: CI
 
 on:
   push:
-    paths-ignore:
-      - 'site/**'
+    branches: [main]
   pull_request:
-    paths-ignore:
-      - 'site/**'
+    branches: [main]
+    paths:
+      - 'AGENTS.md'
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'README.md'
+      - 'SECURITY.md'
+      - 'cleancodeshit'
+      - 'cleancodeshit.sha256'
+      - 'docs/**'
+      - 'install.sh'
+      - 'packaging/**'
+      - 'scripts/**'
+      - 'site/llms*.txt'
+      - 'site/assets/version.txt'
+      - 'site/index.html'
+      - 'tests/**'
+      - 'tools/readme-shot/**'
+      - '.github/workflows/ci.yml'
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   shell:

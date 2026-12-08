@@ -1,21 +1,39 @@
 name: Desktop preview
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - 'assets/brand/**'
+      - 'site/assets/fonts/**'
+      - 'scripts/windows-ci/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/desktop-preview.yml'
   pull_request:
     branches: [main]
     paths:
       - 'apps/desktop/**'
       - 'assets/brand/**'
       - 'site/assets/fonts/**'
-      - 'crates/ccs-core/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'LICENSE'
+      - 'scripts/windows-ci/**'
       - '.github/workflows/desktop-preview.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   preview:
@@ -58,6 +76,13 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}-${{ matrix.target }}-1.100.0-package
+          workspaces: '.'
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -72,13 +97,24 @@ jobs:
           rustup target add --toolchain "$TOOLCHAIN" "$CCS_TARGET"
           rustup override set "$TOOLCHAIN"
           cargo --version
-      - name: Install Linux build dependencies
+      - name: Configure apt for cached Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
-            libfuse2t64
+          sudo tee /etc/apt/apt.conf.d/zz-ccs-ci.conf >/dev/null <<'EOF'
+          APT::Install-Recommends "false";
+          Acquire::Retries "3";
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          EOF
+      - name: Cache and install Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        with:
+          packages: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64
+          version: 1.0-libwebkit2gtk-4.1-dev-libayatana-appindicator3-dev-librsvg2-dev-patchelf-libfuse2t64
       - name: Install local frontend dependencies and test replay
         working-directory: apps/desktop
         shell: bash
@@ -183,12 +219,13 @@ jobs:
           node apps/desktop/scripts/verify-uninstall-cleanup.mjs fixture "${installers[0]}"
       - name: Install Linux preview and display fixtures
         if: runner.os == 'Linux' && steps.package.outcome == 'success' && !cancelled()
+        timeout-minutes: 20
         shell: bash
         run: |
           set -eu
           debs=("$PWD/target/$CCS_TARGET/release/bundle/deb/"*.deb)
           test "${#debs[@]}" -eq 1
-          sudo apt-get install -y --no-install-recommends "${debs[0]}" \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends "${debs[0]}" \
             xvfb xauth weston dbus-x11 libglib2.0-bin gsettings-desktop-schemas
       - name: Measure the installed Linux preview under X11 and Wayland
         id: linux-budget
