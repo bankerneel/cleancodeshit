@@ -2,14 +2,24 @@ name: CI
 
 on:
   push:
-    paths-ignore:
-      - 'site/**'
+    branches: [main]
   pull_request:
-    paths-ignore:
-      - 'site/**'
+    branches: [main]
+    paths:
+      - 'cleancodeshit'
+      - 'install.sh'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'tools/readme-shot/**'
+      - 'packaging/**'
+      - '.github/workflows/ci.yml'
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   shell:
