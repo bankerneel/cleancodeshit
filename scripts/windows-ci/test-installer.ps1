@@ -401,7 +401,7 @@ try {
     $split = Join-Path $root 'bin-split'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $split; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'install for the record check succeeds'
-    $copy = @(Get-ChildItem -LiteralPath (Join-Path $localRoot 'cleancodeshit') -Filter 'install-record-*.json' -Force)[0]
+    $copy = @(Get-ChildItem -LiteralPath (Join-Path $localRoot "cleancodeshit") -Filter "install-record-*.json" -Force | Sort-Object LastWriteTime -Descending)[0]
     $originalBytes = [IO.File]::ReadAllBytes($copy.FullName)
     [IO.File]::WriteAllText($copy.FullName, ([Text.Encoding]::UTF8.GetString($originalBytes) -replace '"version"', '"edited"'))
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $split; NoPath = $true }

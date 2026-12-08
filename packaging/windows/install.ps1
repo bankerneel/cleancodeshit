@@ -420,8 +420,8 @@ namespace CleanCodeShit
         }
 
         // Deletes a plain file through the same handle that proved what it is.
-        // With a hash, the file is hashed on that handle first and kept when it
-        // differs. 0 deleted, 1 missing, 2 changed, 3 not a plain file, 4 in use.
+        // With a hash (null or empty means none), the file is hashed on that
+        // handle first and kept when it differs. 0 deleted, 1 missing, 2 changed, 3 not a plain file, 4 in use.
         public static int DeleteRegularFile(string path, string expectedHash)
         {
             SafeFileHandle handle;
@@ -447,7 +447,9 @@ namespace CleanCodeShit
             }
             using (FileStream stream = new FileStream(handle, FileAccess.Read, 4096, false))
             {
-                if (expectedHash != null)
+                // PowerShell hands a $null string argument over as an empty
+                // string, so both mean "no hash to check".
+                if (!string.IsNullOrEmpty(expectedHash))
                 {
                     string actual;
                     using (SHA256 sha = SHA256.Create())
