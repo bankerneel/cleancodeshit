@@ -956,7 +956,8 @@ fn e2e_missing_cache_missing_tool_and_changed_binary_blockers() {
         &[("empty_dir", &go_cache.to_string_lossy())],
     );
     let exe_in_bin = setup.bin.join(if cfg!(windows) { "go.exe" } else { "go" });
-    fs::remove_file(&exe_in_bin).unwrap();
+    let old_pinned = setup.dir.path().join("old_go_inode");
+    fs::rename(&exe_in_bin, &old_pinned).unwrap();
     fs::copy(&fake_in_bin2, &exe_in_bin).unwrap();
     #[cfg(unix)]
     {
