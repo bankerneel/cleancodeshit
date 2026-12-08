@@ -12,6 +12,8 @@ mod live;
 mod process;
 pub mod run;
 mod scan;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod tool;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix_fs;
 pub mod volume;

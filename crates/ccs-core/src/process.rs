@@ -22,7 +22,7 @@ mod unix;
 mod windows;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);

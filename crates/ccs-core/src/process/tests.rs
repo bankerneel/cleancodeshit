@@ -17,6 +17,7 @@ struct FakeBin {
 
 fn fake_helper_source() -> &'static str {
     r#"
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -25,8 +26,28 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-fn log_invocation() {
-    if let Some(log_path) = env::var_os("CCS_TEST_LOG") {
+fn load_cfg() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Ok(exe) = env::current_exe() {
+        let cfg_path = exe.with_extension("cfg");
+        if let Ok(content) = fs::read_to_string(cfg_path) {
+            for line in content.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    map.insert(k.to_owned(), v.to_owned());
+                }
+            }
+        }
+    }
+    for (k, v) in env::vars() {
+        if let Some(short) = k.strip_prefix("CCS_TEST_") {
+            map.insert(short.to_ascii_lowercase(), v);
+        }
+    }
+    map
+}
+
+fn log_invocation(cfg: &HashMap<String, String>) {
+    if let Some(log_path) = cfg.get("log") {
         let mut f = OpenOptions::new().create(true).append(true).open(log_path).unwrap();
         let args: Vec<String> = env::args_os()
             .skip(1)
@@ -35,7 +56,22 @@ fn log_invocation() {
         let cwd = env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         writeln!(f, "ARGS={}", args.join("\t")).unwrap();
         writeln!(f, "CWD={cwd}").unwrap();
-        for key in ["CCS_SAFE_KEEP", "CCS_BLOCKED_SECRET", "GOCACHE", "HOMEBREW_CACHE", "HOMEBREW_NO_AUTO_UPDATE", "npm_config_cache", "UV_CACHE_DIR", "NUGET_HTTP_CACHE_PATH", "NUGET_PLUGINS_CACHE_PATH", "NUGET_SCRATCH"] {
+        for key in [
+            "CCS_SAFE_KEEP",
+            "CCS_BLOCKED_SECRET",
+            "CARGO_HOME",
+            "HOME",
+            "USERPROFILE",
+            "GOCACHE",
+            "HOMEBREW_CACHE",
+            "HOMEBREW_NO_AUTO_UPDATE",
+            "npm_config_cache",
+            "UV_CACHE_DIR",
+            "NUGET_HTTP_CACHE_PATH",
+            "NUGET_PLUGINS_CACHE_PATH",
+            "NUGET_SCRATCH",
+            "LC_ALL",
+        ] {
             if let Some(val) = env::var_os(key) {
                 writeln!(f, "ENV:{key}={}", val.to_string_lossy()).unwrap();
             }
@@ -43,11 +79,11 @@ fn log_invocation() {
     }
 }
 
-fn hold_forever() -> ! {
+fn hold_forever(cfg: &HashMap<String, String>) -> ! {
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
-        if let Some(sock) = env::var_os("CCS_TEST_UNIX_SOCK") {
+        if let Some(sock) = cfg.get("unix_sock") {
             let _stream = UnixStream::connect(sock).unwrap();
             loop {
                 thread::sleep(Duration::from_secs(60));
@@ -57,14 +93,14 @@ fn hold_forever() -> ! {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        if let Some(lock_path) = env::var_os("CCS_TEST_WIN_LOCK") {
+        if let Some(lock_path) = cfg.get("win_lock") {
             let _handle = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .share_mode(0)
-                .open(&lock_path)
+                .open(lock_path)
                 .unwrap();
-            if let Some(flag_path) = env::var_os("CCS_TEST_WIN_READY") {
+            if let Some(flag_path) = cfg.get("win_ready") {
                 fs::write(flag_path, b"ready").unwrap();
             }
             loop {
@@ -77,23 +113,46 @@ fn hold_forever() -> ! {
     }
 }
 
-fn main() {
-    let mode = env::var("CCS_TEST_MODE").unwrap_or_default();
-    if mode == "grandchild" {
-        hold_forever();
+fn clear_target(cfg: &HashMap<String, String>) {
+    if let Some(dir) = cfg.get("delete_dir") {
+        let p = PathBuf::from(dir);
+        if p.exists() {
+            let _ = fs::remove_dir_all(&p);
+        }
     }
-    log_invocation();
+    if let Some(dir) = cfg.get("empty_dir") {
+        let p = PathBuf::from(dir);
+        if let Ok(entries) = fs::read_dir(&p) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let cfg = load_cfg();
+    let mode = cfg.get("mode").map(String::as_str).unwrap_or("");
+    if mode == "grandchild" {
+        hold_forever(&cfg);
+    }
+    log_invocation(&cfg);
     if mode == "tree_hang" {
         let exe = env::current_exe().unwrap();
         let mut cmd = Command::new(exe);
         cmd.env("CCS_TEST_MODE", "grandchild");
-        if let Some(v) = env::var_os("CCS_TEST_UNIX_SOCK") {
+        if let Some(v) = cfg.get("unix_sock") {
             cmd.env("CCS_TEST_UNIX_SOCK", v);
         }
-        if let Some(v) = env::var_os("CCS_TEST_WIN_LOCK") {
+        if let Some(v) = cfg.get("win_lock") {
             cmd.env("CCS_TEST_WIN_LOCK", v);
         }
-        if let Some(v) = env::var_os("CCS_TEST_WIN_READY") {
+        if let Some(v) = cfg.get("win_ready") {
             cmd.env("CCS_TEST_WIN_READY", v);
         }
         let mut child = cmd.spawn().unwrap();
@@ -101,8 +160,8 @@ fn main() {
         return;
     }
     if mode == "noisy" {
-        let count: usize = env::var("CCS_TEST_NOISY_BYTES")
-            .ok()
+        let count: usize = cfg
+            .get("noisy_bytes")
             .and_then(|s| s.parse().ok())
             .unwrap_or(131072);
         let mut out = io::stdout().lock();
@@ -119,56 +178,66 @@ fn main() {
         err.write_all(b" TAIL_ERROR\n").unwrap();
         return;
     }
+    let args: Vec<String> = env::args().skip(1).collect();
+    if mode == "npm" && args == ["--logs-max=0", "--update-notifier=false", "--timing=false", "config", "get", "cache"] {
+        if let Some(cache) = cfg.get("npm_config_cache") {
+            println!("{cache}");
+        }
+        return;
+    }
+    if mode == "pnpm" && args.len() == 4 && args[0] == "--store-dir" && args[2] == "store" && args[3] == "path" {
+        let store = PathBuf::from(&args[1]).join("v10");
+        println!("{}", store.display());
+        return;
+    }
     if mode == "uv" {
-        let args: Vec<String> = env::args().skip(1).collect();
         if args == ["cache", "prune", "--help"] {
             println!("Usage: uv cache prune [OPTIONS]");
-            if env::var("CCS_TEST_UV_NO_FORCE").as_deref() != Ok("1") {
+            if cfg.get("uv_no_force").map(String::as_str) != Some("1") {
                 println!("      --force  Force removal of the cache");
             }
             return;
         }
         let has_force = args.iter().any(|a| a == "--force");
-        if !has_force && env::var("CCS_TEST_UV_LOCK").as_deref() == Ok("1") {
-            if let Some(flag) = env::var_os("CCS_TEST_UV_LOCKED_FLAG") {
+        if !has_force && cfg.get("uv_lock").map(String::as_str) == Some("1") {
+            if let Some(flag) = cfg.get("uv_locked_flag") {
                 let _ = fs::write(flag, b"locked");
             }
             loop {
                 thread::sleep(Duration::from_secs(60));
             }
         }
-        if has_force && env::var("CCS_TEST_UV_NO_FORCE").as_deref() == Ok("1") {
+        if has_force && cfg.get("uv_no_force").map(String::as_str) == Some("1") {
             eprintln!("error: unexpected argument '--force'");
             std::process::exit(2);
         }
-        if let Some(dir) = env::var_os("CCS_TEST_DELETE_DIR") {
-            let p = PathBuf::from(dir);
-            if p.exists() {
-                let _ = fs::remove_dir_all(&p);
-            }
+        if let Some(out) = cfg.get("stdout") {
+            println!("{out}");
+        }
+        if let Some(err) = cfg.get("stderr") {
+            eprintln!("{err}");
+        }
+        clear_target(&cfg);
+        if let Some(code) = cfg.get("exit") {
+            std::process::exit(code.parse().unwrap_or(1));
         }
         return;
     }
-    if let Some(out) = env::var_os("CCS_TEST_STDOUT") {
-        print!("{}", out.to_string_lossy());
+    if let Some(out) = cfg.get("stdout") {
+        println!("{out}");
     }
-    if let Some(err) = env::var_os("CCS_TEST_STDERR") {
-        eprint!("{}", err.to_string_lossy());
+    if let Some(err) = cfg.get("stderr") {
+        eprintln!("{err}");
     }
-    if let Some(dir) = env::var_os("CCS_TEST_DELETE_DIR") {
-        let p = PathBuf::from(dir);
-        if p.exists() {
-            let _ = fs::remove_dir_all(&p);
-        }
-    }
-    if let Ok(code) = env::var("CCS_TEST_EXIT") {
+    clear_target(&cfg);
+    if let Some(code) = cfg.get("exit") {
         std::process::exit(code.parse().unwrap_or(1));
     }
 }
 "#
 }
 
-fn fake_binary() -> &'static Path {
+pub(crate) fn fake_binary() -> &'static Path {
     static BIN: OnceLock<FakeBin> = OnceLock::new();
     &BIN.get_or_init(|| {
         let dir = TempDir::new().expect("create temp dir for fake helper binary");

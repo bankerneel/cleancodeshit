@@ -9,15 +9,16 @@ mod sys;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use rustix::fs::{self, AtFlags, FileType};
+use rustix::fs::{self, AtFlags, FileType, FlockOperation};
 use rustix::io::Errno;
 use rustix::process::{geteuid, getuid};
 
@@ -37,6 +38,7 @@ pub enum FsError {
     UnsupportedFilesystem,
     Changed,
     NeedsElevation,
+    Busy,
     Io(io::Error),
 }
 
@@ -53,6 +55,7 @@ impl fmt::Display for FsError {
             Self::UnsupportedFilesystem => "safe descriptor-relative opens are unavailable",
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
+            Self::Busy => "another cleanup is already running for this home",
             Self::Io(error) => return error.fmt(formatter),
         })
     }
@@ -131,8 +134,11 @@ pub fn volume_space() -> Result<crate::volume::VolumeSpace> {
     })
 }
 
+static ACTIVE_HOME_LOCKS: Mutex<Option<HashSet<FileIdentity>>> = Mutex::new(None);
+
 pub struct UnixHome {
     root: Directory,
+    path: PathBuf,
 }
 
 impl UnixHome {
@@ -149,8 +155,40 @@ impl UnixHome {
         Self::pin(path, getuid().as_raw())
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn root(&self) -> &Directory {
         &self.root
+    }
+
+    /// Take the exclusive cleanup lock for this home without waiting.
+    /// Contends both within the current process and across processes via `flock`.
+    pub(crate) fn lock_cleanup(&self) -> Result<CleanLock> {
+        let identity = self.root.identity();
+        {
+            let mut active = ACTIVE_HOME_LOCKS
+                .lock()
+                .map_err(|_| io::Error::other("cleanup lock state poisoned"))?;
+            let set = active.get_or_insert_with(HashSet::new);
+            if !set.insert(identity) {
+                return Err(FsError::Busy);
+            }
+        }
+        let guard = LockEntryGuard(Some(identity));
+        let lock_fd = sys::readable_self(&self.root.pinned.fd)?;
+        if metadata(&fs::fstat(&lock_fd)?)?.identity != identity {
+            return Err(FsError::Changed);
+        }
+        match fs::flock(&lock_fd, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(CleanLock {
+                _entry: guard,
+                _fd: lock_fd,
+            }),
+            Err(Errno::WOULDBLOCK) => Err(FsError::Busy),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn pin(path: &Path, owner: u32) -> Result<Self> {
@@ -182,8 +220,28 @@ impl UnixHome {
         }
         Ok(Self {
             root: Directory { pinned },
+            path: path.to_path_buf(),
         })
     }
+}
+
+struct LockEntryGuard(Option<FileIdentity>);
+
+impl Drop for LockEntryGuard {
+    fn drop(&mut self) {
+        if let Some(identity) = self.0.take() {
+            if let Ok(mut active) = ACTIVE_HOME_LOCKS.lock() {
+                if let Some(set) = active.as_mut() {
+                    set.remove(&identity);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct CleanLock {
+    _entry: LockEntryGuard,
+    _fd: OwnedFd,
 }
 
 struct PinnedDirectory {
@@ -337,6 +395,24 @@ impl Directory {
             finished: false,
             report_skipped,
         })
+    }
+
+    pub(crate) fn is_permission_blocked(&self, uid: u32) -> Result<bool> {
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        let stat = fs::fstat(&self.pinned.fd)?;
+        Ok(stat.st_uid != uid
+            || (stat.st_mode & 0o200) == 0
+            || (stat.st_mode & 0o500) != 0o500
+            || sys::has_allow_acl(&self.pinned.fd)?)
+    }
+
+    pub(crate) fn entry_uid(&self, name: &OsStr) -> Result<u32> {
+        let name = component(name)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        let (stat, _) = sys::inspect(&self.pinned.fd, &name)?;
+        Ok(stat.st_uid)
     }
 
     fn inspect_component(&self, name: &CStr) -> Result<EntryMetadata> {

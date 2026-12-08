@@ -278,9 +278,8 @@ impl WindowsHome {
     }
 
     pub(crate) fn relative_path(&self, path: &Path) -> Result<PathBuf> {
-        let relative = path
-            .strip_prefix(&self.profile)
-            .map_err(|_| FsError::InvalidProfile)?;
+        let relative =
+            strip_prefix_case_insensitive(&self.profile, path).ok_or(FsError::InvalidProfile)?;
         if relative.as_os_str().is_empty()
             || !relative
                 .components()
@@ -289,6 +288,21 @@ impl WindowsHome {
             return Err(FsError::InvalidProfile);
         }
         Ok(relative.to_path_buf())
+    }
+
+    /// Reads the volume and file ID of an existing path without data access.
+    pub(crate) fn path_identity(path: &Path) -> Result<FileIdentity> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)?;
+        let handle = OwnedHandle::from(file);
+        sys::identity(&handle)
     }
 
     /// The profile path this home was pinned from. It is display and binding
@@ -822,6 +836,37 @@ fn is_unsafe_attributes(attributes: u32) -> bool {
             | FILE_ATTRIBUTE_RECALL_ON_OPEN
             | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
         != 0
+}
+
+fn strip_prefix_case_insensitive(prefix: &Path, path: &Path) -> Option<PathBuf> {
+    let mut prefix_components = prefix.components();
+    let mut path_components = path.components();
+    for expected in &mut prefix_components {
+        let actual = path_components.next()?;
+        match (expected, actual) {
+            (Component::Prefix(a), Component::Prefix(b)) => {
+                if !a
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+                {
+                    return None;
+                }
+            }
+            (Component::RootDir, Component::RootDir) => {}
+            (Component::Normal(a), Component::Normal(b)) => {
+                let same = match (a.to_str(), b.to_str()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => a == b,
+                };
+                if !same {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(path_components.as_path().to_path_buf())
 }
 
 fn filename(name: &OsStr) -> Result<Vec<u16>> {
