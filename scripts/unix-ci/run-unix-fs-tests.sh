@@ -375,7 +375,7 @@ run_scenario() {
         CCS_UNIX_DISPOSABLE_HOME="$home" \
         CCS_UNIX_OTHER_UID="$other_uid" \
         CCS_UNIX_OTHER_HOME="$other_home" \
-        "$staged_test" --ignored --exact unix_fs::elevated::tests::hosted_scenario \
+        "$staged_test" --ignored --exact --show-output unix_fs::elevated::tests::hosted_scenario \
         > "$log" 2>&1 || status=$?
     cat "$log"
     if [[ $status -ne 0 ]]; then
