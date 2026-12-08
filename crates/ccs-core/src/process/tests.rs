@@ -276,6 +276,24 @@ pub(crate) fn fake_binary() -> &'static Path {
     .exe
 }
 
+#[cfg(unix)]
+pub(crate) fn assert_unix_peer_closed(mut conn: std::os::unix::net::UnixStream) {
+    use std::io::{ErrorKind, Read};
+
+    // On macOS, SO_RCVTIMEO returns EINVAL once the peer has already disconnected.
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut buf = [0u8; 1];
+    match conn.read(&mut buf) {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("grandchild socket remained alive after tree kill: {other:?}"),
+    }
+}
+
 fn base_env(extra: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
     let mut env = Vec::new();
     for key in ["SystemRoot", "WINDIR", "ComSpec", "PATH", "HOME", "TMPDIR"] {
@@ -427,15 +445,11 @@ fn timeout_kills_entire_process_tree() {
 
     #[cfg(unix)]
     {
-        use std::io::Read;
         accept_thread.join().unwrap();
-        let mut conn = stream_rx
+        let conn = stream_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("grandchild should have connected before timeout");
-        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut buf = [0u8; 1];
-        let n = conn.read(&mut buf).unwrap_or(0);
-        assert_eq!(n, 0, "grandchild should be dead after timeout");
+        assert_unix_peer_closed(conn);
     }
 
     #[cfg(windows)]
@@ -523,14 +537,8 @@ fn cancellation_kills_entire_process_tree() {
 
     #[cfg(unix)]
     {
-        use std::io::Read;
-        let mut stream = conn.join().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut buf = [0u8; 1];
-        let n = stream.read(&mut buf).unwrap_or(0);
-        assert_eq!(n, 0, "grandchild should be dead after cancellation");
+        let stream = conn.join().unwrap();
+        assert_unix_peer_closed(stream);
     }
 
     #[cfg(windows)]

@@ -1079,13 +1079,10 @@ fn e2e_uv_lock_timeout_and_tree_kill_on_timeout_and_cancel() {
 
     #[cfg(unix)]
     {
-        use std::io::Read;
         let (handle, rx) = accept_thread;
         let _ = handle.join();
-        let mut conn = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut buf = [0u8; 1];
-        assert_eq!(conn.read(&mut buf).unwrap_or(0), 0);
+        let conn = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        crate::process::tests::assert_unix_peer_closed(conn);
     }
     #[cfg(windows)]
     {
@@ -1177,11 +1174,8 @@ fn e2e_uv_lock_timeout_and_tree_kill_on_timeout_and_cancel() {
     )));
     #[cfg(unix)]
     {
-        use std::io::Read;
-        let mut conn = cancel_conn.join().unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut buf = [0u8; 1];
-        assert_eq!(conn.read(&mut buf).unwrap_or(0), 0);
+        let conn = cancel_conn.join().unwrap();
+        crate::process::tests::assert_unix_peer_closed(conn);
     }
     #[cfg(windows)]
     {
