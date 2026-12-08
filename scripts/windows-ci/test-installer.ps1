@@ -11,9 +11,11 @@ param(
 
 # Exercises packaging/windows/install.ps1 against a release folder built here.
 # Everything happens under a scratch directory, a scratch stand-in for
-# %LOCALAPPDATA% and a scratch registry key, so the real install folder, user
-# PATH, record copy and logs are never touched. The script also runs on a
-# developer machine for that reason.
+# %LOCALAPPDATA% (a fresh one per case, because the installer keeps one record)
+# and a scratch registry key, so the real install folder, user PATH, record and
+# logs are never touched. The script also runs on a developer machine for that
+# reason. Note that the installer checks every folder from the drive root down,
+# so a machine whose temp folder lets other accounts change it is refused.
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -24,12 +26,14 @@ $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToS
 $arch = if ($architecture -eq 'Arm64') { 'aarch64' } else { 'x86_64' }
 $archiveName = "cleancodeshit-$Version-windows-$arch.zip"
 $root = Join-Path ([IO.Path]::GetTempPath()) ('ccs-installer-test-' + [guid]::NewGuid().ToString('N'))
-$localRoot = Join-Path $root 'local'
 $scratchKey = 'Software\ccs-installer-test-' + [guid]::NewGuid().ToString('N')
 $savedPath = $env:Path
 $savedPathExt = $env:PATHEXT
 $failures = New-Object System.Collections.Generic.List[string]
 $junctions = New-Object System.Collections.Generic.List[string]
+$script:localRoot = $null
+$script:localCount = 0
+$strangers = 'S-1-5-32-545'
 
 function Assert-That([bool] $Condition, [string] $Message) {
     if ($Condition) {
@@ -42,8 +46,8 @@ function Assert-That([bool] $Condition, [string] $Message) {
 
 function New-PrivateRoot([string] $Path) {
     # A folder whose access list is not inherited and names only the current
-    # account, SYSTEM and Administrators, so the checks do not depend on what the
-    # temp folder happens to grant.
+    # account, SYSTEM and Administrators, so what is built below it does not
+    # depend on what the temp folder happens to grant.
     New-Item -ItemType Directory -Path $Path | Out-Null
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
@@ -58,6 +62,31 @@ function New-PrivateRoot([string] $Path) {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
+function Grant-Access([string] $Path, [string] $Sid, [string] $Rights, [string] $Inherit = 'None', [string] $Propagation = 'None') {
+    # Only the access section is read and written, so no extra privilege is needed.
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $Sid), $Rights, $Inherit, $Propagation, 'Allow')
+    $sections = [Security.AccessControl.AccessControlSections]::Access
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $security = [IO.Directory]::GetAccessControl($Path, $sections)
+        $security.AddAccessRule($rule)
+        [IO.Directory]::SetAccessControl($Path, $security)
+    } else {
+        $security = [IO.File]::GetAccessControl($Path, $sections)
+        $security.AddAccessRule($rule)
+        [IO.File]::SetAccessControl($Path, $security)
+    }
+}
+
+function Revoke-Access([string] $Path, [string] $Sid) {
+    $sections = [Security.AccessControl.AccessControlSections]::Access
+    $container = Test-Path -LiteralPath $Path -PathType Container
+    $security = if ($container) { [IO.Directory]::GetAccessControl($Path, $sections) } else { [IO.File]::GetAccessControl($Path, $sections) }
+    foreach ($rule in @($security.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $Sid })) {
+        [void] $security.RemoveAccessRule($rule)
+    }
+    if ($container) { [IO.Directory]::SetAccessControl($Path, $security) } else { [IO.File]::SetAccessControl($Path, $security) }
+}
+
 function New-Junction([string] $Link, [string] $Target) {
     New-Item -ItemType Junction -Path $Link -Target $Target | Out-Null
     $junctions.Add($Link)
@@ -67,6 +96,31 @@ function Remove-Junction([string] $Link) {
     # rmdir removes the link itself and never the folder it points at.
     cmd.exe /c rmdir "$Link" | Out-Null
     [void] $junctions.Remove($Link)
+}
+
+function Use-FreshLocalRoot {
+    # The installer keeps one record in the local data folder, so each case that
+    # installs gets a folder of its own.
+    $script:localCount++
+    $script:localRoot = Join-Path $root ('local-' + $script:localCount)
+    New-Item -ItemType Directory -Path $script:localRoot | Out-Null
+}
+
+function Get-StateDir { return (Join-Path $script:localRoot 'cleancodeshit') }
+
+function Get-RecordPath { return (Join-Path (Get-StateDir) 'install-record.json') }
+
+function Get-Record {
+    $path = Get-RecordPath
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json)
+}
+
+function Get-RecordFiles {
+    # The file names the install record lists, or $null without a record.
+    $record = Get-Record
+    if ($null -eq $record) { return $null }
+    return @($record.files | ForEach-Object { $_.name })
 }
 
 function New-Release([string] $Folder, [string[]] $Extra = @(), [string] $ArchiveFile = $archiveName) {
@@ -91,7 +145,7 @@ function Invoke-Installer([hashtable] $Arguments) {
     # error text arrives on stderr, which must not stop this script.
     $ErrorActionPreference = 'Continue'
     $given = @{} + $Arguments
-    if (-not $given.ContainsKey('LocalDataRoot')) { $given['LocalDataRoot'] = $localRoot }
+    if (-not $given.ContainsKey('LocalDataRoot')) { $given['LocalDataRoot'] = $script:localRoot }
     $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     $list = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $install)
     foreach ($entry in $given.GetEnumerator()) {
@@ -127,21 +181,14 @@ function Set-ScratchPath([string] $Value, [string] $Kind) {
     }
 }
 
-function Get-RecordFiles([string] $Folder) {
-    # The file names the install record in a folder lists, or $null without one.
-    $path = Join-Path $Folder 'install-record.json'
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
-    $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
-    return @($record.files | ForEach-Object { $_.name })
-}
-
 try {
     New-PrivateRoot $root
-    New-Item -ItemType Directory -Path $localRoot | Out-Null
     # A path with no ccsh on it, so the short name is installed.
     $env:Path = Join-Path $env:SystemRoot 'System32'
 
-    # 1. A clean install: checksum verified, files installed, ccsh.exe copied.
+    # 1. A clean install: checksum verified, files installed, ccsh.exe copied, one
+    # record in the local data folder and nothing else left behind.
+    Use-FreshLocalRoot
     $release = Join-Path $root 'release'
     New-Release $release
     $dir = Join-Path $root 'bin'
@@ -159,27 +206,41 @@ try {
     Assert-That ($shortHelp.StartsWith("ccsh $Version")) 'ccsh --help shows the name ccsh'
     Assert-That ($run.Text -match 'Left your PATH alone') '-NoPath leaves PATH alone'
     Assert-That (-not (@(Get-ChildItem -LiteralPath $dir -Force) | Where-Object { $_.Name -like '.ccs-staging-*' })) 'no staging folder is left behind'
-    $recordFiles = Get-RecordFiles $dir
-    Assert-That (($null -ne $recordFiles) -and ($recordFiles -contains 'cleancodeshit.exe') -and ($recordFiles -contains 'ccsh.exe')) 'the install record lists the files that were created'
-    $stateCopies = @(Get-ChildItem -LiteralPath (Join-Path $localRoot 'cleancodeshit') -Filter 'install-record-*.json' -Force)
-    Assert-That ($stateCopies.Count -eq 1) 'a copy of the record is kept under the local data folder'
-    Assert-That ($stateCopies.Count -eq 1 -and ((Get-Content -LiteralPath $stateCopies[0].FullName -Raw) -ceq (Get-Content -LiteralPath (Join-Path $dir 'install-record.json') -Raw))) 'the two record copies are identical'
-    $recordText = Get-Content -LiteralPath (Join-Path $dir 'install-record.json') -Raw
+    Assert-That (-not (Test-Path (Join-Path $dir 'install-record.json'))) 'there is no record copy in the install folder'
+    $recordFiles = Get-RecordFiles
+    Assert-That (($null -ne $recordFiles) -and ($recordFiles -contains 'cleancodeshit.exe') -and ($recordFiles -contains 'ccsh.exe')) 'the one record lists the files that were created'
+    $record = Get-Record
     $exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir 'cleancodeshit.exe')).Hash.ToLowerInvariant()
-    Assert-That ($recordText.Contains($exeHash)) 'the record holds the SHA-256 of the installed program'
+    $exeEntry = @($record.files | Where-Object { $_.name -eq 'cleancodeshit.exe' })[0]
+    Assert-That (($exeEntry.sha256 -eq $exeHash) -and ($exeEntry.state -eq 'done')) 'the record holds the SHA-256 of the installed program, marked done'
+    Assert-That (@(Get-ChildItem -LiteralPath (Get-StateDir) -Force | Where-Object { $_.Name -like '*.tmp' }).Count -eq 0) 'no temporary record file is left behind'
+    $recordAcl = Get-Acl -LiteralPath (Get-RecordPath)
+    Assert-That ($recordAcl.AreAccessRulesProtected) 'the record has a protected access list'
+    $dirAcl = Get-Acl -LiteralPath $dir
+    $dirSids = @($dirAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+    Assert-That ($dirAcl.AreAccessRulesProtected -and ($dirSids.Count -eq 3) -and ($dirSids -contains 'S-1-5-18') -and ($dirSids -contains 'S-1-5-32-544')) 'the folder the installer made has a protected list for you, SYSTEM and Administrators only'
+    $stateAcl = Get-Acl -LiteralPath (Get-StateDir)
+    Assert-That ($stateAcl.AreAccessRulesProtected) 'the record folder has a protected access list'
 
-    # 2. A second install over the first replaces both copies.
+    # 2. A second install over the first replaces both copies and keeps owning them.
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $dir; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'reinstall succeeds'
     Assert-That (-not (Test-Path (Join-Path $dir 'cleancodeshit.exe.new'))) 'no .new file is left behind'
-    $recordFiles = Get-RecordFiles $dir
+    $recordFiles = Get-RecordFiles
     Assert-That (($null -ne $recordFiles) -and ($recordFiles -contains 'ccsh.exe')) 'a reinstall keeps owning the files it created'
-    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $dir; NoPath = $true }
-    Assert-That ($run.Code -eq 0) 'uninstall after a reinstall succeeds'
+    $other = Join-Path $root 'bin-elsewhere'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $other; NoPath = $true }
+    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'already installed')) 'an install into another folder is refused while one is recorded'
+    Assert-That (-not (Test-Path -LiteralPath $other)) 'nothing was made for the refused install'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $other; NoPath = $true }
+    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'not in')) 'an uninstall for another folder is refused'
+    $run = Invoke-Installer @{ Uninstall = $true; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'uninstall without -InstallDir uses the folder in the record'
     Assert-That (-not (Test-Path -LiteralPath $dir)) 'uninstall removes the folder it created'
-    Assert-That (-not (Test-Path (Join-Path $localRoot 'cleancodeshit\install-record-*.json'))) 'uninstall removes the record copy'
+    Assert-That (-not (Test-Path -LiteralPath (Get-StateDir))) 'uninstall removes the record and the empty record folder'
 
     # 3. A tampered archive is refused and installs nothing.
+    Use-FreshLocalRoot
     $tampered = Join-Path $root 'tampered'
     New-Release $tampered
     $bytes = [IO.File]::ReadAllBytes((Join-Path $tampered $archiveName))
@@ -191,6 +252,7 @@ try {
     Assert-That ($run.Text -match 'Checksum mismatch') 'the failure says the checksum does not match'
     Assert-That (-not (Test-Path (Join-Path $freshDir 'cleancodeshit.exe'))) 'nothing was installed from a tampered archive'
     Assert-That (-not (Test-Path -LiteralPath $freshDir)) 'the folder created for the failed install is taken back'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'a failed first install leaves no record'
 
     # 4. A sums file that does not list the archive is refused.
     $unlisted = Join-Path $root 'unlisted'
@@ -215,15 +277,19 @@ try {
     $run = Invoke-Installer @{ Version = $wrongVersion; Source = $wrong; InstallDir = (Join-Path $root 'bin-wrong'); NoPath = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'The program reports')) 'a version mismatch is refused'
 
-    # 7. Bad versions and a missing version are refused.
+    # 7. Bad versions, a missing version and a bad folder name are refused.
     $run = Invoke-Installer @{ Version = '..\evil'; Source = $release; InstallDir = (Join-Path $root 'bin-bad'); NoPath = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'is not a version')) 'a path-like version is refused'
     $run = Invoke-Installer @{ Source = $release; InstallDir = (Join-Path $root 'bin-none'); NoPath = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Say which release')) 'a missing version asks which release'
     $run = Invoke-Installer @{ Version = $Version; Source = 'http://example.invalid/x'; InstallDir = (Join-Path $root 'bin-http'); NoPath = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'folder or an https address')) 'plain http is refused'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = (Join-Path $root 'bin<bad'); NoPath = $true }
+    Assert-That ($run.Code -ne 0) 'a folder name Windows cannot use is an error, not a missing folder'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'it leaves no record'
 
     # 8. A different ccsh already on PATH is never replaced or shadowed.
+    Use-FreshLocalRoot
     $foreign = Join-Path $root 'foreign'
     New-Item -ItemType Directory -Path $foreign | Out-Null
     Set-Content -LiteralPath (Join-Path $foreign 'ccsh.cmd') -Value '@echo foreign'
@@ -241,6 +307,7 @@ try {
     Assert-That ($run.Code -eq 0) 'uninstall beside a foreign ccsh succeeds'
 
     # 9. A different ccsh.exe already in the install folder is left alone.
+    Use-FreshLocalRoot
     $ownDir = Join-Path $root 'bin-own'
     New-Item -ItemType Directory -Path $ownDir | Out-Null
     Set-Content -LiteralPath (Join-Path $ownDir 'ccsh.exe') -Value 'not ours'
@@ -251,6 +318,7 @@ try {
     Assert-That (-not (Test-Path (Join-Path $ownDir 'cleancodeshit.exe'))) 'uninstall removes cleancodeshit.exe'
 
     # 10. PATH: user PATH only, %VARIABLES% preserved, added once, removed on uninstall.
+    Use-FreshLocalRoot
     Set-ScratchPath '%SystemRoot%\Scratch;C:\Existing' 'ExpandString'
     $pathDir = Join-Path $root 'bin-path'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $pathDir; UserEnvironmentKey = $scratchKey }
@@ -260,6 +328,7 @@ try {
     Assert-That ($raw.StartsWith('%SystemRoot%\Scratch;C:\Existing;')) 'existing PATH entries are kept as written, with %VARIABLES% unexpanded'
     Assert-That ($raw.EndsWith($pathDir)) 'the install folder is appended to the user PATH'
     Assert-That ($state.Kind -eq 'ExpandString') 'the PATH value stays expandable'
+    Assert-That ((Get-Record).path.state -eq 'done') 'the record says the PATH segment was added'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $pathDir; UserEnvironmentKey = $scratchKey }
     $again = (Get-ScratchPath).Raw
     Assert-That ($again -eq $raw) 'a second install adds nothing to PATH'
@@ -277,7 +346,8 @@ try {
     Assert-That (-not ($machine -like "*$root*")) 'the machine PATH was never changed'
 
     # 12. A reused install folder: files the installer did not create are never
-    # overwritten and never removed.
+    # overwritten and never removed, and the folder's own access list is not rewritten.
+    Use-FreshLocalRoot
     $reuse = Join-Path $root 'bin-reuse'
     New-Item -ItemType Directory -Path $reuse | Out-Null
     Set-Content -LiteralPath (Join-Path $reuse 'LICENSE') -Value 'their license'
@@ -287,18 +357,20 @@ try {
     Assert-That ($run.Code -eq 0) 'install into a folder that already holds other files succeeds'
     Assert-That ((Get-Content -LiteralPath (Join-Path $reuse 'LICENSE')) -eq 'their license') 'a LICENSE that was already there is not overwritten'
     Assert-That ((Get-Content -LiteralPath (Join-Path $reuse 'README.txt')) -eq 'their readme') 'a README.txt that was already there is not overwritten'
-    $recordFiles = Get-RecordFiles $reuse
+    $recordFiles = Get-RecordFiles
     Assert-That (($null -ne $recordFiles) -and ($recordFiles -notcontains 'LICENSE') -and ($recordFiles -notcontains 'README.txt')) 'the record does not claim files it did not create'
+    Assert-That (-not (Get-Acl -LiteralPath $reuse).AreAccessRulesProtected) 'a folder the installer did not make keeps its own access list'
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $reuse; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'uninstall from a reused folder succeeds'
     Assert-That ((Get-Content -LiteralPath (Join-Path $reuse 'LICENSE')) -eq 'their license') 'uninstall keeps a LICENSE it did not install'
     Assert-That ((Get-Content -LiteralPath (Join-Path $reuse 'README.txt')) -eq 'their readme') 'uninstall keeps a README.txt it did not install'
     Assert-That ((Get-Content -LiteralPath (Join-Path $reuse 'notes.txt')) -eq 'their notes') 'uninstall keeps an unrelated file'
     Assert-That (-not (Test-Path (Join-Path $reuse 'cleancodeshit.exe'))) 'uninstall still removes the program it installed'
-    Assert-That (-not (Test-Path (Join-Path $reuse 'install-record.json'))) 'uninstall removes the record it wrote'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'uninstall removes the record it wrote'
     Assert-That (Test-Path -LiteralPath $reuse -PathType Container) 'uninstall keeps a folder it did not create'
 
     # 13. A cleancodeshit.exe the installer did not install stops the install.
+    Use-FreshLocalRoot
     $theirExe = Join-Path $root 'bin-their-exe'
     New-Item -ItemType Directory -Path $theirExe | Out-Null
     Set-Content -LiteralPath (Join-Path $theirExe 'cleancodeshit.exe') -Value 'their program'
@@ -306,11 +378,12 @@ try {
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing to overwrite')) 'an existing cleancodeshit.exe that is not ours stops the install'
     Assert-That ((Get-Content -LiteralPath (Join-Path $theirExe 'cleancodeshit.exe')) -eq 'their program') 'that file is untouched'
     Assert-That (-not (Test-Path (Join-Path $theirExe 'ccsh.exe'))) 'nothing else was installed beside it'
-    Assert-That (-not (Test-Path (Join-Path $theirExe 'install-record.json'))) 'no record was written'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'no record was left'
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $theirExe; NoPath = $true }
     Assert-That ((Get-Content -LiteralPath (Join-Path $theirExe 'cleancodeshit.exe')) -eq 'their program') 'uninstall without a record removes nothing'
 
     # 14. A foreign ccsh.exe that is byte for byte the same program is still not ours.
+    Use-FreshLocalRoot
     $identical = Join-Path $root 'bin-identical'
     New-Item -ItemType Directory -Path $identical | Out-Null
     Copy-Item -LiteralPath $exe -Destination (Join-Path $identical 'ccsh.exe')
@@ -318,13 +391,14 @@ try {
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $identical; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'install beside an identical foreign ccsh.exe succeeds'
     Assert-That ($run.Text -match 'did not create') 'the installer says it left that ccsh.exe alone'
-    $recordFiles = Get-RecordFiles $identical
+    $recordFiles = Get-RecordFiles
     Assert-That (($null -ne $recordFiles) -and ($recordFiles -notcontains 'ccsh.exe')) 'the record does not claim the identical ccsh.exe'
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $identical; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'uninstall beside an identical foreign ccsh.exe succeeds'
     Assert-That ((Test-Path (Join-Path $identical 'ccsh.exe')) -and ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $identical 'ccsh.exe')).Hash -eq $identicalHash)) 'the identical foreign ccsh.exe is kept'
 
     # 15. A recorded file that changed after the install is kept.
+    Use-FreshLocalRoot
     $changed = Join-Path $root 'bin-changed'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $changed; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'install for the changed-file check succeeds'
@@ -335,8 +409,9 @@ try {
     Assert-That ($run.Text -match 'Left LICENSE alone') 'the uninstall reports that it kept it'
     Assert-That (-not (Test-Path (Join-Path $changed 'cleancodeshit.exe'))) 'the unchanged recorded files are removed'
 
-    # 16. Links are refused: the install folder itself, a folder above it and
-    # the log folder.
+    # 16. Links are refused: the install folder itself, a folder above it and the
+    # log folder. Nothing is written or removed through them.
+    Use-FreshLocalRoot
     $linkTarget = Join-Path $root 'link-target'
     New-Item -ItemType Directory -Path $linkTarget | Out-Null
     Set-Content -LiteralPath (Join-Path $linkTarget 'victim.txt') -Value 'victim'
@@ -345,9 +420,6 @@ try {
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $binLink; NoPath = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing')) 'a junction as the install folder is refused'
     Assert-That (@(Get-ChildItem -LiteralPath $linkTarget -Force).Count -eq 1) 'nothing was written through the junction'
-    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $binLink; NoPath = $true }
-    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing')) 'uninstall through a junction is refused'
-    Assert-That ((Get-Content -LiteralPath (Join-Path $linkTarget 'victim.txt')) -eq 'victim') 'the junction target is untouched'
     Remove-Junction $binLink
 
     $rootLinkTarget = Join-Path $root 'root-link-target'
@@ -359,14 +431,14 @@ try {
     Assert-That (@(Get-ChildItem -LiteralPath $rootLinkTarget -Force).Count -eq 0) 'nothing was created through the junction above it'
     Remove-Junction $rootLink
 
-    $logsDir = Join-Path $localRoot 'cleancodeshit\logs'
+    $logDir = Join-Path $root 'bin-logs'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $logDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'install for the log folder check succeeds'
+    $logsDir = Join-Path (Get-StateDir) 'logs'
     $logsVictim = Join-Path $root 'logs-victim'
     New-Item -ItemType Directory -Path $logsVictim | Out-Null
     $victimLog = Join-Path $logsVictim 'cleancodeshit-20230101-000000.aaaaaa'
     Set-Content -LiteralPath $victimLog -Value 'victim log'
-    $logDir = Join-Path $root 'bin-logs'
-    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $logDir; NoPath = $true }
-    Assert-That ($run.Code -eq 0) 'install for the log folder check succeeds'
     New-Junction $logsDir $logsVictim
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $logDir; NoPath = $true; RemoveLogs = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing')) '-RemoveLogs through a junction at logs is refused'
@@ -386,32 +458,111 @@ try {
     Assert-That (Test-Path (Join-Path $logsDir 'cleancodeshit-20230101-000001.bbbbbb') -PathType Container) 'a folder named like a log is kept'
     Remove-Item -LiteralPath $logsDir -Recurse -Force
 
-    # 18. A folder that lets another account change it is refused.
+    # 18. The chain rule. A folder that lets another account change it is refused,
+    # wherever it is on the way from the drive root to the install folder.
+    Use-FreshLocalRoot
     $openDir = Join-Path $root 'bin-open'
     New-Item -ItemType Directory -Path $openDir | Out-Null
-    $acl = Get-Acl -LiteralPath $openDir
-    $users = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545'
-    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($users, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
-    Set-Acl -LiteralPath $openDir -AclObject $acl
+    Grant-Access $openDir $strangers 'Modify' 'ContainerInherit,ObjectInherit'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $openDir; NoPath = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing')) 'an install folder that other accounts can write to is refused'
     Assert-That (-not (Test-Path (Join-Path $openDir 'cleancodeshit.exe'))) 'nothing was installed into it'
 
-    # 19. The two copies of the record must agree.
-    $split = Join-Path $root 'bin-split'
-    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $split; NoPath = $true }
-    Assert-That ($run.Code -eq 0) 'install for the record check succeeds'
-    $copy = @(Get-ChildItem -LiteralPath (Join-Path $localRoot "cleancodeshit") -Filter "install-record-*.json" -Force | Sort-Object LastWriteTime -Descending)[0]
-    $originalBytes = [IO.File]::ReadAllBytes($copy.FullName)
-    [IO.File]::WriteAllText($copy.FullName, ([Text.Encoding]::UTF8.GetString($originalBytes) -replace '"version"', '"edited"'))
-    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $split; NoPath = $true }
-    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'disagree')) 'copies of the record that disagree stop the uninstall'
-    Assert-That (Test-Path (Join-Path $split 'cleancodeshit.exe')) 'nothing was removed'
-    [IO.File]::WriteAllBytes($copy.FullName, $originalBytes)
-    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $split; NoPath = $true }
-    Assert-That ($run.Code -eq 0) 'uninstall works again once the copies agree'
+    $shared = Join-Path $root 'shared'
+    New-Item -ItemType Directory -Path $shared | Out-Null
+    Grant-Access $shared $strangers 'Modify' 'ContainerInherit,ObjectInherit'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = (Join-Path $shared 'deep\bin'); NoPath = $true }
+    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing')) 'a folder above the install folder that others can change is refused'
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $shared 'deep'))) 'nothing was created below it'
 
-    # 20. A PATH of type REG_SZ stays REG_SZ.
+    $addOnly = Join-Path $root 'add-only'
+    New-Item -ItemType Directory -Path $addOnly | Out-Null
+    Grant-Access $addOnly $strangers 'AppendData'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = (Join-Path $addOnly 'bin'); NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'a folder above that others can only add names to is allowed, like a drive root'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = (Join-Path $addOnly 'bin'); NoPath = $true }
+    Assert-That (($run.Code -eq 0) -and -not (Test-Path -LiteralPath (Join-Path $addOnly 'bin'))) 'and it uninstalls from there'
+
+    Use-FreshLocalRoot
+    $passDown = Join-Path $root 'pass-down'
+    New-Item -ItemType Directory -Path $passDown | Out-Null
+    Grant-Access $passDown $strangers 'Modify' 'ContainerInherit,ObjectInherit' 'InheritOnly'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = (Join-Path $passDown 'bin'); NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'an entry that only passes down does not count against the folder it is on'
+    $newDirAcl = Get-Acl -LiteralPath (Join-Path $passDown 'bin')
+    $newDirSids = @($newDirAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })
+    Assert-That ($newDirSids -notcontains $strangers) 'the folder made below it does not inherit that entry'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = (Join-Path $passDown 'bin'); NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'and it uninstalls from there'
+
+    # 19. The record. One copy, trusted only when it is ours, protected and not
+    # writable by anyone else. A record that is not trusted stops everything.
+    Use-FreshLocalRoot
+    $recDir = Join-Path $root 'bin-record'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $recDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'install for the record checks succeeds'
+    Grant-Access (Get-RecordPath) $strangers 'Modify'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $recDir; NoPath = $true }
+    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing to use the install record')) 'a record that another account can write is refused by uninstall'
+    Assert-That (Test-Path (Join-Path $recDir 'cleancodeshit.exe')) 'nothing was removed'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $recDir; NoPath = $true }
+    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing to use the install record')) 'and by a reinstall'
+    Revoke-Access (Get-RecordPath) $strangers
+    $security = [IO.File]::GetAccessControl((Get-RecordPath), [Security.AccessControl.AccessControlSections]::Access)
+    $security.SetAccessRuleProtection($false, $true)
+    [IO.File]::SetAccessControl((Get-RecordPath), $security)
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $recDir; NoPath = $true }
+    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'not protected')) 'a record whose access list is not protected is refused'
+    $security = [IO.File]::GetAccessControl((Get-RecordPath), [Security.AccessControl.AccessControlSections]::Access)
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+        $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'None', 'None', 'Allow')))
+    }
+    [IO.File]::SetAccessControl((Get-RecordPath), $security)
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $recDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'the same record works again once it is protected'
+
+    # 20. An interrupted run is finished by the next one. A recorded file whose
+    # state is still pending is removed, and a pending entry whose file never
+    # arrived is dropped.
+    Use-FreshLocalRoot
+    $pendDir = Join-Path $root 'bin-pending'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $pendDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'install for the pending-state check succeeds'
+    $text = [IO.File]::ReadAllText((Get-RecordPath))
+    $document = $text | ConvertFrom-Json
+    foreach ($entry in $document.files) { $entry.state = 'pending' }
+    $document.files = @($document.files) + @([pscustomobject]@{ name = 'README.txt'; sha256 = ('d' * 64); previousSha256 = ''; state = 'pending' })
+    [IO.File]::WriteAllText((Get-RecordPath), ($document | ConvertTo-Json -Depth 6))
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $pendDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'uninstall finishes a record with pending entries'
+    Assert-That (-not (Test-Path -LiteralPath $pendDir)) 'the pending files and folder are gone'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'and so is the record'
+
+    # 21. Something that cannot be removed now stays in the record, and a second
+    # run finishes the job.
+    Use-FreshLocalRoot
+    $lockDir = Join-Path $root 'bin-locked'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $lockDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'install for the locked-file check succeeds'
+    $lock = [IO.File]::Open((Join-Path $lockDir 'cleancodeshit.exe'), 'Open', 'Read', 'None')
+    try {
+        $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $lockDir; NoPath = $true }
+    } finally {
+        $lock.Dispose()
+    }
+    Assert-That (($run.Code -eq 0) -and ($run.Text -match 'could not be removed yet')) 'a file that cannot be removed is reported, not hidden'
+    Assert-That (Test-Path (Join-Path $lockDir 'cleancodeshit.exe')) 'the file is still there'
+    $recordFiles = Get-RecordFiles
+    Assert-That (($null -ne $recordFiles) -and ($recordFiles -contains 'cleancodeshit.exe') -and ($recordFiles -notcontains 'ccsh.exe')) 'the record keeps only what is left'
+    Assert-That (Test-Path -LiteralPath $lockDir) 'the folder it made stays while a file of its own is in it'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $lockDir; NoPath = $true }
+    Assert-That (($run.Code -eq 0) -and -not (Test-Path -LiteralPath $lockDir)) 'a second uninstall removes the file and the folder'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'and the record'
+
+    # 22. A REG_SZ PATH stays REG_SZ, empty segments are kept, and the PATH is
+    # changed by one segment only.
+    Use-FreshLocalRoot
     Set-ScratchPath 'C:\Alpha;C:\Beta' 'String'
     $sz = Join-Path $root 'bin-sz'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $sz; UserEnvironmentKey = $scratchKey }
@@ -422,29 +573,61 @@ try {
     $state = Get-ScratchPath
     Assert-That (($state.Raw -ceq 'C:\Alpha;C:\Beta') -and ($state.Kind -eq 'String')) 'uninstall restores the REG_SZ PATH exactly'
 
-    # 21. Empty segments are kept byte for byte.
+    Use-FreshLocalRoot
     $original = 'C:\Alpha;;C:\Beta;'
     Set-ScratchPath $original 'ExpandString'
     $gaps = Join-Path $root 'bin-gaps'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $gaps; UserEnvironmentKey = $scratchKey }
     $state = Get-ScratchPath
-    Assert-That (($run.Code -eq 0) -and ($state.Raw -ceq ($original + ';' + $gaps))) 'empty segments survive an install'
+    Assert-That (($run.Code -eq 0) -and ($state.Raw -ceq ($original + ';' + $gaps))) 'empty and trailing segments survive an install'
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $gaps; UserEnvironmentKey = $scratchKey }
     $state = Get-ScratchPath
-    Assert-That ($state.Raw -ceq $original) 'empty segments survive an uninstall'
+    Assert-That ($state.Raw -ceq $original) 'empty and trailing segments survive an uninstall'
 
-    # 22. An equivalent entry that was already on PATH is never added to or removed.
+    # 23. An equivalent entry that was already on PATH is never added to or
+    # removed. That includes a quoted one and one with a trailing separator.
+    Use-FreshLocalRoot
     $equivalent = Join-Path $root 'bin-equivalent'
     $original = 'C:\Alpha;' + $equivalent + '\;C:\Beta'
     Set-ScratchPath $original 'ExpandString'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $equivalent; UserEnvironmentKey = $scratchKey }
     Assert-That (($run.Code -eq 0) -and ($run.Text -match 'already on your user PATH')) 'an equivalent PATH entry counts as already there'
     Assert-That ((Get-ScratchPath).Raw -ceq $original) 'install leaves PATH as it was'
+    Assert-That ((Get-Record).path.state -eq 'none') 'the record says nothing was added'
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $equivalent; UserEnvironmentKey = $scratchKey }
     Assert-That ($run.Code -eq 0) 'uninstall with a pre-existing PATH entry succeeds'
     Assert-That ((Get-ScratchPath).Raw -ceq $original) 'a PATH entry that was already there is kept on uninstall'
 
-    # 23. Only the one recorded segment is removed.
+    Use-FreshLocalRoot
+    $quoted = Join-Path $root 'bin-quoted'
+    $original = 'C:\Alpha;"' + $quoted + '";C:\Beta'
+    Set-ScratchPath $original 'String'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $quoted; UserEnvironmentKey = $scratchKey }
+    Assert-That (($run.Code -eq 0) -and ((Get-ScratchPath).Raw -ceq $original)) 'a quoted entry is the install folder, so nothing is added'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $quoted; UserEnvironmentKey = $scratchKey }
+    Assert-That ((Get-ScratchPath).Raw -ceq $original) 'and it is kept on uninstall'
+
+    # 24. A literal %VARIABLE% in a REG_SZ value is just text, but the same text in
+    # a REG_EXPAND_SZ value is expanded.
+    Use-FreshLocalRoot
+    $tools = Join-Path $root 'tools'
+    $env:CCS_TEST_TOOLS = $tools
+    $literalDir = Join-Path $tools 'bin'
+    Set-ScratchPath '%CCS_TEST_TOOLS%\bin' 'String'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $literalDir; UserEnvironmentKey = $scratchKey }
+    Assert-That (($run.Code -eq 0) -and ((Get-ScratchPath).Raw -ceq ('%CCS_TEST_TOOLS%\bin;' + $literalDir))) 'a literal %VAR% in a REG_SZ value is not taken for the install folder'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $literalDir; UserEnvironmentKey = $scratchKey }
+    Assert-That ((Get-ScratchPath).Raw -ceq '%CCS_TEST_TOOLS%\bin') 'and uninstall removes only the segment it added'
+    Use-FreshLocalRoot
+    Set-ScratchPath '%CCS_TEST_TOOLS%\bin' 'ExpandString'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $literalDir; UserEnvironmentKey = $scratchKey }
+    Assert-That (($run.Code -eq 0) -and ($run.Text -match 'already on your user PATH') -and ((Get-ScratchPath).Raw -ceq '%CCS_TEST_TOOLS%\bin')) 'a %VAR% in a REG_EXPAND_SZ value is expanded and found'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $literalDir; UserEnvironmentKey = $scratchKey }
+    Remove-Item Env:\CCS_TEST_TOOLS
+
+    # 25. Only the one recorded segment is removed, and only when exactly one
+    # segment matches it exactly.
+    Use-FreshLocalRoot
     $single = Join-Path $root 'bin-single'
     Set-ScratchPath 'C:\Alpha' 'ExpandString'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $single; UserEnvironmentKey = $scratchKey }
@@ -455,7 +638,20 @@ try {
     Assert-That ($run.Code -eq 0) 'uninstall with later PATH edits succeeds'
     Assert-That ((Get-ScratchPath).Raw -ceq ($single + '\;C:\Alpha;C:\Later;' + $single.ToUpperInvariant())) 'uninstall removes only the segment it recorded'
 
-    # 24. A PATH that did not exist is created, then removed again.
+    Use-FreshLocalRoot
+    $twice = Join-Path $root 'bin-twice'
+    Set-ScratchPath 'C:\Alpha' 'ExpandString'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $twice; UserEnvironmentKey = $scratchKey }
+    $duplicated = 'C:\Alpha;' + $twice + ';C:\Gamma;' + $twice
+    Set-ScratchPath $duplicated 'ExpandString'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $twice; UserEnvironmentKey = $scratchKey }
+    Assert-That ($run.Code -eq 0) 'uninstall with a duplicated entry succeeds'
+    Assert-That ((Get-ScratchPath).Raw -ceq $duplicated) 'with two exact matches PATH is left alone'
+    Assert-That ($run.Text -match 'appears 2 times') 'and it says which entry to remove'
+    Assert-That (-not (Test-Path -LiteralPath $twice)) 'the files are removed all the same'
+
+    # 26. A PATH that did not exist is created, then removed again.
+    Use-FreshLocalRoot
     Set-ScratchPath '' ''
     $fresh = Join-Path $root 'bin-fresh-path'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $fresh; UserEnvironmentKey = $scratchKey }
@@ -463,10 +659,32 @@ try {
     Assert-That (($run.Code -eq 0) -and $state.Exists -and ($state.Raw -ceq $fresh) -and ($state.Kind -eq 'ExpandString')) 'a PATH that did not exist is created as REG_EXPAND_SZ'
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $fresh; UserEnvironmentKey = $scratchKey }
     Assert-That (-not (Get-ScratchPath).Exists) 'uninstall removes a PATH value that it created'
+
+    # 27. The length limits.
+    Use-FreshLocalRoot
+    $longDir = Join-Path $root 'bin-long'
+    $long = 'C:\' + ('x' * 32760)
+    Set-ScratchPath $long 'String'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $longDir; UserEnvironmentKey = $scratchKey }
+    Assert-That (($run.Code -eq 0) -and ((Get-ScratchPath).Raw -ceq $long)) 'a PATH that would pass 32767 characters is not extended'
+    Assert-That ($run.Text -match '32767') 'and it says why'
+    Assert-That ((Get-Record).path.state -eq 'none') 'the record says nothing was added'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $longDir; UserEnvironmentKey = $scratchKey }
+    Assert-That ((Get-ScratchPath).Raw -ceq $long) 'and uninstall leaves it alone'
+    Use-FreshLocalRoot
+    $warnDir = Join-Path $root 'bin-warn'
+    $medium = 'C:\' + ('y' * 2040)
+    Set-ScratchPath $medium 'String'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $warnDir; UserEnvironmentKey = $scratchKey }
+    Assert-That (($run.Code -eq 0) -and ((Get-ScratchPath).Raw -ceq ($medium + ';' + $warnDir))) 'a PATH past 2047 characters is still extended'
+    Assert-That ($run.Text -match '2047') 'with a warning for older programs'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $warnDir; UserEnvironmentKey = $scratchKey }
+    Assert-That ((Get-ScratchPath).Raw -ceq $medium) 'uninstall restores it'
 }
 finally {
     $env:Path = $savedPath
     $env:PATHEXT = $savedPathExt
+    Remove-Item Env:\CCS_TEST_TOOLS -ErrorAction SilentlyContinue
     foreach ($link in @($junctions)) { cmd.exe /c rmdir "$link" | Out-Null }
     [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($scratchKey, $false)
     if ((Split-Path -Leaf $root) -like 'ccs-installer-test-*') {

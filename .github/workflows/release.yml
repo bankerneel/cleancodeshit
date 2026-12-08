@@ -411,7 +411,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           try {
             $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-            $dir = Join-Path $env:RUNNER_TEMP 'ccs-install\bin'
+            # Under the profile, not RUNNER_TEMP: the installer checks every folder
+            # from the drive root down, and the runner's work drive grants broad
+            # access that it would rightly refuse.
+            $dir = Join-Path $env:LOCALAPPDATA 'ccs-ci-install\bin'
             # The stamped installer from the release, offline, with the user PATH
             # left alone. Checksums are verified against the real SHA256SUMS.
             pwsh -NoProfile -ExecutionPolicy Bypass -File .\dist\install.ps1 -Source (Resolve-Path dist).Path -InstallDir $dir -NoPath
