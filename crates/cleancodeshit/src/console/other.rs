@@ -26,7 +26,10 @@ pub fn columns() -> usize {
         .unwrap_or(80)
 }
 
-pub fn install_ctrl_handler(_cancel: CancellationToken) {}
+/// Always true: the default Ctrl+C behaviour is what the read-only scan wants.
+pub fn install_ctrl_handler(_cancel: CancellationToken) -> bool {
+    true
+}
 
 pub fn local_app_data() -> Option<PathBuf> {
     None

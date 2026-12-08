@@ -129,7 +129,11 @@ fn run_options(prog: &str, options: &Options, clean_supported: bool) -> u8 {
         level,
         ascii: style::detect_ascii(options.ascii, &env_var),
     };
-    console::install_ctrl_handler(cancel.clone());
+    let handler_installed = console::install_ctrl_handler(cancel.clone());
+    if !ctrl_handler_allows(options, handler_installed) {
+        let _ = writeln!(io::stderr(), "{}", refusal::no_ctrl_handler(prog));
+        return EXIT_FAILED;
+    }
     let mut out = io::stdout();
     let mut err = io::stderr();
     let ui = Ui::new(
@@ -140,7 +144,7 @@ fn run_options(prog: &str, options: &Options, clean_supported: bool) -> u8 {
         console::columns(),
     );
     console::set_animating(ui.animate && level != ColorLevel::Off);
-    let mut input = StdinLines::spawn();
+    let mut input = StdinLines::new();
     let mut cx = Context {
         ui,
         input: &mut input,
@@ -153,6 +157,13 @@ fn run_options(prog: &str, options: &Options, clean_supported: bool) -> u8 {
         run_id,
     };
     flow::run(&CoreEngine::new(), options, &mut cx)
+}
+
+/// Whether a run may go on when Windows refused the Ctrl+C handler. Without it
+/// Ctrl+C would end the process in the middle of a removal, so only runs that
+/// remove nothing are allowed: a dry run and the list.
+fn ctrl_handler_allows(options: &Options, installed: bool) -> bool {
+    installed || options.dry_run || options.mode == Mode::List
 }
 
 /// A unique id for this process's scan: letters, digits and hyphens.
@@ -190,6 +201,23 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(run_options("ccsh", &list, false), EXIT_FAILED);
+    }
+
+    #[test]
+    fn a_refused_ctrl_c_handler_blocks_live_cleanup_only() {
+        let live = Options::default();
+        let dry = Options {
+            dry_run: true,
+            ..Options::default()
+        };
+        let list = Options {
+            mode: Mode::List,
+            ..Options::default()
+        };
+        assert!(!ctrl_handler_allows(&live, false));
+        assert!(ctrl_handler_allows(&dry, false));
+        assert!(ctrl_handler_allows(&list, false));
+        assert!(ctrl_handler_allows(&live, true));
     }
 
     #[test]

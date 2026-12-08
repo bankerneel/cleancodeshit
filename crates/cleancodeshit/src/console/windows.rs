@@ -4,11 +4,12 @@
 //! functions with live out-pointers and handles the process owns.
 
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ccs_core::run::CancellationToken;
 use windows_sys::Win32::Foundation::{FALSE, HANDLE, INVALID_HANDLE_VALUE, TRUE};
@@ -105,33 +106,48 @@ pub fn columns() -> usize {
 
 static CANCEL: OnceLock<CancellationToken> = OnceLock::new();
 static PRESSES: AtomicU32 = AtomicU32::new(0);
+static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Make Ctrl+C, Ctrl+Break and closing the console raise `cancel` instead of
-/// ending the process. A second press stops at once, so a stuck run can
-/// always be left. The cursor is shown again on that path.
-pub fn install_ctrl_handler(cancel: CancellationToken) {
+/// ending the process. While items are being removed every press only asks
+/// again, so the run ends on its own and prints what it did. Outside removal a
+/// second press stops at once, so a stuck scan or prompt can always be left.
+/// The cursor is shown again on that path.
+///
+/// Returns whether Windows accepted the handler. Without it Ctrl+C would end
+/// the process in the middle of a removal, so the caller must not clean.
+pub fn install_ctrl_handler(cancel: CancellationToken) -> bool {
     if CANCEL.set(cancel).is_err() {
-        return;
+        return REGISTERED.load(Ordering::SeqCst);
     }
     // SAFETY: on_ctrl matches the handler signature and lives for the whole
     // process. Windows calls it on its own thread.
-    unsafe { SetConsoleCtrlHandler(Some(on_ctrl), TRUE) };
+    let registered = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), TRUE) } != 0;
+    REGISTERED.store(registered, Ordering::SeqCst);
+    registered
 }
 
 extern "system" fn on_ctrl(kind: u32) -> i32 {
     if !matches!(kind, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
         return FALSE;
     }
-    if PRESSES.fetch_add(1, Ordering::SeqCst) >= 1 {
-        if super::animating() {
-            use std::io::Write;
-            let _ = std::io::stdout().write_all(b"\x1b[?25h");
-        }
-        eprintln!("\nStopped. Run a scan again to see what is left.");
-        std::process::exit(130);
-    }
+    let earlier = PRESSES.fetch_add(1, Ordering::SeqCst);
+    // Every press asks the run to stop, so the cancellation is cooperative
+    // whatever happens next.
     if let Some(cancel) = CANCEL.get() {
         cancel.cancel();
+    }
+    if super::press_action(earlier, super::deleting()) == super::Press::ForceExit {
+        // The writes are fallible on purpose: a closed or broken stream must
+        // not panic inside a console handler.
+        if super::animating() {
+            let _ = io::stdout().write_all(b"\x1b[?25h");
+        }
+        let _ = writeln!(
+            io::stderr(),
+            "\nStopped. Run a scan again to see what is left."
+        );
+        std::process::exit(130);
     }
     TRUE
 }

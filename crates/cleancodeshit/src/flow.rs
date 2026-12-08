@@ -12,6 +12,7 @@ use std::time::{Instant, SystemTime};
 use ccs_core::run::{CancellationToken, CleanOutcome, Confirmation, Event, RunError};
 
 use crate::args::{Mode, Options};
+use crate::console::Deleting;
 use crate::engine::{Engine, Scanned};
 use crate::log::RunLog;
 use crate::model::Listing;
@@ -37,6 +38,9 @@ pub enum Line {
     Eof,
     /// Ctrl+C arrived while waiting.
     Interrupted,
+    /// The answer could not be read at all, for example because the reader
+    /// thread could not start.
+    Failed(String),
 }
 
 pub trait LineSource {
@@ -134,6 +138,12 @@ pub fn run(engine: &dyn Engine, options: &Options, cx: &mut Context<'_>) -> u8 {
                 return EXIT_OK;
             }
             Answer::Interrupted => return interrupted(cx, "Nothing was changed.", None),
+            Answer::Failed(message) => {
+                cx.ui.fail(&format!(
+                    "Could not read your answer: {message}. Nothing was changed."
+                ));
+                return EXIT_FAILED;
+            }
         }
     };
 
@@ -220,6 +230,12 @@ fn ask_selection(cx: &mut Context<'_>, listing: &Listing) -> Result<Vec<String>,
                 return Err(EXIT_OK);
             }
             Line::Interrupted => return Err(interrupted(cx, "Nothing was changed.", None)),
+            Line::Failed(message) => {
+                cx.ui.fail(&format!(
+                    "Could not read your answer: {message}. Nothing was changed."
+                ));
+                return Err(EXIT_FAILED);
+            }
             Line::Text(text) => {
                 let answer = text.trim();
                 match answer {
@@ -243,6 +259,7 @@ enum Answer {
     Yes(Confirmation),
     No,
     Interrupted,
+    Failed(String),
 }
 
 fn confirm(cx: &mut Context<'_>, danger: bool) -> Answer {
@@ -269,6 +286,7 @@ fn confirm(cx: &mut Context<'_>, danger: bool) -> Answer {
     }
     match cx.input.read_line(&cx.cancel) {
         Line::Interrupted => Answer::Interrupted,
+        Line::Failed(message) => Answer::Failed(message),
         Line::Eof => Answer::No,
         Line::Text(text) => {
             let answer = text.trim_end_matches(['\r', '\n']);
@@ -319,6 +337,9 @@ fn clean_phase(
     let mut collector = Collector::default();
     let mut item_started = Instant::now();
     let clean_id = format!("{}-clean", cx.run_id);
+    // While items are removed a further Ctrl+C only asks again, so this function
+    // always reaches the summary below.
+    let removing = Deleting::begin();
     let outcome = {
         let ui = &mut cx.ui;
         scan.clean(
@@ -365,6 +386,7 @@ fn clean_phase(
             &cx.cancel,
         )
     };
+    drop(removing);
     cx.ui.clear_progress();
     cx.ui.show_cursor();
 

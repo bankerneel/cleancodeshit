@@ -60,6 +60,14 @@ pub fn elevated(prog: &str) -> String {
     )
 }
 
+/// Windows refused the Ctrl+C handler, so a removal could not be stopped in a
+/// controlled way. A dry run and the list still work.
+pub fn no_ctrl_handler(prog: &str) -> String {
+    format!(
+        "{prog} could not set up Ctrl+C handling on this console, so it will not remove anything. Nothing was removed. Run {prog} --dry-run or {prog} --list to look without changing anything, or try a different terminal."
+    )
+}
+
 /// The refusal for every run that would clean on a system without a verified
 /// Rust cleaner. It points to the Bash cleaner, which stays the shipped tool.
 pub fn unsupported_system(prog: &str) -> String {
@@ -136,5 +144,13 @@ mod tests {
         let message = unsupported_system("ccsh");
         assert!(message.contains("Bash cleaner"));
         assert!(message.contains("brew install bankerneel/tap/cleancodeshit"));
+    }
+
+    #[test]
+    fn a_refused_ctrl_c_handler_says_nothing_was_removed_and_what_still_works() {
+        let text = no_ctrl_handler("ccsh");
+        assert!(text.contains("Nothing was removed"), "{text}");
+        assert!(text.contains("ccsh --dry-run"), "{text}");
+        assert!(text.contains("ccsh --list"), "{text}");
     }
 }

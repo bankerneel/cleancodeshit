@@ -743,6 +743,38 @@ fn ctrl_c_at_a_prompt_exits_130_and_changes_nothing() {
 }
 
 #[test]
+fn an_answer_that_cannot_be_read_is_an_error_and_changes_nothing() {
+    let message = "the answer reader could not start".to_owned();
+    let picker = drive(
+        Setup {
+            input: vec![Line::Failed(message.clone())],
+            ..Setup::default()
+        },
+        &options(&[]),
+    );
+    assert_eq!(picker.code, EXIT_FAILED);
+    assert!(
+        picker.err.contains(
+            "Could not read your answer: the answer reader could not start. Nothing was changed."
+        ),
+        "{}",
+        picker.err
+    );
+    assert!(picker.cleans().is_empty());
+    let confirm = drive(
+        Setup {
+            input: vec![Line::Failed(message)],
+            ..Setup::default()
+        },
+        &options(&["--select", "bun"]),
+    );
+    assert_eq!(confirm.code, EXIT_FAILED);
+    assert!(confirm.err.contains("Could not read your answer"));
+    assert!(confirm.cleans().is_empty());
+    assert!(confirm.log().is_none());
+}
+
+#[test]
 fn ctrl_c_during_the_clean_prints_the_exact_partial_result_and_exits_130() {
     let clean: CleanFn = Box::new(|_, events, cancel| {
         events(cleaned_event("bun", Some(4 * MIB)));
