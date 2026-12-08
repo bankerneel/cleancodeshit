@@ -85,7 +85,7 @@ pub(super) fn fixture_home() -> (tempfile::TempDir, PathBuf, UnixHome) {
 pub(super) fn engine_authority() -> Authority {
     Authority {
         principal: getuid().as_raw(),
-        exact_size: true,
+        exact: true,
         parent_owner: None,
     }
 }

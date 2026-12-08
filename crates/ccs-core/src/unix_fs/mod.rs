@@ -373,8 +373,10 @@ struct Authority {
     /// The user the removal is for. Every directory in the bound chain must
     /// belong to this user or to root.
     principal: u32,
-    /// The leaf must still match the approved size as well as identity and type.
-    exact_size: bool,
+    /// The leaf must still match the approved size and creation time as well as
+    /// identity and type. Without it, a creation time is compared only when
+    /// the approved entry recorded one.
+    exact: bool,
     /// Set for privileged removal: the owner (root) that every directory from
     /// the first one it owns down to the entry's parent must have. Unlinking
     /// needs write access to the parent and never to the entry, so an entry
@@ -440,9 +442,16 @@ impl Directory {
         Ok(Self { pinned })
     }
 
-    /// Describe one entry, including the creation time when the filesystem
-    /// records one.
     pub fn inspect(&self, name: &OsStr) -> Result<EntryMetadata> {
+        let name = component(name)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        self.inspect_component(&name, false)
+    }
+
+    /// Describe one entry for an approval, including the creation time when
+    /// the filesystem records one.
+    pub(crate) fn describe(&self, name: &OsStr) -> Result<EntryMetadata> {
         let name = component(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain(false)?;
@@ -461,7 +470,7 @@ impl Directory {
         ensure_standard_user()?;
         let authority = Authority {
             principal: getuid().as_raw(),
-            exact_size: false,
+            exact: false,
             parent_owner: None,
         };
         match self.delete_with(&name, expected, authority) {
@@ -485,17 +494,21 @@ impl Directory {
         let (stat, birth) =
             sys::inspect(&self.pinned.fd, name, true).map_err(changed_if_missing)?;
         let actual = metadata(&stat, birth)?;
-        if actual.identity != expected.identity
-            || actual.kind != expected.kind
-            || actual.birth != expected.birth
-        {
+        let same_birth = if authority.exact {
+            actual.birth == expected.birth
+        } else {
+            expected
+                .birth
+                .is_none_or(|birth| actual.birth == Some(birth))
+        };
+        if actual.identity != expected.identity || actual.kind != expected.kind || !same_birth {
             return Err(FsError::Changed);
         }
         let parent = fs::fstat(&self.pinned.fd)?;
         if actual.identity.device != metadata_device(&parent) {
             return Err(FsError::MountBoundary);
         }
-        if authority.exact_size && actual.logical_bytes != expected.logical_bytes {
+        if authority.exact && actual.logical_bytes != expected.logical_bytes {
             return Err(FsError::Changed);
         }
         if let Some(owner) = authority.parent_owner {

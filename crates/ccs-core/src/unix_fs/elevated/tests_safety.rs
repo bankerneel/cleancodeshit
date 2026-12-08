@@ -51,7 +51,7 @@ fn standing_in_for_root() -> Authority {
     let uid = getuid().as_raw();
     Authority {
         principal: uid,
-        exact_size: true,
+        exact: true,
         parent_owner: Some(uid),
     }
 }
@@ -517,8 +517,10 @@ fn collect_from(script: Vec<Vec<u8>>, count: usize, cancel: &CancellationToken) 
     let (launcher_side, mut helper_side) = UnixStream::pair().unwrap();
     let helper = thread::spawn(move || {
         for piece in script {
-            helper_side.write_all(&piece).unwrap();
-            helper_side.flush().unwrap();
+            // A launcher that gave up has closed its end, which is fine here.
+            if helper_side.write_all(&piece).is_err() || helper_side.flush().is_err() {
+                break;
+            }
             thread::sleep(Duration::from_millis(40));
         }
         // Dropping the socket is the lost connection.

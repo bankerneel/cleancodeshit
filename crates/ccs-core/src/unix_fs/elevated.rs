@@ -89,7 +89,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Authority, Directory, EntryKind, EntryMetadata, FileIdentity, FsError, PinnedDirectory,
-    RemoveError, UnixHome, component, sys,
+    RemoveError, UnixHome, changed_if_missing, component, sys,
 };
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::protected::is_protected_name;
@@ -149,7 +149,7 @@ impl SelectedEntry {
         let entry = opened
             .as_ref()
             .unwrap_or(home.root())
-            .inspect(OsStr::new(leaf))?;
+            .describe(OsStr::new(leaf))?;
         Ok(Self {
             item_id: item_id.to_owned(),
             components: components.iter().map(|name| (*name).to_owned()).collect(),
@@ -352,7 +352,7 @@ fn validate_manifest(manifest: &Manifest, now: u64) -> HelperResult<()> {
 fn production_authority(principal: u32) -> Authority {
     Authority {
         principal,
-        exact_size: true,
+        exact: true,
         parent_owner: Some(0),
     }
 }
@@ -369,7 +369,8 @@ fn verified_parent(home: &UnixHome, target: &SelectedEntry) -> super::Result<(Di
     let device = pinned.identity.device;
     for (name, expected) in parents.iter().zip(expected_parents) {
         let name = component(OsStr::new(name))?;
-        pinned = PinnedDirectory::open(&pinned, name, true, Some(*expected))?;
+        pinned = PinnedDirectory::open(&pinned, name, true, Some(*expected))
+            .map_err(changed_if_missing)?;
         if pinned.identity.device != device {
             return Err(FsError::MountBoundary);
         }
