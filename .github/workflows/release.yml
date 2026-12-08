@@ -277,16 +277,24 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = Join-Path (Get-Location) 'target\release\cleancodeshit.exe'
-          $line = (& $exe --version | Out-String).Trim()
-          if ($line -ne "cleancodeshit $env:VERSION") { throw "Unexpected version line: $line" }
-          $help = (& $exe --help | Out-String)
-          if (-not $help.StartsWith("cleancodeshit $env:VERSION")) { throw 'The help does not start with the version line.' }
-          $ErrorActionPreference = 'Continue'
-          & $exe --definitely-not-an-option 2>$null
-          $badCode = $LASTEXITCODE
-          $ErrorActionPreference = 'Stop'
-          if ($badCode -ne 2) { throw "A bad option exited $badCode instead of 2." }
+          try {
+            $exe = Join-Path (Get-Location) 'target\release\cleancodeshit.exe'
+            $line = (& $exe --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "--version exited $LASTEXITCODE" }
+            if ($line -ne "cleancodeshit $env:VERSION") { throw "Unexpected version line: $line" }
+            $help = (& $exe --help | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "--help exited $LASTEXITCODE" }
+            if (-not $help.StartsWith("cleancodeshit $env:VERSION")) { throw "The help does not start with the version line." }
+            $proc = Start-Process -FilePath $exe -ArgumentList '--definitely-not-an-option' -NoNewWindow -Wait -PassThru -RedirectStandardError 'smoke-err.txt' -RedirectStandardOutput 'smoke-out.txt'
+            $badCode = $proc.ExitCode
+            Remove-Item -LiteralPath 'smoke-err.txt', 'smoke-out.txt' -Force -ErrorAction SilentlyContinue
+            if ($badCode -ne 2) { throw "A bad option exited $badCode instead of 2." }
+            Write-Host "Smoke test passed: $line (bad option exited $badCode)"
+            exit 0
+          } catch {
+            Write-Host "Smoke test failed: $($_.Exception.Message)"
+            exit 1
+          }
       - name: Package the ZIP
         shell: pwsh
         env:
@@ -383,34 +391,47 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $extract = Join-Path $env:RUNNER_TEMP 'extract'
-          Expand-Archive -LiteralPath "dist\cleancodeshit-$version-windows-$env:ARCH.zip" -DestinationPath $extract
-          ./scripts/windows-ci/test-installer.ps1 -InstallScript packaging/windows/install.ps1 -Executable (Join-Path $extract 'cleancodeshit.exe') -Version $version
+          try {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $extract = Join-Path $env:RUNNER_TEMP 'extract'
+            Expand-Archive -LiteralPath "dist\cleancodeshit-$version-windows-$env:ARCH.zip" -DestinationPath $extract
+            pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/windows-ci/test-installer.ps1 -InstallScript packaging/windows/install.ps1 -Executable (Join-Path $extract 'cleancodeshit.exe') -Version $version
+            if ($LASTEXITCODE -ne 0) { throw "test-installer.ps1 exited $LASTEXITCODE." }
+            exit 0
+          } catch {
+            Write-Host "Installer test failed: $($_.Exception.Message)"
+            exit 1
+          }
       - name: Install from the real release files, then uninstall
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $dir = Join-Path $env:RUNNER_TEMP 'ccs-install\bin'
-          # The stamped installer from the release, offline, with the user PATH
-          # left alone. Checksums are verified against the real SHA256SUMS.
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\dist\install.ps1 -Source (Resolve-Path dist).Path -InstallDir $dir -NoPath
-          if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited $LASTEXITCODE." }
-          $line = (& (Join-Path $dir 'cleancodeshit.exe') --version | Out-String).Trim()
-          if ($line -ne "cleancodeshit $version") { throw "Installed version line: $line" }
-          $short = (& (Join-Path $dir 'ccsh.exe') --help | Out-String)
-          if (-not $short.StartsWith("ccsh $version")) { throw 'ccsh does not show its own name.' }
-          # A download made by PowerShell and extracted by the installer has no
-          # internet-zone mark, so there is nothing for SmartScreen to ask about.
-          foreach ($name in 'cleancodeshit.exe', 'ccsh.exe') {
-            $zone = Get-Item -LiteralPath (Join-Path $dir $name) -Stream Zone.Identifier -ErrorAction SilentlyContinue
-            if ($zone) { throw "$name carries a Mark of the Web." }
+          try {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $dir = Join-Path $env:RUNNER_TEMP 'ccs-install\bin'
+            # The stamped installer from the release, offline, with the user PATH
+            # left alone. Checksums are verified against the real SHA256SUMS.
+            pwsh -NoProfile -ExecutionPolicy Bypass -File .\dist\install.ps1 -Source (Resolve-Path dist).Path -InstallDir $dir -NoPath
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited $LASTEXITCODE." }
+            $line = (& (Join-Path $dir 'cleancodeshit.exe') --version | Out-String).Trim()
+            if ($line -ne "cleancodeshit $version") { throw "Installed version line: $line" }
+            $short = (& (Join-Path $dir 'ccsh.exe') --help | Out-String)
+            if (-not $short.StartsWith("ccsh $version")) { throw 'ccsh does not show its own name.' }
+            # A download made by PowerShell and extracted by the installer has no
+            # internet-zone mark, so there is nothing for SmartScreen to ask about.
+            foreach ($name in 'cleancodeshit.exe', 'ccsh.exe') {
+              $zone = Get-Item -LiteralPath (Join-Path $dir $name) -Stream Zone.Identifier -ErrorAction SilentlyContinue
+              if ($zone) { throw "$name carries a Mark of the Web." }
+            }
+            "No Zone.Identifier stream on the installed files; they ran without a prompt." >> $env:GITHUB_STEP_SUMMARY
+            pwsh -NoProfile -ExecutionPolicy Bypass -File .\dist\install.ps1 -Uninstall -InstallDir $dir -NoPath
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall exited $LASTEXITCODE." }
+            if (Test-Path -LiteralPath $dir) { throw 'Uninstall left the install folder.' }
+            exit 0
+          } catch {
+            Write-Host "Real-files installer check failed: $($_.Exception.Message)"
+            exit 1
           }
-          "No Zone.Identifier stream on the installed files; they ran without a prompt." >> $env:GITHUB_STEP_SUMMARY
-          pwsh -NoProfile -ExecutionPolicy Bypass -File .\dist\install.ps1 -Uninstall -InstallDir $dir -NoPath
-          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall exited $LASTEXITCODE." }
-          if (Test-Path -LiteralPath $dir) { throw 'Uninstall left the install folder.' }
 
   windows-attest:
     name: Attest the preview files
