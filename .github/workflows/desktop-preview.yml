@@ -76,13 +76,45 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      # setup-dev-drive supports windows-2022 and windows-2025 only. The
+      # hosted windows-11-arm runner has no Dev Drive support, so it keeps
+      # the default NTFS target directory.
+      - name: Set up Windows Dev Drive
+        if: matrix.os == 'windows-2025'
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
+        with:
+          drive-size: 10GB
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}/.cargo
+            CARGO_TARGET_DIR,{{ DEV_DRIVE }}/target
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.os }}-${{ matrix.target }}-1.100.0-package
           workspaces: '.'
+          cache-directories: ${{ matrix.os == 'windows-2025' && env.DEV_DRIVE != '' && format('{0}/target', env.DEV_DRIVE) || '' }}
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Resolve bundle paths
+        id: bundle-paths
+        shell: bash
+        env:
+          CCS_ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -eu
+          target_dir=${CARGO_TARGET_DIR:-$PWD/target}
+          case "$target_dir" in
+            /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+            *) target_dir="$PWD/$target_dir" ;;
+          esac
+          profile_dir="$target_dir/$CCS_TARGET/release"
+          echo "CCS_PROFILE_DIR=$profile_dir" >> "$GITHUB_ENV"
+          old="target/$CCS_TARGET/release"
+          {
+            echo 'value<<EOF'
+            printf '%s\n' "${CCS_ARTIFACT//$old/$profile_dir}"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -141,7 +173,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          bundle="target/$CCS_TARGET/release/bundle/macos/Clean Code Shit.app"
+          bundle="$CCS_PROFILE_DIR/bundle/macos/Clean Code Shit.app"
           codesign --verify --deep --strict "$bundle"
           codesign -d --verbose=4 "$bundle" 2>&1 | grep -q '^Signature=adhoc$'
           expected=x86_64
@@ -152,16 +184,16 @@ jobs:
         shell: bash
         run: |
           set -eu
-          installers=("target/$CCS_TARGET/release/bundle/nsis/"*.exe)
+          installers=("$CCS_PROFILE_DIR/bundle/nsis/"*.exe)
           test "${#installers[@]}" -eq 1
           node apps/desktop/scripts/verify-package-icons.mjs windows \
-            "target/$CCS_TARGET/release/cleancodeshit-desktop.exe" "${installers[0]}"
+            "$CCS_PROFILE_DIR/cleancodeshit-desktop.exe" "${installers[0]}"
       - name: Verify macOS app icon and DMG background read-only
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -eu
-          dmgs=("target/$CCS_TARGET/release/bundle/dmg/"*.dmg)
+          dmgs=("$CCS_PROFILE_DIR/bundle/dmg/"*.dmg)
           test "${#dmgs[@]}" -eq 1
           mount="$RUNNER_TEMP/ccs-dmg-mount"
           mkdir -p "$mount"
@@ -173,20 +205,20 @@ jobs:
         shell: bash
         run: |
           set -eu
-          ls "target/$CCS_TARGET/release/bundle/appimage/"*.AppImage
-          ls "target/$CCS_TARGET/release/bundle/deb/"*.deb
+          ls "$CCS_PROFILE_DIR/bundle/appimage/"*.AppImage
+          ls "$CCS_PROFILE_DIR/bundle/deb/"*.deb
       - name: Upload preview installers
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: desktop-preview-${{ matrix.label }}
-          path: ${{ matrix.artifact }}
+          path: ${{ steps.bundle-paths.outputs.value }}
           if-no-files-found: error
           retention-days: 14
       - name: Report app and installer sizes
         shell: bash
         run: |
           set -eu
-          release="target/$CCS_TARGET/release"
+          release="$CCS_PROFILE_DIR"
           executable="$release/cleancodeshit-desktop"
           case "$RUNNER_OS" in
             Windows) files=("$release/bundle/nsis/"*.exe); executable+=.exe ;;
@@ -214,7 +246,7 @@ jobs:
           CCS_HOSTED_DISPOSABLE_FIXTURE: '1'
         run: |
           set -eu
-          installers=("target/$CCS_TARGET/release/bundle/nsis/"*.exe)
+          installers=("$CCS_PROFILE_DIR/bundle/nsis/"*.exe)
           test "${#installers[@]}" -eq 1
           node apps/desktop/scripts/verify-uninstall-cleanup.mjs fixture "${installers[0]}"
       - name: Install Linux preview and display fixtures
@@ -223,7 +255,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          debs=("$PWD/target/$CCS_TARGET/release/bundle/deb/"*.deb)
+          debs=("$CCS_PROFILE_DIR/bundle/deb/"*.deb)
           test "${#debs[@]}" -eq 1
           # A cached build-dependency step skips apt-get update, so refresh the
           # package lists before resolving the .deb and fixture dependencies.
