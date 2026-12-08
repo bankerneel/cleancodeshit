@@ -818,6 +818,7 @@ fn xdg_rel(env: &ToolEnv, var: &str, default_parts: &[&str]) -> Result<Vec<OsStr
     Ok(default_parts.iter().map(OsString::from).collect())
 }
 
+#[cfg(windows)]
 fn path_to_components(path: &Path) -> Vec<OsString> {
     path.components()
         .filter_map(|c| match c {

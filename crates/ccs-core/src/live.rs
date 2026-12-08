@@ -185,6 +185,7 @@ impl<'a> Control<'a> {
         self.cancel
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }

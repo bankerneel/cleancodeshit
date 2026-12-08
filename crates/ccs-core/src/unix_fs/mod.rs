@@ -93,6 +93,13 @@ pub struct FileIdentity {
     inode: u64,
 }
 
+#[cfg(test)]
+impl FileIdentity {
+    pub(crate) const fn test_value(inode: u64) -> Self {
+        Self { device: 1, inode }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {
     File,

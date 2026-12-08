@@ -28,8 +28,10 @@ function Start-LibTest {
     foreach ($argument in $Arguments) {
         $start.ArgumentList.Add($argument)
     }
-    foreach ($entry in $FixtureEnvironment.GetEnumerator()) {
-        $start.Environment[$entry.Key] = $entry.Value
+    if ($FixtureEnvironment.Count -gt 0) {
+        foreach ($entry in $FixtureEnvironment.GetEnumerator()) {
+            $start.Environment[$entry.Key] = $entry.Value
+        }
     }
     if ($Credential) {
         $start.UserName = $Credential.UserName
@@ -236,8 +238,6 @@ try {
     }
 
     Invoke-LibTest -Executable $executable -Arguments @('windows_fs::', '--include-ignored', '--skip', $elevatedTest, '--skip', 'windows_fs::helper::tests::hosted_') -ExpectedTest $standardTests -Credential $credential
-    Invoke-LibTest -Executable $executable -Arguments @('process::tests::', '--skip', $processElevatedTest) -ExpectedTest $processStandardTests -Credential $credential -FixtureEnvironment @{ CCS_TEST_FAKE_BINARY = $fakeExe }
-    Invoke-LibTest -Executable $executable -Arguments @('tool::tests::') -ExpectedTest $toolStandardTests -Credential $credential -FixtureEnvironment @{ CCS_TEST_FAKE_BINARY = $fakeExe }
 
     # Exercise the real pipe authentication and NTFS deletion with a different
     # standard-user SID. The hosted session cannot display the UAC consent UI.
@@ -245,6 +245,20 @@ try {
     if (-not $profile -or $profile.Special -or -not [System.IO.Directory]::Exists($profile.LocalPath)) {
         throw 'The disposable standard-user profile was not loaded.'
     }
+    $userTemp = Join-Path $profile.LocalPath 'AppData\Local\Temp'
+    $userLocalAppData = Join-Path $profile.LocalPath 'AppData\Local'
+    $userRoamingAppData = Join-Path $profile.LocalPath 'AppData\Roaming'
+    New-Item -ItemType Directory -Path $userTemp -Force | Out-Null
+    $stdToolEnv = @{
+        CCS_TEST_FAKE_BINARY = $fakeExe
+        TEMP = $userTemp
+        TMP = $userTemp
+        USERPROFILE = $profile.LocalPath
+        LOCALAPPDATA = $userLocalAppData
+        APPDATA = $userRoamingAppData
+    }
+    Invoke-LibTest -Executable $executable -Arguments @('process::tests::', '--skip', $processElevatedTest) -ExpectedTest $processStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
+    Invoke-LibTest -Executable $executable -Arguments @('tool::tests::') -ExpectedTest $toolStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
     $cache = Join-Path $profile.LocalPath '.bun/install/cache'
     $blocked = Join-Path $cache 'blocked.txt'
     $sentinel = Join-Path $profile.LocalPath 'ccs-helper-outside.txt'

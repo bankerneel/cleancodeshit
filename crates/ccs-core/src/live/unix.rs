@@ -342,10 +342,7 @@ mod tests {
         let evidence = Evidence::new(
             1000,
             PathBuf::from("/home/secret-marker"),
-            FileIdentity {
-                device: 1,
-                inode: 2,
-            },
+            FileIdentity::test_value(2),
             HashMap::new(),
         );
         let snapshot = ScanSnapshot::new("scan".to_owned(), Vec::new())
