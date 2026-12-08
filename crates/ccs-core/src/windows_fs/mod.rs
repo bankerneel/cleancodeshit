@@ -386,10 +386,10 @@ impl PinnedDirectory {
             if actual.identity != directory.identity || actual.kind != EntryKind::Directory {
                 return Err(FsError::Changed);
             }
-            if let Some((name, expected, exact)) = child {
-                if directory.lookup(name, exact)? != expected {
-                    return Err(FsError::Changed);
-                }
+            if let Some((name, expected, exact)) = child
+                && directory.lookup(name, exact)? != expected
+            {
+                return Err(FsError::Changed);
             }
             let Some(parent) = &directory.parent else {
                 return Ok(());

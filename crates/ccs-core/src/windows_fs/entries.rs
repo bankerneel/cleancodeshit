@@ -226,9 +226,9 @@ struct Record<'a> {
 
 impl<'a> Record<'a> {
     fn name_units(&self) -> impl Iterator<Item = u16> + '_ {
-        self.name.chunks_exact(2).filter_map(|pair| {
-            let [low, high] = pair else { return None };
-            Some(u16::from_le_bytes([*low, *high]))
+        self.name.as_chunks::<2>().0.iter().map(|pair| {
+            let [low, high] = pair;
+            u16::from_le_bytes([*low, *high])
         })
     }
 
@@ -251,7 +251,7 @@ impl<'a> Record<'a> {
             .ok_or(FsError::InvalidDirectoryRecord)?;
         let u32_at = |offset| read_array(header, offset).map(u32::from_le_bytes);
         let name_len = u32_at(sys::NAME_LENGTH)? as usize;
-        if name_len == 0 || name_len > 255 * 2 || name_len % 2 != 0 {
+        if name_len == 0 || name_len > 255 * 2 || !name_len.is_multiple_of(2) {
             return Err(FsError::InvalidDirectoryRecord);
         }
         let name_end = sys::NAME + name_len;
@@ -259,7 +259,9 @@ impl<'a> Record<'a> {
             .get(sys::NAME..name_end)
             .ok_or(FsError::InvalidDirectoryRecord)?;
         let next = u32_at(sys::NEXT)? as usize;
-        if next != 0 && (next < name_end || next % 8 != 0 || next > bytes.len() - sys::NAME) {
+        if next != 0
+            && (next < name_end || !next.is_multiple_of(8) || next > bytes.len() - sys::NAME)
+        {
             return Err(FsError::InvalidDirectoryRecord);
         }
         Ok(Self {

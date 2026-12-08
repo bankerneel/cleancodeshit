@@ -563,7 +563,9 @@ fn parse_endpoint(path: &Path) -> HelperResult<(&str, Vec<u8>)> {
     }
     let sid = sid
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             std::str::from_utf8(pair)
                 .ok()
