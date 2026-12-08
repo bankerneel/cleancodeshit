@@ -527,10 +527,10 @@ fn discover_pnpm_store(
         OsString::from("store"),
         OsString::from("path"),
     ];
-    if is_batch_script(&binary.path) {
-        if let Err(error) = validate_batch_args(&args) {
-            return Err(TargetError::Unavailable(error.to_string()));
-        }
+    if is_batch_script(&binary.path)
+        && let Err(error) = validate_batch_args(&args)
+    {
+        return Err(TargetError::Unavailable(error.to_string()));
     }
     let spec = ProcessSpec {
         executable: binary.path.clone(),
@@ -576,12 +576,11 @@ fn find_existing_pnpm_version_dir(arg_rel: &[OsString], abs_arg_path: &Path) -> 
             if text.starts_with('v')
                 && text.len() > 1
                 && text[1..].bytes().all(|b| b.is_ascii_digit())
+                && let Ok(meta) = fs::symlink_metadata(entry.path())
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_dir()
             {
-                if let Ok(meta) = fs::symlink_metadata(entry.path()) {
-                    if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
-                        matches.push(name);
-                    }
-                }
+                matches.push(name);
             }
         }
     }
@@ -1298,14 +1297,14 @@ pub(crate) fn supports_uv_force_flag(stdout: &CapturedOutput, stderr: &CapturedO
         let mut rest = line.trim_start();
         if let Some(after_dash) = rest.strip_prefix('-') {
             let mut chars = after_dash.chars();
-            if let Some(short) = chars.next() {
-                if short.is_ascii_alphanumeric() {
-                    let after_short = chars.as_str();
-                    if let Some(after_comma) = after_short.strip_prefix(',') {
-                        if after_comma.starts_with(' ') {
-                            rest = after_comma.trim_start_matches(' ');
-                        }
-                    }
+            if let Some(short) = chars.next()
+                && short.is_ascii_alphanumeric()
+            {
+                let after_short = chars.as_str();
+                if let Some(after_comma) = after_short.strip_prefix(',')
+                    && after_comma.starts_with(' ')
+                {
+                    rest = after_comma.trim_start_matches(' ');
                 }
             }
         }

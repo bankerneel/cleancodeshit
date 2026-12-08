@@ -496,18 +496,16 @@ impl Windows {
             let is_last = idx + 1 == len;
             match parent.open_dir(name) {
                 Ok(dir) => {
-                    if !is_last {
-                        if let Some(expected_id) = tool.measured_binding.identities.get(idx) {
-                            if dir.identity() != *expected_id {
-                                return PostRunMeasurement {
-                                    walk_error: Some(
-                                        "a parent directory changed identity during tool run"
-                                            .to_owned(),
-                                    ),
-                                    ..PostRunMeasurement::default()
-                                };
-                            }
-                        }
+                    if !is_last
+                        && let Some(expected_id) = tool.measured_binding.identities.get(idx)
+                        && dir.identity() != *expected_id
+                    {
+                        return PostRunMeasurement {
+                            walk_error: Some(
+                                "a parent directory changed identity during tool run".to_owned(),
+                            ),
+                            ..PostRunMeasurement::default()
+                        };
                     }
                     current = Some(dir);
                 }

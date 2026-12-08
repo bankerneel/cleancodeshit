@@ -154,18 +154,16 @@ impl Unix {
             let is_last = idx + 1 == components.len();
             match parent.open_dir(name) {
                 Ok(dir) => {
-                    if !is_last {
-                        if let Some(expected_id) = binding.measured_chain.chain.get(idx) {
-                            if dir.identity() != *expected_id {
-                                return PostRunMeasurement {
-                                    walk_error: Some(
-                                        "a parent directory changed identity during tool run"
-                                            .to_owned(),
-                                    ),
-                                    ..PostRunMeasurement::default()
-                                };
-                            }
-                        }
+                    if !is_last
+                        && let Some(expected_id) = binding.measured_chain.chain.get(idx)
+                        && dir.identity() != *expected_id
+                    {
+                        return PostRunMeasurement {
+                            walk_error: Some(
+                                "a parent directory changed identity during tool run".to_owned(),
+                            ),
+                            ..PostRunMeasurement::default()
+                        };
                     }
                     current = Some(dir);
                 }
