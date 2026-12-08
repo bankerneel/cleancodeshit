@@ -21,27 +21,29 @@ use crate::elevated_delete::{HelperError, HelperResult};
 use crate::unix_fs::{FsError, component, sys};
 
 use super::MAX_MANIFEST_BYTES;
+use super::report::Message;
 
 const FILE_PREFIX: &str = "ccs-elevated-";
 const FILE_SUFFIX: &str = ".sock";
 const TOKEN_HEX_LENGTH: usize = 32;
-/// Sent by the helper after authentication, authorization and preflight, just
-/// before the first deletion.
-pub(super) const RECEIPT: u8 = 1;
+/// The largest message the helper sends. Each describes one entry.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// A silent or slow client cannot hold the helper for longer than this.
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// A launcher that stops reading cannot hold the helper for longer than this.
+const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Directory in which only root (or `daemon` on macOS `/private/var/run`) can
 /// create entries.
 #[cfg(target_os = "linux")]
-const RUN_DIRECTORY: &str = "/run";
+pub(super) const RUN_DIRECTORY: &str = "/run";
 #[cfg(target_os = "linux")]
 const RUN_COMPONENTS: &[&str] = &["run"];
 #[cfg(target_os = "macos")]
-const RUN_DIRECTORY: &str = "/private/var/run";
+pub(super) const RUN_DIRECTORY: &str = "/private/var/run";
 #[cfg(target_os = "macos")]
 const RUN_COMPONENTS: &[&str] = &["private", "var", "run"];
 
@@ -52,6 +54,11 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    pub(super) fn new(stream: UnixStream, peer_uid: u32) -> io::Result<Self> {
+        stream.set_write_timeout(Some(CONNECTION_WRITE_TIMEOUT))?;
+        Ok(Self { stream, peer_uid })
+    }
+
     /// Read one length-prefixed message that arrives before `deadline`.
     pub(super) fn read_message(&mut self, deadline: Instant) -> HelperResult<Vec<u8>> {
         let mut length = [0u8; 4];
@@ -67,24 +74,38 @@ impl Connection {
         Ok(bytes)
     }
 
-    pub(super) fn send_receipt(&mut self) -> HelperResult<()> {
-        self.stream.write_all(&[RECEIPT])?;
+    /// Send one length-prefixed message. An error means the launcher is gone
+    /// or has stopped reading, so the caller must stop removing entries.
+    pub(super) fn send(&mut self, message: &Message) -> HelperResult<()> {
+        let body = serde_json::to_vec(message).map_err(HelperError::Manifest)?;
+        let length = u32::try_from(body.len())
+            .ok()
+            .filter(|_| body.len() <= MAX_MESSAGE_BYTES)
+            .ok_or(HelperError::Refused("a helper message is too large"))?;
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(&body);
+        self.stream.write_all(&frame)?;
         self.stream.flush()?;
         Ok(())
     }
 
-    /// True once the launcher has closed the connection or sent anything. The
-    /// launcher closes the connection to cancel the remaining removals.
+    /// True once the launcher has closed or half-closed the connection or sent
+    /// anything. The launcher shuts down its writing side to cancel the
+    /// remaining removals and keeps reading what the helper reports.
     pub(super) fn launcher_stopped(&self) -> bool {
         if self.stream.set_nonblocking(true).is_err() {
             return true;
         }
         let mut probe = [0u8; 1];
         // No data pending reads as WouldBlock. Data or a close both mean stop.
-        match (&self.stream).read_exact(&mut probe) {
+        let stopped = match (&self.stream).read_exact(&mut probe) {
             Err(error) => error.kind() != io::ErrorKind::WouldBlock,
             Ok(()) => true,
-        }
+        };
+        // Reports go out on this socket, and they must not hit a full buffer
+        // as a spurious error.
+        stopped || self.stream.set_nonblocking(false).is_err()
     }
 
     fn read_exact(&mut self, buffer: &mut [u8], deadline: Instant) -> HelperResult<()> {
@@ -131,7 +152,7 @@ fn check_run_dir_fd(directory: &OwnedFd, allow_group_write: bool) -> HelperResul
 }
 
 /// Pin `RUN_DIRECTORY` without following symlinks and verify root ownership.
-fn verify_run_directory() -> HelperResult<OwnedFd> {
+pub(super) fn verify_run_directory() -> HelperResult<OwnedFd> {
     let mut directory = sys::anchor()?;
     check_run_dir_fd(&directory, false)?;
     let last_index = RUN_COMPONENTS.len() - 1;
@@ -199,7 +220,7 @@ fn serve_with_dir<T>(
                     ));
                     continue;
                 }
-                let mut connection = Connection { stream, peer_uid };
+                let mut connection = Connection::new(stream, peer_uid)?;
                 match handler(&mut connection, deadline) {
                     Ok(value) => return Ok((connection, value)),
                     Err(error) => last_refusal = Some(error),
@@ -300,13 +321,75 @@ fn try_connect_verified(
     }
 }
 
-/// Send the manifest and wait for the helper's receipt. Once the message is
-/// written, the helper may proceed even when the receipt never arrives.
+/// What one read from the helper produced.
+pub(super) enum Poll {
+    Message(Message),
+    /// Nothing complete arrived yet.
+    Pending,
+    /// The helper closed the connection.
+    Closed,
+}
+
+/// Reassembles the helper's messages. A read that times out in the middle of a
+/// message keeps what it got, so no byte is lost and none is read twice.
+#[derive(Debug, Default)]
+pub(super) struct FrameReader {
+    buffer: Vec<u8>,
+}
+
+impl FrameReader {
+    /// The next message, waiting at most `wait` for more bytes.
+    pub(super) fn poll(&mut self, stream: &mut UnixStream, wait: Duration) -> HelperResult<Poll> {
+        if let Some(message) = self.take()? {
+            return Ok(Poll::Message(message));
+        }
+        stream.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) => Ok(Poll::Closed),
+            Ok(count) => {
+                self.buffer.extend_from_slice(&chunk[..count]);
+                Ok(self.take()?.map_or(Poll::Pending, Poll::Message))
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(Poll::Pending)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn take(&mut self) -> HelperResult<Option<Message>> {
+        let Some(prefix) = self.buffer.first_chunk::<4>() else {
+            return Ok(None);
+        };
+        let length = u32::from_be_bytes(*prefix) as usize;
+        if !(1..=MAX_MESSAGE_BYTES).contains(&length) {
+            return Err(HelperError::Refused("a helper message has a bad size"));
+        }
+        let Some(body) = self.buffer.get(4..4 + length) else {
+            return Ok(None);
+        };
+        let message = serde_json::from_slice(body).map_err(HelperError::Manifest)?;
+        self.buffer.drain(..4 + length);
+        Ok(Some(message))
+    }
+}
+
+/// Send the manifest and wait for the helper's verdict. Once the manifest is
+/// written the helper may proceed even when no verdict arrives, so silence is
+/// an unknown outcome. The returned reader holds whatever followed the verdict.
 pub(super) fn deliver(
     stream: &mut UnixStream,
     bytes: &[u8],
     timeout: Duration,
-) -> HelperResult<()> {
+) -> HelperResult<FrameReader> {
     let length = u32::try_from(bytes.len())
         .ok()
         .filter(|length| (1..=MAX_MANIFEST_BYTES as u32).contains(length))
@@ -319,19 +402,26 @@ pub(super) fn deliver(
     stream.write_all(bytes)?;
     stream.flush()?;
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(HelperError::OutcomeUnknown);
-    }
-    stream.set_read_timeout(Some(remaining))?;
-    let mut receipt = [0u8; 1];
-    match stream.read(&mut receipt) {
-        Ok(1) if receipt == [RECEIPT] => Ok(()),
-        // The helper closes a connection it refused without a receipt.
-        Ok(0) => Err(HelperError::Refused(
-            "the elevated helper rejected the request",
-        )),
-        _ => Err(HelperError::OutcomeUnknown),
+    let mut reader = FrameReader::default();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(HelperError::OutcomeUnknown);
+        }
+        match reader.poll(stream, remaining.min(POLL_INTERVAL)) {
+            Ok(Poll::Message(Message::Accepted)) => return Ok(reader),
+            Ok(Poll::Message(Message::Refused { reason })) => {
+                return Err(super::refusal_error(reason));
+            }
+            Ok(Poll::Pending) => {}
+            // The helper closes a connection it rejected without a verdict.
+            Ok(Poll::Closed) => {
+                return Err(HelperError::Refused(
+                    "the elevated helper rejected the request",
+                ));
+            }
+            Ok(Poll::Message(_)) | Err(_) => return Err(HelperError::OutcomeUnknown),
+        }
     }
 }
 
@@ -363,7 +453,7 @@ pub(super) fn test_serve_in_dir<T>(
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
                 let peer_uid = sys::peer_uid(&stream)?;
-                let mut connection = Connection { stream, peer_uid };
+                let mut connection = Connection::new(stream, peer_uid)?;
                 match handler(&mut connection, deadline) {
                     Ok(value) => return Ok((connection, value)),
                     Err(error) => last_refusal = Some(error),

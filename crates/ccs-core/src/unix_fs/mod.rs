@@ -42,9 +42,12 @@ pub enum FsError {
     UnsupportedFilesystem,
     Changed,
     NeedsElevation,
-    /// The entry and its directory both belong to the principal, who can
-    /// remove it without privileges. Privileged removal is refused.
+    /// The entry's directory belongs to the principal, who can remove the
+    /// entry without privileges. Privileged removal is refused.
     NoElevationNeeded,
+    /// A directory from the first root-owned one down to the entry's parent
+    /// is not owned by root. Someone other than root could change names there.
+    NotRootControlled,
     Io(io::Error),
 }
 
@@ -61,7 +64,10 @@ impl fmt::Display for FsError {
             Self::UnsupportedFilesystem => "safe descriptor-relative opens are unavailable",
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
-            Self::NoElevationNeeded => "the user can remove this entry without elevation",
+            Self::NoElevationNeeded => "not elevated work: your account can remove this itself",
+            Self::NotRootControlled => {
+                "a directory below the first root-owned one is not owned by root"
+            }
             Self::Io(error) => return error.fmt(formatter),
         })
     }
@@ -107,6 +113,15 @@ pub enum EntryKind {
     Directory,
 }
 
+/// When the filesystem created an entry. It is one more continuity check next
+/// to the device and inode, which a filesystem can reuse for a new entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BirthTime {
+    seconds: i64,
+    nanoseconds: u32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntryMetadata {
@@ -114,6 +129,9 @@ pub struct EntryMetadata {
     pub kind: EntryKind,
     pub logical_bytes: u64,
     pub allocated_bytes: Option<u64>,
+    /// Absent when the filesystem records no creation time or the lookup did
+    /// not ask for it. An entry described with a time never matches one without.
+    pub birth: Option<BirthTime>,
 }
 
 #[derive(Debug)]
@@ -177,7 +195,7 @@ impl UnixHome {
         }
 
         let fd = sys::anchor()?;
-        let identity = metadata(&fs::fstat(&fd)?)?.identity;
+        let identity = directory_identity(&fs::fstat(&fd)?)?;
         let mut pinned = Arc::new(PinnedDirectory {
             fd,
             identity,
@@ -222,7 +240,7 @@ impl PinnedDirectory {
             return Err(FsError::DepthLimit);
         }
         let fd = sys::directory(&parent.fd, &name, within_home)?;
-        let identity = metadata(&fs::fstat(&fd)?)?.identity;
+        let identity = directory_identity(&fs::fstat(&fd)?)?;
         if expected.is_some_and(|expected| expected != identity) {
             return Err(FsError::Changed);
         }
@@ -269,13 +287,80 @@ impl PinnedDirectory {
             };
             let reopened = sys::directory(&parent.directory.fd, &parent.name, parent.within_home)
                 .map_err(changed_if_missing)?;
-            if metadata(&fs::fstat(&reopened)?)?.identity != child.identity {
+            if directory_identity(&fs::fstat(&reopened)?)? != child.identity {
                 return Err(FsError::Changed);
             }
             within_home = parent.within_home;
             child = &parent.directory;
         }
     }
+
+    /// For privileged removal. Look at the directories below the home from the
+    /// top down. The first one that `owner` owns is the anchor. From the anchor
+    /// to this directory, each one must belong to `owner`, be writable by no
+    /// one else and carry no ACL entry. A sticky bit never excuses write access
+    /// here, because only the owner may change a name in these directories.
+    ///
+    /// Removing a name needs write access to the directory that holds it, so a
+    /// directory that fails this check means the principal could remove the
+    /// entry without privileges, or that someone other than `owner` could
+    /// replace it between the check and `unlinkat`. Both are refused.
+    ///
+    /// A directory that the principal cannot write also cannot be moved into
+    /// another directory by the principal: that rewrites its `..` entry, which
+    /// needs write access to the directory itself. Moving a principal-owned
+    /// ancestor moves the whole subtree, including the exact verified objects,
+    /// which is the same data the user approved.
+    fn verify_root_controlled_parent(&self, principal: u32, owner: u32) -> Result<()> {
+        let mut below = Vec::new();
+        let mut directory = self;
+        while let Some(parent) = &directory.parent {
+            if !parent.within_home {
+                break;
+            }
+            below.push(directory);
+            directory = &parent.directory;
+        }
+        // `directory` is now the pinned home itself.
+        let home_device = metadata_device(&fs::fstat(&directory.fd)?);
+        if principal != owner && fs::fstat(&self.fd)?.st_uid == principal {
+            return Err(FsError::NoElevationNeeded);
+        }
+        let mut anchored = false;
+        for directory in below.iter().rev() {
+            let stat = fs::fstat(&directory.fd)?;
+            if !anchored {
+                if stat.st_uid != owner {
+                    // The chain check already admitted only root and the
+                    // principal, so this directory is the principal's.
+                    continue;
+                }
+                anchored = true;
+            }
+            if stat.st_uid != owner {
+                return Err(FsError::NotRootControlled);
+            }
+            if principal_can_write(&stat, principal) || sys::has_allow_acl(&directory.fd)? {
+                return Err(FsError::SharedWritableDirectory);
+            }
+            if metadata_device(&stat) != home_device {
+                return Err(FsError::MountBoundary);
+            }
+        }
+        if anchored {
+            Ok(())
+        } else {
+            Err(FsError::NoElevationNeeded)
+        }
+    }
+}
+
+/// Whether the principal can add, remove or rename names in this directory by
+/// mode bits. Group and other write count even when the principal is not in
+/// the group, which is conservative. On Linux the group bits also carry the
+/// effective mask of a POSIX ACL, so a named entry that grants write shows here.
+fn principal_can_write(stat: &fs::Stat, principal: u32) -> bool {
+    stat.st_mode & 0o022 != 0 || (stat.st_uid == principal && stat.st_mode & 0o200 != 0)
 }
 
 /// Who removes an entry and what the removal must prove first.
@@ -290,9 +375,48 @@ struct Authority {
     principal: u32,
     /// The leaf must still match the approved size as well as identity and type.
     exact_size: bool,
-    /// Refuse an entry that the principal could remove without privileges: the
-    /// entry and its directory both belong to the principal.
-    root_owned_only: bool,
+    /// Set for privileged removal: the owner (root) that every directory from
+    /// the first one it owns down to the entry's parent must have. Unlinking
+    /// needs write access to the parent and never to the entry, so an entry
+    /// whose parent the principal can write is not elevated work and is refused.
+    /// A parent that only the owner can write also cannot gain, lose or
+    /// replace a name behind the check, which closes the window between the
+    /// last verification and `unlinkat`.
+    parent_owner: Option<u32>,
+}
+
+/// What a successful removal took off the disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Removal {
+    /// The size the entry had. A directory has none.
+    pub logical_bytes: u64,
+    /// Allocated bytes when this was the entry's only link. A file that other
+    /// names keep alive frees nothing, so it reports zero. Unknown when the
+    /// filesystem did not report blocks.
+    pub reclaimed_bytes: Option<u64>,
+}
+
+/// Why a removal did not happen.
+#[derive(Debug)]
+pub(crate) enum RemoveError {
+    /// A check refused it before `unlinkat` ran.
+    Refused(FsError),
+    /// `unlinkat` ran and failed with this error number.
+    Failed(i32),
+}
+
+impl From<FsError> for RemoveError {
+    fn from(error: FsError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+/// An entry that passed every check, with the facts that were read from it.
+struct Verified {
+    kind: EntryKind,
+    logical_bytes: u64,
+    allocated_bytes: Option<u64>,
+    links: u64,
 }
 
 pub struct Directory {
@@ -308,7 +432,7 @@ impl Directory {
         let name = component(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain(false)?;
-        let before = self.inspect_component(&name)?;
+        let before = self.inspect_component(&name, false)?;
         if before.kind != EntryKind::Directory {
             return Err(FsError::Changed);
         }
@@ -316,11 +440,13 @@ impl Directory {
         Ok(Self { pinned })
     }
 
+    /// Describe one entry, including the creation time when the filesystem
+    /// records one.
     pub fn inspect(&self, name: &OsStr) -> Result<EntryMetadata> {
         let name = component(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain(false)?;
-        self.inspect_component(&name)
+        self.inspect_component(&name, true)
     }
 
     /// Verify the entire chain and the leaf identity and type before unlink.
@@ -336,23 +462,33 @@ impl Directory {
         let authority = Authority {
             principal: getuid().as_raw(),
             exact_size: false,
-            root_owned_only: false,
+            parent_owner: None,
         };
-        self.delete_with(&name, expected, authority)
+        match self.delete_with(&name, expected, authority) {
+            Ok(_) => Ok(()),
+            Err(RemoveError::Refused(error)) => Err(error),
+            Err(RemoveError::Failed(errno)) => Err(io::Error::from_raw_os_error(errno).into()),
+        }
     }
 
     /// Check the whole chain and the leaf. The leaf must still have the
-    /// identity and type that the caller approved, and stay on this volume.
+    /// identity, type and creation time that the caller approved, and stay on
+    /// this volume. For privileged removal the parent's control is checked
+    /// last, on the pinned descriptors, so it is the final word before unlink.
     fn verify_delete_target(
         &self,
         name: &CStr,
         expected: EntryMetadata,
         authority: Authority,
-    ) -> Result<EntryMetadata> {
+    ) -> Result<Verified> {
         self.pinned.verify_chain_as(true, authority.principal)?;
-        let (stat, _leaf) = sys::inspect(&self.pinned.fd, name).map_err(changed_if_missing)?;
-        let actual = metadata(&stat)?;
-        if actual.identity != expected.identity || actual.kind != expected.kind {
+        let (stat, birth) =
+            sys::inspect(&self.pinned.fd, name, true).map_err(changed_if_missing)?;
+        let actual = metadata(&stat, birth)?;
+        if actual.identity != expected.identity
+            || actual.kind != expected.kind
+            || actual.birth != expected.birth
+        {
             return Err(FsError::Changed);
         }
         let parent = fs::fstat(&self.pinned.fd)?;
@@ -362,10 +498,16 @@ impl Directory {
         if authority.exact_size && actual.logical_bytes != expected.logical_bytes {
             return Err(FsError::Changed);
         }
-        if authority.root_owned_only && stat.st_uid != 0 && parent.st_uid != 0 {
-            return Err(FsError::NoElevationNeeded);
+        if let Some(owner) = authority.parent_owner {
+            self.pinned
+                .verify_root_controlled_parent(authority.principal, owner)?;
         }
-        Ok(actual)
+        Ok(Verified {
+            kind: actual.kind,
+            logical_bytes: actual.logical_bytes,
+            allocated_bytes: actual.allocated_bytes,
+            links: link_count(&stat),
+        })
     }
 
     fn delete_with(
@@ -373,14 +515,22 @@ impl Directory {
         name: &CStr,
         expected: EntryMetadata,
         authority: Authority,
-    ) -> Result<()> {
-        let actual = self.verify_delete_target(name, expected, authority)?;
-        let current = self.verify_delete_target(name, actual, authority)?;
-        let flags = match current.kind {
+    ) -> std::result::Result<Removal, RemoveError> {
+        let verified = self.verify_delete_target(name, expected, authority)?;
+        let flags = match verified.kind {
             EntryKind::Directory => AtFlags::REMOVEDIR,
             EntryKind::File => AtFlags::empty(),
         };
-        Ok(fs::unlinkat(&self.pinned.fd, name, flags)?)
+        fs::unlinkat(&self.pinned.fd, name, flags)
+            .map_err(|errno| RemoveError::Failed(errno.raw_os_error()))?;
+        Ok(Removal {
+            logical_bytes: verified.logical_bytes,
+            reclaimed_bytes: match verified.kind {
+                EntryKind::Directory => Some(0),
+                EntryKind::File if verified.links == 1 => verified.allocated_bytes,
+                EntryKind::File => Some(0),
+            },
+        })
     }
 
     /// Stream entries with bounded memory. Links, special entries and mount
@@ -406,9 +556,9 @@ impl Directory {
         })
     }
 
-    fn inspect_component(&self, name: &CStr) -> Result<EntryMetadata> {
-        let (stat, _) = sys::inspect(&self.pinned.fd, name)?;
-        metadata(&stat)
+    fn inspect_component(&self, name: &CStr, birth: bool) -> Result<EntryMetadata> {
+        let (stat, birth) = sys::inspect(&self.pinned.fd, name, birth)?;
+        metadata(&stat, birth)
     }
 }
 
@@ -440,7 +590,7 @@ impl Iterator for Entries<'_> {
             {
                 continue;
             }
-            let result = self.directory.inspect_component(name);
+            let result = self.directory.inspect_component(name, false);
             match result {
                 Ok(metadata) if metadata.identity.inode == entry.ino() => {
                     return Some(Ok(DirectoryEntry {
@@ -498,7 +648,7 @@ fn metadata_device(stat: &fs::Stat) -> u64 {
 }
 
 #[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
-fn metadata(stat: &fs::Stat) -> Result<EntryMetadata> {
+fn metadata(stat: &fs::Stat, birth: Option<BirthTime>) -> Result<EntryMetadata> {
     let kind = match FileType::from_raw_mode(stat.st_mode.into()) {
         FileType::RegularFile => EntryKind::File,
         FileType::Directory => EntryKind::Directory,
@@ -522,5 +672,11 @@ fn metadata(stat: &fs::Stat) -> Result<EntryMetadata> {
         kind,
         logical_bytes,
         allocated_bytes,
+        birth,
     })
+}
+
+/// Identity of an open directory. A directory's own size and times play no part.
+fn directory_identity(stat: &fs::Stat) -> Result<FileIdentity> {
+    Ok(metadata(stat, None)?.identity)
 }

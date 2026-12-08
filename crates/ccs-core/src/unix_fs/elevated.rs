@@ -11,6 +11,13 @@
 //! * The unprivileged launcher describes exact entries with the ordinary
 //!   adapter, writes a versioned, bounded manifest, and checks that the helper
 //!   binary and the launch tool sit in a chain that only root can change.
+//! * The manifest carries a [`Consent`] record: the sealed scan, the items the
+//!   user selected, how they confirmed and when, inside the snapshot age cap.
+//!   The helper refuses a request without a record that is current and covers
+//!   every entry. A `NOPASSWD` sudoers rule is a user's choice to pre-authorize
+//!   the helper, and the record is then the only thing that a direct
+//!   invocation has to present. See [`consent`] for what it can and cannot
+//!   prove.
 //! * The helper never trusts argv, the environment, the process tree, or the
 //!   manifest for the invoking user. It serves a one-use socket in a root-owned
 //!   run directory, reads the client's effective user ID from the kernel, and
@@ -18,30 +25,62 @@
 //!   launcher independently checks the socket owner and the server's kernel
 //!   credential (`uid == 0`). `SUDO_UID` or `PKEXEC_UID` must name the same
 //!   user. `HOME`, `SUDO_USER` and `PATH` are never read.
+//! * One helper at a time may act on a home. It takes an exclusive `flock` on a
+//!   root-owned file keyed by the home's device and inode, so a direct
+//!   invocation and a launcher contend for the same lock and a second helper is
+//!   refused with `Busy` before it touches anything.
 //! * Every directory is reopened from the pinned home descriptor with
 //!   `openat2` (`RESOLVE_BENEATH`, `NO_SYMLINKS`, `NO_XDEV`) on Linux, or
 //!   `openat` with `O_NOFOLLOW`, `O_DIRECTORY` and a mount comparison on macOS.
 //!   Each opened descriptor must carry the identity (device and inode) that the
-//!   user approved, and the same device as the home.
-//! * Removal acts on the pinned parent descriptor, so renaming an ancestor
-//!   cannot redirect it. The leaf is verified again just before `unlinkat`. A
-//!   leaf that changes in that window can only be replaced by something that
-//!   the principal could already remove from a directory the principal can
-//!   write, so the helper removes at most one name there and never follows a
-//!   link. A hard linked file loses only the approved name.
+//!   user approved, and the same device as the home. A file or directory also
+//!   keeps its size, kind and creation time (`statx` birth time on Linux,
+//!   `st_birthtime` on macOS) from scan to removal.
+//! * Removing a name needs write access to the directory that holds it, never to
+//!   the entry. The helper therefore refuses any entry whose parent the user can
+//!   write: that is not elevated work. For every entry it removes, the first
+//!   root-owned directory below the home is the anchor, and from the anchor
+//!   down to the entry's parent each directory must be owned by root, writable
+//!   by no one else (group and other write bits, which include a POSIX ACL
+//!   mask on Linux) and free of ACL entries on macOS. A sticky bit excuses
+//!   nothing. These checks run on the pinned descriptors right before
+//!   `unlinkat`, after the identity check.
+//! * That closes the two races that a user-writable parent would leave. The
+//!   user cannot create, rename or replace a name inside a directory they
+//!   cannot write, so the verified leaf cannot be swapped between the last check
+//!   and `unlinkat`. Moving a directory into another directory rewrites its
+//!   `..` entry, which needs write access to that directory, so the user
+//!   cannot relocate the anchor or anything below it. Moving a user-owned
+//!   ancestor does move the whole subtree, but it moves the exact verified
+//!   objects with it, so the helper still removes only the data the user
+//!   approved. An inode number can be reused only by someone who can create
+//!   names in the parent, which is root and outside the threat model; the birth
+//!   time is a further check, not the defence.
+//! * The helper reports each entry as it goes: removed (with logical bytes and,
+//!   for a file's last link, the allocated bytes), refused with a reason, or
+//!   failed with an error number. A connection that breaks mid-run leaves the
+//!   entries it did not report as unknown, never as success.
 //! * Refusal is the default. The whole request is verified before the first
-//!   removal, and a refused request removes nothing.
+//!   removal, and a refused request removes nothing. After that each entry is
+//!   verified again right before its own removal.
 
+mod consent;
 mod launcher;
+mod lock;
+mod report;
 mod sha256;
 mod transport;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_safety;
 
 use std::ffi::{CString, OsStr};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Child, ExitStatus};
+use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,16 +89,20 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Authority, Directory, EntryKind, EntryMetadata, FileIdentity, FsError, PinnedDirectory,
-    UnixHome, component, sys,
+    RemoveError, UnixHome, component, sys,
 };
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::protected::is_protected_name;
 use crate::run::CancellationToken;
 use crate::{ActionId, Catalog, Platform, Risk, RootKey};
 
+pub use consent::Consent;
 pub use launcher::Launcher;
+pub use report::{ElevatedReport, EntryReport, EntryStatus, Refusal};
 
-const MANIFEST_VERSION: u32 = 1;
+use report::Message;
+
+const MANIFEST_VERSION: u32 = 2;
 const MAX_TARGETS: usize = 4096;
 const MAX_COMPONENTS: usize = 32;
 const MAX_NAME_BYTES: usize = 255;
@@ -132,6 +175,7 @@ struct Manifest {
     version: u32,
     uid: u32,
     home: String,
+    consent: Consent,
     targets: Vec<SelectedEntry>,
 }
 
@@ -260,7 +304,10 @@ fn authorize_scope(catalog: &Catalog, target: &SelectedEntry) -> HelperResult<()
     Ok(())
 }
 
-fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
+/// Check everything about a manifest that needs no filesystem access: its
+/// shape, the consent record at `now`, and each entry against the approved
+/// scopes.
+fn validate_manifest(manifest: &Manifest, now: u64) -> HelperResult<()> {
     if manifest.version != MANIFEST_VERSION
         || !(1..=MAX_TARGETS).contains(&manifest.targets.len())
         || manifest.uid == 0
@@ -269,6 +316,7 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
             "unsupported manifest version, user or entry count",
         ));
     }
+    manifest.consent.check(now, &manifest.targets)?;
     let catalog = Catalog::builtin().map_err(HelperError::Catalog)?;
     for (index, target) in manifest.targets.iter().enumerate() {
         if !(1..=MAX_COMPONENTS).contains(&target.components.len())
@@ -300,12 +348,12 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
 }
 
 /// What a removal must prove. Production demands the exact approved size and
-/// a root-owned entry or directory.
+/// a parent chain that only root controls.
 fn production_authority(principal: u32) -> Authority {
     Authority {
         principal,
         exact_size: true,
-        root_owned_only: true,
+        parent_owner: Some(0),
     }
 }
 
@@ -339,9 +387,8 @@ fn require_local_home(home: &UnixHome) -> super::Result<()> {
     }
 }
 
-/// Verify every entry without changing anything.
+/// Verify every entry against the filesystem without changing anything.
 fn preflight(home: &UnixHome, manifest: &Manifest, authority: Authority) -> HelperResult<()> {
-    validate_manifest(manifest)?;
     for target in &manifest.targets {
         let (parent, leaf) = verified_parent(home, target)?;
         parent.verify_delete_target(&leaf, target.entry, authority)?;
@@ -349,22 +396,112 @@ fn preflight(home: &UnixHome, manifest: &Manifest, authority: Authority) -> Help
     Ok(())
 }
 
+/// The refusal that explains a failed check.
+fn refusal_of(error: &FsError) -> Refusal {
+    match error {
+        FsError::NoElevationNeeded => Refusal::NotElevatedWork,
+        FsError::NotRootControlled => Refusal::ParentNotRootControlled,
+        FsError::SharedWritableDirectory => Refusal::SharedWritable,
+        FsError::Changed => Refusal::Changed,
+        FsError::MountBoundary => Refusal::MountBoundary,
+        FsError::UnsafeEntry => Refusal::Unsafe,
+        _ => Refusal::Request,
+    }
+}
+
+/// The refusal to report for a request that failed.
+fn refusal_for(error: &HelperError) -> Refusal {
+    match error {
+        HelperError::Busy => Refusal::Busy,
+        HelperError::Consent(_) => Refusal::Consent,
+        HelperError::Filesystem(error) => refusal_of(error),
+        _ => Refusal::Request,
+    }
+}
+
+/// The error that a refusal from the helper becomes on the launcher's side.
+fn refusal_error(reason: Refusal) -> HelperError {
+    match reason {
+        Refusal::Busy => HelperError::Busy,
+        Refusal::Consent => HelperError::Consent(reason.describe()),
+        other => HelperError::Refused(other.describe()),
+    }
+}
+
+/// What happened to one entry, in the helper's own terms.
+fn status_of(result: Result<super::Removal, RemoveError>) -> EntryStatus {
+    match result {
+        Ok(removal) => EntryStatus::Removed {
+            logical_bytes: removal.logical_bytes,
+            reclaimed_bytes: removal.reclaimed_bytes,
+        },
+        Err(RemoveError::Failed(errno)) => EntryStatus::Failed { errno: Some(errno) },
+        Err(RemoveError::Refused(FsError::Io(error))) => EntryStatus::Failed {
+            errno: error.raw_os_error(),
+        },
+        Err(RemoveError::Refused(FsError::NeedsElevation)) => EntryStatus::Failed { errno: None },
+        Err(RemoveError::Refused(error)) => EntryStatus::Refused {
+            reason: refusal_of(&error),
+        },
+    }
+}
+
+/// Where the helper learns that it must stop and where it reports to.
+trait Session {
+    /// False once the launcher has cancelled.
+    fn keep_going(&mut self) -> bool;
+    /// Report one entry. False means the report could not be delivered.
+    fn report(&mut self, index: usize, status: &EntryStatus) -> bool;
+}
+
+/// Why the helper stopped before the last entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stop {
+    Cancelled,
+    ChannelLost,
+}
+
+/// What `execute` did. `statuses` holds the entries it reached, in order.
+struct Execution {
+    statuses: Vec<EntryStatus>,
+    stopped: Option<Stop>,
+}
+
 /// Remove the entries in order. Each is verified again immediately before it
-/// is removed. The first failure stops everything and earlier removals stay.
+/// is removed and reported as soon as it is handled. An entry that is refused
+/// or fails does not stop the others, because each is verified on its own. A
+/// cancellation or a lost connection does.
 fn execute(
     home: &UnixHome,
     manifest: &Manifest,
     authority: Authority,
-    mut keep_going: impl FnMut() -> bool,
-) -> HelperResult<()> {
-    for target in &manifest.targets {
-        if !keep_going() {
-            return Err(HelperError::Cancelled);
+    session: &mut dyn Session,
+) -> Execution {
+    let mut statuses = Vec::with_capacity(manifest.targets.len());
+    for (index, target) in manifest.targets.iter().enumerate() {
+        if !session.keep_going() {
+            return Execution {
+                statuses,
+                stopped: Some(Stop::Cancelled),
+            };
         }
-        let (parent, leaf) = verified_parent(home, target)?;
-        parent.delete_with(&leaf, target.entry, authority)?;
+        let result = verified_parent(home, target)
+            .map_err(RemoveError::Refused)
+            .and_then(|(parent, leaf)| parent.delete_with(&leaf, target.entry, authority));
+        let status = status_of(result);
+        let delivered = session.report(index, &status);
+        statuses.push(status);
+        if !delivered {
+            return Execution {
+                statuses,
+                stopped: Some(Stop::ChannelLost),
+            };
+        }
     }
-    Ok(())
+    Execution {
+        statuses,
+        stopped: None,
+    }
 }
 
 /// Tie the manifest to the kernel-authenticated user and that user's account
@@ -386,14 +523,14 @@ fn bind_principal(peer_uid: u32, manifest: &Manifest) -> HelperResult<UnixHome> 
     Ok(home)
 }
 
-/// Authenticate and verify a request without changing anything.
-/// `root_owned_only` is true in production. Only tests of the engine, which
-/// cannot create root-owned fixtures, pass false.
-fn authorize(
+/// Authenticate a request and pin the user's home without touching anything
+/// below it. The digest, the manifest, the consent record, the approved scopes
+/// and the user all have to agree.
+fn authenticate(
     bytes: &[u8],
     digest: &str,
     peer_uid: u32,
-    root_owned_only: bool,
+    now: u64,
 ) -> HelperResult<(UnixHome, Manifest)> {
     if bytes.is_empty() || bytes.len() > MAX_MANIFEST_BYTES {
         return Err(HelperError::Refused(
@@ -406,13 +543,28 @@ fn authorize(
         ));
     }
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(HelperError::Manifest)?;
+    validate_manifest(&manifest, now)?;
     let home = bind_principal(peer_uid, &manifest)?;
-    let authority = Authority {
-        root_owned_only,
-        ..production_authority(peer_uid)
-    };
-    preflight(&home, &manifest, authority)?;
     Ok((home, manifest))
+}
+
+/// A request that passed every check, with the lock that keeps it alone.
+struct Accepted {
+    home: UnixHome,
+    manifest: Manifest,
+    lock: lock::HomeLock,
+}
+
+/// Authenticate, take the home's lock, then verify every entry under it.
+fn admit(bytes: &[u8], digest: &str, peer_uid: u32) -> HelperResult<Accepted> {
+    let (home, manifest) = authenticate(bytes, digest, peer_uid, consent::unix_now()?)?;
+    let lock = lock::acquire(home.root().identity())?;
+    preflight(&home, &manifest, production_authority(peer_uid))?;
+    Ok(Accepted {
+        home,
+        manifest,
+        lock,
+    })
 }
 
 fn parse_digest(text: &str) -> HelperResult<&str> {
@@ -469,20 +621,49 @@ fn launched_user(sudo: Option<u32>, pkexec: Option<u32>) -> HelperResult<u32> {
     }
 }
 
-/// Read one request from the intended client. Any failure refuses it.
+/// Read one request from the intended client. Any failure refuses it, and the
+/// client learns why, because it is the user the launcher started the helper for.
 fn accept_request(
     connection: &mut transport::Connection,
     deadline: Instant,
     digest: &str,
-) -> HelperResult<(UnixHome, Manifest)> {
+) -> HelperResult<Accepted> {
     let bytes = connection.read_message(deadline)?;
-    let request = authorize(&bytes, digest, connection.peer_uid, true)?;
-    connection.send_receipt()?;
-    Ok(request)
+    match admit(&bytes, digest, connection.peer_uid) {
+        Ok(accepted) => {
+            connection.send(&Message::Accepted)?;
+            Ok(accepted)
+        }
+        Err(error) => {
+            let _ = connection.send(&Message::Refused {
+                reason: refusal_for(&error),
+            });
+            Err(error)
+        }
+    }
+}
+
+/// Reports to the launcher over the connection.
+struct Wire<'a>(&'a mut transport::Connection);
+
+impl Session for Wire<'_> {
+    fn keep_going(&mut self) -> bool {
+        !self.0.launcher_stopped()
+    }
+
+    fn report(&mut self, index: usize, status: &EntryStatus) -> bool {
+        self.0
+            .send(&Message::Entry {
+                index: u32::try_from(index).unwrap_or(u32::MAX),
+                outcome: status.clone(),
+            })
+            .is_ok()
+    }
 }
 
 /// The hidden helper. It runs only as root, only from a root-controlled
-/// install, and only for the user that `sudo` or `pkexec` started it for.
+/// install, and only for the user that `sudo` or `pkexec` started it for. It
+/// returns `Ok` only when every entry was removed.
 pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
     ensure_root_process()?;
     // A helper that a user could replace would run that user's code as root.
@@ -490,7 +671,7 @@ pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
     let digest = parse_digest(digest)?;
     let expected_uid = launched_user(launcher_uid("SUDO_UID")?, launcher_uid("PKEXEC_UID")?)?;
     let mut refusal = None;
-    let (connection, request) =
+    let (mut connection, request) =
         transport::serve(endpoint, HANDSHAKE_TIMEOUT, |connection, deadline| {
             // Another local user may connect. Drop it and keep listening.
             if connection.peer_uid != expected_uid {
@@ -507,41 +688,75 @@ pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
                 }
             }
         })?;
-    let Some((home, manifest)) = request else {
+    let Some(accepted) = request else {
         return Err(refusal.unwrap_or(HelperError::Refused("the request was refused")));
     };
-    execute(&home, &manifest, production_authority(manifest.uid), || {
-        !connection.launcher_stopped()
-    })
+    // The lock stays held until the helper exits.
+    let Accepted {
+        home,
+        manifest,
+        lock: _lock,
+    } = accepted;
+    let execution = execute(
+        &home,
+        &manifest,
+        production_authority(manifest.uid),
+        &mut Wire(&mut connection),
+    );
+    // Best effort: a launcher that is gone cannot read it.
+    let _ = connection.send(&Message::Finished);
+    match execution.stopped {
+        Some(Stop::Cancelled | Stop::ChannelLost) => Err(HelperError::Cancelled),
+        None if execution
+            .statuses
+            .iter()
+            .all(|status| matches!(status, EntryStatus::Removed { .. })) =>
+        {
+            Ok(())
+        }
+        None => Err(HelperError::Incomplete),
+    }
 }
 
-/// Request elevation for `targets` via `launcher`. The route must be fully
-/// qualified on this machine, or the call returns a typed refusal and starts
-/// nothing. The helper is the running `cleancodeshit` binary, which must be
-/// installed where only root can change it.
+/// Request elevation for `targets` via `launcher`, with the user's `consent`.
+/// The route must be fully qualified on this machine, or the call returns a
+/// typed refusal and starts nothing. The helper is the running `cleancodeshit`
+/// binary, which must be installed where only root can change it.
+///
+/// A request that the helper refuses or that never reaches it is an `Err` and
+/// removed nothing. Once the helper accepts it, the result is a report with one
+/// status per entry, however the run ends. Check [`ElevatedReport::all_removed`]
+/// before calling it done.
 pub fn launch_unix(
     targets: Vec<SelectedEntry>,
+    consent: Consent,
     launcher: Launcher,
     cancel: &CancellationToken,
-) -> HelperResult<()> {
+) -> HelperResult<ElevatedReport> {
     if cancel.is_cancelled() {
         return Err(HelperError::Cancelled);
     }
     launcher.availability()?;
     let helper = std::env::current_exe()?;
-    let bytes = build_request(targets)?;
+    let request = build_request(targets, consent)?;
     send_request(
         &helper,
         launcher,
         launcher::Prompt::Interactive,
-        &bytes,
+        &request,
         cancel,
     )
 }
 
+/// An encoded request and the entries it names, in order.
+struct Request {
+    bytes: Vec<u8>,
+    entries: Vec<(String, Vec<String>)>,
+}
+
 /// Describe and verify the request as the unprivileged user, then encode it.
 /// The helper verifies it again.
-fn build_request(targets: Vec<SelectedEntry>) -> HelperResult<Vec<u8>> {
+fn build_request(targets: Vec<SelectedEntry>, consent: Consent) -> HelperResult<Request> {
     if !(1..=MAX_TARGETS).contains(&targets.len()) {
         return Err(HelperError::Refused(
             "unsupported manifest version, user or entry count",
@@ -552,6 +767,10 @@ fn build_request(targets: Vec<SelectedEntry>) -> HelperResult<Vec<u8>> {
     require_local_home(&home)?;
     let uid = getuid().as_raw();
     let account_home = sys::account_home(uid)?;
+    let entries = targets
+        .iter()
+        .map(|target| (target.item_id.clone(), target.components.clone()))
+        .collect();
     let manifest = Manifest {
         version: MANIFEST_VERSION,
         uid,
@@ -559,10 +778,15 @@ fn build_request(targets: Vec<SelectedEntry>) -> HelperResult<Vec<u8>> {
             .to_str()
             .ok_or(HelperError::Refused("the account home is not UTF-8"))?
             .to_owned(),
+        consent,
         targets,
     };
+    validate_manifest(&manifest, consent::unix_now()?)?;
     preflight(&home, &manifest, production_authority(uid))?;
-    encode(&manifest)
+    Ok(Request {
+        bytes: encode(&manifest)?,
+        entries,
+    })
 }
 
 fn encode(manifest: &Manifest) -> HelperResult<Vec<u8>> {
@@ -575,22 +799,22 @@ fn encode(manifest: &Manifest) -> HelperResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Start the launch tool and deliver `bytes` to the helper it starts.
+/// Start the launch tool and deliver the request to the helper it starts.
 fn send_request(
     helper: &Path,
     launcher: Launcher,
     prompt: launcher::Prompt,
-    bytes: &[u8],
+    request: &Request,
     cancel: &CancellationToken,
-) -> HelperResult<()> {
+) -> HelperResult<ElevatedReport> {
     launcher.availability()?;
     let tool = launcher.tool()?;
     launcher::verify_root_controlled_helper(helper)?;
     let endpoint = transport::new_endpoint()?;
-    let digest = sha256::hex_digest(bytes);
+    let digest = sha256::hex_digest(&request.bytes);
     let arguments = launcher::arguments(launcher, prompt, helper, &endpoint, &digest);
     let mut child = launcher::spawn(tool, &arguments)?;
-    session(&mut child, launcher, &endpoint, bytes, cancel)
+    session(&mut child, launcher, &endpoint, request, cancel)
 }
 
 /// Stop a launch tool that has not delivered the request yet.
@@ -604,9 +828,9 @@ fn session(
     child: &mut Child,
     launcher: Launcher,
     endpoint: &Path,
-    bytes: &[u8],
+    request: &Request,
     cancel: &CancellationToken,
-) -> HelperResult<()> {
+) -> HelperResult<ElevatedReport> {
     let consent_deadline = Instant::now() + CONSENT_TIMEOUT;
     let mut stream = loop {
         if cancel.is_cancelled() {
@@ -624,41 +848,95 @@ fn session(
             Err(error) => return Err(abandon(child, error)),
         }
     };
-    if let Err(error) = transport::deliver(&mut stream, bytes, HANDSHAKE_TIMEOUT) {
+    let reader = match transport::deliver(&mut stream, &request.bytes, HANDSHAKE_TIMEOUT) {
+        Ok(reader) => reader,
         // After an uncertain delivery the helper may be removing entries, so
         // the launch tool must keep running.
-        return Err(match error {
-            HelperError::OutcomeUnknown => error,
-            other => abandon(child, other),
-        });
-    }
+        Err(error @ HelperError::OutcomeUnknown) => return Err(error),
+        Err(other) => return Err(abandon(child, other)),
+    };
 
-    let completion_deadline = Instant::now() + COMPLETION_TIMEOUT;
-    let mut connection = Some(stream);
+    let (statuses, finished) = collect_statuses(stream, reader, request.entries.len(), cancel);
+    // The report is complete once the helper has said so. Give the launch tool
+    // a moment to exit, but never wait on it for the result.
+    let exit_deadline = Instant::now() + COMPLETION_TIMEOUT;
+    while child.try_wait()?.is_none() && Instant::now() < exit_deadline {
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    Ok(assemble(&request.entries, statuses, finished))
+}
+
+/// Read the helper's per-entry reports until it finishes, goes quiet for longer
+/// than the completion timeout, or the connection breaks. Cancelling shuts down
+/// only the launcher's writing side. The helper sees that as a stop request and
+/// still reports the entries it handled. Returns the statuses received, in
+/// order, and whether the helper said it finished.
+fn collect_statuses(
+    mut stream: UnixStream,
+    mut reader: transport::FrameReader,
+    count: usize,
+    cancel: &CancellationToken,
+) -> (Vec<EntryStatus>, bool) {
+    let mut statuses = Vec::with_capacity(count);
+    let mut last_message = Instant::now();
+    let mut stop_requested = false;
     loop {
-        if cancel.is_cancelled() {
-            // Closing the connection tells the helper to stop between entries.
-            drop(connection.take());
+        if cancel.is_cancelled() && !stop_requested {
+            stop_requested = true;
+            let _ = stream.shutdown(Shutdown::Write);
         }
-        match child.try_wait()? {
-            Some(status) => return finish(status, cancel),
-            None if Instant::now() >= completion_deadline => {
-                return Err(HelperError::OutcomeUnknown);
+        match reader.poll(&mut stream, POLL_INTERVAL) {
+            Ok(transport::Poll::Message(Message::Entry { index, outcome })) => {
+                let in_order = usize::try_from(index).is_ok_and(|index| index == statuses.len());
+                let reported = matches!(
+                    outcome,
+                    EntryStatus::Removed { .. }
+                        | EntryStatus::Refused { .. }
+                        | EntryStatus::Failed { .. }
+                );
+                if !in_order || !reported || statuses.len() == count {
+                    return (statuses, false);
+                }
+                statuses.push(outcome);
+                last_message = Instant::now();
             }
-            None => std::thread::sleep(POLL_INTERVAL),
+            Ok(transport::Poll::Message(Message::Finished)) => return (statuses, true),
+            Ok(transport::Poll::Pending) => {
+                if last_message.elapsed() >= COMPLETION_TIMEOUT {
+                    return (statuses, false);
+                }
+            }
+            // A repeated verdict, a closed connection or a read error: the
+            // helper can no longer be heard.
+            Ok(transport::Poll::Message(_) | transport::Poll::Closed) | Err(_) => {
+                return (statuses, false);
+            }
         }
     }
 }
 
-fn finish(status: ExitStatus, cancel: &CancellationToken) -> HelperResult<()> {
-    if status.success() {
-        return Ok(());
+/// Pair each requested entry with what is known about it. An entry the helper
+/// never reported was not attempted if the helper finished, and has an unknown
+/// outcome if the connection broke first.
+fn assemble(
+    entries: &[(String, Vec<String>)],
+    statuses: Vec<EntryStatus>,
+    finished: bool,
+) -> ElevatedReport {
+    let mut statuses = statuses.into_iter();
+    ElevatedReport {
+        entries: entries
+            .iter()
+            .map(|(item_id, components)| EntryReport {
+                item_id: item_id.clone(),
+                components: components.clone(),
+                status: statuses.next().unwrap_or(if finished {
+                    EntryStatus::NotAttempted
+                } else {
+                    EntryStatus::Unknown
+                }),
+            })
+            .collect(),
+        finished,
     }
-    if cancel.is_cancelled() {
-        return Err(HelperError::Cancelled);
-    }
-    Err(status
-        .code()
-        .and_then(|code| u32::try_from(code).ok())
-        .map_or(HelperError::OutcomeUnknown, HelperError::HelperExited))
 }

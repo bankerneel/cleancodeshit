@@ -7,7 +7,7 @@ use std::ptr;
 
 use rustix::fs::{self, Mode, OFlags};
 
-use super::{FsError, Result};
+use super::{BirthTime, FsError, Result};
 
 pub(super) fn anchor() -> Result<OwnedFd> {
     Ok(fs::open("/", directory_flags(), Mode::empty())?)
@@ -62,18 +62,47 @@ fn open_child(parent: &OwnedFd, name: &CStr, flags: OFlags, within_home: bool) -
     Ok(child)
 }
 
+/// Look at one entry beneath `parent` without following links. The creation
+/// time costs another lookup, so it comes only when `birth` asks for it.
 #[cfg(target_os = "linux")]
-pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option<OwnedFd>)> {
+pub(super) fn inspect(
+    parent: &OwnedFd,
+    name: &CStr,
+    birth: bool,
+) -> Result<(fs::Stat, Option<BirthTime>)> {
     let child = open_child(parent, name, OFlags::PATH | OFlags::CLOEXEC, true)?;
     let stat = fs::fstat(&child)?;
     if !name.to_bytes().is_ascii() {
         reject_git_alias(parent, &stat)?;
     }
-    Ok((stat, Some(child)))
+    let birth = if birth { birth_time(&child)? } else { None };
+    Ok((stat, birth))
 }
 
+/// The creation time from `statx`, when the kernel and filesystem report one.
+#[cfg(target_os = "linux")]
+fn birth_time(entry: &OwnedFd) -> Result<Option<BirthTime>> {
+    use rustix::io::Errno;
+
+    let flags = fs::AtFlags::EMPTY_PATH | fs::AtFlags::SYMLINK_NOFOLLOW;
+    match fs::statx(entry, c"", flags, fs::StatxFlags::BTIME) {
+        Ok(statx) if statx.stx_mask & fs::StatxFlags::BTIME.bits() != 0 => Ok(Some(BirthTime {
+            seconds: statx.stx_btime.tv_sec,
+            nanoseconds: statx.stx_btime.tv_nsec,
+        })),
+        Ok(_) | Err(Errno::NOSYS | Errno::OPNOTSUPP) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Look at one entry beneath `parent` without following links. The creation
+/// time comes with the stat, and `birth` only decides whether to report it.
 #[cfg(target_os = "macos")]
-pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option<OwnedFd>)> {
+pub(super) fn inspect(
+    parent: &OwnedFd,
+    name: &CStr,
+    birth: bool,
+) -> Result<(fs::Stat, Option<BirthTime>)> {
     let stat = fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
     if !name.to_bytes().is_ascii() {
         reject_git_alias(parent, &stat)?;
@@ -81,17 +110,27 @@ pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option
     if stat.st_dev != fs::fstat(parent)?.st_dev {
         return Err(FsError::MountBoundary);
     }
-    if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
+    // Darwin has no O_PATH. A no-follow stat avoids opening a device or FIFO
+    // if it was substituted for a regular file during inspection.
+    let current = if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
         let opened = directory(parent, name, true)?;
         let current = fs::fstat(&opened)?;
         if current.st_dev != stat.st_dev || current.st_ino != stat.st_ino {
             return Err(FsError::Changed);
         }
-        return Ok((current, Some(opened)));
-    }
-    // Darwin has no O_PATH. A no-follow stat avoids opening a device or FIFO
-    // if it was substituted for a regular file during inspection.
-    Ok((stat, None))
+        current
+    } else {
+        stat
+    };
+    let seconds: i64 = current.st_birthtime;
+    let nanoseconds = u32::try_from(current.st_birthtime_nsec).unwrap_or(0);
+    Ok((
+        current,
+        birth.then_some(BirthTime {
+            seconds,
+            nanoseconds,
+        }),
+    ))
 }
 
 fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {

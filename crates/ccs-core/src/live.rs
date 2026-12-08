@@ -117,6 +117,12 @@ impl<E> Sealed<E> {
         &self.evidence
     }
 
+    /// How long before `now` the scan sealed this evidence.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.created)
+    }
+
     fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
         if now.saturating_duration_since(self.created) > MAX_SNAPSHOT_AGE {
             return Err(refused(

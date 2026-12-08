@@ -470,8 +470,9 @@ run_scenario user-owned-entry "$disposable_user" "$disposable_uid" "$disposable_
 assert_payload "$cache/mine.bin"
 
 # Directory relocation. A root-owned directory that the user cannot write sits
-# in a user-owned parent. The probe reports whether this OS lets the user move
-# it into another directory, which would let a parent leave its verified place.
+# in a user-owned parent. The user must not be able to move it into another
+# directory, or a parent could leave its verified place after the last check.
+# The scenario asserts the refusal and reports the result either way.
 fx_reset
 fx_user_dir reloc 0755
 fx_user_dir reloc/src 0755
@@ -479,6 +480,85 @@ fx_user_dir reloc/dst 0755
 fx_root_dir reloc/src/rootdir 0755
 fx_root_file reloc/src/rootdir/file
 run_scenario rename-probe "$disposable_user" "$disposable_uid" "$disposable_home"
+
+# The user cannot create, rename, replace or link a name in a root-owned
+# directory, so a verified leaf cannot be swapped before the unlink. Nothing
+# changed, so the helper then removes exactly the entries.
+fx_standard
+run_scenario leaf-swap-impossible "$disposable_user" "$disposable_uid" "$disposable_home"
+assert_absent "$cache/pkg"
+assert_absent "$cache/top.bin"
+assert_absent "$home/moved-pkg"
+assert_payload "$home/outside-sentinel.txt"
+
+# A directory in the chain that the user can write through an ACL (macOS) or a
+# group-write mask (Linux) is refused.
+fx_standard
+if [[ $os_name == Linux ]]; then
+    command -v setfacl > /dev/null 2>&1 || sudo -n apt-get install -y -qq acl > /dev/null
+    sudo -n setfacl -m "u:$disposable_user:rwx" "$cache/pkg"
+else
+    sudo -n chmod +a "everyone allow add_file,add_subdirectory,delete_child" "$cache/pkg"
+fi
+run_scenario acl-write "$disposable_user" "$disposable_uid" "$disposable_home"
+assert_payload "$cache/top.bin"
+assert_payload "$cache/pkg/data.tgz"
+
+# A user-owned directory between the first root-owned one and the entry's
+# parent is refused, and so is a root-owned directory whose parent is the user's.
+fx_standard
+fx_user_dir .bun/install/cache/mid 0755
+fx_root_dir .bun/install/cache/mid/pkg 0755
+fx_root_file .bun/install/cache/mid/pkg/data.tgz
+run_scenario user-owned-below-anchor "$disposable_user" "$disposable_uid" "$disposable_home"
+assert_payload "$cache/mid/pkg/data.tgz"
+
+# Consent that is missing, expired, from the future or that does not cover the
+# entries is refused.
+fx_standard
+run_scenario consent-refusals "$disposable_user" "$disposable_uid" "$disposable_home"
+assert_payload "$cache/top.bin"
+assert_payload "$cache/pkg/data.tgz"
+
+# A second helper for the same home is refused while the first holds the lock.
+# Root holds the lock file that the helper would take, then the scenario asks
+# for a real helper run.
+fx_standard
+run_scenario lock-path "$disposable_user" "$disposable_uid" "$disposable_home"
+lock_path=$(sed -n 's/^LOCK_PATH=//p' "$space/scenario-lock-path.log" | head -n 1)
+test -n "$lock_path"
+lock_release="$space/lock-release"
+rm -f "$lock_release"
+lock_holder='
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+print("held", flush=True)
+deadline = time.time() + 120
+while not os.path.exists(sys.argv[2]) and time.time() < deadline:
+    time.sleep(0.2)
+'
+sudo -n "$(command -v python3)" -c "$lock_holder" "$lock_path" "$lock_release" > "$space/lock-holder.log" 2>&1 &
+lock_holder_pid=$!
+for _ in $(seq 1 50); do
+    grep -Fx held "$space/lock-holder.log" > /dev/null 2>&1 && break
+    sleep 0.2
+done
+grep -Fx held "$space/lock-holder.log" > /dev/null || fail "the lock holder did not start"
+run_scenario second-helper-busy "$disposable_user" "$disposable_uid" "$disposable_home"
+touch "$lock_release"
+wait "$lock_holder_pid" || true
+cat "$space/lock-holder.log"
+assert_payload "$cache/top.bin"
+assert_payload "$cache/pkg/data.tgz"
+
+# With the lock free again, a request in which an early entry is removed, a
+# later one fails and the last is removed reports each entry.
+fx_root_file .bun/install/cache/last.bin
+run_scenario mid-run-failure "$disposable_user" "$disposable_uid" "$disposable_home"
+assert_absent "$cache/top.bin"
+assert_absent "$cache/last.bin"
+assert_payload "$cache/pkg/data.tgz"
 
 # A user without a sudoers rule never reaches the helper.
 fx_select "$other_home" "$other_uid" "$other_gid"

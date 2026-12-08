@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 
+use super::consent::unix_now;
 use super::launcher::{
     Prompt, arguments, command, exit_error, verify_root_controlled_helper,
     verify_root_controlled_tool,
@@ -15,9 +16,9 @@ use super::transport::{
 };
 use super::*;
 
-const PAYLOAD: &[u8] = b"ccs-elevation-payload";
+pub(super) const PAYLOAD: &[u8] = b"ccs-elevation-payload";
 
-fn sample_entry(item_id: &str, names: &[&str], kind: EntryKind) -> SelectedEntry {
+pub(super) fn sample_entry(item_id: &str, names: &[&str], kind: EntryKind) -> SelectedEntry {
     let parents = (0..names.len())
         .map(|index| FileIdentity {
             device: 1,
@@ -40,20 +41,39 @@ fn sample_entry(item_id: &str, names: &[&str], kind: EntryKind) -> SelectedEntry
             } else {
                 4096
             }),
+            birth: None,
         },
     }
 }
 
-fn sample_manifest(uid: u32, home: &str, targets: Vec<SelectedEntry>) -> Manifest {
+/// A consent record that is current and covers every entry.
+pub(super) fn consent_for(targets: &[SelectedEntry]) -> Consent {
+    let mut ids: Vec<&str> = targets.iter().map(SelectedEntry::item_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        ids.push("bun");
+    }
+    let now = unix_now().unwrap();
+    Consent::for_test(&ids, now, now)
+}
+
+/// `validate_manifest` at the current time.
+pub(super) fn validate(manifest: &Manifest) -> HelperResult<()> {
+    validate_manifest(manifest, unix_now().unwrap())
+}
+
+pub(super) fn sample_manifest(uid: u32, home: &str, targets: Vec<SelectedEntry>) -> Manifest {
     Manifest {
         version: MANIFEST_VERSION,
         uid,
         home: home.to_owned(),
+        consent: consent_for(&targets),
         targets,
     }
 }
 
-fn fixture_home() -> (tempfile::TempDir, PathBuf, UnixHome) {
+pub(super) fn fixture_home() -> (tempfile::TempDir, PathBuf, UnixHome) {
     let space = tempfile::tempdir().unwrap();
     let home_path = space.path().canonicalize().unwrap().join("home");
     fs::create_dir(&home_path).unwrap();
@@ -62,27 +82,27 @@ fn fixture_home() -> (tempfile::TempDir, PathBuf, UnixHome) {
 }
 
 /// The engine as the test user, who cannot create root-owned fixtures.
-fn engine_authority() -> Authority {
+pub(super) fn engine_authority() -> Authority {
     Authority {
         principal: getuid().as_raw(),
         exact_size: true,
-        root_owned_only: false,
+        parent_owner: None,
     }
 }
 
-fn cache_fixture() -> (tempfile::TempDir, PathBuf, UnixHome) {
+pub(super) fn cache_fixture() -> (tempfile::TempDir, PathBuf, UnixHome) {
     let (space, home_path, home) = fixture_home();
     fs::create_dir_all(home_path.join(".bun/install/cache")).unwrap();
     (space, home_path, home)
 }
 
-fn bun_entry(home: &UnixHome, names: &[&str]) -> SelectedEntry {
+pub(super) fn bun_entry(home: &UnixHome, names: &[&str]) -> SelectedEntry {
     let mut path = vec![".bun", "install", "cache"];
     path.extend_from_slice(names);
     SelectedEntry::describe(home, "bun", &path).unwrap()
 }
 
-fn manifest_of(home_path: &Path, targets: Vec<SelectedEntry>) -> Manifest {
+pub(super) fn manifest_of(home_path: &Path, targets: Vec<SelectedEntry>) -> Manifest {
     sample_manifest(getuid().as_raw(), home_path.to_str().unwrap(), targets)
 }
 
@@ -113,13 +133,13 @@ fn unqualified_routes_return_typed_refusals() {
         Launcher::MacAdministratorPrompt,
     ] {
         assert!(matches!(
-            launch_unix(Vec::new(), launcher, &cancel),
+            launch_unix(Vec::new(), consent_for(&[]), launcher, &cancel),
             Err(HelperError::LauncherUnavailable(_) | HelperError::Refused(_))
         ));
     }
     cancel.cancel();
     assert!(matches!(
-        launch_unix(Vec::new(), Launcher::Sudo, &cancel),
+        launch_unix(Vec::new(), consent_for(&[]), Launcher::Sudo, &cancel),
         Err(HelperError::Cancelled)
     ));
 }
@@ -198,7 +218,7 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
     ];
     for target in valid_targets {
         let manifest = sample_manifest(uid, home, vec![target]);
-        assert!(validate_manifest(&manifest).is_ok());
+        assert!(validate(&manifest).is_ok());
     }
 
     // Version, UID, and target count bounds.
@@ -211,25 +231,16 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
             EntryKind::File,
         )],
     );
-    bad.version = 2;
-    assert!(matches!(
-        validate_manifest(&bad),
-        Err(HelperError::Refused(_))
-    ));
+    bad.version = 99;
+    assert!(matches!(validate(&bad), Err(HelperError::Refused(_))));
 
     bad.version = MANIFEST_VERSION;
     bad.uid = 0;
-    assert!(matches!(
-        validate_manifest(&bad),
-        Err(HelperError::Refused(_))
-    ));
+    assert!(matches!(validate(&bad), Err(HelperError::Refused(_))));
 
     bad.uid = uid;
     bad.targets.clear();
-    assert!(matches!(
-        validate_manifest(&bad),
-        Err(HelperError::Refused(_))
-    ));
+    assert!(matches!(validate(&bad), Err(HelperError::Refused(_))));
 
     let many = (0..=MAX_TARGETS)
         .map(|i| {
@@ -241,7 +252,7 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         })
         .collect();
     assert!(matches!(
-        validate_manifest(&sample_manifest(uid, home, many)),
+        validate(&sample_manifest(uid, home, many)),
         Err(HelperError::Refused(_))
     ));
 
@@ -313,7 +324,7 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
     for (item, path, kind) in rejected {
         let manifest = sample_manifest(uid, home, vec![sample_entry(item, path, kind)]);
         assert!(
-            validate_manifest(&manifest).is_err(),
+            validate(&manifest).is_err(),
             "expected refusal for {item} {path:?}"
         );
     }
@@ -322,10 +333,10 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
     let mut short_parents =
         sample_entry("bun", &[".bun", "install", "cache", "a"], EntryKind::File);
     short_parents.parents.pop();
-    assert!(validate_manifest(&sample_manifest(uid, home, vec![short_parents])).is_err());
+    assert!(validate(&sample_manifest(uid, home, vec![short_parents])).is_err());
     let mut self_parent = sample_entry("bun", &[".bun", "install", "cache", "a"], EntryKind::File);
     self_parent.parents[3] = self_parent.entry.identity;
-    assert!(validate_manifest(&sample_manifest(uid, home, vec![self_parent])).is_err());
+    assert!(validate(&sample_manifest(uid, home, vec![self_parent])).is_err());
 
     // Overlong component name.
     let long_name = "a".repeat(MAX_NAME_BYTES + 1);
@@ -338,10 +349,7 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
             EntryKind::File,
         )],
     );
-    assert!(matches!(
-        validate_manifest(&overlong),
-        Err(HelperError::Refused(_))
-    ));
+    assert!(matches!(validate(&overlong), Err(HelperError::Refused(_))));
 
     // A directory must follow what it holds, and no path may repeat.
     let parent = sample_entry("bun", &[".bun", "install", "cache"], EntryKind::Directory);
@@ -351,7 +359,7 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         EntryKind::File,
     );
     assert!(
-        validate_manifest(&sample_manifest(
+        validate(&sample_manifest(
             uid,
             home,
             vec![child.clone(), parent.clone()]
@@ -359,11 +367,11 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         .is_ok()
     );
     assert!(matches!(
-        validate_manifest(&sample_manifest(uid, home, vec![parent, child.clone()])),
+        validate(&sample_manifest(uid, home, vec![parent, child.clone()])),
         Err(HelperError::Refused(_))
     ));
     assert!(matches!(
-        validate_manifest(&sample_manifest(uid, home, vec![child.clone(), child])),
+        validate(&sample_manifest(uid, home, vec![child.clone(), child])),
         Err(HelperError::Refused(_))
     ));
 }
@@ -371,6 +379,7 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
 #[test]
 fn digest_principal_and_json_binding_reject_tampering() {
     let uid = getuid().as_raw();
+    let now = unix_now().unwrap();
     let home = sys::account_home(uid).unwrap();
     let home_text = home.to_str().unwrap();
 
@@ -399,25 +408,25 @@ fn digest_principal_and_json_binding_reject_tampering() {
     let digest = hex_digest(&bytes);
 
     assert!(matches!(
-        authorize(b"", &hex_digest(b""), uid, true),
+        authenticate(b"", &hex_digest(b""), uid, now),
         Err(HelperError::Refused(_))
     ));
     assert!(matches!(
-        authorize(&vec![b' '; MAX_MANIFEST_BYTES + 1], &digest, uid, true),
+        authenticate(&vec![b' '; MAX_MANIFEST_BYTES + 1], &digest, uid, now),
         Err(HelperError::Refused(_))
     ));
     let mut tampered = bytes.clone();
     tampered.push(b' ');
     assert!(matches!(
-        authorize(&tampered, &digest, uid, true),
+        authenticate(&tampered, &digest, uid, now),
         Err(HelperError::Refused(_))
     ));
     assert!(matches!(
-        authorize(&bytes, &digest, 0, true),
+        authenticate(&bytes, &digest, 0, now),
         Err(HelperError::Refused(_))
     ));
     assert!(matches!(
-        authorize(&bytes, &digest, uid + 1, true),
+        authenticate(&bytes, &digest, uid + 1, now),
         Err(HelperError::Refused(_))
     ));
 
@@ -432,18 +441,51 @@ fn digest_principal_and_json_binding_reject_tampering() {
     );
     let wrong_home_bytes = serde_json::to_vec(&wrong_home).unwrap();
     assert!(matches!(
-        authorize(&wrong_home_bytes, &hex_digest(&wrong_home_bytes), uid, true),
+        authenticate(&wrong_home_bytes, &hex_digest(&wrong_home_bytes), uid, now),
         Err(HelperError::Refused(_))
     ));
 
     let home_json = serde_json::to_string(home_text).unwrap();
     let unknown_field =
-        format!(r#"{{"version":1,"uid":{uid},"home":{home_json},"targets":[],"extra":true}}"#);
+        format!(r#"{{"version":2,"uid":{uid},"home":{home_json},"targets":[],"extra":true}}"#);
     let unknown_bytes = unknown_field.as_bytes();
     assert!(matches!(
-        authorize(unknown_bytes, &hex_digest(unknown_bytes), uid, true),
+        authenticate(unknown_bytes, &hex_digest(unknown_bytes), uid, now),
         Err(HelperError::Manifest(_))
     ));
+}
+
+/// A session that lets the engine run to the end and keeps what it reported.
+#[derive(Default)]
+pub(super) struct Script {
+    /// Returns false from `keep_going` once this many entries were handled.
+    pub(super) stop_after: Option<usize>,
+    /// Fails the report of the entry at this index, as a lost connection would.
+    pub(super) lose_channel_at: Option<usize>,
+    pub(super) reported: Vec<(usize, EntryStatus)>,
+}
+
+impl Session for Script {
+    fn keep_going(&mut self) -> bool {
+        self.stop_after
+            .is_none_or(|limit| self.reported.len() < limit)
+    }
+
+    fn report(&mut self, index: usize, status: &EntryStatus) -> bool {
+        self.reported.push((index, status.clone()));
+        self.lose_channel_at != Some(index)
+    }
+}
+
+pub(super) fn run_all(home: &UnixHome, manifest: &Manifest) -> Execution {
+    execute(home, manifest, engine_authority(), &mut Script::default())
+}
+
+pub(super) fn removed(logical_bytes: u64, reclaimed_bytes: Option<u64>) -> EntryStatus {
+    EntryStatus::Removed {
+        logical_bytes,
+        reclaimed_bytes,
+    }
 }
 
 #[test]
@@ -463,7 +505,19 @@ fn removes_selected_entries_children_first_up_to_the_cache_root() {
         ],
     );
     preflight(&home, &manifest, engine_authority()).unwrap();
-    execute(&home, &manifest, engine_authority(), || true).unwrap();
+    let execution = run_all(&home, &manifest);
+    assert_eq!(execution.stopped, None);
+    // Sizes are logical. The allocation is whatever the filesystem used, and a
+    // directory frees nothing it could count.
+    let sizes: Vec<_> = execution
+        .statuses
+        .iter()
+        .map(|status| match status {
+            EntryStatus::Removed { logical_bytes, .. } => *logical_bytes,
+            other => panic!("expected a removal, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(sizes, [4, 0, 3, 0]);
     assert!(!cache.exists());
     assert!(home_path.join(".bun/install").is_dir());
 }
@@ -479,11 +533,24 @@ fn a_hard_linked_file_loses_only_the_approved_name() {
     assert_eq!(fs::metadata(&outside).unwrap().nlink(), 3);
 
     let manifest = manifest_of(&home_path, vec![bun_entry(&home, &["a.bin"])]);
-    execute(&home, &manifest, engine_authority(), || true).unwrap();
+    let execution = run_all(&home, &manifest);
+    // Other links keep the blocks, so nothing counts as reclaimed.
+    assert_eq!(execution.statuses, [removed(6, Some(0))]);
     assert!(!cache.join("a.bin").exists());
     assert_eq!(fs::read(cache.join("b.bin")).unwrap(), b"shared");
     assert_eq!(fs::read(&outside).unwrap(), b"shared");
     assert_eq!(fs::metadata(&outside).unwrap().nlink(), 2);
+}
+
+#[test]
+fn the_last_link_reports_the_allocated_bytes_apart_from_the_logical_size() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::write(cache.join("only.bin"), b"ten bytes!").unwrap();
+    let blocks = fs::metadata(cache.join("only.bin")).unwrap().blocks() * 512;
+    let manifest = manifest_of(&home_path, vec![bun_entry(&home, &["only.bin"])]);
+    let execution = run_all(&home, &manifest);
+    assert_eq!(execution.statuses, [removed(10, Some(blocks))]);
 }
 
 #[test]
@@ -523,10 +590,12 @@ fn a_leaf_swapped_for_a_symlink_is_refused_and_the_target_survives() {
         preflight(&home, &manifest, engine_authority()),
         Err(HelperError::Filesystem(FsError::UnsafeEntry))
     ));
-    assert!(matches!(
-        execute(&home, &manifest, engine_authority(), || true),
-        Err(HelperError::Filesystem(FsError::UnsafeEntry))
-    ));
+    assert_eq!(
+        run_all(&home, &manifest).statuses,
+        [EntryStatus::Refused {
+            reason: Refusal::Unsafe
+        }]
+    );
     assert_eq!(fs::read(&victim).unwrap(), b"victim");
     assert!(fs::symlink_metadata(cache.join("entry.bin")).is_ok());
 }
@@ -541,10 +610,12 @@ fn a_directory_replaced_after_the_scan_is_refused() {
     fs::rename(&cache, install.join("cache.moved")).unwrap();
     fs::create_dir(&cache).unwrap();
     fs::write(cache.join("keep.bin"), b"data").unwrap();
-    assert!(matches!(
-        execute(&home, &manifest, engine_authority(), || true),
-        Err(HelperError::Filesystem(FsError::Changed))
-    ));
+    assert_eq!(
+        run_all(&home, &manifest).statuses,
+        [EntryStatus::Refused {
+            reason: Refusal::Changed
+        }]
+    );
     assert!(cache.join("keep.bin").exists());
     assert!(install.join("cache.moved/keep.bin").exists());
 }
@@ -562,7 +633,10 @@ fn a_directory_swapped_for_a_symlink_is_refused_and_the_target_survives() {
     fs::rename(&cache, install.join("cache.moved")).unwrap();
     symlink(&outside, &cache).unwrap();
     assert!(preflight(&home, &manifest, engine_authority()).is_err());
-    assert!(execute(&home, &manifest, engine_authority(), || true).is_err());
+    assert!(matches!(
+        run_all(&home, &manifest).statuses[..],
+        [EntryStatus::Refused { .. }]
+    ));
     assert_eq!(fs::read(outside.join("keep.bin")).unwrap(), b"outside");
     assert!(install.join("cache.moved/keep.bin").exists());
 }
@@ -584,26 +658,6 @@ fn a_shared_writable_directory_is_refused() {
 }
 
 #[test]
-fn entries_the_user_can_remove_unprivileged_are_refused_in_production() {
-    if getuid().is_root() {
-        return;
-    }
-    let (_space, home_path, home) = cache_fixture();
-    let cache = home_path.join(".bun/install/cache");
-    fs::write(cache.join("entry.bin"), b"data").unwrap();
-    let manifest = manifest_of(&home_path, vec![bun_entry(&home, &["entry.bin"])]);
-    let production = Authority {
-        root_owned_only: true,
-        ..engine_authority()
-    };
-    assert!(matches!(
-        preflight(&home, &manifest, production),
-        Err(HelperError::Filesystem(FsError::NoElevationNeeded))
-    ));
-    assert!(cache.join("entry.bin").exists());
-}
-
-#[test]
 fn cancellation_stops_before_the_next_entry() {
     let (_space, home_path, home) = cache_fixture();
     let cache = home_path.join(".bun/install/cache");
@@ -613,12 +667,13 @@ fn cancellation_stops_before_the_next_entry() {
         &home_path,
         vec![bun_entry(&home, &["a.bin"]), bun_entry(&home, &["b.bin"])],
     );
-    let mut calls = 0;
-    let result = execute(&home, &manifest, engine_authority(), || {
-        calls += 1;
-        calls == 1
-    });
-    assert!(matches!(result, Err(HelperError::Cancelled)));
+    let mut session = Script {
+        stop_after: Some(1),
+        ..Script::default()
+    };
+    let execution = execute(&home, &manifest, engine_authority(), &mut session);
+    assert_eq!(execution.stopped, Some(Stop::Cancelled));
+    assert_eq!(execution.statuses.len(), 1);
     assert!(!cache.join("a.bin").exists());
     assert!(cache.join("b.bin").exists());
 }
@@ -746,7 +801,7 @@ fn transport_validates_endpoints_peer_credentials_and_receipt_timeouts() {
                 |connection, deadline| {
                     assert_eq!(connection.peer_uid, expected_uid);
                     let bytes = connection.read_message(deadline)?;
-                    connection.send_receipt()?;
+                    connection.send(&Message::Accepted)?;
                     Ok(bytes)
                 },
             )
@@ -826,13 +881,13 @@ fn transport_validates_endpoints_peer_credentials_and_receipt_timeouts() {
 // through the real `sudo`. Nothing here runs outside a disposable runner.
 // ---------------------------------------------------------------------------
 
-struct Hosted {
-    scenario: String,
-    helper: PathBuf,
-    uid: u32,
-    home: PathBuf,
-    other_uid: u32,
-    other_home: String,
+pub(super) struct Hosted {
+    pub(super) scenario: String,
+    pub(super) helper: PathBuf,
+    pub(super) uid: u32,
+    pub(super) home: PathBuf,
+    pub(super) other_uid: u32,
+    pub(super) other_home: String,
 }
 
 fn hosted() -> Hosted {
@@ -858,41 +913,55 @@ fn hosted() -> Hosted {
     hosted
 }
 
-fn manifest_for(hosted: &Hosted, targets: Vec<SelectedEntry>) -> Manifest {
+pub(super) fn manifest_for(hosted: &Hosted, targets: Vec<SelectedEntry>) -> Manifest {
     sample_manifest(hosted.uid, hosted.home.to_str().unwrap(), targets)
 }
 
 /// Verify and launch the way the product does: the user-side preflight runs
 /// first, then the real `sudo` starts the real helper.
-fn launch_real(hosted: &Hosted, targets: Vec<SelectedEntry>) -> HelperResult<()> {
-    let bytes = build_request(targets)?;
+pub(super) fn launch_real(
+    hosted: &Hosted,
+    targets: Vec<SelectedEntry>,
+) -> HelperResult<ElevatedReport> {
+    let consent = consent_for(&targets);
+    let request = build_request(targets, consent)?;
     send_request(
         &hosted.helper,
         Launcher::Sudo,
         Prompt::Never,
-        &bytes,
+        &request,
         &CancellationToken::default(),
     )
+}
+
+pub(super) fn request_of(manifest: &Manifest) -> Request {
+    Request {
+        bytes: encode(manifest).unwrap(),
+        entries: manifest
+            .targets
+            .iter()
+            .map(|target| (target.item_id.clone(), target.components.clone()))
+            .collect(),
+    }
 }
 
 /// Skip the user-side preflight so that the helper's own checks are the ones
 /// that refuse.
-fn launch_forged(hosted: &Hosted, manifest: &Manifest) -> HelperResult<()> {
-    let bytes = encode(manifest).unwrap();
+pub(super) fn launch_forged(hosted: &Hosted, manifest: &Manifest) -> HelperResult<ElevatedReport> {
     send_request(
         &hosted.helper,
         Launcher::Sudo,
         Prompt::Never,
-        &bytes,
+        &request_of(manifest),
         &CancellationToken::default(),
     )
 }
 
-fn assert_refused(result: HelperResult<()>) {
+pub(super) fn assert_refused(result: HelperResult<ElevatedReport>) {
     assert!(matches!(result, Err(HelperError::Refused(_))), "{result:?}");
 }
 
-fn cache_chain(home: &UnixHome) -> Vec<FileIdentity> {
+pub(super) fn cache_chain(home: &UnixHome) -> Vec<FileIdentity> {
     let bun = home.root().open_dir(OsStr::new(".bun")).unwrap();
     let install = bun.open_dir(OsStr::new("install")).unwrap();
     let cache = install.open_dir(OsStr::new("cache")).unwrap();
@@ -904,23 +973,25 @@ fn cache_chain(home: &UnixHome) -> Vec<FileIdentity> {
     ]
 }
 
-/// The entries of the standard fixture, each directory after what it holds.
-fn standard_targets(home: &UnixHome) -> Vec<SelectedEntry> {
+/// The root-owned entries of the standard fixture, each directory after what it
+/// holds.
+pub(super) fn standard_targets(home: &UnixHome) -> Vec<SelectedEntry> {
     let base = [".bun", "install", "cache"];
     let entry = |names: &[&str]| {
         let mut path = base.to_vec();
         path.extend_from_slice(names);
         SelectedEntry::describe(home, "bun", &path).unwrap()
     };
+    // The cache directory itself is not here. Its parent is the user's, so
+    // the user can remove it once it is empty and the helper refuses it.
     vec![
         entry(&["pkg", "data.tgz"]),
         entry(&["pkg"]),
         entry(&["top.bin"]),
-        entry(&[]),
     ]
 }
 
-fn read(path: &Path) -> Vec<u8> {
+pub(super) fn read(path: &Path) -> Vec<u8> {
     fs::read(path).unwrap()
 }
 
@@ -943,7 +1014,10 @@ fn hosted_scenario() {
         "user-owned-helper" => user_owned_helper(&hosted),
         "launched-for-other-user" => launched_for_other_user(&hosted),
         "rename-probe" => rename_probe(&hosted),
-        other => panic!("unknown hosted scenario: {other}"),
+        other => assert!(
+            super::tests_safety::hosted(&hosted, other),
+            "unknown hosted scenario: {other}"
+        ),
     }
 }
 
@@ -968,8 +1042,22 @@ fn delete_root_owned(hosted: &Hosted) {
     assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
 
     // The environment of this process is hostile. It must not matter.
-    launch_real(hosted, standard_targets(&home)).unwrap();
-    assert!(!cache.exists());
+    let report = launch_real(hosted, standard_targets(&home)).unwrap();
+    assert!(report.all_removed(), "{report:?}");
+    assert_eq!(report.logical_bytes_removed(), 2 * PAYLOAD.len() as u64);
+    // Both files had one link, so each reports what it allocated.
+    assert!(report.entries.iter().all(|entry| !matches!(
+        entry.status,
+        EntryStatus::Removed {
+            reclaimed_bytes: None,
+            ..
+        }
+    )));
+    // The cache directory is empty and root-owned in a directory the user owns,
+    // so the user removes it without privileges.
+    assert!(cache.is_dir());
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+    fs::remove_dir(&cache).unwrap();
     assert!(hosted.home.join(".bun/install").is_dir());
     assert_eq!(read(&hosted.home.join("outside-sentinel.txt")), PAYLOAD);
 }
@@ -1061,6 +1149,7 @@ fn mount_point(hosted: &Hosted) {
             kind: EntryKind::Directory,
             logical_bytes: 0,
             allocated_bytes: Some(0),
+            birth: None,
         },
     };
     let inside_metadata = fs::metadata(mount.join("inside.txt")).unwrap();
@@ -1083,6 +1172,7 @@ fn mount_point(hosted: &Hosted) {
             kind: EntryKind::File,
             logical_bytes: inside_metadata.len(),
             allocated_bytes: None,
+            birth: None,
         },
     };
     for targets in [
@@ -1104,6 +1194,7 @@ fn outside_home(hosted: &Hosted) {
         kind: EntryKind::Directory,
         logical_bytes: 0,
         allocated_bytes: Some(0),
+        birth: None,
     };
     let forged = |components: &[&str], parents: Vec<FileIdentity>, entry: EntryMetadata| {
         manifest_for(
@@ -1175,6 +1266,7 @@ fn wrong_principal(hosted: &Hosted) {
         version: base.version,
         uid,
         home: home.to_owned(),
+        consent: base.consent.clone(),
         targets: base.targets.clone(),
     };
     let own_home = hosted.home.to_str().unwrap();
@@ -1205,7 +1297,11 @@ fn hard_link(hosted: &Hosted) {
     let cache = hosted.home.join(".bun/install/cache");
     let outside = hosted.home.join("keep/outside-link.bin");
     assert_eq!(fs::metadata(&outside).unwrap().nlink(), 3);
-    launch_real(hosted, vec![target]).unwrap();
+    let report = launch_real(hosted, vec![target]).unwrap();
+    assert!(report.all_removed(), "{report:?}");
+    // The other two names keep the blocks, so none are reclaimed.
+    assert_eq!(report.logical_bytes_removed(), PAYLOAD.len() as u64);
+    assert_eq!(report.reclaimed_bytes(), 0);
     assert!(!cache.join("linked.bin").exists());
     assert_eq!(read(&cache.join("linked-other.bin")), PAYLOAD);
     assert_eq!(read(&outside), PAYLOAD);
@@ -1221,8 +1317,12 @@ fn user_owned_entry(hosted: &Hosted) {
         launch_real(hosted, vec![target.clone()]),
         Err(HelperError::Filesystem(FsError::NoElevationNeeded))
     ));
-    // The helper refuses on its own.
-    assert_refused(launch_forged(hosted, &manifest_for(hosted, vec![target])));
+    // The helper refuses on its own, and says why.
+    let result = launch_forged(hosted, &manifest_for(hosted, vec![target]));
+    assert!(
+        matches!(&result, Err(HelperError::Refused(reason)) if *reason == Refusal::NotElevatedWork.describe()),
+        "{result:?}"
+    );
     assert_eq!(
         read(&hosted.home.join(".bun/install/cache/mine.bin")),
         PAYLOAD
@@ -1249,12 +1349,14 @@ fn user_owned_helper(hosted: &Hosted) {
     fs::create_dir(hosted.home.join("bin")).unwrap();
     fs::copy(&hosted.helper, &copy).unwrap();
     fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
-    let bytes = build_request(standard_targets(&home)).unwrap();
+    let targets = standard_targets(&home);
+    let consent = consent_for(&targets);
+    let request = build_request(targets, consent).unwrap();
     let result = send_request(
         &copy,
         Launcher::Sudo,
         Prompt::Never,
-        &bytes,
+        &request,
         &CancellationToken::default(),
     );
     assert_refused(result);
@@ -1268,7 +1370,9 @@ fn user_owned_helper(hosted: &Hosted) {
 /// anyway with a valid request. The helper must refuse.
 fn launched_for_other_user(hosted: &Hosted) {
     let home = UnixHome::open_current().unwrap();
-    let bytes = build_request(standard_targets(&home)).unwrap();
+    let targets = standard_targets(&home);
+    let consent = consent_for(&targets);
+    let request = build_request(targets, consent).unwrap();
     let endpoint = PathBuf::from(std::env::var("CCS_UNIX_HELPER_SOCKET").unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut stream = loop {
@@ -1280,7 +1384,7 @@ fn launched_for_other_user(hosted: &Hosted) {
     };
     // The helper drops a stranger without reading, so the closing socket can
     // reset instead of ending cleanly. Either way no receipt arrives.
-    let result = deliver(&mut stream, &bytes, Duration::from_secs(5));
+    let result = deliver(&mut stream, &request.bytes, Duration::from_secs(5));
     assert!(
         matches!(
             result,
@@ -1326,11 +1430,12 @@ fn rename_probe(hosted: &Hosted) {
         denied,
         cross.map_err(|error| error.raw_os_error()),
     );
-    // Linux documents this rule. macOS reports its answer and decides later.
-    if cfg!(target_os = "linux") {
-        assert!(
-            denied,
-            "Linux must refuse to move a directory the user cannot write"
-        );
-    }
+    // The helper's parent trust rests on this: the user cannot relocate a
+    // root-owned directory that they cannot write. If an OS allows it, the
+    // helper must stay closed on that OS.
+    assert!(
+        denied,
+        "{} lets a user move a root-owned directory that they cannot write",
+        std::env::consts::OS
+    );
 }

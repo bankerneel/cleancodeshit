@@ -276,7 +276,7 @@ fn hosted_hfs_protects_git_identity() {
         rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
     )
     .unwrap();
-    let protected = super::metadata(&stat).unwrap();
+    let protected = super::metadata(&stat, None).unwrap();
     assert!(matches!(
         root.inspect(alias.as_ref()),
         Err(FsError::UnsafeEntry)

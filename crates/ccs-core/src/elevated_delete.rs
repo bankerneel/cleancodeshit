@@ -11,7 +11,10 @@ use crate::CatalogError;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::unix_fs::FsError;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use crate::unix_fs::elevated::{Launcher, SelectedEntry, launch_unix};
+pub use crate::unix_fs::elevated::{
+    Consent, ElevatedReport, EntryReport, EntryStatus, Launcher, Refusal, SelectedEntry,
+    launch_unix,
+};
 #[cfg(windows)]
 use crate::windows_fs::FsError;
 #[cfg(windows)]
@@ -65,6 +68,15 @@ pub enum HelperError {
     LauncherUnavailable(&'static str),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LauncherExited(i32),
+    /// Another elevated cleanup holds this home. Nothing was touched.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Busy,
+    /// The consent record is missing, expired or does not cover the request.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Consent(&'static str),
+    /// The helper handled the request and at least one entry was not removed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Incomplete,
 }
 
 impl fmt::Display for HelperError {
@@ -122,6 +134,14 @@ impl fmt::Display for HelperError {
             Self::LauncherExited(code) => {
                 write!(formatter, "the elevation launcher exited with code {code}")
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Busy => formatter
+                .write_str("another elevated cleanup is already running for this home; nothing was cleaned"),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Consent(reason) => formatter.write_str(reason),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Incomplete => formatter
+                .write_str("some entries were not removed; the report lists each outcome"),
         }
     }
 }
