@@ -200,6 +200,9 @@ impl<'a> Control<'a> {
 pub(crate) struct ItemReport {
     pub outcome: CleanOutcome,
     pub freed_bytes: Option<u64>,
+    /// True when `freed_bytes` is a before-and-after estimate (tool-driven
+    /// items) rather than the sum of entries the core removed itself.
+    pub freed_estimated: bool,
     pub detail: Option<String>,
     pub elevation: Option<Elevation>,
 }
@@ -209,6 +212,7 @@ impl ItemReport {
         Self {
             outcome: CleanOutcome::Skipped,
             freed_bytes: None,
+            freed_estimated: false,
             detail: Some(reason.into()),
             elevation: None,
         }
@@ -611,6 +615,7 @@ fn execute<B: LiveBackend>(
         let ItemReport {
             outcome,
             freed_bytes,
+            freed_estimated,
             detail,
             elevation,
         } = report;
@@ -632,6 +637,7 @@ fn execute<B: LiveBackend>(
             run_id: run_id.to_owned(),
             item_id: item_id.clone(),
             freed_bytes,
+            freed_estimated,
             outcome,
             detail: detail.map(|detail| bounded(&detail)),
         });
@@ -665,6 +671,7 @@ fn cancel_remaining<'a>(
             run_id: run_id.to_owned(),
             item_id: step.item().info.id.clone(),
             freed_bytes: None,
+            freed_estimated: false,
             outcome: CleanOutcome::Cancelled,
             detail: Some("not started; cancelled before this item".to_owned()),
         });
@@ -745,6 +752,7 @@ mod tests {
         ItemReport {
             outcome: CleanOutcome::Cleaned,
             freed_bytes: Some(4096),
+            freed_estimated: false,
             detail: Some("removed".to_owned()),
             elevation: None,
         }
@@ -1214,6 +1222,7 @@ mod tests {
             ItemReport {
                 outcome: CleanOutcome::NeedsElevation,
                 freed_bytes: Some(8192),
+                freed_estimated: false,
                 detail: Some("1 entry denied".to_owned()),
                 elevation: Some(Elevation {
                     paths: vec!["AppData\\x".to_owned()],
@@ -1290,6 +1299,7 @@ mod tests {
                 return ItemReport {
                     outcome: CleanOutcome::Cancelled,
                     freed_bytes: None,
+                    freed_estimated: false,
                     detail: Some("cancelled after removing 3 entries".to_owned()),
                     elevation: None,
                 };

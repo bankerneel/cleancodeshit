@@ -42,6 +42,8 @@ export interface ReportItem {
   scanned_bytes: number;
   outcome: CleanOutcome;
   freed_bytes: number | null;
+  // True when the figure is a before-and-after estimate from a tool-driven item.
+  freed_estimated?: boolean;
   detail: string | null;
   held: HeldEntries | null;
 }
@@ -49,6 +51,8 @@ export interface CleanReport {
   status: "complete" | "cancelled";
   freed_bytes: number;
   freed_exact: boolean;
+  // True when part of the figure is an estimate, so it can be off in both directions.
+  freed_estimated?: boolean;
   held_bytes: number;
   held_exact: boolean;
   items: ReportItem[];
@@ -142,6 +146,7 @@ export interface ResultSummary {
   cancelled: boolean;
   freedBytes: number;
   freedExact: boolean;
+  freedEstimated: boolean;
   freedText: string;
   /** The words before the big number, or the whole message when nothing was freed. */
   lead: string;
@@ -183,13 +188,13 @@ export function summarize(report: CleanReport): ResultSummary {
   const none = report.freed_bytes === 0;
   const lead = none
     ? (cancelled ? "Cancelled. Nothing was freed" : "Nothing was freed")
-    : `${cancelled ? "Cancelled. " : ""}Freed${report.freed_exact ? "" : " at least"}`;
+    : `${cancelled ? "Cancelled. " : ""}Freed${report.freed_exact ? (report.freed_estimated ? " about" : "") : " at least"}`;
   const figure = none ? null : freedText;
   const headline = figure === null ? lead : `${lead} ${figure}`;
   const heldBytes = admin.reduce((sum, row) => sum + row.heldBytes, 0);
   const heldExact = admin.every(row => row.heldExact);
   return {
-    cancelled, freedBytes: report.freed_bytes, freedExact: report.freed_exact, freedText, lead, figure, headline,
+    cancelled, freedBytes: report.freed_bytes, freedExact: report.freed_exact, freedEstimated: report.freed_estimated === true, freedText, lead, figure, headline,
     removed, leftInPlace,
     needsAdmin: {
       rows: admin, count: admin.length, heldBytes, heldExact,

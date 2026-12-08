@@ -1119,6 +1119,7 @@ impl ItemState {
             return ItemReport {
                 outcome: CleanOutcome::Cancelled,
                 freed_bytes: freed,
+                freed_estimated: false,
                 detail: Some(format!(
                     "cancelled after removing {}; {}",
                     count_entries(self.removed),
@@ -1206,6 +1207,7 @@ impl ItemState {
         ItemReport {
             outcome,
             freed_bytes: freed,
+            freed_estimated: false,
             detail: Some(parts.join("; ")),
             elevation: (self.tally.denied > 0).then_some(Elevation {
                 paths: self.denied_paths,

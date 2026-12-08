@@ -236,6 +236,18 @@ test("the result shows the core's freed bytes, never the scan estimate", () => {
   assert.equal(cancelledNothing.headline, "Cancelled. Nothing was freed");
 });
 
+test("a figure measured before and after a tool ran is labelled an estimate", () => {
+  const estimated = summarize(report([item("npm", { freed_bytes: 2 * MiB, freed_estimated: true })], { freed_estimated: true }));
+  assert.equal(estimated.headline, "Freed about 2 MiB");
+  assert.equal(estimated.freedEstimated, true);
+  const exact = summarize(report([item("bun", { freed_bytes: 2 * MiB })]));
+  assert.equal(exact.headline, "Freed 2 MiB");
+  assert.equal(exact.freedEstimated, false);
+  // An unsized removal still reads "at least", whether or not part of it is an estimate.
+  const both = summarize(report([item("npm", { freed_bytes: 2 * MiB })], { freed_exact: false, freed_estimated: true }));
+  assert.equal(both.headline, "Freed at least 2 MiB");
+});
+
 test("needs admin items are listed with the bytes still held and are not counted as freed", () => {
   const summary = summarize(report([
     item("cargo", {

@@ -1660,6 +1660,7 @@ pub(crate) fn run_tool_cleanup(
                 "cancelled before running {}",
                 spec.action.binary_name()
             )),
+            freed_estimated: false,
             elevation: None,
         };
     }
@@ -1683,6 +1684,7 @@ pub(crate) fn run_tool_cleanup(
                     "cancelled while running {}",
                     spec.action.binary_name()
                 )),
+                freed_estimated: false,
                 elevation: None,
             };
         }
@@ -1692,6 +1694,7 @@ pub(crate) fn run_tool_cleanup(
                 outcome: CleanOutcome::Failed,
                 freed_bytes: Some(0),
                 detail: Some(reason),
+                freed_estimated: false,
                 elevation: None,
             };
         }
@@ -1737,6 +1740,7 @@ pub(crate) fn run_tool_cleanup(
             outcome: CleanOutcome::NeedsElevation,
             freed_bytes,
             detail: Some(detail),
+            freed_estimated: freed_bytes.is_some(),
             elevation: Some(Elevation {
                 paths,
                 bytes: held_bytes,
@@ -1750,6 +1754,7 @@ pub(crate) fn run_tool_cleanup(
             outcome: CleanOutcome::Failed,
             freed_bytes,
             detail: Some(timeout_msg),
+            freed_estimated: freed_bytes.is_some(),
             elevation: None,
         };
     }
@@ -1774,6 +1779,7 @@ pub(crate) fn run_tool_cleanup(
                 outcome: CleanOutcome::Cleaned,
                 freed_bytes,
                 detail: Some(parts.join("; ")),
+                freed_estimated: freed_bytes.is_some(),
                 elevation: None,
             }
         }
@@ -1787,6 +1793,7 @@ pub(crate) fn run_tool_cleanup(
                 outcome: CleanOutcome::Failed,
                 freed_bytes,
                 detail: Some(detail),
+                freed_estimated: freed_bytes.is_some(),
                 elevation: None,
             }
         }
