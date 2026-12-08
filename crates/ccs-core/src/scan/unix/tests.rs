@@ -4,7 +4,7 @@ use std::os::unix::fs::symlink;
 use super::*;
 use crate::Catalog;
 use crate::run::{Event, Operation, ScanRequest, complete_run};
-use crate::scan::{candidates, scan_candidates};
+use crate::scan::{candidates, scan_with_unix};
 
 fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
     let space = tempfile::tempdir().unwrap();
@@ -14,6 +14,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
         home: UnixHome::open(&home).unwrap(),
         platform: Platform::Linux,
         workers: 2,
+        tool_env: ToolEnv::for_test(home.clone()),
     };
     (space, home, backend)
 }
@@ -124,9 +125,14 @@ fn cancellation_during_fake_home_scan_emits_one_terminal_event() {
         }
         events.push(event);
     };
-    let result = scan_candidates(&request, items, &mut sink, &cancel, |item, progress| {
-        backend.probe_with(item, &cancel, progress, |_| false)
-    });
+    let result = scan_with_unix(
+        &request,
+        items,
+        &backend,
+        &mut sink,
+        &cancel,
+        |item, progress| backend.probe_with(item, &cancel, progress, |_| false),
+    );
     assert_eq!(
         complete_run(request.run_id, Operation::Scan, &mut sink, result).unwrap_err(),
         RunError::Cancelled

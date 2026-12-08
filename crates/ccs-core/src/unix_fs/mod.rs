@@ -159,6 +159,10 @@ impl UnixHome {
         &self.path
     }
 
+    pub(crate) fn uid(&self) -> u32 {
+        getuid().as_raw()
+    }
+
     pub fn root(&self) -> &Directory {
         &self.root
     }
@@ -401,10 +405,7 @@ impl Directory {
         ensure_standard_user()?;
         self.pinned.verify_chain(false)?;
         let stat = fs::fstat(&self.pinned.fd)?;
-        Ok(stat.st_uid != uid
-            || (stat.st_mode & 0o200) == 0
-            || (stat.st_mode & 0o500) != 0o500
-            || sys::has_allow_acl(&self.pinned.fd)?)
+        Ok(stat.st_uid != uid || (stat.st_mode & 0o200) == 0 || (stat.st_mode & 0o500) != 0o500)
     }
 
     pub(crate) fn entry_uid(&self, name: &OsStr) -> Result<u32> {

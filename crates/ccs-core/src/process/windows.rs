@@ -67,7 +67,7 @@ impl JobObject {
 
 enum WaitOutcome {
     Exited(Option<i32>),
-    TimedOut(Duration),
+    TimedOut,
     Cancelled,
 }
 
@@ -76,10 +76,7 @@ pub(super) fn run(
     cancel: &CancellationToken,
 ) -> Result<ProcessExit, ProcessError> {
     if cancel.is_cancelled() {
-        return Ok(ProcessExit::Cancelled {
-            stdout: CapturedOutput::default(),
-            stderr: CapturedOutput::default(),
-        });
+        return Ok(ProcessExit::Cancelled);
     }
 
     let job = JobObject::create().map_err(ProcessError::Supervision)?;
@@ -142,7 +139,7 @@ pub(super) fn run(
             if elapsed >= spec.timeout {
                 job.terminate();
                 let _ = child.wait();
-                break Ok(WaitOutcome::TimedOut(elapsed));
+                break Ok(WaitOutcome::TimedOut);
             }
             let remaining = spec.timeout.saturating_sub(elapsed);
             std::thread::sleep(remaining.min(Duration::from_millis(wait_ms)));
@@ -161,12 +158,8 @@ pub(super) fn run(
                 stdout,
                 stderr,
             }),
-            WaitOutcome::TimedOut(elapsed) => Ok(ProcessExit::TimedOut {
-                elapsed,
-                stdout,
-                stderr,
-            }),
-            WaitOutcome::Cancelled => Ok(ProcessExit::Cancelled { stdout, stderr }),
+            WaitOutcome::TimedOut => Ok(ProcessExit::TimedOut { stderr }),
+            WaitOutcome::Cancelled => Ok(ProcessExit::Cancelled),
         }
     })
 }

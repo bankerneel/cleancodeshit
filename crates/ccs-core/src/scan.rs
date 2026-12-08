@@ -13,15 +13,31 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(all(any(target_os = "linux", target_os = "macos"), test))]
+pub(crate) use unix::scan_unix_fixture;
 #[cfg(all(windows, test))]
-pub(crate) use windows::{assert_native_fixture, scan_in_fixture};
+pub(crate) use windows::{assert_native_fixture, scan_in_fixture, scan_in_fixture_with_env};
+
+#[cfg(windows)]
+type ToolBound = live::windows::ToolBinding;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type ToolBound = live::unix::UnixToolBinding;
+
+#[cfg(windows)]
+pub(super) struct CollectedBound {
+    pub items: std::collections::HashMap<String, live::windows::ItemEvidence>,
+    pub tools: std::collections::HashMap<String, live::windows::ToolBinding>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) struct CollectedBound {
+    pub tools: std::collections::HashMap<String, live::unix::UnixToolBinding>,
+}
 
 struct Candidate<'a> {
     info: ItemInfo,
     roots: &'a [Target],
     availability: Option<&'static str>,
-    // Only the Windows adapter binds target identities so far.
-    #[cfg_attr(not(windows), allow(dead_code))]
     action: ActionId,
     #[cfg_attr(not(windows), allow(dead_code))]
     must_close: &'a [String],
@@ -29,10 +45,11 @@ struct Candidate<'a> {
 
 impl Candidate<'_> {
     /// Whether live cleanup may remove this item directly. A scan only binds
-    /// target identities for items that pass.
+    /// direct-deletion root identities for items that pass.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn direct_deletion(&self) -> bool {
-        live::skip_reason(&self.info.id, self.action, self.must_close).is_none()
+        self.action == ActionId::RemoveEntries
+            && live::skip_reason(&self.info.id, self.action, self.must_close).is_none()
     }
 }
 
@@ -44,6 +61,9 @@ struct Probe {
     /// whose scan was complete.
     #[cfg(windows)]
     evidence: Option<live::windows::ItemEvidence>,
+    /// Sealed evidence for complete tool-driven items.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    tool_evidence: Option<ToolBound>,
 }
 
 impl Probe {
@@ -54,6 +74,8 @@ impl Probe {
             detail: Some(reason.into()),
             #[cfg(windows)]
             evidence: None,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            tool_evidence: None,
         }
     }
 }
@@ -84,9 +106,14 @@ fn scan_items(
         let catalog = load_catalog()?;
         let (platform, candidates) = select(request, &catalog)?;
         let backend = unix::Backend::open(platform, request.workers)?;
-        scan_candidates(request, candidates, events, cancel, |candidate, report| {
-            backend.probe(candidate, cancel, report)
-        })
+        scan_with_unix(
+            request,
+            candidates,
+            &backend,
+            events,
+            cancel,
+            |candidate, report| backend.probe(candidate, cancel, report),
+        )
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -142,9 +169,23 @@ fn scan_with(
         .with_sealed(live::Sealed::new(evidence)))
 }
 
-/// Scan without live-cleanup evidence: no adapter on this platform can
-/// delete, so the snapshot seals nothing.
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn scan_with_unix(
+    request: &ScanRequest,
+    candidates: Vec<Candidate<'_>>,
+    backend: &unix::Backend,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+    probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
+) -> Result<ScanSnapshot, RunError> {
+    let collected = collect(request, candidates, events, cancel, probe_candidate)?;
+    let evidence = backend.seal(collected.bound)?;
+    Ok(ScanSnapshot::new(request.run_id.clone(), collected.items)
+        .with_sealed(live::Sealed::new(evidence)))
+}
+
+/// Scan without live-cleanup evidence on unsupported platforms.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn scan_candidates(
     request: &ScanRequest,
     candidates: Vec<Candidate<'_>>,
@@ -159,9 +200,8 @@ fn scan_candidates(
 
 struct Collected {
     items: Vec<ScannedItem>,
-    /// Identities bound for direct-deletion items, keyed by catalog id.
-    #[cfg(windows)]
-    bound: std::collections::HashMap<String, live::windows::ItemEvidence>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    bound: CollectedBound,
 }
 
 fn collect(
@@ -172,7 +212,14 @@ fn collect(
     mut probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
 ) -> Result<Collected, RunError> {
     #[cfg(windows)]
-    let mut bound = std::collections::HashMap::new();
+    let mut bound = CollectedBound {
+        items: std::collections::HashMap::new(),
+        tools: std::collections::HashMap::new(),
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut bound = CollectedBound {
+        tools: std::collections::HashMap::new(),
+    };
     events(Event::ScanStarted {
         run_id: request.run_id.clone(),
         items: candidates.iter().map(|item| item.info.clone()).collect(),
@@ -210,7 +257,11 @@ fn collect(
         });
         #[cfg(windows)]
         if let Some(found) = probe.evidence.take() {
-            bound.insert(item_id.clone(), found);
+            bound.items.insert(item_id.clone(), found);
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(found) = probe.tool_evidence.take() {
+            bound.tools.insert(item_id.clone(), found);
         }
         items.push(ScannedItem {
             info: candidate.info,
@@ -222,7 +273,7 @@ fn collect(
     cancel.check()?;
     Ok(Collected {
         items,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         bound,
     })
 }
@@ -290,8 +341,7 @@ fn unavailable_action(action: ActionId) -> Option<&'static str> {
         | ActionId::DockerPruneImages
         | ActionId::DockerPruneBuildCache
         | ActionId::DockerPruneNetworks
-        | ActionId::DockerPruneVolumes
-        | ActionId::PnpmStorePrune => Some("tool discovery pending"),
+        | ActionId::DockerPruneVolumes => Some("tool discovery pending"),
         ActionId::RemoveStaleArtifacts => Some("explicit project scan pending"),
         ActionId::InventoryOnly => Some("inventory only"),
         ActionId::Unavailable => Some("no verified catalog action"),

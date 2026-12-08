@@ -11,7 +11,7 @@ const GRACE_INTERVAL: Duration = Duration::from_millis(150);
 
 enum WaitOutcome {
     Exited(Option<i32>),
-    TimedOut(Duration),
+    TimedOut,
     Cancelled,
 }
 
@@ -30,10 +30,7 @@ pub(super) fn run(
     cancel: &CancellationToken,
 ) -> Result<ProcessExit, ProcessError> {
     if cancel.is_cancelled() {
-        return Ok(ProcessExit::Cancelled {
-            stdout: CapturedOutput::default(),
-            stderr: CapturedOutput::default(),
-        });
+        return Ok(ProcessExit::Cancelled);
     }
 
     let mut cmd = Command::new(&spec.executable);
@@ -87,7 +84,7 @@ pub(super) fn run(
             let elapsed = start.elapsed();
             if elapsed >= spec.timeout {
                 kill_group(&mut child, pgid);
-                break Ok(WaitOutcome::TimedOut(elapsed));
+                break Ok(WaitOutcome::TimedOut);
             }
             let remaining = spec.timeout.saturating_sub(elapsed);
             std::thread::sleep(remaining.min(Duration::from_millis(wait_ms)));
@@ -103,12 +100,8 @@ pub(super) fn run(
                 stdout,
                 stderr,
             }),
-            WaitOutcome::TimedOut(elapsed) => Ok(ProcessExit::TimedOut {
-                elapsed,
-                stdout,
-                stderr,
-            }),
-            WaitOutcome::Cancelled => Ok(ProcessExit::Cancelled { stdout, stderr }),
+            WaitOutcome::TimedOut => Ok(ProcessExit::TimedOut { stderr }),
+            WaitOutcome::Cancelled => Ok(ProcessExit::Cancelled),
         }
     })
 }

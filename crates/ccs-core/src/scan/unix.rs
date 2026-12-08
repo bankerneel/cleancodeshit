@@ -1,8 +1,11 @@
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use super::{Candidate, Probe};
+use crate::live::unix::{ChainBinding, Evidence, UnixToolBinding, join_display};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
+use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::{Platform, RootKey};
@@ -11,6 +14,7 @@ pub(super) struct Backend {
     home: UnixHome,
     platform: Platform,
     workers: usize,
+    tool_env: ToolEnv,
 }
 
 impl Backend {
@@ -19,11 +23,38 @@ impl Backend {
         let workers = requested.map_or(parallelism, usize::from).clamp(1, 8);
         let home =
             UnixHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
+        let tool_env = ToolEnv::for_unix(&home);
         Ok(Self {
             home,
             platform,
             workers,
+            tool_env,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_env(
+        path: &Path,
+        platform: Platform,
+        workers: usize,
+        tool_env: ToolEnv,
+    ) -> Result<Self, RunError> {
+        let home = UnixHome::open(path).map_err(|error| RunError::Refused(error.to_string()))?;
+        Ok(Self {
+            home,
+            platform,
+            workers,
+            tool_env,
+        })
+    }
+
+    pub(super) fn seal(&self, bound: super::CollectedBound) -> Result<Evidence, RunError> {
+        Ok(Evidence::new(
+            self.home.uid(),
+            self.home.path().to_path_buf(),
+            self.home.root().identity(),
+            bound.tools,
+        ))
     }
 
     pub(super) fn probe(
@@ -44,6 +75,9 @@ impl Backend {
         progress: &mut dyn FnMut(Totals),
         configured: impl Fn(&str) -> bool,
     ) -> Probe {
+        if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
+            return self.probe_tool(tool_action, cancel, progress);
+        }
         let paths = match paths(candidate, self.platform, configured) {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
@@ -81,8 +115,92 @@ impl Backend {
             totals: report.totals,
             status,
             detail: report.problem,
+            tool_evidence: None,
         }
     }
+
+    fn probe_tool(
+        &self,
+        tool_action: ToolAction,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+    ) -> Probe {
+        let target = match resolve_tool_target(tool_action, self.platform, &self.tool_env, cancel) {
+            Ok(target) => target,
+            Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
+            Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
+        };
+        let (dir, measured_chain) = match resolve_chain(self.home.root(), &target.measured_rel) {
+            Ok(found) => found,
+            Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Probe {
+                    totals: Totals::default(),
+                    status: ItemStatus::Missing,
+                    detail: Some("cache folder not found".to_owned()),
+                    tool_evidence: None,
+                };
+            }
+            Err(error) => return Probe::unavailable(error.to_string()),
+        };
+        let arg_chain = match &target.arg_rel {
+            Some(arg_rel) => match resolve_chain(self.home.root(), arg_rel) {
+                Ok((_, chain)) => Some(chain),
+                Err(error) => return Probe::unavailable(error.to_string()),
+            },
+            None => None,
+        };
+        let walked = walker::walk(dir, self.workers, cancel, &mut *progress);
+        progress(walked.totals);
+        if walked.problem.is_some() {
+            return Probe {
+                totals: walked.totals,
+                status: ItemStatus::Incomplete,
+                detail: walked.problem,
+                tool_evidence: None,
+            };
+        }
+        let cache_display = join_display(&target.measured_rel);
+        let detail = target.resolved_tool.as_ref().err().cloned().or(target.note);
+        let spec = ToolEvidenceSpec {
+            action: tool_action,
+            abs_arg_path: target.abs_arg_path,
+            abs_measured_path: target.abs_measured_path,
+            cache_display,
+            scan_totals: walked.totals,
+            resolved_tool: target.resolved_tool,
+        };
+        Probe {
+            totals: walked.totals,
+            status: ItemStatus::Complete,
+            detail,
+            tool_evidence: Some(UnixToolBinding {
+                spec,
+                arg_chain,
+                measured_chain,
+            }),
+        }
+    }
+}
+
+fn resolve_chain(
+    root: &Directory,
+    components: &[OsString],
+) -> Result<(Directory, ChainBinding), FsError> {
+    let mut chain = Vec::with_capacity(components.len());
+    let mut current: Option<Directory> = None;
+    for name in components {
+        let dir = current.as_ref().unwrap_or(root).open_dir(name)?;
+        chain.push(dir.identity());
+        current = Some(dir);
+    }
+    let leaf = current.ok_or(FsError::InvalidName)?;
+    Ok((
+        leaf,
+        ChainBinding {
+            components: components.to_vec(),
+            chain,
+        },
+    ))
 }
 
 fn paths(
@@ -220,6 +338,29 @@ impl WalkEntries for WalkListing<'_> {
             Err(FsError::Changed)
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn scan_unix_fixture(
+    home: &Path,
+    request: crate::run::ScanRequest,
+    tool_env: ToolEnv,
+    events: &mut crate::run::EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<crate::run::ScanSnapshot, RunError> {
+    let platform = super::current_platform()?;
+    let catalog = crate::scan::load_catalog()?;
+    let (_, candidates) = super::select(&request, &catalog)?;
+    let backend = Backend::fixture_with_env(home, platform, 2, tool_env)?;
+    let result = super::scan_with_unix(
+        &request,
+        candidates,
+        &backend,
+        events,
+        cancel,
+        |candidate, report| backend.probe_with(candidate, cancel, report, |_| false),
+    );
+    crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
 }
 
 #[cfg(test)]

@@ -509,7 +509,7 @@ fn cancellation_kills_entire_process_tree() {
     };
     let started = Instant::now();
     let exit = run(&spec, &cancel).unwrap();
-    assert!(matches!(exit, ProcessExit::Cancelled { .. }), "{exit:?}");
+    assert!(matches!(exit, ProcessExit::Cancelled), "{exit:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
 
     #[cfg(unix)]

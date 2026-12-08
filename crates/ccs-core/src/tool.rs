@@ -5,6 +5,7 @@
 //! and always pass the scan-resolved cache root explicitly where the Bash CLI
 //! does.
 
+#[cfg(test)]
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -257,7 +258,6 @@ pub(crate) struct ResolvedBinary {
 
 #[derive(Debug)]
 pub(crate) struct ResolvedToolTarget {
-    pub action: ToolAction,
     /// Home-relative path components of the argument root when distinct from
     /// `measured_rel` (e.g. `NPM_CACHE` for `npm`, `PNPM_ROOT` for `pnpm`).
     pub arg_rel: Option<Vec<OsString>>,
@@ -345,7 +345,6 @@ fn resolve_simple_target(
         env,
     );
     Ok(ResolvedToolTarget {
-        action,
         arg_rel: None,
         measured_rel,
         abs_arg_path: abs_measured_path.clone(),
@@ -413,7 +412,6 @@ fn resolve_npm_target(
     };
 
     Ok(ResolvedToolTarget {
-        action: ToolAction::NpmCacheClean,
         arg_rel: Some(arg_rel),
         measured_rel,
         abs_arg_path,
@@ -448,7 +446,7 @@ fn discover_npm_cache(
         max_capture_bytes: MAX_OUTPUT_BYTES,
     };
     match process::run(&spec, cancel) {
-        Ok(ProcessExit::Cancelled { .. }) => Err(TargetError::Cancelled),
+        Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
         Ok(ProcessExit::Exited {
             code: Some(0),
             stdout,
@@ -508,7 +506,6 @@ fn resolve_pnpm_target(
 
     let abs_measured_path = join_components(env.home(), &measured_rel);
     Ok(ResolvedToolTarget {
-        action: ToolAction::PnpmStorePrune,
         arg_rel: Some(arg_rel),
         measured_rel,
         abs_arg_path,
@@ -544,7 +541,7 @@ fn discover_pnpm_store(
         max_capture_bytes: MAX_OUTPUT_BYTES,
     };
     match process::run(&spec, cancel) {
-        Ok(ProcessExit::Cancelled { .. }) => Err(TargetError::Cancelled),
+        Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
         Ok(ProcessExit::TimedOut { .. }) => Err(TargetError::Unavailable(
             "pnpm store path timed out".to_owned(),
         )),
@@ -1602,7 +1599,7 @@ fn execute_tool_process(
             )),
             uv_note: None,
         }),
-        Ok(ProcessExit::Cancelled { .. }) => Err(ToolExecError::Cancelled),
+        Ok(ProcessExit::Cancelled) => Err(ToolExecError::Cancelled),
         Err(error) => Err(map_process_error(error)),
     }
 }
@@ -1633,7 +1630,7 @@ fn execute_uv_process(
             max_capture_bytes: MAX_OUTPUT_BYTES,
         };
         match process::run(&proc_spec, cancel) {
-            Ok(ProcessExit::Cancelled { .. }) => return Err(ToolExecError::Cancelled),
+            Ok(ProcessExit::Cancelled) => return Err(ToolExecError::Cancelled),
             Ok(ProcessExit::Exited { code, stderr, .. }) => {
                 return Ok(ToolExecution {
                     exit_code: code,
@@ -1663,7 +1660,7 @@ fn execute_uv_process(
         max_capture_bytes: MAX_OUTPUT_BYTES,
     };
     let force_supported = match process::run(&help_spec, cancel) {
-        Ok(ProcessExit::Cancelled { .. }) => return Err(ToolExecError::Cancelled),
+        Ok(ProcessExit::Cancelled) => return Err(ToolExecError::Cancelled),
         Ok(ProcessExit::Exited {
             code: Some(0),
             stdout,
@@ -1714,7 +1711,7 @@ fn execute_uv_process(
         max_capture_bytes: MAX_OUTPUT_BYTES,
     };
     match process::run(&force_spec, cancel) {
-        Ok(ProcessExit::Cancelled { .. }) => Err(ToolExecError::Cancelled),
+        Ok(ProcessExit::Cancelled) => Err(ToolExecError::Cancelled),
         Ok(ProcessExit::Exited { code, stderr, .. }) => Ok(ToolExecution {
             exit_code: code,
             stderr,

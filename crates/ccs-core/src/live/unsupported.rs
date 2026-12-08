@@ -29,8 +29,8 @@ impl LiveBackend for Unsupported {
         Err(unavailable())
     }
 
-    fn is_bound(_: &NoEvidence, _: &str) -> bool {
-        false
+    fn binding_blocker(_: &NoEvidence, _: &str) -> Option<String> {
+        Some("live cleanup is unavailable in this build".to_owned())
     }
 
     fn clean_item(&self, _: &NoEvidence, _: &str, _: &mut Control<'_>) -> ItemReport {

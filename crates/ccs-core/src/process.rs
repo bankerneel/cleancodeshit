@@ -70,14 +70,9 @@ pub(crate) enum ProcessExit {
         stderr: CapturedOutput,
     },
     TimedOut {
-        elapsed: Duration,
-        stdout: CapturedOutput,
         stderr: CapturedOutput,
     },
-    Cancelled {
-        stdout: CapturedOutput,
-        stderr: CapturedOutput,
-    },
+    Cancelled,
 }
 
 pub(crate) struct ProcessSpec {

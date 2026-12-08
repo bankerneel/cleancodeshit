@@ -60,6 +60,7 @@ use windows_sys::Win32::Foundation::{
 
 use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
+use crate::tool::{PostRunMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
 use crate::walker;
 use crate::windows_fs::{
     CleanLock, Directory, DirectoryEntry, Entries, EntryKind, EntryMetadata, FileIdentity, FsError,
@@ -78,12 +79,22 @@ const MAX_DISPLAY_PATHS: usize = 8;
 const MAX_DISPLAY_CHARS: usize = 240;
 const MAX_MEASURE_WORKERS: usize = 4;
 
+/// Sealed scan evidence for one Windows tool-driven catalog item.
+#[derive(Debug)]
+pub(crate) struct ToolBinding {
+    pub spec: ToolEvidenceSpec,
+    pub measured_rel: Vec<OsString>,
+    pub arg_binding: Option<RootBinding>,
+    pub measured_binding: RootBinding,
+}
+
 /// The principal, home and root identities a scan sealed into its snapshot.
 pub(crate) struct Evidence {
     principal: Principal,
     profile: PathBuf,
     home: FileIdentity,
     items: HashMap<String, ItemEvidence>,
+    tools: HashMap<String, ToolBinding>,
 }
 
 /// The evidence holds the account identifier and the profile path, and a
@@ -94,6 +105,7 @@ impl std::fmt::Debug for Evidence {
         formatter
             .debug_struct("Evidence")
             .field("items", &self.items.len())
+            .field("tools", &self.tools.len())
             .finish_non_exhaustive()
     }
 }
@@ -104,12 +116,14 @@ impl Evidence {
         profile: PathBuf,
         home: FileIdentity,
         items: HashMap<String, ItemEvidence>,
+        tools: HashMap<String, ToolBinding>,
     ) -> Self {
         Self {
             principal,
             profile,
             home,
             items,
+            tools,
         }
     }
 }
@@ -200,10 +214,11 @@ fn is_git(name: &OsStr) -> bool {
 pub(crate) struct Windows {
     home: WindowsHome,
     _lock: CleanLock,
+    tool_env: ToolEnv,
 }
 
 impl Windows {
-    fn bind(home: WindowsHome, evidence: &Evidence) -> Result<Self, RunError> {
+    fn bind(home: WindowsHome, evidence: &Evidence, tool_env: ToolEnv) -> Result<Self, RunError> {
         let principal =
             current_principal().map_err(|error| RunError::Refused(error.to_string()))?;
         if principal != evidence.principal {
@@ -225,7 +240,11 @@ impl Windows {
             FsError::Busy => RunError::Busy,
             other => RunError::Refused(other.to_string()),
         })?;
-        Ok(Self { home, _lock: lock })
+        Ok(Self {
+            home,
+            _lock: lock,
+            tool_env,
+        })
     }
 
     /// Bind a fixture home. Tests only: production always pins the account's
@@ -234,7 +253,19 @@ impl Windows {
     pub(crate) fn fixture(path: &std::path::Path, evidence: &Evidence) -> Result<Self, RunError> {
         let home = WindowsHome::open_fixture(path)
             .map_err(|error| RunError::Refused(error.to_string()))?;
-        Self::bind(home, evidence)
+        let tool_env = ToolEnv::for_test(home.profile().to_path_buf());
+        Self::bind(home, evidence, tool_env)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_env(
+        path: &std::path::Path,
+        evidence: &Evidence,
+        tool_env: ToolEnv,
+    ) -> Result<Self, RunError> {
+        let home = WindowsHome::open_fixture(path)
+            .map_err(|error| RunError::Refused(error.to_string()))?;
+        Self::bind(home, evidence, tool_env)
     }
 }
 
@@ -244,11 +275,21 @@ impl LiveBackend for Windows {
     fn open(evidence: &Evidence) -> Result<Self, RunError> {
         let home =
             WindowsHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
-        Self::bind(home, evidence)
+        let tool_env = ToolEnv::for_windows(&home);
+        Self::bind(home, evidence, tool_env)
     }
 
-    fn is_bound(evidence: &Evidence, item_id: &str) -> bool {
-        evidence.items.contains_key(item_id)
+    fn binding_blocker(evidence: &Evidence, item_id: &str) -> Option<String> {
+        if evidence.items.contains_key(item_id) {
+            return None;
+        }
+        if let Some(tool) = evidence.tools.get(item_id) {
+            return match &tool.spec.resolved_tool {
+                Ok(_) => None,
+                Err(reason) => Some(reason.clone()),
+            };
+        }
+        Some("the scan did not bind verified target identities".to_owned())
     }
 
     fn clean_item(
@@ -257,6 +298,9 @@ impl LiveBackend for Windows {
         item_id: &str,
         control: &mut Control<'_>,
     ) -> ItemReport {
+        if let Some(tool) = evidence.tools.get(item_id) {
+            return self.clean_tool(tool, control);
+        }
         let Some(item) = evidence.items.get(item_id) else {
             return ItemReport::skipped("the scan did not bind verified target identities");
         };
@@ -373,6 +417,169 @@ impl Windows {
             current = Some(next);
         }
         Ok(current)
+    }
+
+    fn clean_tool(&self, tool: &ToolBinding, control: &mut Control<'_>) -> ItemReport {
+        let cancel = control.cancel().clone();
+        run_tool_cleanup(
+            &tool.spec,
+            &self.tool_env,
+            &cancel,
+            &mut |entries, bytes| control.progress(entries, bytes),
+            || self.verify_tool_pre_run(tool),
+            |walk_cancel| self.measure_tool_post_run(tool, walk_cancel),
+        )
+    }
+
+    fn verify_tool_pre_run(&self, tool: &ToolBinding) -> Result<(), PreRunStop> {
+        self.verify_root_binding(&tool.measured_binding)?;
+        if let Some(ref arg_binding) = tool.arg_binding {
+            self.verify_root_binding(arg_binding)?;
+        }
+        Ok(())
+    }
+
+    fn verify_root_binding(&self, root: &RootBinding) -> Result<(), PreRunStop> {
+        let chain = self.open_parent(root).map_err(|stop| match stop {
+            Stop::Gone => PreRunStop::Gone,
+            Stop::Skip(reason) => PreRunStop::Skip(reason),
+        })?;
+        let parent = chain.as_ref().unwrap_or(self.home.root());
+        let leaf = root.leaf();
+        let Some(identity) = root.leaf_identity() else {
+            return Err(PreRunStop::Skip(
+                "the bound cache folder has no identity".to_owned(),
+            ));
+        };
+        let (entry, _, _) = parent
+            .inspect_sized(leaf)
+            .map_err(|error| match classify(&error) {
+                Refusal::Gone => PreRunStop::Gone,
+                _ => PreRunStop::Skip(format!("{} could not be verified: {error}", root.display())),
+            })?;
+        if entry.identity != identity || entry.kind != EntryKind::Directory {
+            return Err(PreRunStop::Skip(format!(
+                "{} changed since the scan; scan again",
+                root.display()
+            )));
+        }
+        let dir = parent
+            .open_dir(leaf)
+            .map_err(|error| match classify(&error) {
+                Refusal::Gone => PreRunStop::Gone,
+                _ => PreRunStop::Skip(format!("{} could not be reopened: {error}", root.display())),
+            })?;
+        if dir.identity() != identity {
+            return Err(PreRunStop::Skip(format!(
+                "{} changed since the scan; scan again",
+                root.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn measure_tool_post_run(
+        &self,
+        tool: &ToolBinding,
+        cancel: &CancellationToken,
+    ) -> PostRunMeasurement {
+        if tool.measured_rel.is_empty() {
+            return PostRunMeasurement {
+                walk_error: Some("invalid bound cache path".to_owned()),
+                ..PostRunMeasurement::default()
+            };
+        }
+        let mut current: Option<Directory> = None;
+        let len = tool.measured_rel.len();
+        for (idx, name) in tool.measured_rel.iter().enumerate() {
+            let parent = current.as_ref().unwrap_or(self.home.root());
+            let is_last = idx + 1 == len;
+            match parent.open_dir(name) {
+                Ok(dir) => {
+                    if !is_last {
+                        if let Some(expected_id) = tool.measured_binding.identities.get(idx) {
+                            if dir.identity() != *expected_id {
+                                return PostRunMeasurement {
+                                    walk_error: Some(
+                                        "a parent directory changed identity during tool run"
+                                            .to_owned(),
+                                    ),
+                                    ..PostRunMeasurement::default()
+                                };
+                            }
+                        }
+                    }
+                    current = Some(dir);
+                }
+                Err(error) => {
+                    return match classify(&error) {
+                        Refusal::Gone => PostRunMeasurement {
+                            totals: Some(Totals::default()),
+                            ..PostRunMeasurement::default()
+                        },
+                        Refusal::Denied => PostRunMeasurement {
+                            totals: None,
+                            blocked_paths: vec![join_display(
+                                tool.measured_rel[..=idx].iter().map(OsString::as_os_str),
+                            )],
+                            blocked_bytes: 0,
+                            blocked_exact: false,
+                            permission_denied: true,
+                            walk_error: Some(error.to_string()),
+                        },
+                        _ => PostRunMeasurement {
+                            walk_error: Some(error.to_string()),
+                            ..PostRunMeasurement::default()
+                        },
+                    };
+                }
+            }
+        }
+        let Some(leaf_dir) = current else {
+            return PostRunMeasurement {
+                walk_error: Some("missing cache directory handle".to_owned()),
+                ..PostRunMeasurement::default()
+            };
+        };
+        let directory = leaf_dir.with_cancel(cancel);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_MEASURE_WORKERS);
+        let report = walker::walk(directory, workers, cancel, |_| {});
+        if let Some(problem) = report.problem {
+            let lower = problem.to_ascii_lowercase();
+            let denied = lower.contains("access is denied") || lower.contains("permission denied");
+            let remaining = report
+                .totals
+                .allocated_bytes
+                .unwrap_or(report.totals.logical_bytes);
+            return PostRunMeasurement {
+                totals: None,
+                blocked_paths: if denied {
+                    vec![tool.spec.cache_display.clone()]
+                } else {
+                    Vec::new()
+                },
+                blocked_bytes: if denied { remaining } else { 0 },
+                blocked_exact: false,
+                permission_denied: denied,
+                walk_error: Some(problem),
+            };
+        }
+        if report.skipped > 0 {
+            return PostRunMeasurement {
+                totals: None,
+                walk_error: Some(format!(
+                    "{} protected or skipped entries remain unmeasured",
+                    report.skipped
+                )),
+                ..PostRunMeasurement::default()
+            };
+        }
+        PostRunMeasurement {
+            totals: Some(report.totals),
+            ..PostRunMeasurement::default()
+        }
     }
 }
 
@@ -1316,6 +1523,7 @@ mod tests {
             Principal::test_value(&[1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 171, 172, 173]),
             PathBuf::from(r"D:\fixture-home\profile-marker"),
             FileIdentity::test_value(7),
+            HashMap::new(),
             HashMap::new(),
         );
         let snapshot = crate::run::ScanSnapshot::new("scan".to_owned(), Vec::new())

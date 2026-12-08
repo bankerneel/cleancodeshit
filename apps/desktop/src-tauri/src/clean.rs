@@ -31,7 +31,7 @@ const MAX_HELD_PATHS: usize = 50;
 const MAX_MESSAGE_CHARS: usize = 300;
 /// Live cleanup exists only where the core ships a verified adapter. The core
 /// refuses elsewhere, so the window shows the action as coming soon.
-const LIVE_CLEAN_SUPPORTED: bool = cfg!(windows);
+const LIVE_CLEAN_SUPPORTED: bool = cfg!(any(windows, target_os = "linux", target_os = "macos"));
 
 /// What the window needs to know about one scanned item.
 #[derive(Clone, Debug, PartialEq, Eq)]
