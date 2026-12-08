@@ -1,6 +1,6 @@
 # Items, paths, and sources
 
-This is the reference for every item Clean Code Shit 1.3.0 can clean. Paths are defaults unless an override is named. `<project>`, `<publisher>`, `<model>`, and `YYYY/MM/DD` are placeholders for values from your own system. macOS uses `~/Library/Caches` as its cache root. Linux uses `XDG_CACHE_HOME`, defaulting to `~/.cache`. The scan ignores filesystem targets outside the physical home directory.
+This is the reference for every item Clean Code Shit 1.4.0 can clean. Paths are defaults unless an override is named. `<project>`, `<publisher>`, `<model>`, and `YYYY/MM/DD` are placeholders for values from your own system. macOS uses `~/Library/Caches` as its cache root. Linux uses `XDG_CACHE_HOME`, defaulting to `~/.cache`. The scan ignores filesystem targets outside the physical home directory.
 
 Rows marked **danger** need the full word `yes` at the confirmation prompt. Rows marked **caution** are never selected by the `safe` preset. Stale folders are opt-in only and are never in any preset.
 
@@ -64,7 +64,7 @@ Docker items go through the Docker CLI rather than filesystem paths. Sizes come 
 | `windsurf` | `Windsurf/{logs,crashpad}` and `Devin/{logs,crashpad}` under `~/Library/Application Support` on macOS or the XDG config root on Linux | Remove logs and crash dumps | safe | [Devin Desktop data paths and migration exclusions](https://docs.devin.ai/desktop/devin-desktop-faq#what-local-file-paths-does-the-application-read-from-and-write-to), [Electron appData](https://www.electronjs.org/docs/latest/api/app#appgetpathname) |
 <!-- ccs-catalog:end:Editors -->
 
-VS Code path overrides `VSCODE_APPDATA` and `VSCODE_PORTABLE` are honoured before the XDG and macOS defaults. Cursor is offered on macOS only in 1.3.0. The scan skips these editor items while the respective application is running. Generic OS temporary directories and editor local history are excluded.
+VS Code path overrides `VSCODE_APPDATA` and `VSCODE_PORTABLE` are honoured before the XDG and macOS defaults. Cursor is offered on macOS only in 1.4.0. The scan skips these editor items while the respective application is running. Generic OS temporary directories and editor local history are excluded.
 
 ## AI agent logs and history
 
