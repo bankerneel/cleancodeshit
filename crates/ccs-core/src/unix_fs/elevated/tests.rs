@@ -942,6 +942,7 @@ fn hosted_scenario() {
         "no-sudo-rule" => no_sudo_rule(&hosted),
         "user-owned-helper" => user_owned_helper(&hosted),
         "launched-for-other-user" => launched_for_other_user(&hosted),
+        "rename-probe" => rename_probe(&hosted),
         other => panic!("unknown hosted scenario: {other}"),
     }
 }
@@ -1295,4 +1296,41 @@ fn launched_for_other_user(hosted: &Hosted) {
         read(&hosted.home.join(".bun/install/cache/pkg/data.tgz")),
         PAYLOAD
     );
+}
+
+/// Can the user move a root-owned directory that the user cannot write? The
+/// answer decides whether the helper may trust a root-owned parent not to be
+/// relocated between its last check and `unlinkat`.
+fn rename_probe(hosted: &Hosted) {
+    let base = hosted.home.join("reloc");
+    let source = base.join("src/rootdir");
+    let renamed = base.join("src/rootdir-renamed");
+    let moved = base.join("dst/rootdir");
+    let metadata = fs::metadata(&source).unwrap();
+    assert_eq!(metadata.uid(), 0);
+    assert!(fs::File::create(source.join("intruder")).is_err());
+
+    // Renaming within the same parent never needs write access to the child.
+    let same = fs::rename(&source, &renamed);
+    let current = if same.is_ok() { &renamed } else { &source };
+    // A different parent also rewrites the child's `..` entry.
+    let cross = fs::rename(current, &moved);
+    let denied = matches!(
+        cross.as_ref().map_err(std::io::Error::raw_os_error),
+        Err(Some(libc::EACCES | libc::EPERM))
+    );
+    println!(
+        "RELOCATION_PROBE os={} same_parent_ok={} cross_parent_denied={} cross_parent_result={:?}",
+        std::env::consts::OS,
+        same.is_ok(),
+        denied,
+        cross.map_err(|error| error.raw_os_error()),
+    );
+    // Linux documents this rule. macOS reports its answer and decides later.
+    if cfg!(target_os = "linux") {
+        assert!(
+            denied,
+            "Linux must refuse to move a directory the user cannot write"
+        );
+    }
 }

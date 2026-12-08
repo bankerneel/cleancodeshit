@@ -273,7 +273,7 @@ fx_reset() {
     unmount_fixture
     sudo -n rm -rf "${fx_home:?}/.bun" "${fx_home:?}/.npm" "${fx_home:?}/keep" \
         "${fx_home:?}/victim" "${fx_home:?}/victim.txt" \
-        "${fx_home:?}/outside-sentinel.txt" "${fx_home:?}/bin"
+        "${fx_home:?}/outside-sentinel.txt" "${fx_home:?}/bin" "${fx_home:?}/reloc"
     fx_user_file outside-sentinel.txt
 }
 
@@ -468,6 +468,17 @@ assert_payload "$home/keep/outside-link.bin"
 fx_user_cache
 run_scenario user-owned-entry "$disposable_user" "$disposable_uid" "$disposable_home"
 assert_payload "$cache/mine.bin"
+
+# Directory relocation. A root-owned directory that the user cannot write sits
+# in a user-owned parent. The probe reports whether this OS lets the user move
+# it into another directory, which would let a parent leave its verified place.
+fx_reset
+fx_user_dir reloc 0755
+fx_user_dir reloc/src 0755
+fx_user_dir reloc/dst 0755
+fx_root_dir reloc/src/rootdir 0755
+fx_root_file reloc/src/rootdir/file
+run_scenario rename-probe "$disposable_user" "$disposable_uid" "$disposable_home"
 
 # A user without a sudoers rule never reaches the helper.
 fx_select "$other_home" "$other_uid" "$other_gid"
