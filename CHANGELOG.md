@@ -7,7 +7,7 @@ All notable changes to Clean Code Shit are recorded here. The format follows [Ke
 ### Added
 
 - Windows preview terminal cleaner (`crates/cleancodeshit`): scans and cleans verified Windows paths through `ccs-core` with the Bash CLI flow (`--list`, `--dry-run`, `--select`, `--yes` refusing danger items, `--json`, `--no-color`, `--ascii`, `--help`, `--version`, Ctrl+C partial results, `needs admin` reporting without elevation, and private run logs under `%LOCALAPPDATA%\cleancodeshit\logs` containing item IDs, outcomes, and byte counts only). On macOS and Linux, the Rust CLI refuses cleaning runs and points to the Bash cleaner.
-- Windows user-local installer (`packaging/windows/install.ps1`) with SHA-256 verification against `SHA256SUMS`, user `PATH` registration only, conditional `ccsh.exe` installation, and `-Uninstall` (`-RemoveLogs`), plus pre-release Windows x64 and ARM64 ZIP packaging in `.github/workflows/release.yml`.
+- Windows user-local installer (`packaging/windows/install.ps1`) with SHA-256 verification against `SHA256SUMS`, user `PATH` registration only, conditional `ccsh.exe` installation, and `-Uninstall` (`-RemoveLogs`), plus pre-release Windows x64 and ARM64 ZIP packaging in `.github/workflows/release.yml`. The installer writes an install record and only ever overwrites or removes files it recorded and whose SHA-256 still matches. It refuses links and junctions on the folder paths it uses, requires those folders to be owned by you, SYSTEM or Administrators, creates new folders with a private access list, unpacks in a private staging folder, and changes the user `PATH` by exactly one segment, keeping every other segment and the value type as they were.
 
 ## [1.4.0] - 2026-12-08
 

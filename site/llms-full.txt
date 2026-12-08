@@ -248,7 +248,11 @@ Download `install.ps1` from a Windows preview pre-release, read it, and run it i
 .\install.ps1
 ```
 
-The installer verifies the release ZIP against `SHA256SUMS`, extracts only the expected files to `%LOCALAPPDATA%\Programs\cleancodeshit\bin`, installs `ccsh.exe` unless another `ccsh` command already exists, and adds that folder to your user `PATH` only (never the machine `PATH`). To uninstall, run `.\install.ps1 -Uninstall` (add `-RemoveLogs` to also remove run logs under `%LOCALAPPDATA%\cleancodeshit\logs`).
+The installer verifies the release ZIP against `SHA256SUMS` inside a private staging folder, extracts only the expected files, moves them to `%LOCALAPPDATA%\Programs\cleancodeshit\bin`, installs `ccsh.exe` unless another `ccsh` command already exists, and adds that folder to your user `PATH` only (never the machine `PATH`).
+
+It keeps an install record (`install-record.json` in the install folder, with a copy under `%LOCALAPPDATA%\cleancodeshit`) of every file it created with its SHA-256, the folders it created, and the exact `PATH` segment it added. Only the record establishes ownership. The installer never overwrites a file it did not create (an existing `cleancodeshit.exe` that is not recorded stops the install), and `.\install.ps1 -Uninstall` removes only recorded files whose SHA-256 still matches, the one `PATH` segment it added (every other segment, empty ones included, and the value type stay as they were), and folders it created that are now empty. Add `-RemoveLogs` to also remove run logs under `%LOCALAPPDATA%\cleancodeshit\logs`: only plain files named like this program's logs are removed.
+
+The installer and the run log refuse a link, junction or other reparse point anywhere on the path to the folders they use, require those folders to belong to you, SYSTEM or Administrators, and create new folders with an access list for you, SYSTEM and Administrators only. A program already running as you is outside this threat model, because it has your rights already; the checks defend against other accounts and planted links.
 
 For a manual ZIP install, download the ZIP for your architecture (`x86_64` or `aarch64`) and `SHA256SUMS` from the pre-release, then verify the checksum first:
 

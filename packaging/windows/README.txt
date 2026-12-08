@@ -33,7 +33,10 @@ for administrator rights. Entries Windows denies access to are reported as
 needing admin and left in place.
 
 To install it for your user, with an optional ccsh short name, use install.ps1
-from the same release page. To remove it again, run install.ps1 -Uninstall.
+from the same release page. It keeps a record of exactly what it created. To
+remove it again, run install.ps1 -Uninstall: it removes only the files in that
+record that have not changed, the one PATH entry it added, and folders it
+created that are now empty.
 
 Created by Neel Banker, based on real-life usage.
 https://cleancodeshit.app/
