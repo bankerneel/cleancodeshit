@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use super::{Control, ItemReport, LiveBackend};
 use crate::run::{CancellationToken, RunError, Totals};
-use crate::tool::{PostRunMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
+use crate::tool::{CacheMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
 use crate::unix_fs::{CleanLock, Directory, FileIdentity, FsError, UnixHome};
 use crate::walker;
 
@@ -138,12 +138,12 @@ impl Unix {
         &self,
         binding: &UnixToolBinding,
         cancel: &CancellationToken,
-    ) -> PostRunMeasurement {
+    ) -> CacheMeasurement {
         let components = &binding.measured_chain.components;
         if components.is_empty() {
-            return PostRunMeasurement {
+            return CacheMeasurement {
                 walk_error: Some("invalid bound cache path".to_owned()),
-                ..PostRunMeasurement::default()
+                ..CacheMeasurement::default()
             };
         }
         let uid = self.home.uid();
@@ -158,25 +158,25 @@ impl Unix {
                         && let Some(expected_id) = binding.measured_chain.chain.get(idx)
                         && dir.identity() != *expected_id
                     {
-                        return PostRunMeasurement {
+                        return CacheMeasurement {
                             walk_error: Some(
                                 "a parent directory changed identity during tool run".to_owned(),
                             ),
-                            ..PostRunMeasurement::default()
+                            ..CacheMeasurement::default()
                         };
                     }
                     current = Some(dir);
                 }
                 Err(FsError::Io(io_err)) if io_err.kind() == io::ErrorKind::NotFound => {
-                    return PostRunMeasurement {
+                    return CacheMeasurement {
                         totals: Some(Totals::default()),
-                        ..PostRunMeasurement::default()
+                        ..CacheMeasurement::default()
                     };
                 }
                 Err(FsError::Io(io_err)) if io_err.kind() == io::ErrorKind::PermissionDenied => {
                     let display = join_display(&components[..=idx]);
                     let _ = parent.entry_uid(name);
-                    return PostRunMeasurement {
+                    return CacheMeasurement {
                         totals: None,
                         blocked_paths: vec![display],
                         blocked_bytes: 0,
@@ -186,18 +186,18 @@ impl Unix {
                     };
                 }
                 Err(other) => {
-                    return PostRunMeasurement {
+                    return CacheMeasurement {
                         walk_error: Some(other.to_string()),
-                        ..PostRunMeasurement::default()
+                        ..CacheMeasurement::default()
                     };
                 }
             }
         }
 
         let Some(leaf_dir) = current else {
-            return PostRunMeasurement {
+            return CacheMeasurement {
                 walk_error: Some("missing cache directory handle".to_owned()),
-                ..PostRunMeasurement::default()
+                ..CacheMeasurement::default()
             };
         };
 
@@ -225,7 +225,7 @@ impl Unix {
             .allocated_bytes
             .unwrap_or(walked.totals.logical_bytes);
         if walked.problem.is_some() {
-            return PostRunMeasurement {
+            return CacheMeasurement {
                 totals: None,
                 blocked_paths: if perm_denied {
                     vec![binding.spec.cache_display.clone()]
@@ -238,7 +238,7 @@ impl Unix {
                 walk_error: walked.problem,
             };
         }
-        PostRunMeasurement {
+        CacheMeasurement {
             totals: Some(walked.totals),
             blocked_paths: if perm_denied {
                 vec![binding.spec.cache_display.clone()]
@@ -348,6 +348,38 @@ mod tests {
         let shown = format!("{snapshot:?}");
         assert!(shown.contains("Evidence"), "{shown}");
         assert!(!shown.contains("secret-marker"), "{shown}");
+    }
+
+    #[test]
+    fn a_second_standard_cleanup_gets_busy_while_the_first_holds_the_home_lock() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let pinned = UnixHome::open(&home).unwrap();
+        let evidence = Evidence::new(
+            pinned.uid(),
+            pinned.path().to_path_buf(),
+            pinned.root().identity(),
+            HashMap::new(),
+        );
+        drop(pinned);
+        let tool_env = ToolEnv::for_test(home.clone());
+
+        // The standard path pins the home directory and takes `flock` on it.
+        // The elevated helper has to take this same lock, so that a standard
+        // cleanup and an elevated one can never run on one home together.
+        let first = Unix::fixture_with_env(&home, &evidence, tool_env.clone()).unwrap();
+        for _ in 0..2 {
+            let second = Unix::fixture_with_env(&home, &evidence, tool_env.clone());
+            assert!(matches!(second, Err(RunError::Busy)));
+        }
+        let contender = UnixHome::open(&home).unwrap();
+        assert!(matches!(contender.lock_cleanup(), Err(FsError::Busy)));
+        drop(contender);
+        drop(first);
+
+        // Releasing the first run frees the home for the next one.
+        assert!(Unix::fixture_with_env(&home, &evidence, tool_env).is_ok());
     }
 
     #[test]

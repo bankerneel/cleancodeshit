@@ -220,7 +220,6 @@ impl Backend {
             abs_arg_path: target.abs_arg_path,
             abs_measured_path: target.abs_measured_path,
             cache_display,
-            scan_totals: walked.totals,
             resolved_tool: target.resolved_tool,
         };
         Probe {

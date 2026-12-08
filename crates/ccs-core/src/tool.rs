@@ -4,6 +4,61 @@
 //! current directory, a relative `PATH` entry, or inside the cache being cleaned,
 //! and always pass the scan-resolved cache root explicitly where the Bash CLI
 //! does.
+//!
+//! # Threat model
+//!
+//! Another process running as the same user is out of scope: it already has the
+//! user's delete rights. In scope are other accounts, other principals,
+//! privilege gain through a launched program, and accidental behaviour of the
+//! tools themselves.
+//!
+//! # Containment of every launch
+//!
+//! - **Trusted executables.** A tool is resolved only from `PATH` entries that
+//!   are absolute, exist and pass the trust policy in
+//!   [`crate::process::trust`] (no other account can write to the folder or the
+//!   file; no setuid, setgid or file-capability privilege). The policy is
+//!   re-checked immediately before every spawn, including the `uv` help and
+//!   `--force` launches.
+//! - **Private working directory.** Every child starts in a fresh, empty,
+//!   private temporary directory, never in the home or the current directory,
+//!   so no project file (`package.json`, `.npmrc`, a planted `node.exe`) is
+//!   found there.
+//! - **Filtered `PATH`.** The child gets only the trusted `PATH` entries, in
+//!   their original order. On Windows a `.cmd` shim also prefers the
+//!   `node.exe` that sits next to it, and is refused when `node` could only be
+//!   found through an untrusted folder. On Unix a `#!` interpreter is checked
+//!   the same way.
+//! - **No new privileges.** On Linux the child sets `PR_SET_NO_NEW_PRIVS`
+//!   before `exec`.
+//!
+//! # Discovery is read only
+//!
+//! A scan must not change anything. Only two discovery commands exist:
+//!
+//! - `npm config get cache` runs only when `npm_config_cache` is not set. npm
+//!   prunes old log files in its logs directory on every start, even with
+//!   `--logs-max=0`, and that directory can be configured in `.npmrc`. The
+//!   call therefore passes `--logs-dir` pointing at a fresh private directory
+//!   that is removed afterwards. It also passes `--update-notifier=false` and
+//!   `--timing=false`, so nothing is written to the cache either.
+//! - `pnpm --store-dir <root> store path` only prints a path derived from the
+//!   explicit store root. It runs in the empty private directory, so pnpm does
+//!   not find a `package.json` and cannot switch itself to the version pinned
+//!   by `packageManager`.
+//!
+//! `uv`, `go`, `brew` and `dotnet` are never launched during a scan. Their
+//! cache folders come from environment variables and fixed defaults, and only
+//! the executable file is looked up (metadata and permission reads).
+//!
+//! # Residual window
+//!
+//! The tool resolves its cache path itself after it starts, so a parent of the
+//! sealed cache folder can still be swapped between the final identity check
+//! and the tool's own lookup. This is accepted under the threat model above
+//! because the swap needs write access as the same user. The identity checks
+//! stay as close to the spawn as possible: they run right before the first
+//! launch and again after the `uv` lock wait, before the `--force` retry.
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -13,9 +68,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use crate::process::{
-    self, CapturedOutput, DEFAULT_TOOL_TIMEOUT, DISCOVERY_TIMEOUT, MAX_OUTPUT_BYTES,
-    MAX_STDERR_TAIL_CHARS, ProcessError, ProcessExit, ProcessSpec, is_batch_script,
-    sanitize_stderr_tail, validate_batch_args,
+    self, CapturedOutput, DEFAULT_TOOL_TIMEOUT, DISCOVERY_TIMEOUT, MAX_OUTPUT_BYTES, PrivateDir,
+    ProcessError, ProcessExit, ProcessSpec, is_batch_script, trust, validate_batch_args,
 };
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 use crate::{ActionId, Platform};
@@ -79,7 +133,9 @@ impl ToolAction {
             Self::UvCachePrune => {
                 Some("removes unused entries only; the size shown is the whole cache")
             }
-            Self::BrewCleanup => Some("also removes old versions of installed formulae"),
+            Self::BrewCleanup => Some(
+                "removes the download cache and also old versions of installed formulae                  from the Cellar; only the cache is measured, so the Cellar savings are                  not in the size shown",
+            ),
             _ => None,
         }
     }
@@ -401,7 +457,7 @@ fn resolve_npm_target(
                 &[abs_arg_path.as_path(), abs_measured_path.as_path()],
             ) =>
         {
-            check_batch_safety(ToolAction::NpmCacheClean, &abs_arg_path, binary)
+            check_launchable(ToolAction::NpmCacheClean, &abs_arg_path, binary, env)
         }
         _ => resolve_and_validate_tool(
             ToolAction::NpmCacheClean,
@@ -426,8 +482,14 @@ fn discover_npm_cache(
     env: &ToolEnv,
     cancel: &CancellationToken,
 ) -> Result<Option<OsString>, TargetError> {
+    // npm prunes old files in its logs directory on every start, so give it a
+    // fresh private one. The scan then cannot delete the user's real logs.
+    let Ok(logs_dir) = PrivateDir::create() else {
+        return Ok(None);
+    };
     let args = [
         OsString::from("--logs-max=0"),
+        npm_logs_dir_arg(logs_dir.path()),
         OsString::from("--update-notifier=false"),
         OsString::from("--timing=false"),
         OsString::from("config"),
@@ -437,15 +499,17 @@ fn discover_npm_cache(
     if is_batch_script(&binary.path) && validate_batch_args(&args).is_err() {
         return Ok(None);
     }
+    let Ok(shim_dir) = interpreter_dir(ToolAction::NpmCacheClean, binary, env) else {
+        return Ok(None);
+    };
     let spec = ProcessSpec {
         executable: binary.path.clone(),
         args: args.to_vec(),
-        cwd: env.home().to_path_buf(),
-        env: minimal_child_env(env, None, false),
+        env: minimal_child_env(env, None, false, shim_dir.as_deref()),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
     };
-    match process::run(&spec, cancel) {
+    let result = match process::run(&spec, cancel) {
         Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
         Ok(ProcessExit::Exited {
             code: Some(0),
@@ -453,7 +517,16 @@ fn discover_npm_cache(
             ..
         }) => Ok(first_nonempty_line(&stdout)),
         Ok(_) | Err(_) => Ok(None),
-    }
+    };
+    drop(logs_dir);
+    result
+}
+
+/// The `--logs-dir` argument that points npm at a private logs directory.
+fn npm_logs_dir_arg(dir: &Path) -> OsString {
+    let mut arg = OsString::from("--logs-dir=");
+    arg.push(dir.as_os_str());
+    arg
 }
 
 fn resolve_pnpm_target(
@@ -472,12 +545,12 @@ fn resolve_pnpm_target(
         let mut fallback = arg_rel.clone();
         fallback.push(OsString::from("v10"));
         let validated = match initial_tool {
-            Ok(binary) => check_batch_safety(ToolAction::PnpmStorePrune, &abs_arg_path, binary),
+            Ok(binary) => check_launchable(ToolAction::PnpmStorePrune, &abs_arg_path, binary, env),
             Err(reason) => Err(reason),
         };
         (fallback, validated)
     } else if let Ok(binary) = initial_tool {
-        let checked = check_batch_safety(ToolAction::PnpmStorePrune, &abs_arg_path, binary);
+        let checked = check_launchable(ToolAction::PnpmStorePrune, &abs_arg_path, binary, env);
         match checked {
             Ok(binary) => {
                 let store_raw = discover_pnpm_store(&binary, &abs_arg_path, env, cancel)?;
@@ -532,17 +605,18 @@ fn discover_pnpm_store(
     {
         return Err(TargetError::Unavailable(error.to_string()));
     }
+    let shim_dir = interpreter_dir(ToolAction::PnpmStorePrune, binary, env)
+        .map_err(TargetError::Unavailable)?;
     let spec = ProcessSpec {
         executable: binary.path.clone(),
         args,
-        cwd: env.home().to_path_buf(),
-        env: minimal_child_env(env, None, false),
+        env: minimal_child_env(env, None, false, shim_dir.as_deref()),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
     };
     match process::run(&spec, cancel) {
         Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
-        Ok(ProcessExit::TimedOut { .. }) => Err(TargetError::Unavailable(
+        Ok(ProcessExit::TimedOut) => Err(TargetError::Unavailable(
             "pnpm store path timed out".to_owned(),
         )),
         Ok(ProcessExit::Exited {
@@ -552,14 +626,12 @@ fn discover_pnpm_store(
         }) => first_nonempty_line(&stdout).ok_or_else(|| {
             TargetError::Unavailable("pnpm store path did not report a store directory".to_owned())
         }),
-        Ok(ProcessExit::Exited { code, stderr, .. }) => {
-            let tail = sanitize_stderr_tail(&stderr, MAX_STDERR_TAIL_CHARS);
-            let mut msg = format!("pnpm store path failed (exit {})", code.unwrap_or(-1));
-            if !tail.is_empty() {
-                msg.push_str(": ");
-                msg.push_str(&tail);
-            }
-            Err(TargetError::Unavailable(msg))
+        Ok(ProcessExit::Exited { code, signal, .. }) => {
+            Err(TargetError::Unavailable(match (code, signal) {
+                (Some(code), _) => format!("pnpm store path failed (exit {code})"),
+                (None, Some(signal)) => format!("pnpm store path was stopped by signal {signal}"),
+                (None, None) => "pnpm store path failed".to_owned(),
+            }))
         }
         Err(error) => Err(TargetError::Unavailable(error.to_string())),
     }
@@ -608,13 +680,16 @@ fn resolve_and_validate_tool(
     env: &ToolEnv,
 ) -> Result<ResolvedBinary, String> {
     let binary = resolve_tool_executable(action.binary_name(), env, forbidden_roots)?;
-    check_batch_safety(action, abs_arg_path, binary)
+    check_launchable(action, abs_arg_path, binary, env)
 }
 
-fn check_batch_safety(
+/// Final per-launch checks on a resolved binary: batch arguments on Windows
+/// and the interpreter the program needs.
+fn check_launchable(
     action: ToolAction,
     abs_arg_path: &Path,
     binary: ResolvedBinary,
+    env: &ToolEnv,
 ) -> Result<ResolvedBinary, String> {
     if is_batch_script(&binary.path) {
         let args = build_clean_args(action, abs_arg_path, false);
@@ -622,6 +697,7 @@ fn check_batch_safety(
             return Err(error.to_string());
         }
     }
+    check_interpreter(action, &binary, env)?;
     Ok(binary)
 }
 
@@ -961,10 +1037,49 @@ fn components_match(a: Component<'_>, b: Component<'_>) -> bool {
     }
 }
 
+/// Whether a `PATH` entry may be searched at all: absolute (a drive path on
+/// Windows) and free of `.` and `..` components. Empty and relative entries
+/// would otherwise mean the current directory.
+fn acceptable_path_entry(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty()
+        && is_strict_disk_absolute(dir)
+        && !dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+fn path_entries(env: &ToolEnv) -> Vec<PathBuf> {
+    let Some(path_var) = env.nonempty_var("PATH") else {
+        return Vec::new();
+    };
+    std::env::split_paths(&path_var)
+        .filter(|dir| acceptable_path_entry(dir))
+        .collect()
+}
+
+/// The `PATH` entries a child may keep: absolute, existing folders that pass
+/// the trust policy, in the user's original order.
+fn trusted_path_dirs(env: &ToolEnv) -> Vec<PathBuf> {
+    path_entries(env)
+        .into_iter()
+        .filter(|dir| dir.is_dir() && trust::check_directory(dir).is_ok())
+        .collect()
+}
+
+/// What a search of one `PATH` folder found.
+enum Lookup {
+    Found(ResolvedBinary),
+    /// A matching program exists but is not trusted.
+    Refused(String),
+    Absent,
+}
+
 /// Resolves `binary` from `env`'s `PATH` strictly:
 /// - never searches the current working directory
 /// - ignores empty or relative `PATH` entries (and UNC/verbatim entries on Windows)
 /// - ignores any candidate (or symlink target) inside `forbidden_roots`
+/// - refuses candidates that fail the trust policy, and reports why when no
+///   trusted candidate exists
 pub(crate) fn resolve_tool_executable(
     binary: &str,
     env: &ToolEnv,
@@ -973,30 +1088,27 @@ pub(crate) fn resolve_tool_executable(
     if binary.is_empty() || binary.contains(['/', '\\', '\0']) || matches!(binary, "." | "..") {
         return Err(format!("{binary} is not installed"));
     }
-    let Some(path_var) = env.nonempty_var("PATH") else {
-        return Err(format!("{binary} is not installed"));
-    };
-
     let canonical_forbidden: Vec<PathBuf> = forbidden_roots
         .iter()
         .filter_map(|p| fs::canonicalize(p).ok())
         .collect();
 
-    for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty()
-            || !is_strict_disk_absolute(&dir)
-            || dir
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        {
-            continue;
-        }
-        if let Some(found) = find_in_dir(&dir, binary, env, forbidden_roots, &canonical_forbidden) {
-            return Ok(found);
+    let mut refusal = None;
+    for dir in path_entries(env) {
+        match find_in_dir(&dir, binary, env, forbidden_roots, &canonical_forbidden) {
+            Lookup::Found(found) => return Ok(found),
+            Lookup::Refused(reason) => {
+                refusal.get_or_insert(reason);
+            }
+            Lookup::Absent => {}
         }
     }
 
-    Err(format!("{binary} is not installed"))
+    Err(refusal.unwrap_or_else(|| format!("{binary} is not installed")))
+}
+
+fn refusal(binary: &str, reason: &str) -> Lookup {
+    Lookup::Refused(format!("{binary} was refused: {reason}"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1006,30 +1118,40 @@ fn find_in_dir(
     _env: &ToolEnv,
     forbidden_raw: &[&Path],
     forbidden_canon: &[PathBuf],
-) -> Option<ResolvedBinary> {
+) -> Lookup {
     use std::os::unix::fs::MetadataExt;
 
     let candidate = dir.join(binary);
-    let meta = fs::metadata(&candidate).ok()?;
+    let Ok(meta) = fs::metadata(&candidate) else {
+        return Lookup::Absent;
+    };
     if !meta.is_file() {
-        return None;
+        return Lookup::Absent;
     }
     if rustix::fs::access(&candidate, rustix::fs::Access::EXEC_OK).is_err() {
-        return None;
+        return Lookup::Absent;
     }
-    let canonical = fs::canonicalize(&candidate).ok()?;
+    let Ok(canonical) = fs::canonicalize(&candidate) else {
+        return Lookup::Absent;
+    };
     if is_path_inside_list(&candidate, forbidden_raw)
         || is_path_inside_list(&canonical, forbidden_canon)
     {
-        return None;
+        return Lookup::Absent;
     }
-    Some(ResolvedBinary {
+    if let Err(reason) = trust::check_executable(&candidate) {
+        return refusal(binary, &reason);
+    }
+    Lookup::Found(ResolvedBinary {
         path: candidate,
         canonical,
         identity: (meta.dev(), meta.ino()),
     })
 }
 
+/// The first existing candidate in a folder decides for that folder, in
+/// `PATHEXT` order, so a refused `.com` is never skipped in favour of a later
+/// `.exe` next to it.
 #[cfg(windows)]
 fn find_in_dir(
     dir: &Path,
@@ -1037,7 +1159,7 @@ fn find_in_dir(
     env: &ToolEnv,
     forbidden_raw: &[&Path],
     forbidden_canon: &[PathBuf],
-) -> Option<ResolvedBinary> {
+) -> Lookup {
     let extensions = windows_allowed_pathext(env);
     for ext in extensions {
         let mut name = OsString::from(binary);
@@ -1057,16 +1179,126 @@ fn find_in_dir(
         {
             continue;
         }
+        if let Err(reason) = trust::check_executable(&candidate) {
+            return refusal(binary, &reason);
+        }
         let Ok(identity) = crate::windows_fs::WindowsHome::path_identity(&canonical) else {
-            continue;
+            return Lookup::Absent;
         };
-        return Some(ResolvedBinary {
+        return Lookup::Found(ResolvedBinary {
             path: candidate,
             canonical,
             identity,
         });
     }
-    None
+    Lookup::Absent
+}
+
+/// The folder to put first on a child's `PATH` so the interpreter next to a
+/// Windows `.cmd` shim wins, or the reason the shim cannot be run safely.
+///
+/// - The shim's folder when `node.exe` sits next to it. The sibling must pass
+///   the trust policy.
+/// - Otherwise `node` must resolve through a trusted `PATH` entry; if it only
+///   exists in an untrusted folder, or nowhere, the shim is refused.
+///
+/// Anything that is not a `.cmd` or `.bat` shim of `npm` or `pnpm` returns
+/// `Ok(None)`.
+fn interpreter_dir(
+    action: ToolAction,
+    binary: &ResolvedBinary,
+    env: &ToolEnv,
+) -> Result<Option<PathBuf>, String> {
+    if !is_batch_script(&binary.path)
+        || !matches!(
+            action,
+            ToolAction::NpmCacheClean | ToolAction::PnpmStorePrune
+        )
+    {
+        return Ok(None);
+    }
+    let name = binary.path.file_name().map_or_else(
+        || "the tool".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let Some(shim_dir) = binary.path.parent() else {
+        return Err(format!("{name} has no folder"));
+    };
+    let sibling = shim_dir.join("node.exe");
+    if sibling.is_file() {
+        trust::check_executable(&sibling)
+            .map_err(|reason| format!("node.exe next to {name} was refused: {reason}"))?;
+        return Ok(Some(shim_dir.to_path_buf()));
+    }
+    resolve_tool_executable("node", env, &[])
+        .map(|_| None)
+        .map_err(|reason| format!("{name} needs node, but {reason}"))
+}
+
+/// Checks the interpreter a resolved program starts, so privilege or a swap
+/// cannot come in through it.
+#[cfg(windows)]
+fn check_interpreter(
+    action: ToolAction,
+    binary: &ResolvedBinary,
+    env: &ToolEnv,
+) -> Result<(), String> {
+    interpreter_dir(action, binary, env).map(|_| ())
+}
+
+/// On Unix a `#!` script names its interpreter. A direct path must pass the
+/// trust policy and `#!/usr/bin/env name` needs `name` in a trusted `PATH`
+/// folder. Native programs have no interpreter.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_interpreter(
+    _action: ToolAction,
+    binary: &ResolvedBinary,
+    env: &ToolEnv,
+) -> Result<(), String> {
+    let Some(line) = read_shebang(&binary.canonical) else {
+        return Ok(());
+    };
+    let mut words = line.split_whitespace();
+    let Some(interpreter) = words.next() else {
+        return Ok(());
+    };
+    let interpreter = Path::new(interpreter);
+    let program = binary.path.file_name().map_or_else(
+        || "the tool".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    if !interpreter.is_absolute() {
+        return Err(format!("{program} starts a relative interpreter"));
+    }
+    trust::check_executable(interpreter)
+        .map_err(|reason| format!("the interpreter of {program} was refused: {reason}"))?;
+    if interpreter.file_name().is_some_and(|name| name == "env") {
+        let command = words.find(|word| !word.starts_with('-') && !word.contains('='));
+        if let Some(command) = command {
+            if command.contains('/') {
+                trust::check_executable(Path::new(command)).map_err(|reason| {
+                    format!("the interpreter of {program} was refused: {reason}")
+                })?;
+            } else {
+                resolve_tool_executable(command, env, &[])
+                    .map_err(|reason| format!("{program} needs {command}, but {reason}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The first line of a script after `#!`, when the file starts with one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_shebang(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let mut head = [0u8; 256];
+    let read = fs::File::open(path).ok()?.read(&mut head).ok()?;
+    let head = &head[..read];
+    let rest = head.strip_prefix(b"#!")?;
+    let line = rest.split(|&b| b == b'\n').next()?;
+    Some(String::from_utf8_lossy(line).trim().to_owned())
 }
 
 #[cfg(windows)]
@@ -1177,17 +1409,39 @@ pub(crate) fn build_clean_args(
     }
 }
 
+/// The `PATH` a child gets: the trusted entries of the user's `PATH` in their
+/// original order, with the folder of a Windows shim's own interpreter first.
+fn child_path(env: &ToolEnv, interpreter_dir: Option<&Path>) -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = interpreter_dir {
+        dirs.push(dir.to_path_buf());
+    }
+    for dir in trusted_path_dirs(env) {
+        if !dirs
+            .iter()
+            .any(|seen| path_starts_with(seen, &dir) && path_starts_with(&dir, seen))
+        {
+            dirs.push(dir);
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 fn minimal_child_env(
     env: &ToolEnv,
     tool_binding: Option<(ToolAction, &Path)>,
     force_c_locale: bool,
+    interpreter_dir: Option<&Path>,
 ) -> Vec<(OsString, OsString)> {
     let mut vars = Vec::new();
     let mut push = |k: &str, v: OsString| {
         vars.push((OsString::from(k), v));
     };
 
-    if let Some(path) = env.nonempty_var("PATH") {
+    if let Some(path) = child_path(env, interpreter_dir) {
         push("PATH", path);
     }
 
@@ -1326,7 +1580,6 @@ pub(crate) struct ToolEvidenceSpec {
     pub abs_arg_path: PathBuf,
     pub abs_measured_path: PathBuf,
     pub cache_display: String,
-    pub scan_totals: Totals,
     pub resolved_tool: Result<ResolvedBinary, String>,
 }
 
@@ -1335,27 +1588,40 @@ pub(crate) enum PreRunStop {
     Skip(String),
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct PostRunMeasurement {
-    /// `Some(totals)` when the post-run walk completed (or cache disappeared: zeroed);
+/// The result of one read-only walk of the sealed cache folder.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CacheMeasurement {
+    /// `Some(totals)` when the walk completed (or cache disappeared: zeroed);
     /// `None` when the tree could not be fully measured.
     pub totals: Option<Totals>,
     pub blocked_paths: Vec<String>,
     pub blocked_bytes: u64,
     pub blocked_exact: bool,
+    /// An entry under the sealed root that the user cannot remove, found by the
+    /// walk itself. This, and nothing a tool prints, is what `NeedsElevation`
+    /// rests on.
     pub permission_denied: bool,
     pub walk_error: Option<String>,
 }
 
-/// Executes a sealed tool-driven item after pre-run verification and measures
-/// post-run remaining cache size for accounting and `NeedsElevation`.
+/// Allocation when the platform reports it, otherwise logical size.
+fn measured_size(totals: Totals) -> u64 {
+    totals.allocated_bytes.unwrap_or(totals.logical_bytes)
+}
+
+/// Executes a sealed tool-driven item after pre-run verification.
+///
+/// The cache is measured immediately before the tool starts and again after it
+/// exits, and the difference is reported as an estimate: another program may
+/// change the same folder while the tool runs, and `brew` also removes old
+/// versions outside the measured folder. The scan size is never the baseline.
 pub(crate) fn run_tool_cleanup(
     spec: &ToolEvidenceSpec,
     env: &ToolEnv,
     cancel: &CancellationToken,
     progress: &mut dyn FnMut(u64, Option<u64>),
-    verify_pre_run: impl FnOnce() -> Result<(), PreRunStop>,
-    measure_post_run: impl FnOnce(&CancellationToken) -> PostRunMeasurement,
+    verify_pre_run: impl Fn() -> Result<(), PreRunStop>,
+    measure: impl Fn(&CancellationToken) -> CacheMeasurement,
 ) -> crate::live::ItemReport {
     use crate::live::{Elevation, ItemReport};
 
@@ -1369,28 +1635,11 @@ pub(crate) fn run_tool_cleanup(
         );
     };
 
-    // Revalidate tool executable on PATH before launch.
-    let current_tool = resolve_and_validate_tool(
-        spec.action,
-        &spec.abs_arg_path,
-        &[
-            spec.abs_arg_path.as_path(),
-            spec.abs_measured_path.as_path(),
-        ],
-        env,
-    );
-    let current_tool = match current_tool {
+    // Revalidate the tool executable on PATH before anything else.
+    let current_tool = match revalidate_tool(spec, expected_tool, env) {
         Ok(tool) => tool,
         Err(reason) => return ItemReport::skipped(reason),
     };
-    if current_tool.canonical != expected_tool.canonical
-        || current_tool.identity != expected_tool.identity
-    {
-        return ItemReport::skipped(format!(
-            "{} changed since the scan; scan again",
-            spec.action.binary_name()
-        ));
-    }
 
     match verify_pre_run() {
         Ok(()) => {}
@@ -1400,10 +1649,31 @@ pub(crate) fn run_tool_cleanup(
         Err(PreRunStop::Skip(reason)) => return ItemReport::skipped(reason),
     }
 
+    // The baseline is taken right before the run, not carried over from the
+    // scan, so growth or shrinkage since the scan is not credited to the tool.
+    let before = measure(cancel);
+    if cancel.is_cancelled() {
+        return ItemReport {
+            outcome: CleanOutcome::Cancelled,
+            freed_bytes: None,
+            detail: Some(format!(
+                "cancelled before running {}",
+                spec.action.binary_name()
+            )),
+            elevation: None,
+        };
+    }
+
     progress(0, None);
 
-    let run_result = execute_tool_process(spec, &current_tool, env, cancel);
-    let execution = match run_result {
+    let run = ToolRun {
+        spec,
+        expected: expected_tool,
+        env,
+        cancel,
+        verify_pre_run: &verify_pre_run,
+    };
+    let execution = match run.execute(&current_tool) {
         Ok(execution) => execution,
         Err(ToolExecError::Cancelled) => {
             return ItemReport {
@@ -1429,55 +1699,39 @@ pub(crate) fn run_tool_cleanup(
 
     // Use a non-cancelled token for post-run measurement unless the user
     // cancelled during execution (cancelled already returned above).
-    let post = measure_post_run(&CancellationToken::default());
-    let freed_bytes =
-        post.totals.map(
-            |after| match (spec.scan_totals.allocated_bytes, after.allocated_bytes) {
-                (Some(before), Some(after_alloc)) => before.saturating_sub(after_alloc),
-                _ => spec
-                    .scan_totals
-                    .logical_bytes
-                    .saturating_sub(after.logical_bytes),
-            },
-        );
+    let post = measure(&CancellationToken::default());
+    let freed_bytes = match (before.totals, post.totals) {
+        (Some(was), Some(now)) => {
+            let (was, now) = if was.allocated_bytes.is_some() && now.allocated_bytes.is_some() {
+                (measured_size(was), measured_size(now))
+            } else {
+                (was.logical_bytes, now.logical_bytes)
+            };
+            Some(was.saturating_sub(now))
+        }
+        _ => None,
+    };
 
-    let remaining_bytes = post
-        .totals
-        .map(|t| t.allocated_bytes.unwrap_or(t.logical_bytes))
-        .unwrap_or(post.blocked_bytes);
-    let remaining_entries = post.totals.map_or(0, |t| t.entries);
-
-    let stderr_tail = sanitize_stderr_tail(&execution.stderr, MAX_STDERR_TAIL_CHARS);
+    let remaining_bytes = post.totals.map_or(post.blocked_bytes, measured_size);
     let tool_name = spec.action.binary_name();
 
-    let eacces_from_tool = matches!(execution.exit_code, Some(code) if code != 0)
-        && (remaining_entries > 0 || post.permission_denied)
-        && stderr_indicates_cache_eacces(&execution.stderr, env.home(), &spec.abs_measured_path);
-
-    if post.permission_denied || eacces_from_tool {
-        let held_bytes = if post.permission_denied && post.blocked_bytes > 0 {
+    if post.permission_denied {
+        let held_bytes = if post.blocked_bytes > 0 {
             post.blocked_bytes
         } else {
             remaining_bytes
-        };
-        let bytes_exact = if post.permission_denied {
-            post.blocked_exact
-        } else {
-            true
         };
         let paths = if post.blocked_paths.is_empty() {
             vec![spec.cache_display.clone()]
         } else {
             post.blocked_paths
         };
-        let exit_part = match execution.exit_code {
-            Some(code) => format!("{tool_name} exited {code}"),
-            None => format!("{tool_name} stopped"),
-        };
-        let mut detail = format!("{exit_part}; access denied ({held_bytes} bytes still held)");
-        if !stderr_tail.is_empty() {
-            detail.push_str(": ");
-            detail.push_str(&stderr_tail);
+        let mut detail = format!(
+            "{}; access denied ({held_bytes} bytes still held)",
+            execution.exit_summary(tool_name)
+        );
+        if let Some(bytes) = freed_bytes {
+            detail.push_str(&format!("; {}", estimate_text(bytes)));
         }
         return ItemReport {
             outcome: CleanOutcome::NeedsElevation,
@@ -1486,21 +1740,16 @@ pub(crate) fn run_tool_cleanup(
             elevation: Some(Elevation {
                 paths,
                 bytes: held_bytes,
-                bytes_exact,
+                bytes_exact: post.blocked_exact,
             }),
         };
     }
 
     if let Some(timeout_msg) = execution.timeout_message {
-        let mut detail = timeout_msg;
-        if !stderr_tail.is_empty() {
-            detail.push_str(": ");
-            detail.push_str(&stderr_tail);
-        }
         return ItemReport {
             outcome: CleanOutcome::Failed,
             freed_bytes,
-            detail: Some(detail),
+            detail: Some(timeout_msg),
             elevation: None,
         };
     }
@@ -1512,12 +1761,14 @@ pub(crate) fn run_tool_cleanup(
                 parts.push(uv_note);
             }
             if let Some(bytes) = freed_bytes {
-                parts.push(format!("{bytes} bytes freed"));
+                parts.push(estimate_text(bytes));
             } else if let Some(err) = post.walk_error {
-                parts.push(format!("post-clean size not verified: {err}"));
+                parts.push(format!("size change not verified: {err}"));
             }
-            if !stderr_tail.is_empty() {
-                parts.push(format!("stderr: {stderr_tail}"));
+            if spec.action == ToolAction::BrewCleanup {
+                parts.push(
+                    "old Homebrew versions removed outside the cache are not measured".to_owned(),
+                );
             }
             ItemReport {
                 outcome: CleanOutcome::Cleaned,
@@ -1526,19 +1777,11 @@ pub(crate) fn run_tool_cleanup(
                 elevation: None,
             }
         }
-        other => {
-            let code_str = match other {
-                Some(c) => c.to_string(),
-                None => "signal".to_owned(),
-            };
-            let mut detail = format!("{tool_name} failed (exit {code_str})");
+        _ => {
+            let mut detail = execution.exit_summary(tool_name);
             if let Some(uv_note) = execution.uv_note {
                 detail.push_str("; ");
                 detail.push_str(&uv_note);
-            }
-            if !stderr_tail.is_empty() {
-                detail.push_str(": ");
-                detail.push_str(&stderr_tail);
             }
             ItemReport {
                 outcome: CleanOutcome::Failed,
@@ -1550,11 +1793,62 @@ pub(crate) fn run_tool_cleanup(
     }
 }
 
+fn describe_timeout(timeout: Duration) -> String {
+    if timeout.as_secs() >= 1 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn estimate_text(bytes: u64) -> String {
+    format!("about {bytes} bytes freed (estimate)")
+}
+
+/// Resolves the tool again and requires it to be the one the scan saw. Run
+/// right before each launch, so a swap during the run (including the `uv`
+/// lock wait) is caught.
+fn revalidate_tool(
+    spec: &ToolEvidenceSpec,
+    expected: &ResolvedBinary,
+    env: &ToolEnv,
+) -> Result<ResolvedBinary, String> {
+    let current = resolve_and_validate_tool(
+        spec.action,
+        &spec.abs_arg_path,
+        &[
+            spec.abs_arg_path.as_path(),
+            spec.abs_measured_path.as_path(),
+        ],
+        env,
+    )?;
+    if current.canonical != expected.canonical || current.identity != expected.identity {
+        return Err(format!(
+            "{} changed since the scan; scan again",
+            spec.action.binary_name()
+        ));
+    }
+    Ok(current)
+}
+
+/// What a finished launch reports, with no raw tool output in it.
 struct ToolExecution {
     exit_code: Option<i32>,
-    stderr: CapturedOutput,
+    signal: Option<i32>,
     timeout_message: Option<String>,
     uv_note: Option<String>,
+}
+
+impl ToolExecution {
+    /// A fixed-shape summary: the exit code, or the signal, or neither.
+    fn exit_summary(&self, tool_name: &str) -> String {
+        match (self.exit_code, self.signal) {
+            (Some(0), _) => format!("{tool_name} exited 0"),
+            (Some(code), _) => format!("{tool_name} failed (exit {code})"),
+            (None, Some(signal)) => format!("{tool_name} was stopped by signal {signal}"),
+            (None, None) => format!("{tool_name} failed (no exit code)"),
+        }
+    }
 }
 
 enum ToolExecError {
@@ -1563,170 +1857,194 @@ enum ToolExecError {
     UvConfig(String),
 }
 
-fn execute_tool_process(
-    spec: &ToolEvidenceSpec,
-    binary: &ResolvedBinary,
-    env: &ToolEnv,
-    cancel: &CancellationToken,
-) -> Result<ToolExecution, ToolExecError> {
-    if spec.action == ToolAction::UvCachePrune {
-        return execute_uv_process(spec, binary, env, cancel);
-    }
-    let args = build_clean_args(spec.action, &spec.abs_arg_path, false);
-    let proc_spec = ProcessSpec {
-        executable: binary.path.clone(),
-        args,
-        cwd: env.home().to_path_buf(),
-        env: minimal_child_env(env, Some((spec.action, &spec.abs_arg_path)), false),
-        timeout: env.default_timeout,
-        max_capture_bytes: MAX_OUTPUT_BYTES,
-    };
-    match process::run(&proc_spec, cancel) {
-        Ok(ProcessExit::Exited { code, stderr, .. }) => Ok(ToolExecution {
-            exit_code: code,
-            stderr,
-            timeout_message: None,
-            uv_note: None,
-        }),
-        Ok(ProcessExit::TimedOut { stderr, .. }) => Ok(ToolExecution {
-            exit_code: None,
-            stderr,
-            timeout_message: Some(format!(
-                "{} timed out after {}s",
-                spec.action.binary_name(),
-                env.default_timeout.as_secs()
-            )),
-            uv_note: None,
-        }),
-        Ok(ProcessExit::Cancelled) => Err(ToolExecError::Cancelled),
-        Err(error) => Err(map_process_error(error)),
-    }
+/// One cleanup launch (or, for `uv`, up to three) and the checks that must
+/// pass immediately before each of them.
+struct ToolRun<'a> {
+    spec: &'a ToolEvidenceSpec,
+    expected: &'a ResolvedBinary,
+    env: &'a ToolEnv,
+    cancel: &'a CancellationToken,
+    verify_pre_run: &'a dyn Fn() -> Result<(), PreRunStop>,
 }
 
-fn execute_uv_process(
-    spec: &ToolEvidenceSpec,
-    binary: &ResolvedBinary,
-    env: &ToolEnv,
-    cancel: &CancellationToken,
-) -> Result<ToolExecution, ToolExecError> {
-    let lock_timeout = env
-        .uv_lock_timeout()
-        .map_err(|msg| ToolExecError::UvConfig(msg.to_owned()))?;
-    let start_force = env.uv_force();
+impl ToolRun<'_> {
+    fn execute(&self, binary: &ResolvedBinary) -> Result<ToolExecution, ToolExecError> {
+        if self.spec.action == ToolAction::UvCachePrune {
+            return self.execute_uv(binary);
+        }
+        let outcome = self.launch(
+            binary,
+            build_clean_args(self.spec.action, &self.spec.abs_arg_path, false),
+            Some((self.spec.action, &self.spec.abs_arg_path)),
+            false,
+            self.env.default_timeout,
+        )?;
+        Ok(match outcome {
+            ProcessExit::Exited { code, signal, .. } => ToolExecution {
+                exit_code: code,
+                signal,
+                timeout_message: None,
+                uv_note: None,
+            },
+            ProcessExit::TimedOut => ToolExecution {
+                exit_code: None,
+                signal: None,
+                timeout_message: Some(format!(
+                    "{} timed out after {}",
+                    self.spec.action.binary_name(),
+                    describe_timeout(self.env.default_timeout)
+                )),
+                uv_note: None,
+            },
+            ProcessExit::Cancelled => return Err(ToolExecError::Cancelled),
+        })
+    }
 
-    if !start_force {
-        let args = build_clean_args(ToolAction::UvCachePrune, &spec.abs_arg_path, false);
+    /// Revalidates the executable (and, when asked, the sealed cache folders),
+    /// then launches it in its own private directory.
+    fn launch(
+        &self,
+        binary: &ResolvedBinary,
+        mut args: Vec<OsString>,
+        binding: Option<(ToolAction, &Path)>,
+        c_locale: bool,
+        timeout: Duration,
+    ) -> Result<ProcessExit, ToolExecError> {
+        let current =
+            revalidate_tool(self.spec, self.expected, self.env).map_err(ToolExecError::Refused)?;
+        if current.path != binary.path {
+            return Err(ToolExecError::Refused(format!(
+                "{} changed since the scan; scan again",
+                self.spec.action.binary_name()
+            )));
+        }
+        let shim_dir = interpreter_dir(self.spec.action, &current, self.env)
+            .map_err(ToolExecError::Refused)?;
+        // npm prunes its logs directory on start. Give it an empty private one.
+        let logs_dir = if self.spec.action == ToolAction::NpmCacheClean {
+            let dir = PrivateDir::create()
+                .map_err(|error| ToolExecError::Refused(format!("could not run tool: {error}")))?;
+            args.insert(0, npm_logs_dir_arg(dir.path()));
+            Some(dir)
+        } else {
+            None
+        };
         let proc_spec = ProcessSpec {
-            executable: binary.path.clone(),
+            executable: current.path.clone(),
             args,
-            cwd: env.home().to_path_buf(),
-            env: minimal_child_env(
-                env,
-                Some((ToolAction::UvCachePrune, &spec.abs_arg_path)),
-                false,
-            ),
-            timeout: lock_timeout,
+            env: minimal_child_env(self.env, binding, c_locale, shim_dir.as_deref()),
+            timeout,
             max_capture_bytes: MAX_OUTPUT_BYTES,
         };
-        match process::run(&proc_spec, cancel) {
-            Ok(ProcessExit::Cancelled) => return Err(ToolExecError::Cancelled),
-            Ok(ProcessExit::Exited { code, stderr, .. }) => {
-                return Ok(ToolExecution {
-                    exit_code: code,
-                    stderr,
-                    timeout_message: None,
-                    uv_note: None,
-                });
-            }
-            Ok(ProcessExit::TimedOut { .. }) => {
-                // Fall through to check `--force` support and retry once.
-            }
-            Err(error) => return Err(map_process_error(error)),
+        let result = process::run(&proc_spec, self.cancel).map_err(map_process_error);
+        drop(logs_dir);
+        result
+    }
+
+    /// Re-checks the sealed cache folders, for launches that follow a wait.
+    fn recheck_cache(&self) -> Result<(), ToolExecError> {
+        match (self.verify_pre_run)() {
+            Ok(()) => Ok(()),
+            Err(PreRunStop::Gone) => Err(ToolExecError::Refused(
+                "everything was already removed since the scan".to_owned(),
+            )),
+            Err(PreRunStop::Skip(reason)) => Err(ToolExecError::Refused(reason)),
         }
     }
 
-    // Check `uv cache prune --help` with the lock timeout before forcing.
-    let help_spec = ProcessSpec {
-        executable: binary.path.clone(),
-        args: vec![
+    fn execute_uv(&self, binary: &ResolvedBinary) -> Result<ToolExecution, ToolExecError> {
+        let spec = self.spec;
+        let env = self.env;
+        let lock_timeout = env
+            .uv_lock_timeout()
+            .map_err(|msg| ToolExecError::UvConfig(msg.to_owned()))?;
+        let start_force = env.uv_force();
+        let binding = Some((ToolAction::UvCachePrune, spec.abs_arg_path.as_path()));
+
+        if !start_force {
+            let args = build_clean_args(ToolAction::UvCachePrune, &spec.abs_arg_path, false);
+            match self.launch(binary, args, binding, false, lock_timeout)? {
+                ProcessExit::Cancelled => return Err(ToolExecError::Cancelled),
+                ProcessExit::Exited { code, signal, .. } => {
+                    return Ok(ToolExecution {
+                        exit_code: code,
+                        signal,
+                        timeout_message: None,
+                        uv_note: None,
+                    });
+                }
+                ProcessExit::TimedOut => {
+                    // Fall through to check `--force` support and retry once.
+                }
+            }
+        }
+
+        // Check `uv cache prune --help` with the lock timeout before forcing.
+        let help_args = vec![
             OsString::from("cache"),
             OsString::from("prune"),
             OsString::from("--help"),
-        ],
-        cwd: env.home().to_path_buf(),
-        env: minimal_child_env(env, None, true),
-        timeout: lock_timeout,
-        max_capture_bytes: MAX_OUTPUT_BYTES,
-    };
-    let force_supported = match process::run(&help_spec, cancel) {
-        Ok(ProcessExit::Cancelled) => return Err(ToolExecError::Cancelled),
-        Ok(ProcessExit::Exited {
-            code: Some(0),
-            stdout,
-            stderr,
-        }) => supports_uv_force_flag(&stdout, &stderr),
-        Ok(_) => false,
-        Err(error) => return Err(map_process_error(error)),
-    };
+        ];
+        let force_supported = match self.launch(binary, help_args, None, true, lock_timeout)? {
+            ProcessExit::Cancelled => return Err(ToolExecError::Cancelled),
+            ProcessExit::Exited {
+                code: Some(0),
+                stdout,
+                stderr,
+                ..
+            } => supports_uv_force_flag(&stdout, &stderr),
+            _ => false,
+        };
 
-    if !force_supported {
-        let mut msg = String::new();
-        if !start_force {
-            msg.push_str(&format!(
-                "uv cache prune did not finish within the {}-second lock wait limit; ",
-                lock_timeout.as_secs()
-            ));
+        if !force_supported {
+            let mut msg = String::new();
+            if !start_force {
+                msg.push_str(&format!(
+                    "uv cache prune did not finish within the {}-second lock wait limit; ",
+                    lock_timeout.as_secs()
+                ));
+            }
+            msg.push_str(
+                "uv cache prune --force is unavailable. Close other uv processes, or update uv, then run again.",
+            );
+            return Ok(ToolExecution {
+                exit_code: None,
+                signal: None,
+                timeout_message: Some(msg),
+                uv_note: None,
+            });
         }
-        msg.push_str(
-            "uv cache prune --force is unavailable. Close other uv processes, or update uv, then run again.",
-        );
-        return Ok(ToolExecution {
-            exit_code: None,
-            stderr: CapturedOutput::default(),
-            timeout_message: Some(msg),
-            uv_note: None,
-        });
-    }
 
-    let uv_note = if start_force {
-        "uv: started with uv cache prune --force".to_owned()
-    } else {
-        format!(
-            "uv: retried with uv cache prune --force after the {}-second lock wait limit",
-            lock_timeout.as_secs()
-        )
-    };
-    let force_args = build_clean_args(ToolAction::UvCachePrune, &spec.abs_arg_path, true);
-    let force_spec = ProcessSpec {
-        executable: binary.path.clone(),
-        args: force_args,
-        cwd: env.home().to_path_buf(),
-        env: minimal_child_env(
-            env,
-            Some((ToolAction::UvCachePrune, &spec.abs_arg_path)),
-            false,
-        ),
-        timeout: env.default_timeout,
-        max_capture_bytes: MAX_OUTPUT_BYTES,
-    };
-    match process::run(&force_spec, cancel) {
-        Ok(ProcessExit::Cancelled) => Err(ToolExecError::Cancelled),
-        Ok(ProcessExit::Exited { code, stderr, .. }) => Ok(ToolExecution {
-            exit_code: code,
-            stderr,
-            timeout_message: None,
-            uv_note: Some(uv_note),
-        }),
-        Ok(ProcessExit::TimedOut { stderr, .. }) => Ok(ToolExecution {
-            exit_code: None,
-            stderr,
-            timeout_message: Some(format!(
-                "uv timed out after {}s",
-                env.default_timeout.as_secs()
-            )),
-            uv_note: Some(uv_note),
-        }),
-        Err(error) => Err(map_process_error(error)),
+        let uv_note = if start_force {
+            "uv: started with uv cache prune --force".to_owned()
+        } else {
+            format!(
+                "uv: retried with uv cache prune --force after the {}-second lock wait limit",
+                lock_timeout.as_secs()
+            )
+        };
+        // The lock wait can be long. Confirm the sealed cache folders are
+        // still the ones the scan bound before forcing the prune.
+        self.recheck_cache()?;
+        let force_args = build_clean_args(ToolAction::UvCachePrune, &spec.abs_arg_path, true);
+        match self.launch(binary, force_args, binding, false, env.default_timeout)? {
+            ProcessExit::Cancelled => Err(ToolExecError::Cancelled),
+            ProcessExit::Exited { code, signal, .. } => Ok(ToolExecution {
+                exit_code: code,
+                signal,
+                timeout_message: None,
+                uv_note: Some(uv_note),
+            }),
+            ProcessExit::TimedOut => Ok(ToolExecution {
+                exit_code: None,
+                signal: None,
+                timeout_message: Some(format!(
+                    "uv timed out after {}",
+                    describe_timeout(env.default_timeout)
+                )),
+                uv_note: Some(uv_note),
+            }),
+        }
     }
 }
 
@@ -1734,51 +2052,19 @@ fn map_process_error(error: ProcessError) -> ToolExecError {
     match error {
         ProcessError::UnsafeBatchArgument { .. }
         | ProcessError::Elevated
+        | ProcessError::UntrustedExecutable(_)
         | ProcessError::InvalidExecutable(_) => ToolExecError::Refused(error.to_string()),
-        ProcessError::Spawn(e) | ProcessError::Supervision(e) => {
-            ToolExecError::Refused(format!("could not run tool: {e}"))
+        ProcessError::Spawn(_) | ProcessError::Supervision(_) => {
+            ToolExecError::Refused(format!("could not run tool: {}", error_kind_text(&error)))
         }
     }
 }
 
-/// Inspects stderr for EACCES-style permission errors while ignoring an
-/// error line that explicitly names a different in-home directory outside the
-/// cleaned cache root (such as npm failing on an unrelated `_npx` file).
-fn stderr_indicates_cache_eacces(stderr: &CapturedOutput, home: &Path, cache_root: &Path) -> bool {
-    let text = String::from_utf8_lossy(&stderr.bytes);
-    let home_str = home.to_string_lossy();
-    let cache_str = cache_root.to_string_lossy();
-    let home_lower = home_str.to_ascii_lowercase();
-    let cache_lower = cache_str.to_ascii_lowercase();
-
-    for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        let is_perm = lower.contains("eacces")
-            || lower.contains("eperm")
-            || lower.contains("permission denied")
-            || lower.contains("access is denied")
-            || lower.contains("unauthorizedaccessexception")
-            || lower.contains("operation not permitted")
-            || (lower.contains("access to the path") && lower.contains("denied"));
-        if !is_perm {
-            continue;
-        }
-        // If this error line names the home path without naming the cache root,
-        // treat it as an unrelated error rather than blocked cache bytes.
-        let mentions_home = if cfg!(windows) {
-            lower.contains(&home_lower)
-        } else {
-            line.contains(home_str.as_ref())
-        };
-        let mentions_cache = if cfg!(windows) {
-            lower.contains(&cache_lower)
-        } else {
-            line.contains(cache_str.as_ref())
-        };
-        if mentions_home && !mentions_cache {
-            continue;
-        }
-        return true;
+/// A fixed category for a spawn or supervision failure, without the operating
+/// system's message text.
+fn error_kind_text(error: &ProcessError) -> &'static str {
+    match error {
+        ProcessError::Spawn(_) => "it could not be started",
+        _ => "it could not be supervised",
     }
-    false
 }

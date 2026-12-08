@@ -162,13 +162,37 @@ $processStandardTests = @(
     'process::tests::cancellation_kills_entire_process_tree'
     'process::tests::windows_batch_scripts_reject_unsafe_cmd_characters'
     'process::tests::relative_executable_is_refused'
+    'process::tests::child_runs_in_an_empty_private_directory_that_is_removed_afterwards'
+    'process::tests::private_directories_are_unique_and_empty'
+    'process::tests::wrapper_that_spawns_a_grandchild_and_exits_leaves_nothing_running'
+    'process::tests::drain_stops_at_its_deadline_and_keeps_what_it_read'
+    'process::tests::drain_returns_as_soon_as_the_pipe_reaches_end_of_file'
+)
+$trustStandardTests = @(
+    'process::trust::tests::windows_policy::private_temp_folder_and_file_are_trusted'
+    'process::trust::tests::windows_policy::folder_that_everyone_can_write_to_is_refused'
+    'process::trust::tests::windows_policy::program_that_users_can_change_is_refused_in_a_private_folder'
+    'process::trust::tests::windows_policy::read_and_execute_for_everyone_is_allowed'
+    'process::trust::tests::windows_policy::delete_child_and_change_permission_rights_are_refused'
 )
 $toolStandardTests = @(
     'tool::tests::resolves_tool_from_path_ignoring_relative_and_cache_entries'
     'tool::tests::windows_cmd_shim_resolves_and_rejects_unsafe_cache_paths'
     'tool::tests::outside_home_override_is_unavailable'
     'tool::tests::uv_lock_timeout_triggers_single_force_retry_and_respects_older_uv_and_nonzero_exit'
-    'tool::tests::freed_bytes_never_negative_and_eacces_maps_to_needs_elevation'
+    'tool::tests::freed_bytes_use_the_pre_run_baseline_and_are_never_negative'
+    'tool::tests::baseline_is_measured_after_the_pre_run_check_and_before_the_tool_starts'
+    'tool::tests::needs_elevation_requires_filesystem_evidence_never_stderr_alone'
+    'tool::tests::tool_failures_report_structured_diagnostics_only'
+    'tool::tests::tool_timeout_reports_a_fixed_category'
+    'tool::tests::candidate_in_an_untrusted_folder_is_refused_with_a_reason'
+    'tool::tests::child_path_keeps_only_absolute_existing_trusted_entries_in_original_order'
+    'tool::tests::child_runs_in_an_empty_temp_directory_not_the_home'
+    'tool::tests::npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone'
+    'tool::tests::uv_binary_swapped_during_the_lock_wait_is_refused_before_help_and_force'
+    'tool::tests::uv_force_retry_rechecks_the_sealed_cache_after_the_lock_wait'
+    'tool::tests::planted_node_exe_in_the_home_is_not_executed_by_an_npm_shim'
+    'tool::tests::npm_shim_is_refused_when_node_only_resolves_through_an_untrusted_folder'
     'tool::tests::force_flag_parser_matches_bash_rules'
     'tool::tests::e2e_all_platform_tool_items_scan_blockers_and_clean_with_exact_args'
     'tool::tests::e2e_missing_cache_missing_tool_and_changed_binary_blockers'
@@ -258,6 +282,7 @@ try {
         APPDATA = $userRoamingAppData
     }
     Invoke-LibTest -Executable $executable -Arguments @('process::tests::', '--skip', $processElevatedTest) -ExpectedTest $processStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
+    Invoke-LibTest -Executable $executable -Arguments @('process::trust::tests::') -ExpectedTest $trustStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
     Invoke-LibTest -Executable $executable -Arguments @('tool::tests::') -ExpectedTest $toolStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
     $cache = Join-Path $profile.LocalPath '.bun/install/cache'
     $blocked = Join-Path $cache 'blocked.txt'

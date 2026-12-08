@@ -10,6 +10,22 @@ use super::*;
 use crate::process::tests::fake_binary;
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 
+const TAB: char = '\t';
+
+/// Drops the private `--logs-dir=...` argument npm is given, so tests can
+/// compare the rest of the command line exactly.
+fn strip_logs_dir(log: &str) -> String {
+    log.lines()
+        .map(|line| match line.strip_prefix("ARGS=") {
+            Some(rest) if rest.starts_with("--logs-dir=") => {
+                format!("ARGS={}", rest.split_once(TAB).map_or("", |(_, tail)| tail))
+            }
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 struct FakeToolSetup {
     dir: TempDir,
     home: PathBuf,
@@ -153,6 +169,7 @@ fn unix_symlink_on_path_pointing_into_cache_is_ignored() {
 #[test]
 fn windows_cmd_shim_resolves_and_rejects_unsafe_cache_paths() {
     let setup = FakeToolSetup::new();
+    setup.install_fake("node", &[]);
     let shim = setup.bin.join("npm.cmd");
     fs::write(
         &shim,
@@ -223,6 +240,64 @@ fn outside_home_override_is_unavailable() {
     assert!(matches!(result, Err(TargetError::Unavailable(_))));
 }
 
+fn totals(bytes: u64, entries: u64) -> Totals {
+    Totals {
+        logical_bytes: bytes,
+        allocated_bytes: Some(bytes),
+        entries,
+    }
+}
+
+fn measured(bytes: u64, entries: u64) -> CacheMeasurement {
+    CacheMeasurement {
+        totals: Some(totals(bytes, entries)),
+        ..CacheMeasurement::default()
+    }
+}
+
+/// A measurement closure that returns the given results in order and then
+/// keeps returning the last one: first the pre-run baseline, then the
+/// post-run walk.
+fn measurements(
+    sequence: Vec<CacheMeasurement>,
+) -> impl Fn(&CancellationToken) -> CacheMeasurement {
+    let queue = std::cell::RefCell::new(std::collections::VecDeque::from(sequence));
+    move |_| {
+        let mut queue = queue.borrow_mut();
+        if queue.len() > 1 {
+            queue.pop_front().unwrap()
+        } else {
+            queue.front().cloned().unwrap()
+        }
+    }
+}
+
+fn evidence(target: ResolvedToolTarget, action: ToolAction, display: &str) -> ToolEvidenceSpec {
+    ToolEvidenceSpec {
+        action,
+        abs_arg_path: target.abs_arg_path,
+        abs_measured_path: target.abs_measured_path,
+        cache_display: display.to_owned(),
+        resolved_tool: target.resolved_tool,
+    }
+}
+
+fn run_with(
+    spec: &ToolEvidenceSpec,
+    env: &ToolEnv,
+    verify: impl Fn() -> Result<(), PreRunStop>,
+    measure: impl Fn(&CancellationToken) -> CacheMeasurement,
+) -> crate::live::ItemReport {
+    run_tool_cleanup(
+        spec,
+        env,
+        &CancellationToken::default(),
+        &mut |_, _| {},
+        verify,
+        measure,
+    )
+}
+
 #[test]
 fn uv_lock_timeout_triggers_single_force_retry_and_respects_older_uv_and_nonzero_exit() {
     let setup = FakeToolSetup::new();
@@ -249,57 +324,46 @@ fn uv_lock_timeout_triggers_single_force_retry_and_respects_older_uv_and_nonzero
         &CancellationToken::default(),
     )
     .unwrap();
-    let spec = ToolEvidenceSpec {
-        action: ToolAction::UvCachePrune,
-        abs_arg_path: target.abs_arg_path,
-        abs_measured_path: target.abs_measured_path,
-        cache_display: ".cache/uv".to_owned(),
-        scan_totals: Totals {
-            logical_bytes: 16384,
-            allocated_bytes: Some(16384),
-            entries: 2,
-        },
-        resolved_tool: target.resolved_tool,
-    };
-    let report = run_tool_cleanup(
+    let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
+    let report = run_with(
         &spec,
         &env,
-        &CancellationToken::default(),
-        &mut |_, _| {},
         || Ok(()),
-        |_| PostRunMeasurement {
-            totals: Some(Totals {
-                logical_bytes: 0,
-                allocated_bytes: Some(0),
-                entries: 0,
-            }),
-            ..PostRunMeasurement::default()
-        },
+        measurements(vec![measured(16384, 2), measured(0, 0)]),
     );
     assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
     assert_eq!(report.freed_bytes, Some(16384));
     let detail = report.detail.unwrap();
     assert!(detail.contains("--force"), "{detail}");
+    assert!(detail.contains("(estimate)"), "{detail}");
 
     let logged = fs::read_to_string(&setup.log).unwrap();
     let arg_lines: Vec<&str> = logged.lines().filter(|l| l.starts_with("ARGS=")).collect();
     assert_eq!(
         arg_lines,
         vec![
-            format!("ARGS=--cache-dir\t{}\tcache\tprune", cache.display()),
-            "ARGS=cache\tprune\t--help".to_owned(),
             format!(
-                "ARGS=--cache-dir\t{}\tcache\tprune\t--force",
+                "ARGS=--cache-dir{TAB}{}{TAB}cache{TAB}prune",
+                cache.display()
+            ),
+            format!("ARGS=cache{TAB}prune{TAB}--help"),
+            format!(
+                "ARGS=--cache-dir{TAB}{}{TAB}cache{TAB}prune{TAB}--force",
                 cache.display()
             ),
         ]
     );
 
-    // 2. Normal nonzero exit (even 124) does NOT trigger --force retry.
+    // 2. Normal nonzero exit (even 124) does NOT trigger --force retry, and no
+    // raw tool output reaches the detail.
     fs::write(&setup.log, "").unwrap();
     setup.install_fake(
         "uv",
-        &[("mode", "uv"), ("exit", "124"), ("stderr", "uv error\n")],
+        &[
+            ("mode", "uv"),
+            ("exit", "124"),
+            ("stderr", "uv error SECRET-TOOL-OUTPUT"),
+        ],
     );
     let target = resolve_tool_target(
         ToolAction::UvCachePrune,
@@ -308,38 +372,18 @@ fn uv_lock_timeout_triggers_single_force_retry_and_respects_older_uv_and_nonzero
         &CancellationToken::default(),
     )
     .unwrap();
-    let spec = ToolEvidenceSpec {
-        action: ToolAction::UvCachePrune,
-        abs_arg_path: target.abs_arg_path,
-        abs_measured_path: target.abs_measured_path,
-        cache_display: ".cache/uv".to_owned(),
-        scan_totals: Totals {
-            logical_bytes: 16384,
-            allocated_bytes: Some(16384),
-            entries: 2,
-        },
-        resolved_tool: target.resolved_tool,
-    };
-    let report = run_tool_cleanup(
+    let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
+    let report = run_with(
         &spec,
         &env,
-        &CancellationToken::default(),
-        &mut |_, _| {},
         || Ok(()),
-        |_| PostRunMeasurement {
-            totals: Some(Totals {
-                logical_bytes: 16384,
-                allocated_bytes: Some(16384),
-                entries: 2,
-            }),
-            ..PostRunMeasurement::default()
-        },
+        measurements(vec![measured(16384, 2), measured(16384, 2)]),
     );
     assert_eq!(report.outcome, CleanOutcome::Failed);
     assert_eq!(report.freed_bytes, Some(0));
     let detail = report.detail.unwrap();
     assert!(detail.contains("exit 124"), "{detail}");
-    assert!(detail.contains("uv error"), "{detail}");
+    assert!(!detail.contains("SECRET-TOOL-OUTPUT"), "{detail}");
     let logged = fs::read_to_string(&setup.log).unwrap();
     assert!(!logged.contains("--force"), "{logged}");
 
@@ -356,32 +400,12 @@ fn uv_lock_timeout_triggers_single_force_retry_and_respects_older_uv_and_nonzero
         &CancellationToken::default(),
     )
     .unwrap();
-    let spec = ToolEvidenceSpec {
-        action: ToolAction::UvCachePrune,
-        abs_arg_path: target.abs_arg_path,
-        abs_measured_path: target.abs_measured_path,
-        cache_display: ".cache/uv".to_owned(),
-        scan_totals: Totals {
-            logical_bytes: 8192,
-            allocated_bytes: Some(8192),
-            entries: 1,
-        },
-        resolved_tool: target.resolved_tool,
-    };
-    let report = run_tool_cleanup(
+    let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
+    let report = run_with(
         &spec,
         &env,
-        &CancellationToken::default(),
-        &mut |_, _| {},
         || Ok(()),
-        |_| PostRunMeasurement {
-            totals: Some(Totals {
-                logical_bytes: 8192,
-                allocated_bytes: Some(8192),
-                entries: 1,
-            }),
-            ..PostRunMeasurement::default()
-        },
+        measurements(vec![measured(8192, 1), measured(8192, 1)]),
     );
     assert_eq!(report.outcome, CleanOutcome::Failed);
     assert!(
@@ -392,20 +416,13 @@ fn uv_lock_timeout_triggers_single_force_retry_and_respects_older_uv_and_nonzero
     );
 }
 
-#[test]
-fn freed_bytes_never_negative_and_eacces_maps_to_needs_elevation() {
-    let setup = FakeToolSetup::new();
+fn npm_fixture(
+    setup: &FakeToolSetup,
+    cfg: &[(&str, &str)],
+) -> (ToolEnv, ToolEvidenceSpec, PathBuf) {
     let cache = setup.home.join(".npm").join("_cacache");
     fs::create_dir_all(&cache).unwrap();
-
-    setup.install_fake(
-        "npm",
-        &[
-            ("mode", "npm"),
-            ("stderr", "npm error EACCES: permission denied\n"),
-            ("exit", "1"),
-        ],
-    );
+    setup.install_fake("npm", cfg);
     let env = setup
         .env()
         .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
@@ -416,34 +433,133 @@ fn freed_bytes_never_negative_and_eacces_maps_to_needs_elevation() {
         &CancellationToken::default(),
     )
     .unwrap();
-    let spec = ToolEvidenceSpec {
-        action: ToolAction::NpmCacheClean,
-        abs_arg_path: target.abs_arg_path,
-        abs_measured_path: target.abs_measured_path,
-        cache_display: ".npm/_cacache".to_owned(),
-        scan_totals: Totals {
-            logical_bytes: 8192,
-            allocated_bytes: Some(8192),
-            entries: 1,
-        },
-        resolved_tool: target.resolved_tool,
-    };
+    let spec = evidence(target, ToolAction::NpmCacheClean, ".npm/_cacache");
+    (env, spec, cache)
+}
+
+#[test]
+fn freed_bytes_use_the_pre_run_baseline_and_are_never_negative() {
+    let setup = FakeToolSetup::new();
+    let (env, spec, _) = npm_fixture(&setup, &[("mode", "npm")]);
+
+    // The scan may have seen anything. Only the walk right before the run and
+    // the walk after it count.
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(20480, 3), measured(4096, 1)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    assert_eq!(report.freed_bytes, Some(16384));
+    let detail = report.detail.unwrap();
+    assert!(
+        detail.contains("about 16384 bytes freed (estimate)"),
+        "{detail}"
+    );
+
+    // The cache grew while the tool ran: nothing is credited, never a wrap.
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(12288, 2)]),
+    );
+    assert_eq!(report.freed_bytes, Some(0));
+
+    // A baseline that could not be measured means no figure at all.
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![
+            CacheMeasurement {
+                walk_error: Some("could not list".to_owned()),
+                ..CacheMeasurement::default()
+            },
+            measured(0, 0),
+        ]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned);
+    assert_eq!(report.freed_bytes, None);
+    assert!(!report.detail.unwrap().contains("bytes freed"));
+}
+
+#[test]
+fn baseline_is_measured_after_the_pre_run_check_and_before_the_tool_starts() {
+    let setup = FakeToolSetup::new();
+    let (env, spec, _) = npm_fixture(&setup, &[("mode", "npm")]);
+    let order = std::cell::RefCell::new(Vec::new());
     let report = run_tool_cleanup(
         &spec,
         &env,
         &CancellationToken::default(),
-        &mut |_, _| {},
-        || Ok(()),
-        |_| PostRunMeasurement {
-            totals: Some(Totals {
-                logical_bytes: 12288,
-                allocated_bytes: Some(12288),
-                entries: 1,
-            }),
-            ..PostRunMeasurement::default()
+        &mut |_, _| order.borrow_mut().push("progress"),
+        || {
+            order.borrow_mut().push("verify");
+            Ok(())
+        },
+        |_| {
+            let log_has_run = fs::read_to_string(&setup.log).is_ok_and(|log| !log.is_empty());
+            order.borrow_mut().push(if log_has_run {
+                "measure-after"
+            } else {
+                "measure-before"
+            });
+            measured(4096, 1)
         },
     );
-    assert_eq!(report.outcome, CleanOutcome::NeedsElevation);
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    assert_eq!(
+        *order.borrow(),
+        vec!["verify", "measure-before", "progress", "measure-after"]
+    );
+}
+
+#[test]
+fn needs_elevation_requires_filesystem_evidence_never_stderr_alone() {
+    let setup = FakeToolSetup::new();
+    let (env, spec, _) = npm_fixture(
+        &setup,
+        &[
+            ("mode", "npm"),
+            (
+                "stderr",
+                "npm error EACCES: permission denied SECRET-TOOL-OUTPUT",
+            ),
+            ("exit", "1"),
+        ],
+    );
+
+    // Permission-looking text with a clean walk is an ordinary failure.
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(8192, 1), measured(8192, 1)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Failed, "{report:?}");
+    assert!(report.elevation.is_none());
+    let detail = report.detail.unwrap();
+    assert!(detail.contains("npm failed (exit 1)"), "{detail}");
+    assert!(!detail.contains("SECRET-TOOL-OUTPUT"), "{detail}");
+
+    // An entry the walk found that the user cannot remove is evidence.
+    let blocked = CacheMeasurement {
+        totals: Some(totals(12288, 1)),
+        blocked_paths: vec![".npm/_cacache".to_owned()],
+        blocked_bytes: 12288,
+        blocked_exact: true,
+        permission_denied: true,
+        walk_error: None,
+    };
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(8192, 1), blocked]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::NeedsElevation, "{report:?}");
     assert_eq!(
         report.freed_bytes,
         Some(0),
@@ -452,30 +568,58 @@ fn freed_bytes_never_negative_and_eacces_maps_to_needs_elevation() {
     let elev = report.elevation.unwrap();
     assert_eq!(elev.bytes, 12288);
     assert!(elev.bytes_exact);
+    let detail = report.detail.unwrap();
+    assert!(!detail.contains("SECRET-TOOL-OUTPUT"), "{detail}");
+    assert!(detail.contains("access denied"), "{detail}");
+}
 
-    // Unrelated EACCES path outside cache does not trigger NeedsElevation.
-    let unrelated = setup.home.join(".npm/_npx/private/pkg");
-    let cap = CapturedOutput {
-        bytes: format!(
-            "npm error EACCES: permission denied, unlink {}\n",
-            unrelated.display()
-        )
-        .into_bytes(),
-        truncated: false,
-        total_bytes: 0,
-    };
-    assert!(!stderr_indicates_cache_eacces(&cap, &setup.home, &cache));
+#[test]
+fn tool_failures_report_structured_diagnostics_only() {
+    let setup = FakeToolSetup::new();
+    let (env, spec, _) = npm_fixture(
+        &setup,
+        &[
+            ("mode", "npm"),
+            ("stderr", "RAW-STDERR-TEXT"),
+            ("stdout", "RAW-STDOUT-TEXT"),
+            ("exit", "3"),
+        ],
+    );
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(4096, 1)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Failed);
+    assert_eq!(report.detail.as_deref(), Some("npm failed (exit 3)"));
+}
 
-    let related = CapturedOutput {
-        bytes: format!(
-            "npm error EACCES: permission denied, unlink {}\n",
-            cache.join("x").display()
-        )
-        .into_bytes(),
-        truncated: false,
-        total_bytes: 0,
-    };
-    assert!(stderr_indicates_cache_eacces(&related, &setup.home, &cache));
+#[test]
+fn tool_timeout_reports_a_fixed_category() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache").join("go-build");
+    fs::create_dir_all(&cache).unwrap();
+    setup.install_fake("go", &[("mode", "holder"), ("hold_secs", "30")]);
+    let env = setup
+        .env()
+        .with_timeouts(Duration::from_millis(500), Duration::from_secs(5));
+    let target = resolve_tool_target(
+        ToolAction::GoCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let spec = evidence(target, ToolAction::GoCacheClean, "go-build");
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(4096, 1)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Failed, "{report:?}");
+    assert_eq!(report.detail.as_deref(), Some("go timed out after 500ms"));
 }
 
 #[test]
@@ -603,6 +747,11 @@ fn populate_cache_file(dir: &Path, rel_file: &str, len: usize) -> PathBuf {
 
 #[cfg(windows)]
 fn install_fake_cmd_shim(setup: &FakeToolSetup, name: &str, cfg_lines: &[(&str, &str)]) -> PathBuf {
+    // npm and pnpm shims need `node`. The sibling `node.exe` is what a real
+    // install has, and what the shim is allowed to rely on.
+    if !setup.bin.join("node.exe").exists() {
+        setup.install_fake("node", &[]);
+    }
     let real_exe = setup.install_fake(&format!("{name}_shim_target"), cfg_lines);
     let shim = setup.bin.join(format!("{name}.cmd"));
     fs::write(
@@ -788,7 +937,7 @@ fn e2e_all_platform_tool_items_scan_blockers_and_clean_with_exact_args() {
         .unwrap();
     assert_eq!(dk.outcome, CleanOutcome::Skipped);
 
-    let log = fs::read_to_string(&setup.log).unwrap();
+    let log = strip_logs_dir(&fs::read_to_string(&setup.log).unwrap());
     assert!(
         !log.contains("CCS_BLOCKED_SECRET"),
         "blocked secret env var leaked:\n{log}"
@@ -1239,17 +1388,16 @@ fn e2e_windows_unsafe_batch_arg_and_access_denied_map_correctly() {
     // 2. Access denied error with remaining bytes maps to NeedsElevation + held bytes.
     let good_arg = setup.home.join("good-npm");
     let good_cacache = good_arg.join("_cacache");
-    let blocked_file = populate_cache_file(&good_cacache, "held.bin", 8192);
+    populate_cache_file(&good_cacache, "held.bin", 8192);
+    // The fake npm denies the folder to everyone while it runs, like a cache
+    // left behind by another account. The walk after the run finds it.
     install_fake_cmd_shim(
         &setup,
         "npm",
         &[
             ("mode", "npm"),
             ("exit", "1"),
-            (
-                "stderr",
-                &format!("npm error Access is denied: {}", blocked_file.display()),
-            ),
+            ("deny_dir", &good_cacache.to_string_lossy()),
         ],
     );
     let env_good = setup
@@ -1264,12 +1412,16 @@ fn e2e_windows_unsafe_batch_arg_and_access_denied_map_correctly() {
         crate::run::Confirmation::Confirmed,
         &cancel,
     );
+    // Let the temp directory be removed again.
+    let _ = std::process::Command::new("icacls")
+        .arg(&good_cacache)
+        .args(["/remove:d", "*S-1-1-0"])
+        .output();
     let row = &res_good.unwrap().items[0];
     assert_eq!(row.outcome, CleanOutcome::NeedsElevation, "{row:?}");
-    assert_eq!(row.freed_bytes, Some(0));
     assert!(clean_events.iter().any(|e| matches!(
         e,
-        crate::run::Event::NeedsElevation { item_id, bytes, .. } if item_id == "npm" && *bytes >= 8192
+        crate::run::Event::NeedsElevation { item_id, .. } if item_id == "npm"
     )));
 }
 
@@ -1352,7 +1504,7 @@ fn e2e_env_overrides_and_npm_config_discovery() {
         assert!(item.freed_bytes.unwrap_or(0) >= 4096, "{item:?}");
     }
 
-    let log = fs::read_to_string(&setup.log).unwrap();
+    let log = strip_logs_dir(&fs::read_to_string(&setup.log).unwrap());
     assert!(log.contains(&format!(
         "ARGS=--cache\t{}\tcache\tclean\t--force",
         custom_npm.display()
@@ -1368,4 +1520,471 @@ fn e2e_env_overrides_and_npm_config_discovery() {
     assert!(log.contains(&format!("ENV:GOCACHE={}", custom_go.display())));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(log.contains(&format!("ENV:HOMEBREW_CACHE={}", custom_brew.display())));
+}
+
+/// A folder that other accounts can write to: world-writable on Unix, and
+/// writable by Everyone through its access list on Windows.
+fn make_untrusted_dir(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(W)"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+fn path_of(dirs: &[&Path]) -> OsString {
+    std::env::join_paths(dirs).unwrap()
+}
+
+#[test]
+fn candidate_in_an_untrusted_folder_is_refused_with_a_reason() {
+    let setup = FakeToolSetup::new();
+    let untrusted = setup.dir.path().join("untrusted");
+    make_untrusted_dir(&untrusted);
+    setup.install_fake_in(&untrusted, "go", &[]);
+
+    let only_untrusted =
+        ToolEnv::for_test(setup.home.clone()).with_var("PATH", path_of(&[&untrusted]));
+    let reason = resolve_tool_executable("go", &only_untrusted, &[]).unwrap_err();
+    assert!(reason.starts_with("go was refused:"), "{reason}");
+
+    // A trusted folder later on PATH still wins; the untrusted one is skipped.
+    let trusted = setup.install_fake("go", &[]);
+    let both =
+        ToolEnv::for_test(setup.home.clone()).with_var("PATH", path_of(&[&untrusted, &setup.bin]));
+    let resolved = resolve_tool_executable("go", &both, &[]).unwrap();
+    assert_eq!(resolved.canonical, fs::canonicalize(trusted).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn setuid_tool_is_refused_by_resolution() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    let exe = setup.install_fake("go", &[]);
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o4755)).unwrap();
+    let reason = resolve_tool_executable("go", &setup.env(), &[]).unwrap_err();
+    assert!(reason.contains("setuid or setgid"), "{reason}");
+}
+
+#[test]
+fn child_path_keeps_only_absolute_existing_trusted_entries_in_original_order() {
+    let setup = FakeToolSetup::new();
+    let second = setup.dir.path().join("bin2");
+    fs::create_dir_all(&second).unwrap();
+    let untrusted = setup.dir.path().join("untrusted");
+    make_untrusted_dir(&untrusted);
+    let missing = setup.dir.path().join("missing");
+
+    let cache = setup.home.join(".cache").join("go-build");
+    fs::create_dir_all(&cache).unwrap();
+    setup.install_fake("go", &[("empty_dir", &cache.to_string_lossy())]);
+
+    let path = path_of(&[
+        Path::new("rel"),
+        Path::new(""),
+        Path::new("."),
+        &untrusted,
+        &setup.bin,
+        &missing,
+        &second,
+    ]);
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path)
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(5));
+    let target = resolve_tool_target(
+        ToolAction::GoCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+    let spec = evidence(target, ToolAction::GoCacheClean, "go-build");
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(0, 0)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+
+    let logged = fs::read_to_string(&setup.log).unwrap();
+    let child_path = logged
+        .lines()
+        .find_map(|line| line.strip_prefix("ENV:PATH="))
+        .expect("the tool logged its PATH");
+    assert_eq!(
+        std::env::split_paths(child_path).collect::<Vec<_>>(),
+        vec![setup.bin.clone(), second.clone()],
+        "{child_path}"
+    );
+}
+
+#[test]
+fn child_runs_in_an_empty_temp_directory_not_the_home() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache").join("go-build");
+    fs::create_dir_all(&cache).unwrap();
+    // Anything in the home must stay invisible to the child.
+    fs::write(setup.home.join("package.json"), b"{}").unwrap();
+    setup.install_fake("go", &[]);
+    let env = setup.env();
+    let target = resolve_tool_target(
+        ToolAction::GoCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let spec = evidence(target, ToolAction::GoCacheClean, "go-build");
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(4096, 1)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    let logged = fs::read_to_string(&setup.log).unwrap();
+    let cwd = logged
+        .lines()
+        .find_map(|line| line.strip_prefix("CWD="))
+        .expect("the tool logged its working directory");
+    assert!(!Path::new(cwd).starts_with(&setup.home), "{cwd}");
+    assert!(
+        logged.lines().any(|line| line == "CWD_ENTRIES=0"),
+        "{logged}"
+    );
+    assert!(!Path::new(cwd).exists(), "{cwd}");
+}
+
+#[test]
+fn npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone() {
+    let setup = FakeToolSetup::new();
+    let custom_npm = setup.home.join("custom-npm");
+    fs::create_dir_all(custom_npm.join("_cacache")).unwrap();
+    // The default logs folder and one a user .npmrc would configure. npm
+    // prunes whichever it uses on every start.
+    let default_logs = setup.home.join(".npm").join("_logs");
+    let rc_logs = setup.home.join("rc-logs");
+    for dir in [&default_logs, &rc_logs] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("old-debug-0.log"), b"keep me").unwrap();
+    }
+    let report_file = setup.dir.path().join("logs.report");
+    setup.install_fake(
+        "npm",
+        &[
+            ("mode", "npm"),
+            ("npm_config_cache", &custom_npm.to_string_lossy()),
+            ("npmrc_logs_dir", &rc_logs.to_string_lossy()),
+            ("logs_report", &report_file.to_string_lossy()),
+        ],
+    );
+    let env = setup.env();
+
+    // Scan: discovery asks npm for its cache with no override set.
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        target.abs_arg_path, custom_npm,
+        "discovery result was not used"
+    );
+    for dir in [&default_logs, &rc_logs] {
+        assert!(
+            dir.join("old-debug-0.log").exists(),
+            "discovery pruned {}",
+            dir.display()
+        );
+    }
+
+    // Clean: the same private logs folder rule holds for the real run.
+    let spec = evidence(target, ToolAction::NpmCacheClean, "custom-npm/_cacache");
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(0, 0)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    for dir in [&default_logs, &rc_logs] {
+        assert!(
+            dir.join("old-debug-0.log").exists(),
+            "cleanup pruned {}",
+            dir.display()
+        );
+    }
+
+    let reported = fs::read_to_string(&report_file).unwrap();
+    let logs_dirs: Vec<&str> = reported
+        .lines()
+        .filter_map(|line| line.strip_prefix("LOGS_DIR="))
+        .collect();
+    assert_eq!(logs_dirs.len(), 2, "{reported}");
+    assert_ne!(logs_dirs[0], logs_dirs[1], "{reported}");
+    for dir in &logs_dirs {
+        let dir = Path::new(dir);
+        assert!(!dir.starts_with(&setup.home), "{}", dir.display());
+        assert!(!dir.exists(), "{} was not removed", dir.display());
+    }
+    assert!(
+        reported
+            .lines()
+            .filter(|line| line.starts_with("LOGS_DIR_ENTRIES_AT_START="))
+            .all(|line| line == "LOGS_DIR_ENTRIES_AT_START=0"),
+        "{reported}"
+    );
+}
+
+#[test]
+fn uv_binary_swapped_during_the_lock_wait_is_refused_before_help_and_force() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache").join("uv");
+    fs::create_dir_all(&cache).unwrap();
+    let uv = setup.install_fake(
+        "uv",
+        &[
+            ("mode", "uv"),
+            ("uv_lock", "1"),
+            ("empty_dir", &cache.to_string_lossy()),
+        ],
+    );
+    let env = setup
+        .env()
+        .with_var("UV_CACHE_DIR", cache.as_os_str())
+        .with_var("CLEANCODESHIT_UV_LOCK_TIMEOUT", "2");
+    let target = resolve_tool_target(
+        ToolAction::UvCachePrune,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
+
+    // Replace the file once the first (locked) attempt is running.
+    let log = setup.log.clone();
+    let swap_dir = setup.dir.path().join("swap");
+    let swapper = {
+        let uv = uv.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if fs::read_to_string(&log).is_ok_and(|text| text.contains("ARGS=")) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fs::create_dir_all(&swap_dir).unwrap();
+            let replacement = swap_dir.join("uv-new");
+            fs::copy(&uv, &replacement).unwrap();
+            fs::rename(&uv, swap_dir.join("uv-old")).unwrap();
+            fs::rename(&replacement, &uv).unwrap();
+        })
+    };
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(8192, 1), measured(8192, 1)]),
+    );
+    swapper.join().unwrap();
+    assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
+    assert!(
+        report.detail.unwrap().contains("changed since the scan"),
+        "the swapped binary was not refused"
+    );
+    let logged = fs::read_to_string(&setup.log).unwrap();
+    let launches = logged.lines().filter(|l| l.starts_with("ARGS=")).count();
+    assert_eq!(launches, 1, "only the first launch may run:\n{logged}");
+}
+
+#[test]
+fn uv_force_retry_rechecks_the_sealed_cache_after_the_lock_wait() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache").join("uv");
+    fs::create_dir_all(&cache).unwrap();
+    setup.install_fake(
+        "uv",
+        &[
+            ("mode", "uv"),
+            ("uv_lock", "1"),
+            ("empty_dir", &cache.to_string_lossy()),
+        ],
+    );
+    let env = setup
+        .env()
+        .with_var("UV_CACHE_DIR", cache.as_os_str())
+        .with_var("CLEANCODESHIT_UV_LOCK_TIMEOUT", "1");
+    let target = resolve_tool_target(
+        ToolAction::UvCachePrune,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
+
+    // The cache folders pass the check before the first launch and fail it
+    // after the wait, as if a parent had been swapped meanwhile.
+    let calls = std::cell::Cell::new(0);
+    let report = run_with(
+        &spec,
+        &env,
+        || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Ok(())
+            } else {
+                Err(PreRunStop::Skip(
+                    "cache folder changed since the scan".to_owned(),
+                ))
+            }
+        },
+        measurements(vec![measured(8192, 1), measured(8192, 1)]),
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
+    let logged = fs::read_to_string(&setup.log).unwrap();
+    assert!(!logged.contains("--force"), "{logged}");
+}
+
+#[cfg(unix)]
+#[test]
+fn script_whose_interpreter_is_not_on_the_trusted_path_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    let script = setup.bin.join("npm");
+    fs::write(&script, "#!/usr/bin/env node\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = setup.env();
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env.clone()
+            .with_var("npm_config_cache", setup.home.join(".npm").as_os_str()),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(reason.contains("needs node"), "{reason}");
+
+    // With a trusted `node` on PATH the same script is accepted.
+    setup.install_fake("node", &[]);
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env.with_var("npm_config_cache", setup.home.join(".npm").as_os_str()),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+
+    // A node that only exists in an untrusted folder does not count.
+    let untrusted = setup.dir.path().join("untrusted");
+    make_untrusted_dir(&untrusted);
+    setup.install_fake_in(&untrusted, "node", &[]);
+    fs::remove_file(setup.bin.join("node")).unwrap();
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&setup.bin, &untrusted]))
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(reason.contains("needs node"), "{reason}");
+    assert!(reason.contains("refused"), "{reason}");
+}
+
+#[cfg(windows)]
+#[test]
+fn planted_node_exe_in_the_home_is_not_executed_by_an_npm_shim() {
+    let setup = FakeToolSetup::new();
+    let trusted_log = setup.dir.path().join("trusted-node.log");
+    let planted_log = setup.dir.path().join("planted-node.log");
+    // The real node.exe sits next to the shim, as in an installed Node.
+    setup.install_fake_in(
+        &setup.bin,
+        "node",
+        &[("log", &trusted_log.to_string_lossy())],
+    );
+    // A node.exe planted in the home, where cmd.exe would look first if the
+    // child started there.
+    setup.install_fake_in(
+        &setup.home,
+        "node",
+        &[("log", &planted_log.to_string_lossy())],
+    );
+    fs::write(setup.bin.join("npm.cmd"), "@echo off\r\nnode %*\r\n").unwrap();
+
+    let cache = setup.home.join(".npm");
+    fs::create_dir_all(cache.join("_cacache")).unwrap();
+    let env = setup.env().with_var("npm_config_cache", cache.as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+    let spec = evidence(target, ToolAction::NpmCacheClean, ".npm/_cacache");
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(4096, 1)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    assert!(trusted_log.exists(), "the trusted node.exe never ran");
+    assert!(
+        !planted_log.exists(),
+        "the planted node.exe in the home was executed"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn npm_shim_is_refused_when_node_only_resolves_through_an_untrusted_folder() {
+    let setup = FakeToolSetup::new();
+    fs::write(setup.bin.join("npm.cmd"), "@echo off\r\nnode %*\r\n").unwrap();
+    let untrusted = setup.dir.path().join("untrusted");
+    make_untrusted_dir(&untrusted);
+    setup.install_fake_in(&untrusted, "node", &[]);
+
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&setup.bin, &untrusted]))
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(reason.contains("needs node"), "{reason}");
+    assert!(reason.contains("refused"), "{reason}");
 }

@@ -184,6 +184,14 @@ impl fmt::Debug for Principal {
     }
 }
 
+impl Principal {
+    /// The raw SID bytes, for comparing against the owners and trustees of
+    /// access lists. They are never logged.
+    pub(crate) fn sid_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 impl Principal {
     /// A stand-in account for tests that never ask Windows who is running.

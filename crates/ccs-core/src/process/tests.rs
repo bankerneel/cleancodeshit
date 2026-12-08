@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread;
@@ -56,7 +57,17 @@ fn log_invocation(cfg: &HashMap<String, String>) {
         let cwd = env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         writeln!(f, "ARGS={}", args.join("\t")).unwrap();
         writeln!(f, "CWD={cwd}").unwrap();
+        let cwd_entries = fs::read_dir(&cwd).map(|d| d.count()).unwrap_or(usize::MAX);
+        writeln!(f, "CWD_ENTRIES={cwd_entries}").unwrap();
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(value) = line.strip_prefix("NoNewPrivs:") {
+                    writeln!(f, "NO_NEW_PRIVS={}", value.trim()).unwrap();
+                }
+            }
+        }
         for key in [
+            "PATH",
             "CCS_SAFE_KEEP",
             "CCS_BLOCKED_SECRET",
             "CARGO_HOME",
@@ -79,12 +90,41 @@ fn log_invocation(cfg: &HashMap<String, String>) {
     }
 }
 
+fn mark_ready(cfg: &HashMap<String, String>) {
+    if let Some(flag_path) = cfg.get("ready") {
+        fs::write(flag_path, b"ready").unwrap();
+    }
+}
+
+fn wait_for_ready(cfg: &HashMap<String, String>) {
+    if let Some(flag_path) = cfg.get("ready") {
+        for _ in 0..500 {
+            if PathBuf::from(flag_path).exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn deny_dir(cfg: &HashMap<String, String>) {
+    #[cfg(windows)]
+    if let Some(dir) = cfg.get("deny_dir") {
+        let root = env::var("SystemRoot").unwrap_or_else(|_| "C:/Windows".to_owned());
+        let icacls = PathBuf::from(root).join("System32").join("icacls.exe");
+        let _ = Command::new(icacls).arg(dir).arg("/deny").arg("*S-1-1-0:(OI)(CI)(RD)").output();
+    }
+    #[cfg(not(windows))]
+    let _ = cfg;
+}
+
 fn hold_forever(cfg: &HashMap<String, String>) -> ! {
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
         if let Some(sock) = cfg.get("unix_sock") {
             let _stream = UnixStream::connect(sock).unwrap();
+            mark_ready(cfg);
             loop {
                 thread::sleep(Duration::from_secs(60));
             }
@@ -103,11 +143,13 @@ fn hold_forever(cfg: &HashMap<String, String>) -> ! {
             if let Some(flag_path) = cfg.get("win_ready") {
                 fs::write(flag_path, b"ready").unwrap();
             }
+            mark_ready(cfg);
             loop {
                 thread::sleep(Duration::from_secs(60));
             }
         }
     }
+    mark_ready(cfg);
     loop {
         thread::sleep(Duration::from_secs(60));
     }
@@ -141,6 +183,13 @@ fn main() {
     if mode == "grandchild" {
         hold_forever(&cfg);
     }
+    if mode == "holder" {
+        // Hold the inherited pipes open for a while, then exit on our own.
+        let secs: u64 = cfg.get("hold_secs").and_then(|s| s.parse().ok()).unwrap_or(8);
+        mark_ready(&cfg);
+        thread::sleep(Duration::from_secs(secs));
+        return;
+    }
     log_invocation(&cfg);
     if mode == "tree_hang" {
         let exe = env::current_exe().unwrap();
@@ -157,6 +206,25 @@ fn main() {
         }
         let mut child = cmd.spawn().unwrap();
         let _ = child.wait();
+        return;
+    }
+    if mode == "wrapper_exit" || mode == "escape_exit" {
+        // Start a descendant, wait until it is up, then exit without it.
+        let exe = env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.env("CCS_TEST_MODE", if mode == "escape_exit" { "holder" } else { "grandchild" });
+        for (k, v) in &cfg {
+            if matches!(k.as_str(), "unix_sock" | "win_lock" | "win_ready" | "ready" | "hold_secs") {
+                cmd.env(format!("CCS_TEST_{}", k.to_ascii_uppercase()), v);
+            }
+        }
+        #[cfg(unix)]
+        if mode == "escape_exit" {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let _child = cmd.spawn().unwrap();
+        wait_for_ready(&cfg);
         return;
     }
     if mode == "noisy" {
@@ -179,11 +247,34 @@ fn main() {
         return;
     }
     let args: Vec<String> = env::args().skip(1).collect();
-    if mode == "npm" && args == ["--logs-max=0", "--update-notifier=false", "--timing=false", "config", "get", "cache"] {
-        if let Some(cache) = cfg.get("npm_config_cache") {
-            println!("{cache}");
+    deny_dir(&cfg);
+    if mode == "npm" {
+        // Emulate npm pruning its logs directory on every start: the one given
+        // by --logs-dir, otherwise the one a user .npmrc would name.
+        let logs_dir = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--logs-dir=").map(str::to_owned))
+            .or_else(|| cfg.get("npmrc_logs_dir").cloned());
+        if let Some(dir) = &logs_dir {
+            if let Some(report) = cfg.get("logs_report") {
+                let seen = fs::read_dir(dir).map(|d| d.count()).unwrap_or(usize::MAX);
+                let mut f = OpenOptions::new().create(true).append(true).open(report).unwrap();
+                writeln!(f, "LOGS_DIR={dir}").unwrap();
+                writeln!(f, "LOGS_DIR_ENTRIES_AT_START={seen}").unwrap();
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
-        return;
+        let discovery = args.iter().any(|a| a == "config") && args.iter().any(|a| a == "get");
+        if discovery {
+            if let Some(cache) = cfg.get("npm_config_cache") {
+                println!("{cache}");
+            }
+            return;
+        }
     }
     if mode == "pnpm" && args.len() == 4 && args[0] == "--store-dir" && args[2] == "store" && args[3] == "path" {
         let store = PathBuf::from(&args[1]).join("v10");
@@ -323,7 +414,6 @@ fn captures_bounded_output_and_inherits_only_allowlisted_env() {
     let spec = ProcessSpec {
         executable: fake_binary().to_path_buf(),
         args: vec![OsString::from("one"), OsString::from("two words")],
-        cwd: dir.path().to_path_buf(),
         env,
         timeout: Duration::from_secs(10),
         max_capture_bytes: 4096,
@@ -333,6 +423,7 @@ fn captures_bounded_output_and_inherits_only_allowlisted_env() {
         code,
         stdout,
         stderr,
+        ..
     } = exit
     else {
         panic!("expected normal exit, got {exit:?}");
@@ -343,7 +434,7 @@ fn captures_bounded_output_and_inherits_only_allowlisted_env() {
     assert_eq!(stdout.bytes.len(), 4096);
     assert!(stdout.bytes.iter().all(|&b| b == b'A'));
 
-    let tail = sanitize_stderr_tail(&stderr, 60);
+    let tail = sanitize_text(&String::from_utf8_lossy(&stderr.bytes), 60);
     assert!(tail.ends_with("TAIL_ERROR"), "{tail}");
     assert!(!tail.contains('\x1b'), "{tail}");
     assert!(!tail.contains('\n'), "{tail}");
@@ -371,7 +462,6 @@ fn env_clear_prevents_inheriting_unlisted_parent_env() {
     let spec = ProcessSpec {
         executable: fake_binary().to_path_buf(),
         args: vec![],
-        cwd: dir.path().to_path_buf(),
         env,
         timeout: Duration::from_secs(10),
         max_capture_bytes: MAX_OUTPUT_BYTES,
@@ -435,13 +525,12 @@ fn timeout_kills_entire_process_tree() {
     let spec = ProcessSpec {
         executable: fake_binary().to_path_buf(),
         args: vec![],
-        cwd: dir.path().to_path_buf(),
         env,
         timeout: Duration::from_millis(600),
         max_capture_bytes: MAX_OUTPUT_BYTES,
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
-    assert!(matches!(exit, ProcessExit::TimedOut { .. }), "{exit:?}");
+    assert!(matches!(exit, ProcessExit::TimedOut), "{exit:?}");
 
     #[cfg(unix)]
     {
@@ -525,7 +614,6 @@ fn cancellation_kills_entire_process_tree() {
     let spec = ProcessSpec {
         executable: fake_binary().to_path_buf(),
         args: vec![],
-        cwd: dir.path().to_path_buf(),
         env,
         timeout: Duration::from_secs(30),
         max_capture_bytes: MAX_OUTPUT_BYTES,
@@ -579,7 +667,6 @@ fn windows_batch_scripts_reject_unsafe_cmd_characters() {
         let spec = ProcessSpec {
             executable: shim.clone(),
             args: vec![OsString::from("--cache"), OsString::from(bad)],
-            cwd: dir.path().to_path_buf(),
             env: base_env(&[]),
             timeout: Duration::from_secs(5),
             max_capture_bytes: MAX_OUTPUT_BYTES,
@@ -597,7 +684,6 @@ fn windows_batch_scripts_reject_unsafe_cmd_characters() {
             OsString::from("--cache"),
             OsString::from(dir.path().to_str().unwrap()),
         ],
-        cwd: dir.path().to_path_buf(),
         env: base_env(&[]),
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
@@ -608,11 +694,9 @@ fn windows_batch_scripts_reject_unsafe_cmd_characters() {
 
 #[test]
 fn relative_executable_is_refused() {
-    let dir = TempDir::new().unwrap();
     let spec = ProcessSpec {
         executable: PathBuf::from("npm"),
         args: vec![],
-        cwd: dir.path().to_path_buf(),
         env: vec![],
         timeout: Duration::from_secs(1),
         max_capture_bytes: MAX_OUTPUT_BYTES,
@@ -629,11 +713,9 @@ fn refuses_elevated_process() {
     if let Some(out) = std::env::var_os("CCS_TEST_FAKE_BINARY_OUT") {
         fs::copy(exe, out).expect("export fake helper binary for standard-user CI");
     }
-    let dir = TempDir::new().unwrap();
     let spec = ProcessSpec {
         executable: exe.to_path_buf(),
         args: vec![],
-        cwd: dir.path().to_path_buf(),
         env: vec![],
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
@@ -642,4 +724,278 @@ fn refuses_elevated_process() {
         run(&spec, &CancellationToken::default()),
         Err(ProcessError::Elevated)
     ));
+}
+
+fn temp_root() -> PathBuf {
+    std::fs::canonicalize(std::env::temp_dir()).unwrap()
+}
+
+#[test]
+fn child_runs_in_an_empty_private_directory_that_is_removed_afterwards() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("cwd.log");
+    let spec = ProcessSpec {
+        executable: fake_binary().to_path_buf(),
+        args: vec![],
+        env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
+        timeout: Duration::from_secs(10),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+    };
+    let exit = run(&spec, &CancellationToken::default()).unwrap();
+    assert!(matches!(exit, ProcessExit::Exited { code: Some(0), .. }));
+
+    let logged = fs::read_to_string(&log).unwrap();
+    let cwd = logged
+        .lines()
+        .find_map(|line| line.strip_prefix("CWD="))
+        .expect("child logged its working directory");
+    let cwd = PathBuf::from(cwd);
+    assert!(
+        logged.lines().any(|line| line == "CWD_ENTRIES=0"),
+        "working directory was not empty: {logged}"
+    );
+    let canonical_parent = fs::canonicalize(cwd.parent().unwrap()).unwrap();
+    assert_eq!(canonical_parent, temp_root(), "{cwd:?}");
+    assert_ne!(cwd, std::env::current_dir().unwrap());
+    assert!(!cwd.exists(), "private directory was not removed: {cwd:?}");
+}
+
+#[test]
+fn private_directories_are_unique_and_empty() {
+    let first = PrivateDir::create().unwrap();
+    let second = PrivateDir::create().unwrap();
+    assert_ne!(first.path(), second.path());
+    assert_eq!(fs::read_dir(first.path()).unwrap().count(), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(first.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+    }
+    let path = first.path().to_path_buf();
+    drop(first);
+    assert!(!path.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_child_has_no_new_privs_set() {
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("nnp.log");
+    let spec = ProcessSpec {
+        executable: fake_binary().to_path_buf(),
+        args: vec![],
+        env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
+        timeout: Duration::from_secs(10),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+    };
+    run(&spec, &CancellationToken::default()).unwrap();
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.lines().any(|line| line == "NO_NEW_PRIVS=1"),
+        "{logged}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn setuid_executable_is_refused_before_it_is_spawned() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("never.log");
+    let exe = dir.path().join("tool");
+    fs::copy(fake_binary(), &exe).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o4755)).unwrap();
+    let spec = ProcessSpec {
+        executable: exe,
+        args: vec![],
+        env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
+        timeout: Duration::from_secs(5),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+    };
+    let error = run(&spec, &CancellationToken::default()).unwrap_err();
+    assert!(
+        matches!(error, ProcessError::UntrustedExecutable(_)),
+        "{error:?}"
+    );
+    assert!(!log.exists(), "the refused tool ran");
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_in_a_world_writable_folder_is_refused_before_it_is_spawned() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let open = dir.path().join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+    let log = dir.path().join("never.log");
+    let exe = open.join("tool");
+    fs::copy(fake_binary(), &exe).unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let spec = ProcessSpec {
+        executable: exe,
+        args: vec![],
+        env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
+        timeout: Duration::from_secs(5),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+    };
+    let error = run(&spec, &CancellationToken::default()).unwrap_err();
+    assert!(
+        matches!(error, ProcessError::UntrustedExecutable(_)),
+        "{error:?}"
+    );
+    assert!(!log.exists(), "the refused tool ran");
+}
+
+#[test]
+fn wrapper_that_spawns_a_grandchild_and_exits_leaves_nothing_running() {
+    let dir = TempDir::new().unwrap();
+    let ready = dir.path().join("wrapper.ready");
+    let mut env = base_env(&[
+        ("CCS_TEST_MODE", "wrapper_exit"),
+        ("CCS_TEST_READY", ready.to_str().unwrap()),
+    ]);
+
+    #[cfg(unix)]
+    let accepted = {
+        use std::os::unix::net::UnixListener;
+        let sock = dir.path().join("wrapper.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        env.push((
+            OsString::from("CCS_TEST_UNIX_SOCK"),
+            sock.as_os_str().to_os_string(),
+        ));
+        thread::spawn(move || listener.accept().unwrap().0)
+    };
+    #[cfg(windows)]
+    let lock_path = {
+        let lock = dir.path().join("wrapper.lock");
+        env.push((
+            OsString::from("CCS_TEST_WIN_LOCK"),
+            lock.as_os_str().to_os_string(),
+        ));
+        lock
+    };
+
+    let spec = ProcessSpec {
+        executable: fake_binary().to_path_buf(),
+        args: vec![],
+        env,
+        timeout: Duration::from_secs(20),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+    };
+    let exit = run(&spec, &CancellationToken::default()).unwrap();
+    assert!(
+        matches!(exit, ProcessExit::Exited { code: Some(0), .. }),
+        "{exit:?}"
+    );
+    assert!(ready.exists(), "the grandchild never started");
+
+    #[cfg(unix)]
+    assert_unix_peer_closed(accepted.join().unwrap());
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if fs::OpenOptions::new().write(true).open(&lock_path).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            fs::OpenOptions::new().write(true).open(&lock_path).is_ok(),
+            "the grandchild survived its wrapper"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pipe_holder_that_left_the_group_does_not_hang_the_run_past_the_deadline() {
+    let dir = TempDir::new().unwrap();
+    let ready = dir.path().join("escape.ready");
+    let env = base_env(&[
+        ("CCS_TEST_MODE", "escape_exit"),
+        ("CCS_TEST_READY", ready.to_str().unwrap()),
+        ("CCS_TEST_HOLD_SECS", "9"),
+    ]);
+    let spec = ProcessSpec {
+        executable: fake_binary().to_path_buf(),
+        args: vec![],
+        env,
+        timeout: Duration::from_secs(30),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+    };
+    let started = Instant::now();
+    let exit = run(&spec, &CancellationToken::default()).unwrap();
+    let took = started.elapsed();
+    assert!(
+        matches!(exit, ProcessExit::Exited { code: Some(0), .. }),
+        "{exit:?}"
+    );
+    assert!(ready.exists(), "the escaped descendant never started");
+    assert!(
+        took < DRAIN_DEADLINE + Duration::from_secs(4),
+        "run waited {took:?} for a pipe holder that left the group"
+    );
+}
+
+/// A pipe that never reaches end of file, like one held open by a process
+/// outside the group. Works on every platform.
+struct StuckPipe {
+    chunks: Vec<&'static [u8]>,
+}
+
+impl PollRead for StuckPipe {
+    fn poll_read(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<PipeStep> {
+        if let Some(chunk) = self.chunks.pop() {
+            buf[..chunk.len()].copy_from_slice(chunk);
+            return Ok(PipeStep::Data(chunk.len()));
+        }
+        thread::sleep(wait.min(Duration::from_millis(10)));
+        Ok(PipeStep::Idle)
+    }
+}
+
+#[test]
+fn drain_stops_at_its_deadline_and_keeps_what_it_read() {
+    let drain = Drain::spawn(
+        StuckPipe {
+            chunks: vec![b"second ", b"first "],
+        },
+        1024,
+    );
+    let started = Instant::now();
+    let captured = drain.finish(Instant::now() + Duration::from_millis(300));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(captured.bytes, b"first second ");
+    assert_eq!(captured.total_bytes, 13);
+}
+
+#[test]
+fn drain_returns_as_soon_as_the_pipe_reaches_end_of_file() {
+    struct Finite(Vec<&'static [u8]>);
+    impl PollRead for Finite {
+        fn poll_read(&mut self, buf: &mut [u8], _wait: Duration) -> io::Result<PipeStep> {
+            match self.0.pop() {
+                Some(chunk) => {
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    Ok(PipeStep::Data(chunk.len()))
+                }
+                None => Ok(PipeStep::Eof),
+            }
+        }
+    }
+    let drain = Drain::spawn(Finite(vec![b"done"]), 1024);
+    let started = Instant::now();
+    let captured = drain.finish(Instant::now() + Duration::from_secs(30));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(captured.bytes, b"done");
 }

@@ -60,7 +60,7 @@ use windows_sys::Win32::Foundation::{
 
 use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
-use crate::tool::{PostRunMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
+use crate::tool::{CacheMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
 use crate::walker;
 use crate::windows_fs::{
     CleanLock, Directory, DirectoryEntry, Entries, EntryKind, EntryMetadata, FileIdentity, FsError,
@@ -482,11 +482,11 @@ impl Windows {
         &self,
         tool: &ToolBinding,
         cancel: &CancellationToken,
-    ) -> PostRunMeasurement {
+    ) -> CacheMeasurement {
         if tool.measured_rel.is_empty() {
-            return PostRunMeasurement {
+            return CacheMeasurement {
                 walk_error: Some("invalid bound cache path".to_owned()),
-                ..PostRunMeasurement::default()
+                ..CacheMeasurement::default()
             };
         }
         let mut current: Option<Directory> = None;
@@ -500,22 +500,22 @@ impl Windows {
                         && let Some(expected_id) = tool.measured_binding.identities.get(idx)
                         && dir.identity() != *expected_id
                     {
-                        return PostRunMeasurement {
+                        return CacheMeasurement {
                             walk_error: Some(
                                 "a parent directory changed identity during tool run".to_owned(),
                             ),
-                            ..PostRunMeasurement::default()
+                            ..CacheMeasurement::default()
                         };
                     }
                     current = Some(dir);
                 }
                 Err(error) => {
                     return match classify(&error) {
-                        Refusal::Gone => PostRunMeasurement {
+                        Refusal::Gone => CacheMeasurement {
                             totals: Some(Totals::default()),
-                            ..PostRunMeasurement::default()
+                            ..CacheMeasurement::default()
                         },
-                        Refusal::Denied => PostRunMeasurement {
+                        Refusal::Denied => CacheMeasurement {
                             totals: None,
                             blocked_paths: vec![join_display(
                                 tool.measured_rel[..=idx].iter().map(OsString::as_os_str),
@@ -525,18 +525,18 @@ impl Windows {
                             permission_denied: true,
                             walk_error: Some(error.to_string()),
                         },
-                        _ => PostRunMeasurement {
+                        _ => CacheMeasurement {
                             walk_error: Some(error.to_string()),
-                            ..PostRunMeasurement::default()
+                            ..CacheMeasurement::default()
                         },
                     };
                 }
             }
         }
         let Some(leaf_dir) = current else {
-            return PostRunMeasurement {
+            return CacheMeasurement {
                 walk_error: Some("missing cache directory handle".to_owned()),
-                ..PostRunMeasurement::default()
+                ..CacheMeasurement::default()
             };
         };
         let directory = leaf_dir.with_cancel(cancel);
@@ -551,7 +551,7 @@ impl Windows {
                 .totals
                 .allocated_bytes
                 .unwrap_or(report.totals.logical_bytes);
-            return PostRunMeasurement {
+            return CacheMeasurement {
                 totals: None,
                 blocked_paths: if denied {
                     vec![tool.spec.cache_display.clone()]
@@ -565,18 +565,18 @@ impl Windows {
             };
         }
         if report.skipped > 0 {
-            return PostRunMeasurement {
+            return CacheMeasurement {
                 totals: None,
                 walk_error: Some(format!(
                     "{} protected or skipped entries remain unmeasured",
                     report.skipped
                 )),
-                ..PostRunMeasurement::default()
+                ..CacheMeasurement::default()
             };
         }
-        PostRunMeasurement {
+        CacheMeasurement {
             totals: Some(report.totals),
-            ..PostRunMeasurement::default()
+            ..CacheMeasurement::default()
         }
     }
 }
