@@ -14,6 +14,12 @@ on:
   # them, and uploads them as workflow artifacts only. It never creates a
   # release. Only a pushed pre-release tag, such as v2.0.0-alpha.1, publishes.
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and upload preview artifacts only (never creates a release)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -276,8 +282,11 @@ jobs:
           if ($line -ne "cleancodeshit $env:VERSION") { throw "Unexpected version line: $line" }
           $help = (& $exe --help | Out-String)
           if (-not $help.StartsWith("cleancodeshit $env:VERSION")) { throw 'The help does not start with the version line.' }
+          $ErrorActionPreference = 'Continue'
           & $exe --definitely-not-an-option 2>$null
-          if ($LASTEXITCODE -ne 2) { throw "A bad option exited $LASTEXITCODE instead of 2." }
+          $badCode = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($badCode -ne 2) { throw "A bad option exited $badCode instead of 2." }
       - name: Package the ZIP
         shell: pwsh
         env:
@@ -386,7 +395,8 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP 'ccs-install\bin'
           # The stamped installer from the release, offline, with the user PATH
           # left alone. Checksums are verified against the real SHA256SUMS.
-          & .\dist\install.ps1 -Source (Resolve-Path dist).Path -InstallDir $dir -NoPath
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\dist\install.ps1 -Source (Resolve-Path dist).Path -InstallDir $dir -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited $LASTEXITCODE." }
           $line = (& (Join-Path $dir 'cleancodeshit.exe') --version | Out-String).Trim()
           if ($line -ne "cleancodeshit $version") { throw "Installed version line: $line" }
           $short = (& (Join-Path $dir 'ccsh.exe') --help | Out-String)
@@ -398,7 +408,8 @@ jobs:
             if ($zone) { throw "$name carries a Mark of the Web." }
           }
           "No Zone.Identifier stream on the installed files; they ran without a prompt." >> $env:GITHUB_STEP_SUMMARY
-          & .\dist\install.ps1 -Uninstall -InstallDir $dir -NoPath
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\dist\install.ps1 -Uninstall -InstallDir $dir -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall exited $LASTEXITCODE." }
           if (Test-Path -LiteralPath $dir) { throw 'Uninstall left the install folder.' }
 
   windows-attest:
