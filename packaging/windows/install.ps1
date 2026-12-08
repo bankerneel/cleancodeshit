@@ -125,411 +125,303 @@ $LogNamePattern = '^cleancodeshit-\d{8}-\d{6}\.[0-9a-z]{6}$'
 $WriteMask = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 0x10000000
 $script:TrustedSids = $null
 
-$NativeSource = @'
-using System;
-using System.ComponentModel;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Security.Cryptography;
-using Microsoft.Win32.SafeHandles;
+$script:Win32 = $null
+$script:InvalidHandle = New-Object IntPtr ([long] -1)
 
-namespace CleanCodeShit
-{
-    // A folder held open without delete sharing. While it is open the folder
-    // and every folder above it cannot be renamed, replaced or deleted.
-    public sealed class PinnedDirectory : IDisposable
-    {
-        private SafeFileHandle handle;
-        private readonly string path;
-        private readonly string identity;
+# ---- Native calls -----------------------------------------------------------
+#
+# A handful of Win32 calls are defined in memory with Reflection.Emit instead of
+# being compiled from C#. Compiling costs seconds on every run (more than 20
+# seconds on Windows PowerShell for ARM64), and this needs no compiler at all.
+# Every call takes and returns plain integers, pointers and strings.
 
-        internal PinnedDirectory(SafeFileHandle handle, string path, string identity)
-        {
-            this.handle = handle;
-            this.path = path;
-            this.identity = identity;
-        }
-
-        public string Path { get { return path; } }
-        public string Identity { get { return identity; } }
-
-        public void Dispose()
-        {
-            if (handle != null)
-            {
-                handle.Dispose();
-                handle = null;
-            }
-        }
+function Initialize-Native {
+    if ($null -ne $script:Win32) { return }
+    $assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
+        (New-Object Reflection.AssemblyName 'CleanCodeShitNative'),
+        [Reflection.Emit.AssemblyBuilderAccess]::Run)
+    $module = $assembly.DefineDynamicModule('CleanCodeShitNative')
+    $type = $module.DefineType('Win32', [Reflection.TypeAttributes] 'Public, Abstract, Sealed')
+    $import = [Runtime.InteropServices.DllImportAttribute]
+    $constructor = $import.GetConstructor([Type[]] @([string]))
+    $calls = @(
+        @('kernel32.dll', 'CreateFileW', [IntPtr], @([string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr]), $true),
+        @('kernel32.dll', 'GetFileInformationByHandle', [bool], @([IntPtr], [IntPtr]), $true),
+        @('kernel32.dll', 'SetFileInformationByHandle', [bool], @([IntPtr], [int], [IntPtr], [uint32]), $true),
+        @('kernel32.dll', 'CreateDirectoryW', [bool], @([string], [IntPtr]), $true),
+        @('kernel32.dll', 'MoveFileExW', [bool], @([string], [string], [uint32]), $true),
+        @('kernel32.dll', 'LocalFree', [IntPtr], @([IntPtr]), $false),
+        @('advapi32.dll', 'ConvertStringSecurityDescriptorToSecurityDescriptorW', [bool], @([string], [uint32], [IntPtr].MakeByRefType(), [IntPtr]), $true),
+        @('user32.dll', 'SendMessageTimeoutW', [IntPtr], @([IntPtr], [uint32], [UIntPtr], [string], [uint32], [uint32], [UIntPtr].MakeByRefType()), $false)
+    )
+    # A method with a DllImport attribute, not DefinePInvokeMethod: only this
+    # form lets SetLastError take effect, so GetLastWin32Error is reliable.
+    $fields = [Reflection.FieldInfo[]] @($import.GetField('EntryPoint'), $import.GetField('SetLastError'), $import.GetField('CharSet'))
+    foreach ($call in $calls) {
+        $method = $type.DefineMethod($call[1], [Reflection.MethodAttributes] 'Public, Static', $call[2], [Type[]] $call[3])
+        $values = [object[]] @($call[1], [bool] $call[4], [Runtime.InteropServices.CharSet]::Unicode)
+        $method.SetCustomAttribute((New-Object Reflection.Emit.CustomAttributeBuilder($constructor, [object[]] @($call[0]), $fields, $values)))
+        $method.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig)
     }
+    $script:Win32 = $type.CreateType()
+}
 
-    public static class Fs
-    {
-        private const uint GENERIC_READ = 0x80000000;
-        private const uint DELETE = 0x00010000;
-        private const uint FILE_READ_ATTRIBUTES = 0x80;
-        private const uint SYNCHRONIZE = 0x00100000;
-        private const uint FILE_SHARE_READ = 1;
-        private const uint FILE_SHARE_WRITE = 2;
-        private const uint FILE_SHARE_DELETE = 4;
-        private const uint OPEN_EXISTING = 3;
-        private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
-        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
-        private const uint ATTRIBUTE_DIRECTORY = 0x10;
-        private const uint ATTRIBUTE_REPARSE_POINT = 0x400;
-        private const int ERROR_FILE_NOT_FOUND = 2;
-        private const int ERROR_PATH_NOT_FOUND = 3;
-        private const int ERROR_ACCESS_DENIED = 5;
-        private const int ERROR_SHARING_VIOLATION = 32;
-        private const int ERROR_DIR_NOT_EMPTY = 145;
-        private const int ERROR_ALREADY_EXISTS = 183;
-        private const int FILE_DISPOSITION_INFO = 4;
-        private const uint MOVEFILE_REPLACE_EXISTING = 1;
-        private const uint MOVEFILE_WRITE_THROUGH = 8;
+function New-Win32Error([int] $Code, [string] $What) {
+    return (New-Object ComponentModel.Win32Exception($Code, $What))
+}
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ByHandleInfo
-        {
-            public uint FileAttributes;
-            public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime;
-            public System.Runtime.InteropServices.ComTypes.FILETIME LastAccessTime;
-            public System.Runtime.InteropServices.ComTypes.FILETIME LastWriteTime;
-            public uint VolumeSerialNumber;
-            public uint FileSizeHigh;
-            public uint FileSizeLow;
-            public uint NumberOfLinks;
-            public uint FileIndexHigh;
-            public uint FileIndexLow;
+# The Windows error of the last native call is read inline, in the statement right
+# after the call, with [Runtime.InteropServices.Marshal]::GetLastWin32Error().
+# Reading it through a function call lets PowerShell's own work overwrite it.
+
+function Get-HandleInfo([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle, [string] $Path) {
+    # The attributes and the identity (volume and file index) of an open handle.
+    $buffer = [Runtime.InteropServices.Marshal]::AllocHGlobal(52)
+    try {
+        $read = $script:Win32::GetFileInformationByHandle($Handle.DangerousGetHandle(), $buffer)
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if (-not $read) {
+            throw (New-Win32Error $code ('Could not read ' + $Path))
         }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SecurityAttributes
-        {
-            public int Length;
-            public IntPtr SecurityDescriptor;
-            public int InheritHandle;
+        $attributes = [Runtime.InteropServices.Marshal]::ReadInt32($buffer, 0)
+        $volume = [Runtime.InteropServices.Marshal]::ReadInt32($buffer, 28)
+        $high = [Runtime.InteropServices.Marshal]::ReadInt32($buffer, 44)
+        $low = [Runtime.InteropServices.Marshal]::ReadInt32($buffer, 48)
+        return [pscustomobject]@{
+            Attributes = $attributes
+            Identity = ('{0:x8}:{1:x8}{2:x8}' -f $volume, $high, $low)
         }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct DispositionInfo
-        {
-            [MarshalAs(UnmanagedType.U1)]
-            public bool DeleteFile;
-        }
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern SafeFileHandle CreateFileW(string fileName, uint access, uint share,
-            IntPtr securityAttributes, uint disposition, uint flags, IntPtr template);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleInfo info);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int informationClass,
-            ref DispositionInfo information, uint size);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool CreateDirectoryW(string path, ref SecurityAttributes attributes);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool MoveFileExW(string from, string to, uint flags);
-
-        [DllImport("kernel32.dll")]
-        private static extern IntPtr LocalFree(IntPtr memory);
-
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl,
-            uint revision, out IntPtr descriptor, IntPtr size);
-
-        private static string LongPath(string path)
-        {
-            if (path == null || path.Length < 3 || path[1] != ':' || path[2] != '\\')
-            {
-                throw new ArgumentException("Only absolute local drive paths are accepted.");
-            }
-            return @"\\?\" + path;
-        }
-
-        private static ByHandleInfo Query(SafeFileHandle handle, string path)
-        {
-            ByHandleInfo info;
-            if (!GetFileInformationByHandle(handle, out info))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not read " + path);
-            }
-            return info;
-        }
-
-        private static string ToHex(byte[] bytes)
-        {
-            char[] digits = new char[bytes.Length * 2];
-            const string alphabet = "0123456789abcdef";
-            for (int i = 0; i < bytes.Length; i++)
-            {
-                digits[i * 2] = alphabet[bytes[i] >> 4];
-                digits[i * 2 + 1] = alphabet[bytes[i] & 15];
-            }
-            return new string(digits);
-        }
-
-        // Opens a folder without following a link at its last name, refuses a
-        // link or a non-folder, and holds the folder open. Null when missing.
-        public static PinnedDirectory Pin(string path)
-        {
-            SafeFileHandle handle = CreateFileW(LongPath(path), FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
-            if (handle.IsInvalid)
-            {
-                int error = Marshal.GetLastWin32Error();
-                handle.Dispose();
-                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
-                {
-                    return null;
-                }
-                throw new Win32Exception(error, "Could not open " + path);
-            }
-            try
-            {
-                ByHandleInfo info = Query(handle, path);
-                if ((info.FileAttributes & ATTRIBUTE_REPARSE_POINT) != 0)
-                {
-                    throw new IOException(path + " is a link, junction or other reparse point.");
-                }
-                if ((info.FileAttributes & ATTRIBUTE_DIRECTORY) == 0)
-                {
-                    throw new IOException(path + " is not a folder.");
-                }
-                string identity = info.VolumeSerialNumber.ToString("x8") + ":"
-                    + info.FileIndexHigh.ToString("x8") + info.FileIndexLow.ToString("x8");
-                return new PinnedDirectory(handle, path, identity);
-            }
-            catch
-            {
-                handle.Dispose();
-                throw;
-            }
-        }
-
-        // The identity a fresh open of the path finds now, or null when missing.
-        public static string Identity(string path)
-        {
-            using (PinnedDirectory pin = Pin(path))
-            {
-                return pin == null ? null : pin.Identity;
-            }
-        }
-
-        // Creates one folder with a protected access list that is not inherited
-        // from the parent. True when created, false when it already existed.
-        public static bool CreatePrivateDirectory(string path, string sddl)
-        {
-            IntPtr descriptor;
-            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, IntPtr.Zero))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            }
-            try
-            {
-                SecurityAttributes attributes = new SecurityAttributes();
-                attributes.Length = Marshal.SizeOf(typeof(SecurityAttributes));
-                attributes.SecurityDescriptor = descriptor;
-                attributes.InheritHandle = 0;
-                if (CreateDirectoryW(LongPath(path), ref attributes))
-                {
-                    return true;
-                }
-                int error = Marshal.GetLastWin32Error();
-                if (error == ERROR_ALREADY_EXISTS)
-                {
-                    return false;
-                }
-                throw new Win32Exception(error, "Could not create " + path);
-            }
-            finally
-            {
-                LocalFree(descriptor);
-            }
-        }
-
-        // Opens a plain file without following a link. Null when missing. A
-        // link, a folder or anything else that is not a plain file is refused.
-        private static SafeFileHandle OpenRegular(string path, uint access, uint share)
-        {
-            SafeFileHandle handle = CreateFileW(LongPath(path), access | FILE_READ_ATTRIBUTES, share,
-                IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
-            if (handle.IsInvalid)
-            {
-                int error = Marshal.GetLastWin32Error();
-                handle.Dispose();
-                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
-                {
-                    return null;
-                }
-                throw new Win32Exception(error, "Could not open " + path);
-            }
-            try
-            {
-                ByHandleInfo info = Query(handle, path);
-                if ((info.FileAttributes & (ATTRIBUTE_REPARSE_POINT | ATTRIBUTE_DIRECTORY)) != 0)
-                {
-                    throw new IOException(path + " is not a plain file.");
-                }
-            }
-            catch
-            {
-                handle.Dispose();
-                throw;
-            }
-            return handle;
-        }
-
-        // The SHA-256 of a plain file as lowercase hex, or null when missing.
-        public static string HashRegularFile(string path)
-        {
-            SafeFileHandle handle = OpenRegular(path, GENERIC_READ, FILE_SHARE_READ);
-            if (handle == null)
-            {
-                return null;
-            }
-            using (FileStream stream = new FileStream(handle, FileAccess.Read, 4096, false))
-            using (SHA256 sha = SHA256.Create())
-            {
-                return ToHex(sha.ComputeHash(stream));
-            }
-        }
-
-        // The bytes of a small plain file, or null when missing.
-        public static byte[] ReadRegularFile(string path)
-        {
-            SafeFileHandle handle = OpenRegular(path, GENERIC_READ, FILE_SHARE_READ);
-            if (handle == null)
-            {
-                return null;
-            }
-            using (FileStream stream = new FileStream(handle, FileAccess.Read, 4096, false))
-            using (MemoryStream copy = new MemoryStream())
-            {
-                if (stream.Length > 1048576)
-                {
-                    throw new IOException(path + " is too large to be an install record.");
-                }
-                stream.CopyTo(copy);
-                return copy.ToArray();
-            }
-        }
-
-        // Deletes a plain file through the same handle that proved what it is.
-        // With a hash (null or empty means none), the file is hashed on that
-        // handle first and kept when it differs. 0 deleted, 1 missing, 2 changed, 3 not a plain file, 4 in use.
-        public static int DeleteRegularFile(string path, string expectedHash)
-        {
-            SafeFileHandle handle;
-            try
-            {
-                handle = OpenRegular(path, GENERIC_READ | DELETE, FILE_SHARE_READ);
-            }
-            catch (IOException)
-            {
-                return 3;
-            }
-            catch (Win32Exception error)
-            {
-                if (error.NativeErrorCode == ERROR_SHARING_VIOLATION || error.NativeErrorCode == ERROR_ACCESS_DENIED)
-                {
-                    return 4;
-                }
-                throw;
-            }
-            if (handle == null)
-            {
-                return 1;
-            }
-            using (FileStream stream = new FileStream(handle, FileAccess.Read, 4096, false))
-            {
-                // PowerShell hands a $null string argument over as an empty
-                // string, so both mean "no hash to check".
-                if (!string.IsNullOrEmpty(expectedHash))
-                {
-                    string actual;
-                    using (SHA256 sha = SHA256.Create())
-                    {
-                        actual = ToHex(sha.ComputeHash(stream));
-                    }
-                    if (!string.Equals(actual, expectedHash, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return 2;
-                    }
-                }
-                DispositionInfo disposition = new DispositionInfo();
-                disposition.DeleteFile = true;
-                if (!SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO, ref disposition,
-                    (uint)Marshal.SizeOf(typeof(DispositionInfo))))
-                {
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not remove " + path);
-                }
-                return 0;
-            }
-        }
-
-        // Removes a folder only when it is a real folder, not a link, and empty.
-        public static bool RemoveEmptyDirectory(string path)
-        {
-            SafeFileHandle handle = CreateFileW(LongPath(path), DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
-            if (handle.IsInvalid)
-            {
-                int error = Marshal.GetLastWin32Error();
-                handle.Dispose();
-                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
-                    || error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED)
-                {
-                    return false;
-                }
-                throw new Win32Exception(error, "Could not open " + path);
-            }
-            using (handle)
-            {
-                ByHandleInfo info = Query(handle, path);
-                if ((info.FileAttributes & ATTRIBUTE_REPARSE_POINT) != 0
-                    || (info.FileAttributes & ATTRIBUTE_DIRECTORY) == 0)
-                {
-                    return false;
-                }
-                DispositionInfo disposition = new DispositionInfo();
-                disposition.DeleteFile = true;
-                if (!SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO, ref disposition,
-                    (uint)Marshal.SizeOf(typeof(DispositionInfo))))
-                {
-                    int error = Marshal.GetLastWin32Error();
-                    if (error == ERROR_DIR_NOT_EMPTY)
-                    {
-                        return false;
-                    }
-                    throw new Win32Exception(error, "Could not remove " + path);
-                }
-                return true;
-            }
-        }
-
-        // Moves a file to a name that must not exist yet.
-        public static void MoveNew(string from, string to)
-        {
-            File.Move(from, to);
-        }
-
-        // Moves a file over an existing one.
-        public static void MoveReplace(string from, string to)
-        {
-            if (!MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not replace " + to);
-            }
-        }
+    } finally {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($buffer)
     }
 }
-'@
+
+function Set-DeleteOnClose([Microsoft.Win32.SafeHandles.SafeFileHandle] $Handle) {
+    # Marks the open handle's file or empty folder for deletion when it closes.
+    # Returns 0 on success, otherwise the Windows error code.
+    $buffer = [Runtime.InteropServices.Marshal]::AllocHGlobal(1)
+    try {
+        [Runtime.InteropServices.Marshal]::WriteByte($buffer, 0, 1)
+        $set = $script:Win32::SetFileInformationByHandle($Handle.DangerousGetHandle(), 4, $buffer, 1)
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($set) { return 0 }
+        return $code
+    } finally {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($buffer)
+    }
+}
+
+function Convert-ToHex([byte[]] $Bytes) {
+    return ([BitConverter]::ToString($Bytes).Replace('-', '').ToLowerInvariant())
+}
+
+function Open-PinnedDirectory([string] $Path) {
+    # Opens a folder without following a link at its last name, refuses a link
+    # or a non-folder, and holds the folder open without delete sharing. While
+    # it is open the folder and every folder above it cannot be renamed,
+    # replaced or deleted. Returns $null when the folder is missing.
+    # FILE_READ_ATTRIBUTES | SYNCHRONIZE, share read and write,
+    # BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    $raw = $script:Win32::CreateFileW('\\?\' + $Path, [uint32] 0x100080, [uint32] 3, [IntPtr]::Zero, [uint32] 3, [uint32] 0x02200000, [IntPtr]::Zero)
+    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($raw -eq $script:InvalidHandle) {
+        if (($code -eq 2) -or ($code -eq 3)) { return $null }
+        throw (New-Win32Error $code ('Could not open ' + $Path))
+    }
+    $handle = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle($raw, $true)
+    try {
+        $info = Get-HandleInfo $handle $Path
+        if (($info.Attributes -band 0x400) -ne 0) {
+            throw (New-Object IO.IOException ($Path + ' is a link, junction or other reparse point.'))
+        }
+        if (($info.Attributes -band 0x10) -eq 0) {
+            throw (New-Object IO.IOException ($Path + ' is not a folder.'))
+        }
+    } catch {
+        $handle.Dispose()
+        throw
+    }
+    $pin = [pscustomobject]@{ Path = $Path; Identity = $info.Identity; Handle = $handle }
+    Add-Member -InputObject $pin -MemberType ScriptMethod -Name Dispose -Value { $this.Handle.Dispose() }
+    return $pin
+}
+
+function Get-DirectoryIdentity([string] $Path) {
+    # The identity a fresh open of the folder finds now, or $null when missing.
+    $pin = Open-PinnedDirectory $Path
+    if ($null -eq $pin) { return $null }
+    try {
+        return $pin.Identity
+    } finally {
+        $pin.Dispose()
+    }
+}
+
+function New-PrivateDirectory([string] $Path, [string] $Sddl) {
+    # Creates one folder with a protected access list that is not inherited from
+    # its parent. $true when created, $false when it already existed.
+    $descriptor = [IntPtr]::Zero
+    $converted = $script:Win32::ConvertStringSecurityDescriptorToSecurityDescriptorW($Sddl, [uint32] 1, [ref] $descriptor, [IntPtr]::Zero)
+    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if (-not $converted) {
+        throw (New-Win32Error $code 'Could not build the access list.')
+    }
+    $size = 3 * [IntPtr]::Size
+    $attributes = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
+    try {
+        # SECURITY_ATTRIBUTES: length, descriptor pointer, inherit flag.
+        [Runtime.InteropServices.Marshal]::WriteInt32($attributes, 0, $size)
+        [Runtime.InteropServices.Marshal]::WriteIntPtr($attributes, [IntPtr]::Size, $descriptor)
+        [Runtime.InteropServices.Marshal]::WriteInt32($attributes, 2 * [IntPtr]::Size, 0)
+        $created = $script:Win32::CreateDirectoryW('\\?\' + $Path, $attributes)
+        $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($created) { return $true }
+        if ($code -eq 183) { return $false }
+        throw (New-Win32Error $code ('Could not create ' + $Path))
+    } finally {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($attributes)
+        [void] $script:Win32::LocalFree($descriptor)
+    }
+}
+
+function Open-PlainFile([string] $Path, [uint32] $Access, [uint32] $Share) {
+    # Opens a plain file without following a link. Status is 'open', 'missing',
+    # 'denied' (with the Windows error code) or 'notplain' for a link or folder.
+    # Flags: OPEN_EXISTING with OPEN_REPARSE_POINT, plus FILE_READ_ATTRIBUTES.
+    $raw = $script:Win32::CreateFileW('\\?\' + $Path, [uint32] ($Access -bor 0x80), $Share, [IntPtr]::Zero, [uint32] 3, [uint32] 0x00200000, [IntPtr]::Zero)
+    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($raw -eq $script:InvalidHandle) {
+        $status = if (($code -eq 2) -or ($code -eq 3)) { 'missing' } else { 'denied' }
+        return [pscustomobject]@{ Status = $status; Handle = $null; Code = $code }
+    }
+    $handle = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle($raw, $true)
+    try {
+        $info = Get-HandleInfo $handle $Path
+    } catch {
+        $handle.Dispose()
+        throw
+    }
+    if (($info.Attributes -band 0x410) -ne 0) {
+        $handle.Dispose()
+        return [pscustomobject]@{ Status = 'notplain'; Handle = $null; Code = 0 }
+    }
+    return [pscustomobject]@{ Status = 'open'; Handle = $handle; Code = 0 }
+}
+
+function Get-PlainFileHash([string] $Path) {
+    # The SHA-256 of a plain file as lowercase hex, or $null when it is missing.
+    # A link, a folder or a file that cannot be opened stops with an error.
+    $opened = Open-PlainFile $Path ([uint32] 2147483648) ([uint32] 1)
+    if ($opened.Status -eq 'missing') { return $null }
+    if ($opened.Status -eq 'notplain') { throw (New-Object IO.IOException ($Path + ' is not a plain file.')) }
+    if ($opened.Status -eq 'denied') { throw (New-Win32Error $opened.Code ('Could not open ' + $Path)) }
+    $stream = New-Object IO.FileStream($opened.Handle, [IO.FileAccess]::Read, 4096, $false)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return (Convert-ToHex $sha.ComputeHash($stream))
+    } finally {
+        $sha.Dispose()
+        $stream.Dispose()
+    }
+}
+
+function Read-PlainFile([string] $Path) {
+    # The bytes of a small plain file, or $null when it is missing.
+    $opened = Open-PlainFile $Path ([uint32] 2147483648) ([uint32] 1)
+    if ($opened.Status -eq 'missing') { return $null }
+    if ($opened.Status -eq 'notplain') { throw (New-Object IO.IOException ($Path + ' is not a plain file.')) }
+    if ($opened.Status -eq 'denied') { throw (New-Win32Error $opened.Code ('Could not open ' + $Path)) }
+    $stream = New-Object IO.FileStream($opened.Handle, [IO.FileAccess]::Read, 4096, $false)
+    try {
+        if ($stream.Length -gt 1048576) { throw (New-Object IO.IOException ($Path + ' is too large to be an install record.')) }
+        $copy = New-Object IO.MemoryStream
+        $stream.CopyTo($copy)
+        return , $copy.ToArray()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Remove-PlainFile([string] $Path, [string] $ExpectedHash) {
+    # Deletes a plain file through the same handle that proved what it is. With a
+    # hash (null or empty means none) the file is hashed on that handle first and
+    # kept when it differs. 0 deleted, 1 missing, 2 changed, 3 not a plain file,
+    # 4 in use. Access: GENERIC_READ | DELETE, share read.
+    $opened = Open-PlainFile $Path ([uint32] 2147549184) ([uint32] 1)
+    if ($opened.Status -eq 'missing') { return 1 }
+    if ($opened.Status -eq 'notplain') { return 3 }
+    if ($opened.Status -eq 'denied') {
+        if (($opened.Code -eq 32) -or ($opened.Code -eq 5)) { return 4 }
+        throw (New-Win32Error $opened.Code ('Could not remove ' + $Path))
+    }
+    $stream = New-Object IO.FileStream($opened.Handle, [IO.FileAccess]::Read, 4096, $false)
+    try {
+        if ($ExpectedHash) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+                $actual = Convert-ToHex $sha.ComputeHash($stream)
+            } finally {
+                $sha.Dispose()
+            }
+            if ($actual -ine $ExpectedHash) { return 2 }
+        }
+        $code = Set-DeleteOnClose $opened.Handle
+        if ($code -ne 0) { throw (New-Win32Error $code ('Could not remove ' + $Path)) }
+        return 0
+    } finally {
+        # Closing the last handle is what deletes the file.
+        $stream.Dispose()
+    }
+}
+
+function Remove-PlainDirectory([string] $Path) {
+    # Removes a folder only when it is a real folder, not a link, and empty.
+    # DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, share all,
+    # BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    $raw = $script:Win32::CreateFileW('\\?\' + $Path, [uint32] 0x110080, [uint32] 7, [IntPtr]::Zero, [uint32] 3, [uint32] 0x02200000, [IntPtr]::Zero)
+    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if ($raw -eq $script:InvalidHandle) {
+        if (@(2, 3, 5, 32) -contains $code) { return $false }
+        throw (New-Win32Error $code ('Could not open ' + $Path))
+    }
+    $handle = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle($raw, $true)
+    try {
+        $info = Get-HandleInfo $handle $Path
+        if ((($info.Attributes -band 0x400) -ne 0) -or (($info.Attributes -band 0x10) -eq 0)) { return $false }
+        $code = Set-DeleteOnClose $handle
+        if ($code -eq 145) { return $false }
+        if ($code -ne 0) { throw (New-Win32Error $code ('Could not remove ' + $Path)) }
+        return $true
+    } finally {
+        $handle.Dispose()
+    }
+}
+
+function Move-NewFile([string] $From, [string] $To) {
+    # Moves a file to a name that must not exist yet.
+    [IO.File]::Move($From, $To)
+}
+
+function Move-ReplaceFile([string] $From, [string] $To) {
+    # Moves a file over an existing one: MOVEFILE_REPLACE_EXISTING | WRITE_THROUGH.
+    $moved = $script:Win32::MoveFileExW($From, $To, [uint32] 9)
+    $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    if (-not $moved) {
+        throw (New-Win32Error $code ('Could not replace ' + $To))
+    }
+}
+
+function Send-EnvironmentChange {
+    # Tell running programs the environment changed, so a new terminal sees it.
+    try {
+        Initialize-Native
+        $result = [UIntPtr]::Zero
+        [void] $script:Win32::SendMessageTimeoutW((New-Object IntPtr 0xffff), [uint32] 0x1A, [UIntPtr]::Zero, 'Environment', [uint32] 2, [uint32] 5000, [ref] $result)
+    } catch {
+        # Best effort. A new sign-in always picks the change up.
+    }
+}
+
 
 function Write-Step([string] $Text) {
     Write-Host ('  ' + $Text)
@@ -568,27 +460,6 @@ function Get-LocalRoot {
 
 function Get-DefaultInstallDir([string] $Local) {
     return (Join-Path $Local 'Programs\cleancodeshit\bin')
-}
-
-function Initialize-Native {
-    if ('CleanCodeShit.Fs' -as [type]) { return }
-    Add-Type -TypeDefinition $NativeSource -Language CSharp
-}
-
-function Send-EnvironmentChange {
-    # Tell running programs the environment changed, so a new terminal sees it.
-    try {
-        if (-not ('CleanCodeShit.Native' -as [type])) {
-            Add-Type -Namespace CleanCodeShit -Name Native -MemberDefinition @'
-[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
-public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
-'@
-        }
-        $result = [UIntPtr]::Zero
-        [void][CleanCodeShit.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
-    } catch {
-        # Best effort. A new sign-in always picks the change up.
-    }
 }
 
 # ---- Trusted folders --------------------------------------------------------
@@ -661,7 +532,7 @@ function Open-Chain([string] $Path, [string] $Anchor, [bool] $Create) {
             $prefix = $prefixes[$i]
             $isLeaf = ($i -eq ($prefixes.Count - 1))
             try {
-                $pin = [CleanCodeShit.Fs]::Pin($prefix)
+                $pin = Open-PinnedDirectory $prefix
             } catch {
                 throw ('Refusing to use ' + $Path + ': ' + (Get-ErrorText $_))
             }
@@ -670,8 +541,8 @@ function Open-Chain([string] $Path, [string] $Anchor, [bool] $Create) {
                 if (-not $Create) { return $null }
                 if ($i -eq 0) { throw ('The drive ' + $prefix + ' does not exist.') }
                 try {
-                    $made = [CleanCodeShit.Fs]::CreatePrivateDirectory($prefix, (Get-PrivateSddl))
-                    $pin = [CleanCodeShit.Fs]::Pin($prefix)
+                    $made = New-PrivateDirectory $prefix (Get-PrivateSddl)
+                    $pin = Open-PinnedDirectory $prefix
                 } catch {
                     throw ('Refusing to use ' + $Path + ': ' + (Get-ErrorText $_))
                 }
@@ -701,7 +572,7 @@ function Assert-Chain($Chain) {
     for ($i = 0; $i -lt $Chain.Pins.Count; $i++) {
         $now = $null
         try {
-            $now = [CleanCodeShit.Fs]::Identity($Chain.Paths[$i])
+            $now = Get-DirectoryIdentity $Chain.Paths[$i]
         } catch {
             throw ('Refusing to continue: ' + $Chain.Paths[$i] + ' changed while the installer was running. ' + (Get-ErrorText $_))
         }
@@ -818,7 +689,7 @@ function ConvertFrom-RecordJson([string] $Text, [string] $Folder) {
 }
 
 function Read-RecordText([string] $Path) {
-    $bytes = [CleanCodeShit.Fs]::ReadRegularFile($Path)
+    $bytes = Read-PlainFile $Path
     if ($null -eq $bytes) { return $null }
     return (New-Object System.Text.UTF8Encoding $false).GetString($bytes)
 }
@@ -850,10 +721,10 @@ function Save-Record($Record, [string] $Folder, [string] $StateDir, $Chain, $Sta
         Assert-Chain $target.Chain
         try {
             [IO.File]::WriteAllBytes($temporary, $bytes)
-            if ($null -ne [CleanCodeShit.Fs]::HashRegularFile($final)) {
-                [CleanCodeShit.Fs]::MoveReplace($temporary, $final)
+            if ($null -ne (Get-PlainFileHash $final)) {
+                Move-ReplaceFile $temporary $final
             } else {
-                [CleanCodeShit.Fs]::MoveNew($temporary, $final)
+                Move-NewFile $temporary $final
             }
         } finally {
             Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
@@ -1060,7 +931,7 @@ function Get-Placement([string] $Name, [string] $Folder, $Record) {
     # installer recorded and it has not changed, otherwise 'foreign'.
     $path = Join-Path $Folder $Name
     try {
-        $current = [CleanCodeShit.Fs]::HashRegularFile($path)
+        $current = Get-PlainFileHash $path
     } catch {
         return 'foreign'
     }
@@ -1073,14 +944,14 @@ function Install-File($Chain, [string] $From, [string] $To, [string] $Mode, [str
     Assert-Chain $Chain
     try {
         if ($Mode -eq 'replace') {
-            [CleanCodeShit.Fs]::MoveReplace($From, $To)
+            Move-ReplaceFile $From $To
         } else {
-            [CleanCodeShit.Fs]::MoveNew($From, $To)
+            Move-NewFile $From $To
         }
     } catch {
         throw ('Could not replace ' + $To + '. Close any running cleancodeshit or ccsh and try again. ' + (Get-ErrorText $_))
     }
-    $placed = [CleanCodeShit.Fs]::HashRegularFile($To)
+    $placed = Get-PlainFileHash $To
     if (($null -eq $placed) -or ($placed -ine $Hash)) {
         throw ('The file at ' + $To + ' is not the one that was installed. Nothing more was changed.')
     }
@@ -1128,7 +999,7 @@ function Remove-EmptyFolders([string[]] $Folders) {
     # Deepest first. Only a real, empty folder is removed.
     foreach ($folder in ($Folders | Sort-Object -Property Length -Descending)) {
         try {
-            if ([CleanCodeShit.Fs]::RemoveEmptyDirectory($folder)) {
+            if (Remove-PlainDirectory $folder) {
                 Write-Step ('Removed the empty folder ' + $folder + '.')
             } elseif (Test-Path -LiteralPath $folder -PathType Container) {
                 Write-Step ('Left ' + $folder + ' in place: it holds other files.')
@@ -1184,7 +1055,7 @@ function Invoke-Install {
         # download, the unpacked files and every temporary copy.
         $staging = Join-Path $folder ('.ccs-staging-' + [guid]::NewGuid().ToString('N'))
         Assert-Chain $chain
-        if (-not [CleanCodeShit.Fs]::CreatePrivateDirectory($staging, (Get-PrivateSddl))) {
+        if (-not (New-PrivateDirectory $staging (Get-PrivateSddl))) {
             throw 'Could not create a private staging folder. Nothing was installed.'
         }
         $archive = Join-Path $staging $archiveName
@@ -1297,7 +1168,7 @@ function Invoke-Uninstall {
             if ($null -ne $chain) {
                 foreach ($name in @($record.Files.Keys)) {
                     Assert-Chain $chain
-                    $code = [CleanCodeShit.Fs]::DeleteRegularFile((Join-Path $folder $name), [string] $record.Files[$name])
+                    $code = Remove-PlainFile (Join-Path $folder $name) ([string] $record.Files[$name])
                     switch ($code) {
                         0 { Write-Step ('Removed ' + $name + '.') }
                         1 { Write-Step ($name + ' was already gone.') }
@@ -1307,11 +1178,11 @@ function Invoke-Uninstall {
                     }
                 }
                 Assert-Chain $chain
-                [void][CleanCodeShit.Fs]::DeleteRegularFile((Join-Path $folder $RecordName), $null)
+                [void](Remove-PlainFile (Join-Path $folder $RecordName) $null)
             }
             if ($null -ne $stateChain) {
                 Assert-Chain $stateChain
-                [void][CleanCodeShit.Fs]::DeleteRegularFile((Join-Path $stateDir (Get-StateRecordName $folder)), $null)
+                [void](Remove-PlainFile (Join-Path $stateDir (Get-StateRecordName $folder)) $null)
             }
             if ($NoPath) {
                 if ($record.PathAdded) { Write-Step 'Left your user PATH alone.' }
@@ -1332,7 +1203,7 @@ function Invoke-Uninstall {
                     $leaf = [IO.Path]::GetFileName($entry)
                     if ($leaf -cmatch $LogNamePattern) {
                         Assert-Chain $logsChain
-                        [void][CleanCodeShit.Fs]::DeleteRegularFile($entry, $null)
+                        [void](Remove-PlainFile $entry $null)
                     }
                 }
                 Write-Step 'Removed the run logs.'
