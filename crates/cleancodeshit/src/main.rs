@@ -16,6 +16,9 @@ mod flow;
 mod input;
 mod log;
 mod model;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod private_dir;
 mod refusal;
 mod report;
 mod scan_cmd;

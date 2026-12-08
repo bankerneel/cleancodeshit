@@ -272,7 +272,11 @@ impl Outcome {
 
     /// The text of the only log file, or `None` when no log was written.
     fn log(&self) -> Option<String> {
-        let mut files: Vec<_> = fs::read_dir(self.logs.path())
+        let dir = self.logs.path().join("cleancodeshit").join("logs");
+        if !dir.exists() {
+            return None;
+        }
+        let mut files: Vec<_> = fs::read_dir(dir)
             .unwrap()
             .flatten()
             .map(|entry| entry.path())
@@ -319,7 +323,9 @@ fn drive(setup: Setup, options: &Options) -> Outcome {
             prog: "ccsh".to_owned(),
             version: "2.0.0-alpha.1".to_owned(),
             stdin_is_terminal: setup.terminal,
-            log_dir: setup.log_dir.then(|| logs.path().to_path_buf()),
+            log_dir: setup
+                .log_dir
+                .then(|| logs.path().join("cleancodeshit").join("logs")),
             now: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
             run_id: "cli-1-2".to_owned(),
         };
@@ -970,7 +976,7 @@ fn a_failed_item_exits_1_and_shows_why() {
 }
 
 #[test]
-fn a_cleanup_never_starts_without_a_log() {
+fn a_cleanup_without_a_log_folder_says_so_once_and_still_runs() {
     let run = drive(
         Setup {
             log_dir: false,
@@ -978,12 +984,59 @@ fn a_cleanup_never_starts_without_a_log() {
         },
         &options(&["--select", "bun", "--yes"]),
     );
-    assert_eq!(run.code, EXIT_FAILED);
-    assert!(run.cleans().is_empty());
-    assert!(
-        run.err
-            .contains("Could not create the cleanup log. Nothing changed.")
-    );
+    assert_eq!(run.code, EXIT_OK, "{}{}", run.out, run.err);
+    assert_eq!(run.cleans().len(), 1);
+    assert_eq!(run.out.matches("No run log").count(), 1, "{}", run.out);
+    assert!(run.out.contains("Cleaning continues without one."));
+    assert!(!run.out.contains("Log: "), "{}", run.out);
+    assert!(run.log().is_none());
+}
+
+#[test]
+fn a_log_folder_that_cannot_be_used_safely_is_skipped_with_one_warning() {
+    // A file stands where the log folder must be, so it can never be opened.
+    let logs = tempfile::tempdir().unwrap();
+    std::fs::write(logs.path().join("cleancodeshit"), "in the way").unwrap();
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let engine = Fake {
+        items: default_items(),
+        blockers: default_blockers(),
+        clean: Rc::new(RefCell::new(clean_everything())),
+        calls: Rc::clone(&calls),
+        scan_error: RefCell::new(None),
+        space: None,
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut input = Lines(VecDeque::new());
+    let code = {
+        let ui = Ui::new(
+            &mut out,
+            &mut err,
+            Style {
+                level: ColorLevel::Off,
+                ascii: true,
+            },
+            false,
+            100,
+        );
+        let mut cx = Context {
+            ui,
+            input: &mut input,
+            cancel: CancellationToken::default(),
+            prog: "ccsh".to_owned(),
+            version: "2.0.0-alpha.1".to_owned(),
+            stdin_is_terminal: false,
+            log_dir: Some(logs.path().join("cleancodeshit").join("logs")),
+            now: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            run_id: "cli-1-2".to_owned(),
+        };
+        run(&engine, &options(&["--select", "bun", "--yes"]), &mut cx)
+    };
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert_eq!(calls.borrow().cleans.len(), 1);
+    assert_eq!(out.matches("No run log").count(), 1, "{out}");
+    assert!(!out.contains("Log: "), "{out}");
 }
 
 #[test]

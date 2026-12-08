@@ -314,15 +314,7 @@ fn clean_phase(
     cx: &mut Context<'_>,
 ) -> u8 {
     let space_before = engine.disk_space();
-    let log = cx
-        .log_dir
-        .as_deref()
-        .and_then(|dir| RunLog::create(dir, &cx.version, cx.now).ok());
-    let Some(mut log) = log else {
-        cx.ui
-            .fail("Could not create the cleanup log. Nothing changed.");
-        return EXIT_FAILED;
-    };
+    let mut log = open_log(cx);
     log.line(&format!(
         "disk free before: {}",
         space_before.map_or_else(
@@ -430,7 +422,7 @@ fn clean_phase(
             cancelled,
             space_before,
             space_after,
-            log_path: Some(log.path()),
+            log_path: log.path(),
         },
     );
     let code = if cancelled {
@@ -442,6 +434,27 @@ fn clean_phase(
     };
     log.line(&format!("exit {code}"));
     code
+}
+
+/// The run log for this cleanup. When its folder cannot be shown safe, for
+/// example because a link stands in for it, the run goes on without a log and
+/// says so in one line. A log is never written somewhere that was not checked.
+fn open_log(cx: &mut Context<'_>) -> RunLog {
+    let Some(dir) = cx.log_dir.as_deref() else {
+        cx.ui.warn(
+            "No run log: your local app data folder is unknown. Cleaning continues without one.",
+        );
+        return RunLog::disabled();
+    };
+    match RunLog::create(dir, &cx.version, cx.now) {
+        Ok(log) => log,
+        Err(error) => {
+            cx.ui.warn(&format!(
+                "No run log: its folder could not be used safely ({error}). Cleaning continues without one."
+            ));
+            RunLog::disabled()
+        }
+    }
 }
 
 /// One item's entry in the log: its id, the outcome and byte counts. It never
