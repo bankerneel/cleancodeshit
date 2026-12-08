@@ -80,7 +80,14 @@ export function failureFrom(error: unknown): CleanFailure {
   };
 }
 
-export interface CleanCandidate { id: string; label: string; group: string; risk: Risk; bytes: number }
+export interface CleanCandidate { id: string; label: string; group: string; risk: Risk; bytes: number; note?: string }
+
+// What a tool-driven item removes beyond the folder the scan measured. It is
+// shown next to the item before consent, so the size on the row is not read as
+// the whole effect.
+export const scopeNotes: Readonly<Record<string, string>> = {
+  brew: "Also removes old versions of installed formulae from the Cellar. Only the download cache is measured, so the size shown leaves them out.",
+};
 
 export interface ConfirmPlan {
   rows: CleanCandidate[];
@@ -91,8 +98,10 @@ export interface ConfirmPlan {
 
 // The sheet lists exactly what will go, safest first, largest first within a tier.
 export function buildConfirm(candidates: readonly CleanCandidate[]): ConfirmPlan {
-  const rows = [...candidates].sort((a, b) =>
-    riskOrder[a.risk] - riskOrder[b.risk] || b.bytes - a.bytes || a.label.localeCompare(b.label));
+  const rows = candidates
+    .map(row => (scopeNotes[row.id] === undefined ? row : { ...row, note: scopeNotes[row.id] }))
+    .sort((a, b) =>
+      riskOrder[a.risk] - riskOrder[b.risk] || b.bytes - a.bytes || a.label.localeCompare(b.label));
   return {
     rows,
     totalBytes: rows.reduce((sum, row) => sum + row.bytes, 0),

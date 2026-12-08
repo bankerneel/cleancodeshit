@@ -382,10 +382,11 @@ class Sheet {
         const item = el("li", `sheet-row risk-${row.risk}`);
         const name = el("span", "sheet-name");
         name.append(el("span", "sheet-label", row.label), el("small", "", row.group));
+        if (row.note !== undefined) name.append(el("small", "sheet-note", row.note));
         item.append(el("span", `sheet-chip ${row.risk}`, row.risk), name, el("span", "sheet-size", formatSize(row.bytes)));
         return item;
       }));
-      setText(this.total, `Scanned size ${formatSize(plan.totalBytes)}. What is actually freed is measured while cleaning.`);
+      setText(this.total, `Scanned size ${formatSize(plan.totalBytes)}. What is actually freed is measured while cleaning. For items cleaned by their own tool it is an estimate.`);
       this.typed.value = "";
     }
     this.danger.hidden = !plan.hasDanger;

@@ -236,6 +236,17 @@ test("the result shows the core's freed bytes, never the scan estimate", () => {
   assert.equal(cancelledNothing.headline, "Cancelled. Nothing was freed");
 });
 
+test("the Homebrew row says what else the cleanup removes", () => {
+  const brew: CleanCandidate = { id: "brew", label: "Homebrew", group: "Package managers", risk: "caution", bytes: 400 * MiB };
+  const plan = buildConfirm([brew, bun]);
+  const row = plan.rows.find(candidate => candidate.id === "brew");
+  assert.match(row?.note ?? "", /old versions of installed formulae/);
+  assert.match(row?.note ?? "", /Only the download cache is measured/);
+  // Other rows carry no note, and the input rows are not modified.
+  assert.equal(plan.rows.find(candidate => candidate.id === "bun")?.note, undefined);
+  assert.equal(brew.note, undefined);
+});
+
 test("a figure measured before and after a tool ran is labelled an estimate", () => {
   const estimated = summarize(report([item("npm", { freed_bytes: 2 * MiB, freed_estimated: true })], { freed_estimated: true }));
   assert.equal(estimated.headline, "Freed about 2 MiB");
