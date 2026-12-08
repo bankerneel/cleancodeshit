@@ -880,25 +880,24 @@ pub(crate) fn validate_in_home_override(
     Ok(rel)
 }
 
+#[cfg(windows)]
 fn is_strict_disk_absolute(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
-    #[cfg(windows)]
-    {
-        let mut components = path.components();
-        matches!(
-            (components.next(), components.next()),
-            (
-                Some(Component::Prefix(prefix)),
-                Some(Component::RootDir)
-            ) if disk_letter(prefix.kind()).is_some()
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        true
-    }
+    let mut components = path.components();
+    matches!(
+        (components.next(), components.next()),
+        (
+            Some(Component::Prefix(prefix)),
+            Some(Component::RootDir)
+        ) if disk_letter(prefix.kind()).is_some()
+    )
+}
+
+#[cfg(not(windows))]
+fn is_strict_disk_absolute(path: &Path) -> bool {
+    path.is_absolute()
 }
 
 #[cfg(windows)]
