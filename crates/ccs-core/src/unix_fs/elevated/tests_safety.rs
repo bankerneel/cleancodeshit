@@ -916,6 +916,14 @@ fn a_lost_connection_stops_the_helper_after_the_entry_it_could_not_report() {
     let execution = execute(&home, &manifest, engine_authority(), &mut script);
     assert_eq!(execution.stopped, Some(Stop::ChannelLost));
     assert_eq!(execution.statuses.len(), 2);
+    assert!(
+        execution
+            .statuses
+            .iter()
+            .all(|status| matches!(status, EntryStatus::Removed { .. })),
+        "{:?}",
+        execution.statuses
+    );
     assert!(!cache.join("a.bin").exists());
     assert!(!cache.join("b.bin").exists());
     assert!(cache.join("c.bin").exists());

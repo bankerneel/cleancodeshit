@@ -257,12 +257,11 @@ struct LockEntryGuard(Option<FileIdentity>);
 
 impl Drop for LockEntryGuard {
     fn drop(&mut self) {
-        if let Some(identity) = self.0.take() {
-            if let Ok(mut active) = ACTIVE_HOME_LOCKS.lock() {
-                if let Some(set) = active.as_mut() {
-                    set.remove(&identity);
-                }
-            }
+        if let Some(identity) = self.0.take()
+            && let Ok(mut active) = ACTIVE_HOME_LOCKS.lock()
+            && let Some(set) = active.as_mut()
+        {
+            set.remove(&identity);
         }
     }
 }

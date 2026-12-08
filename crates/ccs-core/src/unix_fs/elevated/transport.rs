@@ -305,21 +305,21 @@ fn try_connect_verified(
             "the elevation endpoint is not a local Unix socket",
         ));
     }
-    if let Some(expected_uid) = expected_server_uid {
-        if stat.st_uid != expected_uid {
-            return Err(HelperError::Refused(
-                "the elevation endpoint is not owned by root",
-            ));
-        }
+    if let Some(expected_uid) = expected_server_uid
+        && stat.st_uid != expected_uid
+    {
+        return Err(HelperError::Refused(
+            "the elevation endpoint is not owned by root",
+        ));
     }
     match UnixStream::connect(path) {
         Ok(stream) => {
-            if let Some(expected_uid) = expected_server_uid {
-                if sys::peer_uid(&stream)? != expected_uid {
-                    return Err(HelperError::Refused(
-                        "the elevation endpoint is not served by root",
-                    ));
-                }
+            if let Some(expected_uid) = expected_server_uid
+                && sys::peer_uid(&stream)? != expected_uid
+            {
+                return Err(HelperError::Refused(
+                    "the elevation endpoint is not served by root",
+                ));
             }
             Ok(Some(stream))
         }
