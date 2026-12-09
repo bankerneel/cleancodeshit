@@ -33,11 +33,6 @@
 ; 1 when the interactive checkbox or /DELETEAPPDATA requested installer cleanup.
 Var CCSDeleteRegistryRequested
 
-; File handle scratch for stage diagnostics. Stage lines go to the install
-; log window and are appended to a log file under $TEMP (never $INSTDIR, so
-; diagnostics write nothing into the install tree before trust checks pass).
-Var CCSLogHandle
-
 !macro CCS_ASSERT_LOCAL_ATTR TARGET_PATH EXPECT_DIR
 !macroend
 
@@ -52,18 +47,13 @@ Var CCSLogHandle
   StrCpy ${HANDLE_REG} 0
 !macroend
 
-; Appends one stage line to DetailPrint output and to the $TEMP stage log.
-; Best effort only: a failed log open never changes the install outcome, and
-; the farthest stage line reached names the failing assertion.
+; Emits one stage line to the install log (DetailPrint). Deliberately no
+; file logging: the installer is elevated for AllUsers installs, and an
+; elevated process must never append to a predictable $TEMP path before
+; trust validation. The farthest stage line reached names the failing
+; assertion in the install log window.
 !macro CCS_LOG_STAGE STAGE_TEXT
   DetailPrint "${STAGE_TEXT}"
-  ClearErrors
-  FileOpen $CCSLogHandle "$TEMP\cleancodeshit-installer-stages.log" a
-  ${IfNot} ${Errors}
-    FileSeek $CCSLogHandle 0 END
-    FileWrite $CCSLogHandle "${STAGE_TEXT}$\r$\n"
-    FileClose $CCSLogHandle
-  ${EndIf}
 !macroend
 
 ; GetFileAttributesW with the Win32 error captured in the same System call

@@ -165,8 +165,8 @@ function verifyStatic() {
     [/\$APPDATA\b|\$LOCALAPPDATA\b|\$PROFILE\b|\$DOCUMENTS\b|\$DESKTOP\b/i, "a user folder variable"],
     [/\/T\b/i, "recursive /T"],
   ]) need(!pattern.test(installBody), `hooks.nsh install hooks use ${why}`);
-  // $TEMP is allowed only for the stage log file inside CCS_LOG_STAGE.
-  need(code.split("$TEMP").length - 1 === 1, "$TEMP may only be used by the CCS_LOG_STAGE stage log");
+  // No $TEMP use at all: the elevated installer must not write log files.
+  need(code.split("$TEMP").length - 1 === 0, "hooks must not use $TEMP");
   need(
     installBody.includes("CreateFileW")
       && installBody.includes("GetFileInformationByHandle")
@@ -208,7 +208,8 @@ function verifyStatic() {
   // the fixture reads, and missing-target checks must capture the Win32 error
   // in the same System call that read the attributes.
   need(installBody.includes("CCS_LOG_STAGE"), "install hooks must emit stage log lines");
-  need(installBody.includes("cleancodeshit-installer-stages.log"), "stage log must go to the $TEMP stage log file");
+  need(!code.includes("cleancodeshit-installer-stages.log"), "hooks must not write a stage log file");
+  need(!installBody.includes("FileOpen"), "install hooks must not open log files");
   need(installBody.includes('!insertmacro CCS_LOG_STAGE "stage failed:'), "CCS_FAIL must log the failing assertion");
   need(preInstallBody.includes("stage preinstall:"), "PREINSTALL must log its stages");
   need(postInstallBody.includes("stage postinstall:"), "POSTINSTALL must log its stages");
@@ -238,8 +239,7 @@ function verifyStatic() {
   );
   need(code.includes("!macro NSIS_HOOK_ONINIT"), "hooks.nsh lacks NSIS_HOOK_ONINIT");
   const fixtureSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
-  need(fixtureSource.includes("function runInstaller"), "fixture must run the installer through the stage-capturing helper");
-  need(fixtureSource.includes("installer stages"), "fixture must report installer stage logs on failure");
+  need(fixtureSource.includes("function runInstaller"), "fixture must run the installer through the wrapper helper");
 
   // Hooks: switch off Tauri's bundled delete block for all modes and guard registry cleanup by UpdateMode.
   const pre = at("!macro NSIS_HOOK_PREUNINSTALL");
@@ -305,37 +305,18 @@ function run(program, args, label, timeout = 180000) {
   need(result.status === 0, `${label} failed (status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}): ${result.stdout ?? ""}${result.stderr ?? ""}`);
 }
 
-// The installer appends stage lines to cleancodeshit-installer-stages.log under
-// $TEMP. Capture them around every installer run so a nonzero exit names the
-// exact preflight or post-install stage that stopped the install.
-const STAGE_LOG_NAME = "cleancodeshit-installer-stages.log";
-function stageLogCandidates() {
-  const dirs = [process.env.TEMP, process.env.TMP, process.env.RUNNER_TEMP].filter(Boolean);
-  return [...new Set(dirs)].map((dir) => join(dir, STAGE_LOG_NAME));
-}
-function clearStageLogs() {
-  for (const path of stageLogCandidates()) {
-    try { unlinkSync(path); } catch { /* absent is fine */ }
-  }
-}
-function readStageLog() {
-  for (const path of stageLogCandidates()) {
-    if (existsSync(path)) return readFileSync(path, "utf8");
-  }
-  return "";
-}
+// Installer runs go through these wrappers so failures carry the captured
+// stdout/stderr. The installer itself only DetailPrints its stages (no file
+// logging from an elevated installer), so there is no stage log to read.
 function execInstaller(installer, args, label, timeout = 180000) {
-  clearStageLogs();
   const result = spawnSync(installer, args, { encoding: "utf8", timeout, windowsHide: true });
-  const stages = readStageLog();
-  if (stages) console.log(`installer stages (${label}):\n${stages.trimEnd()}`);
-  return { result, stages };
+  return { result };
 }
 function runInstaller(installer, args, label, timeout = 180000) {
-  const { result, stages } = execInstaller(installer, args, label, timeout);
+  const { result } = execInstaller(installer, args, label, timeout);
   need(
     result.status === 0,
-    `${label} failed (status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}); installer stages:\n${stages || "(no installer stage log captured)"}`,
+    `${label} failed (status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}): ${result.stdout ?? ""}${result.stderr ?? ""}`,
   );
   return result;
 }
@@ -549,10 +530,10 @@ function verifyFixture(installer) {
     const junctionSink = join(base, "pm-junction-sink");
     mkdirSync(junctionSink, { recursive: true });
     symlinkSync(junctionSink, perMachineDir, "junction");
-    const { result: blockedInstall, stages: blockedStages } = execInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: junction-blocked install");
+    const { result: blockedInstall } = execInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: junction-blocked install");
     need(
       blockedInstall.status !== 0,
-      `per-machine: installer unexpectedly succeeded over pre-planted junction (${blockedInstall.status}); installer stages:\n${blockedStages || "(no installer stage log captured)"}`,
+      `per-machine: installer unexpectedly succeeded over pre-planted junction (${blockedInstall.status})`,
     );
     need(
       !existsSync(join(junctionSink, "cleancodeshit-desktop.exe"))
@@ -599,15 +580,15 @@ function verifyFixture(installer) {
     );
     verifyCheckAdminRetry(pmExe, false, "per-machine unsafe ACL refuses retry");
 
-    const { result: refusedSilent, stages: refusedSilentStages } = execInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: silent install over untrusted tree");
+    const { result: refusedSilent } = execInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: silent install over untrusted tree");
     need(
       refusedSilent.status !== 0,
-      `per-machine: silent installer migrated/accepted untrusted tree (${refusedSilent.status}); installer stages:\n${refusedSilentStages || "(no installer stage log captured)"}`,
+      `per-machine: silent installer migrated/accepted untrusted tree (${refusedSilent.status})`,
     );
-    const { result: refusedPassive, stages: refusedPassiveStages } = execInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: passive install over untrusted tree");
+    const { result: refusedPassive } = execInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: passive install over untrusted tree");
     need(
       refusedPassive.status !== 0,
-      `per-machine: passive installer executed/accepted untrusted tree (${refusedPassive.status}); installer stages:\n${refusedPassiveStages || "(no installer stage log captured)"}`,
+      `per-machine: passive installer executed/accepted untrusted tree (${refusedPassive.status})`,
     );
     verifyCheckAdminRetry(pmExe, false, "per-machine untrusted tree remained untouched after refusal");
 
@@ -631,10 +612,10 @@ function verifyFixture(installer) {
       ["add", hklmUninstallKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `cmd.exe /c echo pwned>"${decoyMarker}"`, "/f"],
       "per-machine: poison UninstallString for maintenance refusal test",
     );
-    const { result: refusedSpoofedPassive, stages: refusedSpoofedStages } = execInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: passive maintenance with spoofed UninstallString");
+    const { result: refusedSpoofedPassive } = execInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: passive maintenance with spoofed UninstallString");
     need(
       refusedSpoofedPassive.status !== 0 && !existsSync(decoyMarker),
-      `per-machine: passive maintenance executed spoofed UninstallString; installer stages:\n${refusedSpoofedStages || "(no installer stage log captured)"}`,
+      "per-machine: passive maintenance executed spoofed UninstallString",
     );
     run(
       "reg.exe",
