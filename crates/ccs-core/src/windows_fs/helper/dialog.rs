@@ -20,16 +20,17 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, DS_CENTER, DS_MODALFRAME, DS_SETFONT, DialogBoxIndirectParamW,
     ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, EndDialog, GWLP_USERDATA,
-    GetWindowLongPtrW, IDCANCEL, IDOK, KillTimer, SendDlgItemMessageW, SetDlgItemTextW, SetTimer,
-    SetWindowLongPtrW, WM_CLOSE, WM_COMMAND, WM_INITDIALOG, WM_TIMER, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_EX_TOPMOST, WS_HSCROLL, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW, IDCANCEL, IDOK, KillTimer,
+    SendDlgItemMessageW, SetDlgItemTextW, SetTimer, SetWindowLongPtrW, WM_CLOSE, WM_COMMAND,
+    WM_INITDIALOG, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_HSCROLL, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::elevated_delete::{HelperError, HelperResult};
 
-const ID_HEADER: i32 = 100;
-const ID_PATHS: i32 = 101;
-const ID_FOOTER: i32 = 102;
+pub(super) const ID_HEADER: i32 = 100;
+pub(super) const ID_PATHS: i32 = 101;
+pub(super) const ID_FOOTER: i32 = 102;
 const TIMER_DEADLINE: usize = 1;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const SS_LEFT_STYLE: u32 = 0x0000_0000;
@@ -239,12 +240,182 @@ impl DialogTemplateBuilder {
     }
 }
 
-struct DialogState {
+pub(super) struct DialogState {
     header: Vec<u16>,
     paths: Vec<u16>,
     footer: Vec<u16>,
+    expected_paths_len: usize,
     deadline_ms: u32,
-    expired: Cell<bool>,
+    pub(super) initialized: Cell<bool>,
+    pub(super) init_failed: Cell<bool>,
+    pub(super) expired: Cell<bool>,
+}
+
+pub(super) trait DialogOps {
+    fn has_control(&self, control_id: i32) -> bool;
+    fn set_item_text(&self, control_id: i32, text: &[u16]) -> bool;
+    fn set_edit_limit_unlimited(&self, control_id: i32);
+    fn item_text_utf16_len(&self, control_id: i32) -> Option<usize>;
+    fn start_deadline_timer(&self, deadline_ms: u32) -> bool;
+    fn kill_deadline_timer(&self);
+    fn end_dialog(&self, result: isize);
+}
+
+struct Win32DialogOps {
+    hwnd: HWND,
+}
+
+impl DialogOps for Win32DialogOps {
+    fn has_control(&self, control_id: i32) -> bool {
+        // SAFETY: `self.hwnd` is a valid dialog handle inside `confirm_dialog_proc`.
+        !unsafe { GetDlgItem(self.hwnd, control_id) }.is_null()
+    }
+
+    fn set_item_text(&self, control_id: i32, text: &[u16]) -> bool {
+        // SAFETY: `self.hwnd` is valid and `text` is NUL-terminated UTF-16.
+        unsafe { SetDlgItemTextW(self.hwnd, control_id, text.as_ptr()) != 0 }
+    }
+
+    fn set_edit_limit_unlimited(&self, control_id: i32) {
+        // SAFETY: `self.hwnd` is a live dialog handle.
+        unsafe {
+            SendDlgItemMessageW(self.hwnd, control_id, EM_SETLIMITTEXT, 0, 0);
+        }
+    }
+
+    fn item_text_utf16_len(&self, control_id: i32) -> Option<usize> {
+        // SAFETY: `self.hwnd` is a live dialog handle; we check `is_null()` before dereferencing.
+        let control = unsafe { GetDlgItem(self.hwnd, control_id) };
+        if control.is_null() {
+            return None;
+        }
+        // SAFETY: `control` is a non-null child control handle owned by `self.hwnd`.
+        let len = unsafe { GetWindowTextLengthW(control) };
+        usize::try_from(len).ok()
+    }
+
+    fn start_deadline_timer(&self, deadline_ms: u32) -> bool {
+        // SAFETY: `self.hwnd` is a live dialog handle.
+        unsafe { SetTimer(self.hwnd, TIMER_DEADLINE, deadline_ms.max(1), None) != 0 }
+    }
+
+    fn kill_deadline_timer(&self) {
+        // SAFETY: `self.hwnd` is a live dialog handle.
+        unsafe {
+            KillTimer(self.hwnd, TIMER_DEADLINE);
+        }
+    }
+
+    fn end_dialog(&self, result: isize) {
+        // SAFETY: `self.hwnd` is a live modal dialog handle.
+        unsafe {
+            EndDialog(self.hwnd, result);
+        }
+    }
+}
+
+impl DialogState {
+    pub(super) fn from_summary(summary: &ConfirmationSummary) -> Self {
+        let paths = wide_nul(&format_confirmation_paths(summary));
+        let expected_paths_len = paths.len().saturating_sub(1);
+        let deadline_ms = summary
+            .remaining_secs
+            .saturating_mul(1000)
+            .min(i32::MAX as u64) as u32;
+        Self {
+            header: wide_nul(&format_confirmation_header(summary)),
+            paths,
+            footer: wide_nul(&format_confirmation_footer(summary)),
+            expected_paths_len,
+            deadline_ms,
+            initialized: Cell::new(false),
+            init_failed: Cell::new(false),
+            expired: Cell::new(false),
+        }
+    }
+
+    pub(super) fn handle_init(&self, ops: &impl DialogOps) -> bool {
+        if self.deadline_ms == 0
+            || !ops.has_control(ID_HEADER)
+            || !ops.has_control(ID_PATHS)
+            || !ops.has_control(ID_FOOTER)
+            || !ops.set_item_text(ID_HEADER, &self.header)
+            || !ops.set_item_text(ID_FOOTER, &self.footer)
+        {
+            self.fail_init(ops);
+            return false;
+        }
+        ops.set_edit_limit_unlimited(ID_PATHS);
+        if !ops.set_item_text(ID_PATHS, &self.paths)
+            || ops.item_text_utf16_len(ID_PATHS) != Some(self.expected_paths_len)
+            || !ops.start_deadline_timer(self.deadline_ms)
+        {
+            self.fail_init(ops);
+            return false;
+        }
+        self.initialized.set(true);
+        self.init_failed.set(false);
+        true
+    }
+
+    fn fail_init(&self, ops: &impl DialogOps) {
+        self.initialized.set(false);
+        self.init_failed.set(true);
+        ops.kill_deadline_timer();
+        ops.end_dialog(IDCANCEL as isize);
+    }
+
+    pub(super) fn handle_timer(&self, ops: &impl DialogOps) {
+        self.expired.set(true);
+        ops.kill_deadline_timer();
+        ops.end_dialog(IDCANCEL as isize);
+    }
+
+    pub(super) fn handle_command(&self, control_id: i32, ops: &impl DialogOps) -> bool {
+        if control_id == IDOK {
+            ops.kill_deadline_timer();
+            let result = if self.can_confirm() { IDOK } else { IDCANCEL };
+            ops.end_dialog(result as isize);
+            return true;
+        }
+        if control_id == IDCANCEL {
+            ops.kill_deadline_timer();
+            ops.end_dialog(IDCANCEL as isize);
+            return true;
+        }
+        false
+    }
+
+    fn can_confirm(&self) -> bool {
+        self.initialized.get() && !self.init_failed.get() && !self.expired.get()
+    }
+}
+
+pub(super) fn resolve_dialog_outcome(
+    initialized: bool,
+    init_failed: bool,
+    expired: bool,
+    choice: isize,
+) -> HelperResult<bool> {
+    if expired {
+        return Err(HelperError::Consent(
+            "the consent record has expired; scan again",
+        ));
+    }
+    if init_failed || !initialized {
+        return Err(HelperError::Refused(
+            "the Windows administrator confirmation dialog failed to initialize safely",
+        ));
+    }
+    if choice == IDOK as isize {
+        Ok(true)
+    } else if choice == IDCANCEL as isize {
+        Ok(false)
+    } else {
+        Err(HelperError::Refused(
+            "the Windows administrator confirmation dialog could not be shown",
+        ))
+    }
 }
 
 unsafe extern "system" fn confirm_dialog_proc(
@@ -253,21 +424,18 @@ unsafe extern "system" fn confirm_dialog_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
+    let ops = Win32DialogOps { hwnd };
     match msg {
         WM_INITDIALOG => {
+            if lparam == 0 {
+                ops.end_dialog(IDCANCEL as isize);
+                return 0;
+            }
             // SAFETY: lparam was passed cleanly from DialogBoxIndirectParamW for this modal call.
             let state = unsafe { &*(lparam as *const DialogState) };
             // SAFETY: storing pointer cleanly in hwnd GWLP_USERDATA while modal dialog runs.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam) };
-            // SAFETY: dialog controls and NUL-terminated UTF-16 strings stay live for call duration.
-            unsafe {
-                SetDlgItemTextW(hwnd, ID_HEADER, state.header.as_ptr());
-                SendDlgItemMessageW(hwnd, ID_PATHS, EM_SETLIMITTEXT, 0, 0);
-                SetDlgItemTextW(hwnd, ID_PATHS, state.paths.as_ptr());
-                SetDlgItemTextW(hwnd, ID_FOOTER, state.footer.as_ptr());
-                SetTimer(hwnd, TIMER_DEADLINE, state.deadline_ms.max(1), None);
-            }
-            1
+            isize::from(state.handle_init(&ops))
         }
         WM_TIMER if wparam == TIMER_DEADLINE => {
             // SAFETY: GWLP_USERDATA holds our live DialogState pointer if initialized.
@@ -275,34 +443,32 @@ unsafe extern "system" fn confirm_dialog_proc(
             if raw != 0 {
                 // SAFETY: DialogState outlives the modal dialog loop.
                 let state = unsafe { &*(raw as *const DialogState) };
-                state.expired.set(true);
-            }
-            // SAFETY: hwnd is a live modal dialog handle.
-            unsafe {
-                KillTimer(hwnd, TIMER_DEADLINE);
-                EndDialog(hwnd, IDCANCEL as isize);
+                state.handle_timer(&ops);
+            } else {
+                ops.kill_deadline_timer();
+                ops.end_dialog(IDCANCEL as isize);
             }
             1
         }
         WM_COMMAND => {
             let control_id = (wparam & 0xFFFF) as i32;
-            if control_id == IDOK || control_id == IDCANCEL {
-                // SAFETY: hwnd is a live modal dialog handle.
-                unsafe {
-                    KillTimer(hwnd, TIMER_DEADLINE);
-                    EndDialog(hwnd, control_id as isize);
+            // SAFETY: GWLP_USERDATA holds our live DialogState pointer if initialized.
+            let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+            if raw == 0 {
+                if control_id == IDOK || control_id == IDCANCEL {
+                    ops.kill_deadline_timer();
+                    ops.end_dialog(IDCANCEL as isize);
+                    return 1;
                 }
-                1
-            } else {
-                0
+                return 0;
             }
+            // SAFETY: DialogState outlives the modal dialog loop.
+            let state = unsafe { &*(raw as *const DialogState) };
+            isize::from(state.handle_command(control_id, &ops))
         }
         WM_CLOSE => {
-            // SAFETY: hwnd is a live modal dialog handle.
-            unsafe {
-                KillTimer(hwnd, TIMER_DEADLINE);
-                EndDialog(hwnd, IDCANCEL as isize);
-            }
+            ops.kill_deadline_timer();
+            ops.end_dialog(IDCANCEL as isize);
             1
         }
         _ => 0,
@@ -316,17 +482,7 @@ pub(super) fn native_confirm_dialog(summary: &ConfirmationSummary) -> HelperResu
         ));
     }
     let template = DialogTemplateBuilder::build_confirmation_template();
-    let deadline_ms = summary
-        .remaining_secs
-        .saturating_mul(1000)
-        .min(i32::MAX as u64) as u32;
-    let state = DialogState {
-        header: wide_nul(&format_confirmation_header(summary)),
-        paths: wide_nul(&format_confirmation_paths(summary)),
-        footer: wide_nul(&format_confirmation_footer(summary)),
-        deadline_ms,
-        expired: Cell::new(false),
-    };
+    let state = DialogState::from_summary(summary);
     // SAFETY: `template` is DWORD-aligned DLGTEMPLATE storage, `hwndParent` is
     // null (unowned), and `state` outlives the synchronous modal loop.
     let choice = unsafe {
@@ -338,17 +494,12 @@ pub(super) fn native_confirm_dialog(summary: &ConfirmationSummary) -> HelperResu
             (&state as *const DialogState) as LPARAM,
         )
     };
-    if state.expired.get() {
-        return Err(HelperError::Consent(
-            "the consent record has expired; scan again",
-        ));
-    }
-    if choice <= 0 {
-        return Err(HelperError::Refused(
-            "the Windows administrator confirmation dialog could not be shown",
-        ));
-    }
-    Ok(choice == IDOK as isize)
+    resolve_dialog_outcome(
+        state.initialized.get(),
+        state.init_failed.get(),
+        state.expired.get(),
+        choice,
+    )
 }
 
 #[cfg(all(feature = "ci-autoconfirm", debug_assertions))]

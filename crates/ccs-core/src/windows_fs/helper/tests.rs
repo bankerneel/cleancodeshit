@@ -476,7 +476,9 @@ fn elevated_deletion_refuses_user_deletable_entry_as_not_elevated_work() {
     let name = filename(OsStr::new("ordinary.bin")).unwrap();
 
     let err = dir
-        .delete_component_elevated(&name, meta.identity, meta.kind, &token, &|| false)
+        .delete_component_elevated(&name, meta.identity, meta.kind, &token, &|| false, &|| {
+            false
+        })
         .unwrap_err();
     assert!(matches!(err, FsError::NoElevationNeeded), "{err:?}");
     assert!(cache.join("ordinary.bin").exists());
@@ -869,6 +871,341 @@ fn elevated_helper_semaphore_grants_synchronize_only_to_client_sid() {
         .unwrap();
 }
 
+#[test]
+fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
+    use std::cell::{Cell, RefCell};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDOK};
+
+    struct FakeDialogOps {
+        missing_control: Option<i32>,
+        fail_set_text_for: Option<i32>,
+        reported_paths_len: Option<usize>,
+        fail_timer: bool,
+        ended_with: RefCell<Vec<isize>>,
+        timer_killed: Cell<bool>,
+    }
+
+    impl super::dialog::DialogOps for FakeDialogOps {
+        fn has_control(&self, control_id: i32) -> bool {
+            self.missing_control != Some(control_id)
+        }
+
+        fn set_item_text(&self, control_id: i32, _text: &[u16]) -> bool {
+            self.fail_set_text_for != Some(control_id)
+        }
+
+        fn set_edit_limit_unlimited(&self, _control_id: i32) {}
+
+        fn item_text_utf16_len(&self, _control_id: i32) -> Option<usize> {
+            self.reported_paths_len
+        }
+
+        fn start_deadline_timer(&self, _deadline_ms: u32) -> bool {
+            !self.fail_timer
+        }
+
+        fn kill_deadline_timer(&self) {
+            self.timer_killed.set(true);
+        }
+
+        fn end_dialog(&self, result: isize) {
+            self.ended_with.borrow_mut().push(result);
+        }
+    }
+
+    let summary = ConfirmationSummary {
+        requester: "TEST\\alice".to_owned(),
+        entry_count: 1,
+        total_bytes: 128,
+        all_paths: vec![r"C:\Users\alice\.bun\install\cache\blocked.bin".to_owned()],
+        remaining_secs: 600,
+    };
+    let expected_len = super::dialog::format_confirmation_paths(&summary)
+        .encode_utf16()
+        .count();
+
+    let failure_cases = [
+        FakeDialogOps {
+            missing_control: Some(super::dialog::ID_PATHS),
+            fail_set_text_for: None,
+            reported_paths_len: Some(expected_len),
+            fail_timer: false,
+            ended_with: RefCell::new(Vec::new()),
+            timer_killed: Cell::new(false),
+        },
+        FakeDialogOps {
+            missing_control: None,
+            fail_set_text_for: Some(super::dialog::ID_PATHS),
+            reported_paths_len: Some(expected_len),
+            fail_timer: false,
+            ended_with: RefCell::new(Vec::new()),
+            timer_killed: Cell::new(false),
+        },
+        FakeDialogOps {
+            missing_control: None,
+            fail_set_text_for: None,
+            reported_paths_len: Some(expected_len.saturating_sub(1)),
+            fail_timer: false,
+            ended_with: RefCell::new(Vec::new()),
+            timer_killed: Cell::new(false),
+        },
+        FakeDialogOps {
+            missing_control: None,
+            fail_set_text_for: None,
+            reported_paths_len: Some(expected_len),
+            fail_timer: true,
+            ended_with: RefCell::new(Vec::new()),
+            timer_killed: Cell::new(false),
+        },
+    ];
+
+    for ops in &failure_cases {
+        let state = super::dialog::DialogState::from_summary(&summary);
+        assert!(!state.handle_init(ops));
+        assert!(state.init_failed.get());
+        assert!(!state.initialized.get());
+        assert_eq!(ops.ended_with.borrow().as_slice(), &[IDCANCEL as isize]);
+
+        // Even if WM_COMMAND(IDOK) is injected after init failure, Delete never passes.
+        assert!(state.handle_command(IDOK, ops));
+        assert_eq!(
+            ops.ended_with.borrow().last().copied(),
+            Some(IDCANCEL as isize)
+        );
+        assert!(matches!(
+            super::dialog::resolve_dialog_outcome(
+                state.initialized.get(),
+                state.init_failed.get(),
+                state.expired.get(),
+                IDOK as isize,
+            ),
+            Err(HelperError::Refused(_))
+        ));
+    }
+
+    // Uninitialized state cannot confirm Delete even with IDOK.
+    assert!(matches!(
+        super::dialog::resolve_dialog_outcome(false, false, false, IDOK as isize),
+        Err(HelperError::Refused(_))
+    ));
+
+    // Timer expiry refuses with Consent even if IDOK arrives concurrently.
+    let ok_ops = FakeDialogOps {
+        missing_control: None,
+        fail_set_text_for: None,
+        reported_paths_len: Some(expected_len),
+        fail_timer: false,
+        ended_with: RefCell::new(Vec::new()),
+        timer_killed: Cell::new(false),
+    };
+    let expired_state = super::dialog::DialogState::from_summary(&summary);
+    assert!(expired_state.handle_init(&ok_ops));
+    expired_state.handle_timer(&ok_ops);
+    assert!(expired_state.handle_command(IDOK, &ok_ops));
+    assert_eq!(
+        ok_ops.ended_with.borrow().last().copied(),
+        Some(IDCANCEL as isize)
+    );
+    assert!(matches!(
+        super::dialog::resolve_dialog_outcome(
+            expired_state.initialized.get(),
+            expired_state.init_failed.get(),
+            expired_state.expired.get(),
+            IDOK as isize,
+        ),
+        Err(HelperError::Consent(_))
+    ));
+
+    // Clean init + IDOK returns Ok(true); IDCANCEL returns Ok(false).
+    let happy_ops = FakeDialogOps {
+        missing_control: None,
+        fail_set_text_for: None,
+        reported_paths_len: Some(expected_len),
+        fail_timer: false,
+        ended_with: RefCell::new(Vec::new()),
+        timer_killed: Cell::new(false),
+    };
+    let ready = super::dialog::DialogState::from_summary(&summary);
+    assert!(ready.handle_init(&happy_ops));
+    assert!(ready.handle_command(IDOK, &happy_ops));
+    assert_eq!(happy_ops.ended_with.borrow().as_slice(), &[IDOK as isize]);
+    assert!(
+        super::dialog::resolve_dialog_outcome(
+            ready.initialized.get(),
+            ready.init_failed.get(),
+            ready.expired.get(),
+            IDOK as isize,
+        )
+        .unwrap()
+    );
+    assert!(
+        !super::dialog::resolve_dialog_outcome(
+            ready.initialized.get(),
+            ready.init_failed.get(),
+            ready.expired.get(),
+            IDCANCEL as isize,
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn expiry_during_deletion_reports_consent_refusal_distinct_from_cancellation() {
+    let principal = transport::current_principal().unwrap();
+    let endpoint = transport::new_endpoint(&principal.sid).unwrap();
+    let ep_server = endpoint.clone();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let channel = transport::accept_test_channel(&ep_server, &principal.sid);
+            assert!(channel.send(&Message::Accepted));
+            assert!(channel.send(&Message::Entry {
+                index: 0,
+                outcome: EntryStatus::Removed {
+                    logical_bytes: 10,
+                    estimated_reclaimed_bytes: Some(4096),
+                },
+            }));
+            let mut pre_refused = vec![
+                None,
+                None,
+                Some(EntryStatus::Refused {
+                    reason: Refusal::DeletePending,
+                }),
+            ];
+            send_expired_remaining(&channel, &mut pre_refused, 1).unwrap();
+            assert!(channel.send(&Message::Finished));
+        });
+        let (statuses, finished) = transport::client_session(
+            &endpoint,
+            None,
+            std::process::id(),
+            b"{}",
+            3,
+            std::time::Duration::from_secs(5),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(finished);
+        assert!(matches!(
+            statuses.as_slice(),
+            [
+                EntryStatus::Removed { .. },
+                EntryStatus::Refused {
+                    reason: Refusal::Consent
+                },
+                EntryStatus::Refused {
+                    reason: Refusal::DeletePending
+                }
+            ]
+        ));
+    });
+    assert!(matches!(
+        classify_entry_error(&FsError::Expired),
+        EntryStatus::Refused {
+            reason: Refusal::Consent
+        }
+    ));
+}
+
+#[test]
+fn mixed_batch_with_delete_pending_refuses_only_pending_entry() {
+    let fixture = tempfile::tempdir().unwrap();
+    let cache_path = fixture.path().join(".bun/install/cache");
+    std::fs::create_dir_all(&cache_path).unwrap();
+    let pending_path = cache_path.join("pending.txt");
+    let ordinary_path = cache_path.join("ordinary.txt");
+    std::fs::write(&pending_path, b"pending deletion").unwrap();
+    std::fs::write(&ordinary_path, b"ordinary deletion").unwrap();
+
+    let home = WindowsHome::open_fixture(fixture.path()).unwrap();
+    let bun = home.root().open_dir(OsStr::new(".bun")).unwrap();
+    let install = bun.open_dir(OsStr::new("install")).unwrap();
+    let cache = install.open_dir(OsStr::new("cache")).unwrap();
+    let pending_meta = cache.inspect(OsStr::new("pending.txt")).unwrap();
+    let ordinary_meta = cache.inspect(OsStr::new("ordinary.txt")).unwrap();
+    let parents = vec![
+        home.root().identity(),
+        bun.identity(),
+        install.identity(),
+        cache.identity(),
+    ];
+    let pending_entry = SelectedEntry {
+        item_id: "bun".into(),
+        components: [".bun", "install", "cache", "pending.txt"]
+            .map(str::to_owned)
+            .to_vec(),
+        parents: parents.clone(),
+        entry: pending_meta,
+        logical_bytes: 16,
+        allocated_bytes: Some(0),
+    };
+    let ordinary_entry = SelectedEntry {
+        item_id: "bun".into(),
+        components: [".bun", "install", "cache", "ordinary.txt"]
+            .map(str::to_owned)
+            .to_vec(),
+        parents,
+        entry: ordinary_meta,
+        logical_bytes: 17,
+        allocated_bytes: Some(0),
+    };
+    let targets = vec![pending_entry, ordinary_entry];
+    let principal = transport::current_principal().unwrap();
+    let now = unix_now().unwrap();
+    let req = Manifest {
+        version: MANIFEST_VERSION,
+        sid: principal.sid.clone(),
+        profile: principal.profile.encode_wide().collect(),
+        consent: Consent::for_test(&["bun"], &targets, now, now),
+        targets,
+    };
+
+    let _pending_guard = super::super::hold_delete_pending_for_test(&pending_path);
+    preflight(&home, &req, true).expect("delete-pending must not abort whole batch");
+
+    let req_bytes = serde_json::to_vec(&req).unwrap();
+    let endpoint = transport::new_endpoint(&principal.sid).unwrap();
+    let ep_server = endpoint.clone();
+    let token = test_impersonation_token();
+
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let channel = transport::accept_test_channel(&ep_server, &principal.sid);
+            execute_with_confirmer(&home, &req, &token, &channel, |summary| {
+                panic!("confirmer must not run when only pre-refused entries exist: {summary:?}");
+            })
+        });
+        let (statuses, finished) = transport::client_session(
+            &endpoint,
+            None,
+            std::process::id(),
+            &req_bytes,
+            2,
+            std::time::Duration::from_secs(10),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let err = server.join().unwrap().unwrap_err();
+        assert!(matches!(err, HelperError::Incomplete));
+        assert!(finished);
+        assert!(
+            matches!(
+                statuses.as_slice(),
+                [
+                    EntryStatus::Refused {
+                        reason: Refusal::DeletePending
+                    },
+                    EntryStatus::Refused {
+                        reason: Refusal::NotElevatedWork
+                    }
+                ]
+            ),
+            "{statuses:?}"
+        );
+    });
+}
+
 fn hosted_context() -> (String, String) {
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     assert_eq!(
@@ -936,7 +1273,11 @@ fn hosted_server() {
                         "confirmer must not run when only NotElevatedWork entries exist: {summary:?}"
                     );
                 }
-                assert_eq!(summary.entry_count, accepted.manifest.targets.len());
+                if operation == "mixed-delete-pending" {
+                    assert_eq!(summary.entry_count, 1);
+                } else {
+                    assert_eq!(summary.entry_count, accepted.manifest.targets.len());
+                }
                 Ok(true)
             },
         )
@@ -961,7 +1302,7 @@ fn hosted_server() {
                 "expected UnsafeEntry for reparse-point, got {err:?}"
             );
         }
-        "not-elevated-work" => {
+        "not-elevated-work" | "mixed-delete-pending" => {
             assert!(
                 matches!(err, Some(HelperError::Incomplete)),
                 "expected per-entry refusal (Incomplete) for {operation}, got {err:?}"
@@ -1125,56 +1466,104 @@ fn hosted_client() {
     let bun = root.open_dir(OsStr::new(".bun")).unwrap();
     let install = bun.open_dir(OsStr::new("install")).unwrap();
     let cache = install.open_dir(OsStr::new("cache")).unwrap();
-    let (components, expected) = if operation == "not-elevated-work" {
+    let mut _pending_guard = None;
+    let targets = if operation == "mixed-delete-pending" {
         let user_dir = cache.open_dir(OsStr::new("user-dir")).unwrap();
-        let meta = user_dir.inspect(OsStr::new("ordinary.txt")).unwrap();
-        (
-            [".bun", "install", "cache", "user-dir", "ordinary.txt"]
-                .map(str::to_owned)
-                .to_vec(),
-            (
-                vec![
+        let pending_path = Path::new(&principal.profile)
+            .join(".bun")
+            .join("install")
+            .join("cache")
+            .join("user-dir")
+            .join("pending.txt");
+        std::fs::write(&pending_path, b"pending fixture").unwrap();
+        let pending_meta = user_dir.inspect(OsStr::new("pending.txt")).unwrap();
+        let mixed_meta = cache.inspect(OsStr::new("mixed-blocked.txt")).unwrap();
+        _pending_guard = Some(super::super::hold_delete_pending_for_test(&pending_path));
+        vec![
+            SelectedEntry {
+                item_id: "bun".into(),
+                components: [".bun", "install", "cache", "user-dir", "pending.txt"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                parents: vec![
                     root.identity(),
                     bun.identity(),
                     install.identity(),
                     cache.identity(),
                     user_dir.identity(),
                 ],
-                meta,
-            ),
-        )
-    } else {
-        let file = OsStr::new("blocked.txt");
-        let meta = cache.inspect(file).unwrap();
-        if operation == "delete" {
-            assert!(
-                matches!(cache.delete_verified(file, meta.identity), Err(FsError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
-            );
-        }
-        (
-            [".bun", "install", "cache", "blocked.txt"]
-                .map(str::to_owned)
-                .to_vec(),
-            (
-                vec![
+                entry: pending_meta,
+                logical_bytes: 15,
+                allocated_bytes: Some(0),
+            },
+            SelectedEntry {
+                item_id: "bun".into(),
+                components: [".bun", "install", "cache", "mixed-blocked.txt"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                parents: vec![
                     root.identity(),
                     bun.identity(),
                     install.identity(),
                     cache.identity(),
                 ],
-                meta,
-            ),
-        )
-    };
+                entry: mixed_meta,
+                logical_bytes: 19,
+                allocated_bytes: Some(0),
+            },
+        ]
+    } else {
+        let (components, expected) = if operation == "not-elevated-work" {
+            let user_dir = cache.open_dir(OsStr::new("user-dir")).unwrap();
+            let meta = user_dir.inspect(OsStr::new("ordinary.txt")).unwrap();
+            (
+                [".bun", "install", "cache", "user-dir", "ordinary.txt"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                (
+                    vec![
+                        root.identity(),
+                        bun.identity(),
+                        install.identity(),
+                        cache.identity(),
+                        user_dir.identity(),
+                    ],
+                    meta,
+                ),
+            )
+        } else {
+            let file = OsStr::new("blocked.txt");
+            let meta = cache.inspect(file).unwrap();
+            if operation == "delete" {
+                assert!(
+                    matches!(cache.delete_verified(file, meta.identity), Err(FsError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+                );
+            }
+            (
+                [".bun", "install", "cache", "blocked.txt"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                (
+                    vec![
+                        root.identity(),
+                        bun.identity(),
+                        install.identity(),
+                        cache.identity(),
+                    ],
+                    meta,
+                ),
+            )
+        };
 
-    let targets = vec![SelectedEntry {
-        item_id: "bun".into(),
-        components,
-        parents: expected.0,
-        entry: expected.1,
-        logical_bytes: 16,
-        allocated_bytes: Some(0),
-    }];
+        vec![SelectedEntry {
+            item_id: "bun".into(),
+            components,
+            parents: expected.0,
+            entry: expected.1,
+            logical_bytes: 16,
+            allocated_bytes: Some(0),
+        }]
+    };
     let now = unix_now().unwrap();
     let mut request = Manifest {
         version: MANIFEST_VERSION,
@@ -1184,7 +1573,11 @@ fn hosted_client() {
         targets,
     };
     match operation.as_str() {
-        "delete" | "changed-manifest" | "not-elevated-work" | "cross-account-refused" => (),
+        "delete"
+        | "changed-manifest"
+        | "not-elevated-work"
+        | "mixed-delete-pending"
+        | "cross-account-refused" => (),
         "forged-sid" => request.sid[0] ^= 1,
         "forged-profile" => request.profile.push(b'x'.into()),
         "unapproved-item" => {
@@ -1225,6 +1618,23 @@ fn hosted_client() {
                     reason: Refusal::NotElevatedWork
                 }]
             ));
+        }
+        "mixed-delete-pending" => {
+            let (statuses, finished) = session.unwrap();
+            assert!(finished);
+            assert!(
+                matches!(
+                    statuses.as_slice(),
+                    [
+                        EntryStatus::Refused {
+                            reason: Refusal::DeletePending
+                        },
+                        EntryStatus::Removed { .. }
+                    ]
+                ),
+                "{statuses:?}"
+            );
+            drop(_pending_guard);
         }
         "forged-sid"
         | "forged-profile"

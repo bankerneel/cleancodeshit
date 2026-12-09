@@ -68,6 +68,8 @@ pub enum FsError {
     SystemEntry,
     /// The caller asked to stop before the next step. Nothing was disposed.
     Cancelled,
+    /// The approval deadline elapsed before the next step. Nothing was disposed.
+    Expired,
     /// Another cleanup already holds this profile.
     Busy,
     /// The invoking standard account can already delete this entry.
@@ -95,6 +97,7 @@ impl fmt::Display for FsError {
             Self::ReadOnly => "the entry has the read-only attribute",
             Self::SystemEntry => "the entry has the system attribute",
             Self::Cancelled => "the operation was cancelled before the entry was disposed",
+            Self::Expired => "the approval deadline expired before the entry was disposed",
             Self::Busy => "another cleanup is already running for this profile",
             Self::NoElevationNeeded => "not elevated work: your account can remove this itself",
             Self::CannotDelete => "Windows refused to delete the entry while it is in use",
@@ -723,7 +726,8 @@ impl Directory {
     /// Delete one entry through a handle opened here, verifying it is not
     /// protected or already pending deletion, still matches its sealed identity
     /// and kind, cannot be removed by `client_token` without elevation, and
-    /// honors `stop` immediately before setting the delete disposition.
+    /// checks `expired` and `stop` immediately before setting the delete
+    /// disposition.
     pub(crate) fn delete_component_elevated(
         &self,
         name: &[u16],
@@ -731,9 +735,17 @@ impl Directory {
         kind: EntryKind,
         client_token: &OwnedHandle,
         stop: &dyn Fn() -> bool,
+        expired: &dyn Fn() -> bool,
     ) -> Result<ElevatedRemoved> {
         let _ = self.verify_component_elevated(name, expected, kind, client_token)?;
-        self.dispose_entry_with_sizes(name, expected, Some(kind), true, true, stop)
+        self.dispose_entry_with_sizes(
+            name,
+            expected,
+            Some(kind),
+            true,
+            true,
+            DisposeGuards { stop, expired },
+        )
     }
 
     /// Delete one entry through a handle opened here, for tests.
@@ -887,7 +899,17 @@ impl Directory {
         confirm: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Removed> {
-        let removed = self.dispose_entry_with_sizes(name, expected, kind, exact, confirm, stop)?;
+        let removed = self.dispose_entry_with_sizes(
+            name,
+            expected,
+            kind,
+            exact,
+            confirm,
+            DisposeGuards {
+                stop,
+                expired: &|| false,
+            },
+        )?;
         Ok(Removed {
             freed_bytes: removed.freed_bytes,
         })
@@ -900,7 +922,7 @@ impl Directory {
         kind: Option<EntryKind>,
         exact: bool,
         confirm: bool,
-        stop: &dyn Fn() -> bool,
+        guards: DisposeGuards<'_>,
     ) -> Result<ElevatedRemoved> {
         self.pinned.verify_chain()?;
         let preflight = self.pinned.lookup(name, exact)?;
@@ -939,7 +961,10 @@ impl Directory {
         // verified handle immediately before setting its disposition.
         let attributes = checked_attributes(&handle)?;
         refuse_protected(attributes)?;
-        if stop() {
+        if (guards.expired)() {
+            return Err(FsError::Expired);
+        }
+        if (guards.stop)() {
             return Err(FsError::Cancelled);
         }
         sys::disposition(&handle)?;
@@ -1234,4 +1259,33 @@ fn is_dos_device(name: &[u16]) -> bool {
     .any(|device| ascii_eq(stem, device))
         || matches!(stem, [prefix @ .., 49..=57 | 0x00b9 | 0x00b2 | 0x00b3]
             if ascii_eq(prefix, b"COM") || ascii_eq(prefix, b"LPT"))
+}
+
+struct DisposeGuards<'a> {
+    stop: &'a dyn Fn() -> bool,
+    expired: &'a dyn Fn() -> bool,
+}
+
+#[cfg(test)]
+pub(super) fn hold_delete_pending_for_test(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .open(path)
+        .expect("open reader handle to keep file delete-pending");
+    let deleter = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(share)
+        .open(path)
+        .expect("open delete handle to mark file delete-pending");
+    let owned = OwnedHandle::from(deleter);
+    sys::disposition(&owned).expect("mark test file delete-pending");
+    drop(owned);
+    reader
 }

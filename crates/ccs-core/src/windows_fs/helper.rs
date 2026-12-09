@@ -334,6 +334,26 @@ where
     )
 }
 
+fn send_expired_remaining(
+    channel: &transport::PipeChannel,
+    pre_refused: &mut [Option<EntryStatus>],
+    start: usize,
+) -> HelperResult<()> {
+    for (rem_idx, slot) in pre_refused.iter_mut().enumerate().skip(start) {
+        let rem_outcome = slot.take().unwrap_or(EntryStatus::Refused {
+            reason: Refusal::Consent,
+        });
+        let rem_idx_u32 = u32::try_from(rem_idx).unwrap_or(u32::MAX);
+        if !channel.send(&Message::Entry {
+            index: rem_idx_u32,
+            outcome: rem_outcome,
+        }) {
+            return Err(HelperError::Cancelled);
+        }
+    }
+    Ok(())
+}
+
 fn execute_with_confirmer_at_clock<F>(
     home: &WindowsHome,
     manifest: &Manifest,
@@ -412,6 +432,11 @@ where
     let mut cancelled = false;
     let mut expired = false;
     let stop_check = || !matches!(channel.poll_stop(), PollStop::Continue);
+    let expired_check = || {
+        now_fn()
+            .map(|now| manifest.consent.deadline_expired(now))
+            .unwrap_or(true)
+    };
     for (index, target) in manifest.targets.iter().enumerate() {
         let outcome = if let Some(refused) = pre_refused[index].take() {
             all_removed = false;
@@ -425,19 +450,21 @@ where
                 }
                 PollStop::ChannelLost => return Err(HelperError::Cancelled),
             }
-            if manifest
-                .consent
-                .check(now_fn()?, &manifest.targets)
-                .is_err()
-            {
+            if expired_check() {
                 expired = true;
+                send_expired_remaining(channel, &mut pre_refused, index)?;
                 break;
             }
-            match delete_one(home, target, client_token, &stop_check) {
+            match delete_one(home, target, client_token, &stop_check, &expired_check) {
                 Ok(removed) => EntryStatus::Removed {
                     logical_bytes: removed.logical_bytes,
                     estimated_reclaimed_bytes: removed.freed_bytes,
                 },
+                Err(FsError::Expired) => {
+                    expired = true;
+                    send_expired_remaining(channel, &mut pre_refused, index)?;
+                    break;
+                }
                 Err(FsError::Cancelled) => {
                     cancelled = true;
                     break;
@@ -529,6 +556,7 @@ fn delete_one(
     target: &SelectedEntry,
     client_token: &OwnedHandle,
     stop: &dyn Fn() -> bool,
+    expired: &dyn Fn() -> bool,
 ) -> super::Result<super::ElevatedRemoved> {
     let (parent, name) = verified_parent(home, target, true)?;
     parent.delete_component_elevated(
@@ -537,6 +565,7 @@ fn delete_one(
         target.entry.kind,
         client_token,
         stop,
+        expired,
     )
 }
 
@@ -545,10 +574,21 @@ fn preflight(home: &WindowsHome, manifest: &Manifest, strict_open: bool) -> Help
         return Err(HelperError::Refused("unsupported target entry count"));
     }
     for target in &manifest.targets {
-        let (parent, name) = verified_parent(home, target, strict_open)?;
+        let (parent, name) = match verified_parent(home, target, strict_open) {
+            Ok(pair) => pair,
+            Err(FsError::DeletePending) => {
+                // Handle pre-existing delete-pending per entry during validation
+                // so unrelated targets in the same batch still execute.
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         match parent.inspect_component(&name, true) {
             Ok((metadata, _)) if metadata == target.entry => {}
             Ok(_) => return Err(FsError::Changed.into()),
+            Err(FsError::DeletePending) => {
+                // Handled per entry during validation without dropping the batch.
+            }
             Err(FsError::Io(ref err))
                 if !strict_open && err.kind() == io::ErrorKind::PermissionDenied =>
             {
@@ -780,6 +820,9 @@ fn classify_entry_error(error: &FsError) -> EntryStatus {
         },
         FsError::DeletePending => EntryStatus::Refused {
             reason: Refusal::DeletePending,
+        },
+        FsError::Expired => EntryStatus::Refused {
+            reason: Refusal::Consent,
         },
         FsError::Changed | FsError::InvalidDirectoryRecord => EntryStatus::Refused {
             reason: Refusal::Changed,

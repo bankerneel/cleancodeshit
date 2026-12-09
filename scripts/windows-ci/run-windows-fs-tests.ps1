@@ -460,6 +460,7 @@ try {
     $cache = Join-Path $profile.LocalPath '.bun/install/cache'
     $userDir = Join-Path $cache 'user-dir'
     $blocked = Join-Path $cache 'blocked.txt'
+    $mixedBlocked = Join-Path $cache 'mixed-blocked.txt'
     $ordinary = Join-Path $userDir 'ordinary.txt'
     $reparseBlocked = Join-Path $cache 'reparse-swap.txt'
     $reparseTarget = Join-Path $profile.LocalPath 'ccs-helper-reparse-target.txt'
@@ -477,6 +478,7 @@ try {
         throw 'Could not grant user-dir permissions.'
     }
     [System.IO.File]::WriteAllText($blocked, 'elevated fixture')
+    [System.IO.File]::WriteAllText($mixedBlocked, 'mixed batch fixture')
     [System.IO.File]::WriteAllText($ordinary, 'ordinary fixture')
     [System.IO.File]::WriteAllText($reparseBlocked, 'before swap')
     [System.IO.File]::WriteAllText($reparseTarget, 'reparse target intact')
@@ -498,7 +500,7 @@ try {
     [System.IO.File]::Delete($reparseBlocked)
     New-Item -ItemType SymbolicLink -Path $reparseBlocked -Target $reparseTarget | Out-Null
 
-    foreach ($operation in @('forged-sid', 'forged-profile', 'unapproved-item', 'changed-manifest', 'cross-account-refused', 'not-elevated-work', 'reparse-point', 'delete')) {
+    foreach ($operation in @('forged-sid', 'forged-profile', 'unapproved-item', 'changed-manifest', 'cross-account-refused', 'not-elevated-work', 'reparse-point', 'mixed-delete-pending', 'delete')) {
         $pipeName = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
         $serverEnv = @{
             CCS_WINDOWS_HELPER_PIPE = $pipeName
@@ -519,7 +521,11 @@ try {
             throw
         }
         Wait-LibTest -Process $server -ExpectedTest $helperServer
-        if ([System.IO.File]::Exists($blocked) -ne ($operation -ne 'delete')) {
+        if ($operation -eq 'mixed-delete-pending' -and [System.IO.File]::Exists($mixedBlocked)) {
+            throw 'mixed-blocked.txt should have been removed during mixed-delete-pending.'
+        }
+        $blockedExpected = $operation -ne 'delete'
+        if ([System.IO.File]::Exists($blocked) -ne $blockedExpected) {
             throw "Unexpected cache state after $operation."
         }
         if (-not [System.IO.File]::Exists($ordinary)) {

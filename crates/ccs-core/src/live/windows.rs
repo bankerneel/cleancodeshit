@@ -677,7 +677,7 @@ fn classify(error: &FsError) -> Refusal {
         | FsError::InvalidName
         | FsError::UnsupportedFilesystem => Refusal::Protected,
         FsError::Changed | FsError::InvalidDirectoryRecord => Refusal::Changed,
-        FsError::Cancelled => Refusal::Cancelled,
+        FsError::Cancelled | FsError::Expired => Refusal::Cancelled,
         FsError::Elevated
         | FsError::Impersonating
         | FsError::InvalidProfile

@@ -527,3 +527,52 @@ fn a_cancel_token_travels_with_a_directory_and_stops_its_own_iterator() {
     let first = child.entries().unwrap().next();
     assert!(matches!(first, Some(Err(FsError::Cancelled))), "{first:?}");
 }
+
+#[test]
+fn deadline_expiry_is_asked_before_disposition_and_delete_pending_is_refused() {
+    let (_temp, home) = fixture();
+    let expired_path = home.join("expire.bin");
+    fs::write(&expired_path, [2u8; 4096]).unwrap();
+    let pending_path = home.join("pending.bin");
+    fs::write(&pending_path, [3u8; 64]).unwrap();
+
+    let handle = pin(&home);
+    let expired_meta = inspect(&handle, "expire.bin");
+    let pending_meta = inspect(&handle, "pending.bin");
+    let expired_name = super::filename(OsStr::new("expire.bin")).unwrap();
+
+    let asked = Cell::new(0u32);
+    let expired = || {
+        asked.set(asked.get() + 1);
+        true
+    };
+    let error = error_of(
+        handle.root().dispose_entry_with_sizes(
+            &expired_name,
+            expired_meta.identity,
+            Some(expired_meta.kind),
+            true,
+            true,
+            super::DisposeGuards {
+                stop: &never,
+                expired: &expired,
+            },
+        ),
+        "an expired elevated disposition",
+    );
+    assert!(matches!(error, FsError::Expired), "{error:?}");
+    assert_eq!(asked.get(), 1);
+    assert!(expired_path.exists());
+
+    let _reader_guard = super::hold_delete_pending_for_test(&pending_path);
+    let pending_error = error_of(
+        handle
+            .root()
+            .remove_file(OsStr::new("pending.bin"), pending_meta, true, &never),
+        "a pre-existing delete-pending file",
+    );
+    assert!(
+        matches!(pending_error, FsError::DeletePending),
+        "{pending_error:?}"
+    );
+}

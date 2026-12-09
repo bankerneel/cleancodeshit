@@ -219,9 +219,15 @@ impl Consent {
         Some(cap.saturating_sub(since_scan.max(since_confirm)))
     }
 
+    pub(super) fn deadline_expired(&self, now: u64) -> bool {
+        let cap = MAX_SNAPSHOT_AGE.as_secs();
+        now.saturating_sub(self.scanned_at) > cap
+            || now.saturating_sub(self.confirmed_at) > cap
+            || self.confirmed_at.saturating_sub(self.scanned_at) > cap
+    }
+
     pub(super) fn check(&self, now: u64, targets: &[SelectedEntry]) -> HelperResult<()> {
         self.check_shape()?;
-        let cap = MAX_SNAPSHOT_AGE.as_secs();
         let latest = now.saturating_add(CLOCK_SKEW_SECONDS);
         if self.scanned_at > latest || self.confirmed_at > latest {
             return Err(refused("the consent record is dated in the future"));
@@ -229,10 +235,7 @@ impl Consent {
         if self.confirmed_at < self.scanned_at {
             return Err(refused("the consent predates the scan it names"));
         }
-        if now.saturating_sub(self.scanned_at) > cap
-            || now.saturating_sub(self.confirmed_at) > cap
-            || self.confirmed_at.saturating_sub(self.scanned_at) > cap
-        {
+        if self.deadline_expired(now) {
             return Err(refused("the consent record has expired; scan again"));
         }
         if targets
