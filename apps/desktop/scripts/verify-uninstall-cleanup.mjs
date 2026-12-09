@@ -12,7 +12,7 @@
 // sibling folders, and junctions/symlinks are preserved across all uninstall modes and /UPDATE.
 import { spawnSync } from "node:child_process";
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -276,6 +276,20 @@ function verifyStatic() {
   need(templateCode.includes("Function CCS_ModePageLeave"), "template lacks CCS_ModePageLeave");
   need(templateCode.includes("NSIS_HOOK_UNONINIT_ELEVATION"), "template must elevate AllUsers uninstalls in un.onInit");
   need(code.includes("!macro NSIS_HOOK_UNONINIT_ELEVATION"), "hooks.nsh lacks NSIS_HOOK_UNONINIT_ELEVATION");
+  const unMacroIdx = code.indexOf("!macro NSIS_HOOK_UNONINIT_ELEVATION");
+  const unMacro = code.slice(unMacroIdx, code.indexOf("!macroend", unMacroIdx));
+  need(
+    unMacro.includes("Run the uninstaller from Settings, Apps"),
+    "uninstaller elevation refusal must direct users to Settings, Apps",
+  );
+  need(
+    unMacro.includes('ExecShellWait "runas" "$PROGRAMFILES64\\${PRODUCTNAME}\\uninstall.exe"'),
+    "uninstaller elevation must relaunch only the installed Program Files uninstaller",
+  );
+  need(
+    !unMacro.includes('"$EXEPATH"'),
+    "uninstaller elevation must never relaunch this executable by path",
+  );
   const fixtureSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
   need(fixtureSource.includes("function runInstaller"), "fixture must run the installer through the wrapper helper");
   need(
@@ -894,6 +908,28 @@ function verifyFixture(installer) {
     runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: trusted silent upgrade (/S)");
     verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
     verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS after silent upgrade");
+
+    // An uninstaller copy outside Program Files must never be relaunched
+    // elevated by path. With the installed uninstaller absent, the copy
+    // refuses (Settings guidance) and does nothing at all.
+    const outsideUninstallCopy = join(base, "outside-uninstall.exe");
+    copyFileSync(pmUninstallExe, outsideUninstallCopy);
+    unlinkSync(pmUninstallExe);
+    const outsideScript = perUserLaunchScript(outsideUninstallCopy, ["/S", "/AllUsers", `_?=${perMachineDir}`]);
+    const outsideResult = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", outsideScript], {
+      encoding: "utf8",
+      timeout: 180000,
+      windowsHide: true,
+    });
+    need(
+      outsideResult.status !== 0,
+      "per-machine: uninstaller copy outside Program Files unexpectedly ran its uninstall",
+    );
+    need(existsSync(pmExe), "per-machine: uninstaller copy outside Program Files removed installed binaries");
+    need(!existsSync(pmUninstallExe), "per-machine: uninstaller copy outside Program Files requested elevation or recreated the installed uninstaller");
+    copyFileSync(outsideUninstallCopy, pmUninstallExe);
+    unlinkSync(outsideUninstallCopy);
+    console.log("ok uninstaller-copy-refused (outside Program Files)");
 
     const pmOutside = seed("per-machine");
     const pmLinks = ["symlink-dir", "symlink-file"].filter((entry) => probe(join(owned, entry))?.isSymbolicLink());

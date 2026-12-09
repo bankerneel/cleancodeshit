@@ -643,8 +643,10 @@ Var CCSInstallerElevated
 !macroend
 
 ; Runs at the top of un.onInit, before MULTIUSER_UNINIT or any deletion: an
-; AllUsers uninstaller starting unelevated restarts itself elevated (the
-; previous per-machine install cannot be removed with a medium token).
+; AllUsers uninstaller starting unelevated restarts the verified installed
+; uninstaller from Program Files elevated (a per-machine install cannot be
+; removed with a medium token). This executable is never relaunched by
+; path: copies outside Program Files are refused instead.
 !macro NSIS_HOOK_UNONINIT_ELEVATION
   !insertmacro CCS_DETECT_ELEVATION
   ClearErrors
@@ -679,12 +681,43 @@ Var CCSInstallerElevated
         !insertmacro CCS_LOG_STAGE "stage unoninit: relaunched uninstaller is still not elevated, refusing AllUsers uninstall"
         ${If} ${Silent}
         ${OrIf} $PassiveMode = 1
-          !insertmacro WriteErrorToConsole "The uninstaller was restarted with administrator rights but is still not elevated. Run it again and approve the prompt.$\n"
+          !insertmacro WriteErrorToConsole "Run the uninstaller from Settings, Apps.$\n"
         ${Else}
-          MessageBox MB_ICONSTOP "The uninstaller was restarted with administrator rights but is still not elevated.$\r$\nRun it again and approve the prompt."
+          MessageBox MB_ICONSTOP "Run the uninstaller from Settings, Apps."
         ${EndIf}
         Abort
       ${EndIf}
+      ; Only ever relaunch the installed uninstaller from the verified
+      ; machine install directory, never this executable by path: a copy
+      ; outside Program Files must not gain elevation. The target must
+      ; exist as a plain file and the tree must pass the same trust checks
+      ; as an install target before elevation is requested.
+      !insertmacro CCS_GET_FILE_ATTRS "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe"
+      StrCpy $R8 "0"
+      ${If} $0 <> -1
+        IntOp $1 $0 & 0x0400
+        IntOp $2 $0 & 0x0010
+        ${If} $1 == 0
+        ${AndIf} $2 == 0
+          StrCpy $R8 "1"
+        ${EndIf}
+      ${EndIf}
+      ${If} $R8 == "0"
+        !insertmacro CCS_LOG_STAGE "stage unoninit: installed uninstaller missing or not a plain file, refusing elevation"
+        ${If} ${Silent}
+        ${OrIf} $PassiveMode = 1
+          !insertmacro WriteErrorToConsole "Run the uninstaller from Settings, Apps.$\n"
+        ${Else}
+          MessageBox MB_ICONSTOP "Run the uninstaller from Settings, Apps."
+        ${EndIf}
+        Abort
+      ${EndIf}
+      StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}"
+      !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "section"
+      !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" 0x00020080 0 "section"
+      !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section"
+      !insertmacro CCS_CLOSE_HANDLE $R1
+      !insertmacro CCS_VALIDATE_EXISTING_TREE "section"
       ; Rebuild uninstaller parameters from scratch: _?= must stay last and
       ; the uninstaller takes no /D=. Start from the recognized flags.
       StrCpy $R8 "/AllUsers"
@@ -707,10 +740,10 @@ Var CCSInstallerElevated
         StrCpy $R8 "$R8 /DELETEAPPDATA"
       ${EndIf}
       StrCpy $R8 "$R8 /CCSReloaded _?=$INSTDIR"
-      !insertmacro CCS_LOG_STAGE "stage unoninit: restarting uninstaller with administrator rights for AllUsers uninstall"
+      !insertmacro CCS_LOG_STAGE "stage unoninit: restarting installed uninstaller with administrator rights for AllUsers uninstall"
       HideWindow
       ClearErrors
-      ExecShellWait "runas" "$EXEPATH" "$R8" SW_SHOW
+      ExecShellWait "runas" "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" "$R8" SW_SHOW
       ${If} ${Errors}
         BringToFront
       ${Else}
