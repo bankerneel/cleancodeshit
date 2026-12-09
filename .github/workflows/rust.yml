@@ -72,11 +72,23 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      # setup-dev-drive supports windows-2022 and windows-2025 only. The
+      # hosted windows-11-arm runner has no Dev Drive support, so it keeps
+      # the default NTFS target directory.
+      - name: Set up Windows Dev Drive
+        if: matrix.os == 'windows-2025'
+        uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
+        with:
+          drive-size: 10GB
+          env-mapping: |
+            CARGO_HOME,{{ DEV_DRIVE }}/.cargo
+            CARGO_TARGET_DIR,{{ DEV_DRIVE }}/target
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.os }}-${{ matrix.toolchain }}-test
           workspaces: '.'
+          cache-directories: ${{ matrix.os == 'windows-2025' && env.DEV_DRIVE != '' && format('{0}/target', env.DEV_DRIVE) || '' }}
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install pinned Rust 1.100.0 via rustup

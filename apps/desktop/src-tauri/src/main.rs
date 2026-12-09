@@ -33,12 +33,39 @@ struct Preview {
     mode: PreviewMode,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum PreviewMode {
     Live,
     Demo,
     LinuxGate,
+    // Opt-in diagnostic twin of LinuxGate: same mock replay, but the webview
+    // holds the list scroll position fixed during the measured scan.
+    LinuxGateNoScroll,
+}
+
+fn is_linux_gate(mode: PreviewMode) -> bool {
+    matches!(
+        mode,
+        PreviewMode::LinuxGate | PreviewMode::LinuxGateNoScroll
+    )
+}
+
+fn select_preview_mode(
+    is_linux: bool,
+    gate: bool,
+    gate_no_scroll: bool,
+    demo: bool,
+) -> PreviewMode {
+    if is_linux && gate && gate_no_scroll {
+        PreviewMode::LinuxGateNoScroll
+    } else if is_linux && gate {
+        PreviewMode::LinuxGate
+    } else if demo {
+        PreviewMode::Demo
+    } else {
+        PreviewMode::Live
+    }
 }
 
 #[derive(Serialize)]
@@ -168,8 +195,14 @@ struct GateReport {
     clean_handler_ms: Option<f64>,
     entries: u32,
     mounted_rows: u32,
+    scenario: String,
+    no_scroll: bool,
+    scan_initial_scroll_top_px: Option<f64>,
+    scan_max_scroll_top_delta_px: Option<f64>,
+    scrolled_during_scan: Option<bool>,
     idle: Option<FrameReport>,
     scan_and_scroll: Option<FrameReport>,
+    scan_no_scroll: Option<FrameReport>,
     scroll_only: Option<FrameReport>,
     vortex: Option<FrameReport>,
     cross_origin_isolated: bool,
@@ -209,7 +242,7 @@ async fn mark_linux_gate_phase(
     mode: State<'_, PreviewMode>,
     phase: GatePhase,
 ) -> Result<(), PreviewError> {
-    if *mode.inner() != PreviewMode::LinuxGate {
+    if !is_linux_gate(*mode.inner()) {
         return Err(PreviewError::GateDisabled);
     }
     write_gate_line("CCS_DESKTOP_PHASE", phase).await
@@ -221,7 +254,7 @@ async fn finish_linux_gate(
     mode: State<'_, PreviewMode>,
     report: GateReport,
 ) -> Result<(), PreviewError> {
-    if *mode.inner() != PreviewMode::LinuxGate {
+    if !is_linux_gate(*mode.inner()) {
         return Err(PreviewError::GateDisabled);
     }
     write_gate_line("CCS_DESKTOP_GATE", report).await?;
@@ -238,15 +271,15 @@ async fn open_creator_website() -> Result<(), PreviewError> {
 }
 
 fn main() -> ExitCode {
-    let mode = if cfg!(target_os = "linux")
-        && std::env::var_os("CCS_DESKTOP_GATE").is_some_and(|value| value == "1")
-    {
-        PreviewMode::LinuxGate
-    } else if std::env::var_os("CCS_DESKTOP_DEMO").is_some_and(|value| value == "1") {
-        PreviewMode::Demo
-    } else {
-        PreviewMode::Live
-    };
+    // The no-scroll diagnostic is reachable only inside the Linux gate. It has
+    // no effect on live or demo launches, and the harness sets it only for the
+    // extra diagnostic run.
+    let mode = select_preview_mode(
+        cfg!(target_os = "linux"),
+        std::env::var_os("CCS_DESKTOP_GATE").is_some_and(|value| value == "1"),
+        std::env::var_os("CCS_DESKTOP_GATE_NO_SCROLL").is_some_and(|value| value == "1"),
+        std::env::var_os("CCS_DESKTOP_DEMO").is_some_and(|value| value == "1"),
+    );
     let result = tauri::Builder::default()
         .manage(mode)
         .manage(scan::ScanRuns::default())
@@ -284,6 +317,33 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_scroll_mode_is_gate_only() {
+        assert_eq!(
+            select_preview_mode(true, true, true, false),
+            PreviewMode::LinuxGateNoScroll
+        );
+        assert_eq!(
+            select_preview_mode(true, true, false, false),
+            PreviewMode::LinuxGate
+        );
+        // The diagnostic flag alone never enters gate mode.
+        assert_eq!(
+            select_preview_mode(true, false, true, false),
+            PreviewMode::Live
+        );
+        assert_eq!(
+            select_preview_mode(false, true, true, false),
+            PreviewMode::Live
+        );
+        assert!(is_linux_gate(PreviewMode::LinuxGateNoScroll));
+        assert!(!is_linux_gate(PreviewMode::Live));
+        assert_eq!(
+            serde_json::to_string(&PreviewMode::LinuxGateNoScroll).unwrap(),
+            "\"linux_gate_no_scroll\""
+        );
+    }
 
     #[test]
     fn display_paths_drop_markup_and_stay_bounded() {

@@ -1,6 +1,8 @@
 (function () {
   'use strict';
-  var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var reduceQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+  var reduce = reduceQuery.matches;
+  if (reduceQuery.addEventListener) reduceQuery.addEventListener('change', function (e) { reduce = e.matches; });
 
   /* ---------- loader ---------- */
   var loader = document.getElementById('loader');
@@ -131,7 +133,7 @@
   function createPile(opts) {
     'use strict';
     var canvas = opts.canvas;
-    var reduce = !!opts.reduce;
+    var getReduce = typeof opts.getReduce === 'function' ? opts.getReduce : function () { return !!opts.reduce; };
     var catalog = opts.catalog || [];
     var slabDef = opts.slab || null;
     var onChange = typeof opts.onChange === 'function' ? opts.onChange : function () {};
@@ -297,7 +299,7 @@
     function plot(it, x, base) {
       it.x = x;
       it.targetY = H - base - it.h;
-      it.ta = reduce || !base ? 0 : rnd(-.055, .055);
+      it.ta = getReduce() || !base ? 0 : rnd(-.055, .055);
       var first = Math.floor(x / COL), lastCol = Math.min(cols - 1, Math.ceil((x + it.w) / COL) - 1);
       for (var c = first; c <= lastCol; c++) heights[c] = base + it.h + (W < 640 ? 1 : 2);
     }
@@ -464,8 +466,8 @@
       if (span.height + it.h > moundLimit()) return false;
       plot(it, span.x, span.height);
       slabPlaced = true;
-      addChip(it, reduce);
-      if (reduce && onSlabLand) onSlabLand();
+      addChip(it, getReduce());
+      if (getReduce() && onSlabLand) onSlabLand();
       return true;
     }
 
@@ -479,10 +481,10 @@
     function aimGlow(it, now) {
       var target = !preview && highlighted[it.label] ? 1 : 0;
       if (it.glowTo === target) return;
-      it.glowFrom = reduce ? target : glowAt(it, now);
+      it.glowFrom = getReduce() ? target : glowAt(it, now);
       it.glowTo = target;
       it.glowStart = now;
-      if (!reduce) glowUntil = now + GLOW_MS;
+      if (!getReduce()) glowUntil = now + GLOW_MS;
     }
 
     function applyGlow() {
@@ -540,7 +542,7 @@
     }
 
     function burst(it) {
-      if (reduce) return;
+      if (getReduce()) return;
       var count = W < 640 ? 20 : 24;
       for (var i = 0; i < count; i++) {
         dust.push({ x: it.x + rnd(8, it.w - 8), y: it.y + it.h * .9, vx: rnd(-90, 90), vy: rnd(-110, -30),
@@ -643,7 +645,7 @@
 
     function kick() {
       var now = performance.now();
-      if (reduce || covered || document.hidden || running || !active(now)) return;
+      if (getReduce() || covered || document.hidden || running || !active(now)) return;
       if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
       running = true;
       last = now;
@@ -858,7 +860,7 @@
       if (y >= flushTop && y - dy < flushTop && opts.onReachFlush) opts.onReachFlush();
       if (dy <= 0 || y >= flushTop || covered || vortex || pendingDone) {
         if (!covered && !running) {
-          if (reduce) draw(performance.now()); else requestDraw();
+          if (getReduce()) draw(performance.now()); else requestDraw();
         }
         return;
       }
@@ -866,15 +868,15 @@
       var allowance = Math.min(6, Math.floor(spawnBudget));
       spawnBudget %= 1;
       var reserveSlot = stage.slab && !slabPlaced;
-      var added = grow(allowance, reduce, false);
+      var added = grow(allowance, getReduce(), false);
       if (reserveSlot && added < allowance && items.length + falling.length === maxItems() && dropSlab()) {
         added++;
       }
       if (added) {
         onChange(getItems());
-        if (reduce) draw(performance.now()); else kick();
+        if (getReduce()) draw(performance.now()); else kick();
       } else if (!running) {
-        if (reduce) draw(performance.now()); else requestDraw();
+        if (getReduce()) draw(performance.now()); else requestDraw();
       }
     }
 
@@ -956,7 +958,7 @@
 
         spawnBudget = 0;
         dust = [];
-        if (reduce) {
+        if (getReduce()) {
           items = getItems();
           falling = [];
           repack(items, false);
@@ -1004,7 +1006,7 @@
       refreshZones: function () {
         cacheZones();
         if (!covered && !running) {
-          if (reduce) draw(performance.now()); else requestDraw();
+          if (getReduce()) draw(performance.now()); else requestDraw();
         }
       }
     };
@@ -1089,7 +1091,9 @@
     var dangerList = document.getElementById('danger-items');
     var dangerConfirm = document.getElementById('danger-confirm');
 
-    var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var reduceQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    var reduce = reduceQuery.matches;
+    if (reduceQuery.addEventListener) reduceQuery.addEventListener('change', function (e) { reduce = e.matches; });
     var busy = false;
     var active = null;
     var activePoint, returnFocus;
@@ -1163,6 +1167,13 @@
 
       function paint() {
         dangerList.replaceChildren();
+        if (!groups.length) {
+          var none = document.createElement('span');
+          none.className = 'danger-none';
+          none.textContent = 'No danger items in the pile.';
+          dangerList.appendChild(none);
+          return;
+        }
         var visible = groups.slice(dangerPage * 4, dangerPage * 4 + 4);
         visible.forEach(function (group) {
           var it = group[0], amount = fmt(sumTenths(group));
@@ -1343,7 +1354,15 @@
       });
 
       var after = usedFrom(liveItems());
-      printRun(kind, removed, before, after, onlyItem);
+      if (!removed.length) {
+        summary.innerHTML = '<span class="tot">Nothing to flush for this preset.</span>' +
+          '<span>No matching items are left in the pile.</span>';
+        summary.hidden = false;
+        pile.refreshZones();
+      } else {
+        printRun(kind, removed, before, after, onlyItem);
+      }
+      summary.focus({ preventScroll: true });
       syncItems(liveItems());
     }
 
@@ -1393,11 +1412,20 @@
     return { onChange: onChange, onDanger: onDanger };
   }
 
-  /* highlights on touch */
+  /* highlights on touch and keyboard: the button toggles its tag and reports state */
   document.addEventListener('click', function (e) {
     var m = e.target.closest('.junk');
-    document.querySelectorAll('.junk.open').forEach(function (o) { if (o !== m) o.classList.remove('open'); });
-    if (m) m.classList.toggle('open');
+    document.querySelectorAll('.junk.open').forEach(function (o) {
+      if (o !== m) { o.classList.remove('open'); o.setAttribute('aria-expanded', 'false'); }
+    });
+    if (m) m.setAttribute('aria-expanded', String(m.classList.toggle('open')));
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    document.querySelectorAll('.junk.open').forEach(function (o) {
+      o.classList.remove('open');
+      o.setAttribute('aria-expanded', 'false');
+    });
   });
 
   /* ---------- toilet roll unroll ---------- */
@@ -1453,10 +1481,18 @@
   document.querySelectorAll('[data-copy]').forEach(function (b) {
     b.addEventListener('click', function () {
       var text = document.getElementById(b.getAttribute('data-copy')).textContent;
-      function ok() { b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1400); }
+      var status = document.getElementById('copy-status');
+      function ok() {
+        b.textContent = 'Copied';
+        if (status) status.textContent = 'Copied to clipboard.';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1400);
+      }
+      function fail() {
+        if (status) status.textContent = 'Could not copy automatically. Select the command text and copy it manually.';
+      }
       function fallback() {
         var ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
-        try { document.execCommand('copy'); ok(); } catch (err) { /* ignore */ }
+        try { document.execCommand('copy'); ok(); } catch (err) { fail(); }
         ta.remove();
       }
       if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(ok, fallback);
@@ -1469,7 +1505,7 @@
     var controls;
     var pile = createPile({
       canvas: document.getElementById('pile'),
-      reduce: reduce,
+      getReduce: function () { return reduce; },
       catalog: CATALOG,
       slab: SLAB,
       onChange: function (items) { if (controls) controls.onChange(items); },

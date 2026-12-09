@@ -4,6 +4,10 @@ const overscan = 5;
 interface RowView<T> {
   node: HTMLElement;
   setSize?: number;
+  // The row and list generation this view was last updated for. A scroll render
+  // that changes neither skips the update call entirely.
+  bound?: T;
+  gen?: number;
   update: (row: T) => void;
 }
 
@@ -15,7 +19,8 @@ export class VirtualList<T> {
   private frame = 0;
   private first = 0;
   private end = 0;
-  private focus: Element | null = null;
+  private focusIndex = -1;
+  private generation = 0;
   private next: HTMLElement | null = null;
 
   constructor(readonly viewport: HTMLElement, private readonly createRow: () => RowView<T>) {
@@ -29,6 +34,7 @@ export class VirtualList<T> {
 
   setRows(rows: readonly T[]): void {
     this.rows = rows;
+    this.generation++;
     this.mounted.forEach(view => this.pool.push(view));
     this.mounted.clear();
     this.spacer.replaceChildren();
@@ -37,7 +43,10 @@ export class VirtualList<T> {
     this.invalidate();
   }
 
-  invalidate(): void {
+  // A forced invalidate bumps the generation, so the next render re-updates every
+  // mounted row. Callers force it when data behind unchanged row objects changed.
+  invalidate(force = false): void {
+    if (force) this.generation++;
     if (!this.frame) this.frame = requestAnimationFrame(this.renderFrame);
   }
 
@@ -52,7 +61,7 @@ export class VirtualList<T> {
 
   private readonly recycleOutsideViewport = (view: RowView<T>, index: number): void => {
     if (index >= this.first && index < this.end) return;
-    if (view.node.contains(this.focus)) {
+    if (index === this.focusIndex) {
       if (index >= this.end) this.next = view.node;
       return;
     }
@@ -66,11 +75,19 @@ export class VirtualList<T> {
     const visible = Math.floor(this.viewport.scrollTop / rowHeight);
     this.first = Math.max(0, visible - overscan);
     this.end = Math.min(this.rows.length, visible + Math.ceil(this.viewport.clientHeight / rowHeight) + overscan + 1);
-    this.focus = document.activeElement;
+    // Resolve the focused row once, instead of testing every view with contains().
+    this.focusIndex = -1;
+    const active = document.activeElement;
+    if (active instanceof Element && this.spacer.contains(active)) {
+      const host = active.closest<HTMLElement>("[data-index]");
+      const index = host ? Number(host.dataset.index) : NaN;
+      if (Number.isInteger(index)) this.focusIndex = index;
+    }
     this.next = null;
     this.mounted.forEach(this.recycleOutsideViewport);
     // Walk backward so a newly mounted row can use the next row as its insertion point.
     for (let index = this.end - 1; index >= this.first; index--) {
+      const row = this.rows[index];
       let view = this.mounted.get(index);
       if (!view) {
         view = this.pool.pop() ?? this.createRow();
@@ -82,15 +99,20 @@ export class VirtualList<T> {
           view.setSize = this.rows.length;
           view.node.setAttribute("aria-setsize", String(this.rows.length));
         }
-        view.update(this.rows[index]);
+        if (view.bound !== row || view.gen !== this.generation) view.update(row);
+        view.bound = row;
+        view.gen = this.generation;
         this.spacer.insertBefore(view.node, this.next);
         this.mounted.set(index, view);
-      } else {
-        view.update(this.rows[index]);
+      } else if (view.bound !== row || view.gen !== this.generation) {
+        view.update(row);
+        view.bound = row;
+        view.gen = this.generation;
       }
       this.next = view.node;
     }
-    this.focus = this.next = null;
+    this.focusIndex = -1;
+    this.next = null;
   }
 
   private navigate(event: KeyboardEvent): void {
@@ -104,6 +126,8 @@ export class VirtualList<T> {
       case "ArrowUp": index = Math.max(0, current - 1); break;
       case "Home": index = 0; break;
       case "End": index = last; break;
+      case "PageDown": index = Math.min(last, current + Math.max(1, Math.floor(this.viewport.clientHeight / rowHeight))); break;
+      case "PageUp": index = Math.max(0, current - Math.max(1, Math.floor(this.viewport.clientHeight / rowHeight))); break;
       default: return;
     }
     event.preventDefault();
