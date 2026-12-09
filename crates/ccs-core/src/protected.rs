@@ -9,9 +9,9 @@ pub(crate) const SHARED_DISK_IMAGE_EXTENSIONS: &[&str] = &[
     "vhd", "vhdx", "avhd", "avhdx", "vmdk", "vdi", "qcow2", "iso",
 ];
 
-/// Additional disk image and bundle extensions protected on macOS.
-#[cfg(target_os = "macos")]
-const MACOS_DISK_IMAGE_EXTENSIONS: &[&str] = &["dmg", "sparseimage", "sparsebundle"];
+/// Additional disk image and bundle extensions protected on Linux and macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const UNIX_EXTRA_DISK_IMAGE_EXTENSIONS: &[&str] = &["dmg", "sparseimage", "sparsebundle"];
 
 /// Whether UTF-16 code units end in a dot followed by an extension from
 /// [`SHARED_DISK_IMAGE_EXTENSIONS`], compared ASCII case-insensitively.
@@ -45,11 +45,7 @@ pub(crate) fn is_unix_disk_image(name: &[u8]) -> bool {
         list.iter()
             .any(|candidate| extension.eq_ignore_ascii_case(candidate.as_bytes()))
     };
-    #[cfg(target_os = "macos")]
-    if matches_any(MACOS_DISK_IMAGE_EXTENSIONS) {
-        return true;
-    }
-    matches_any(SHARED_DISK_IMAGE_EXTENSIONS)
+    matches_any(UNIX_EXTRA_DISK_IMAGE_EXTENSIONS) || matches_any(SHARED_DISK_IMAGE_EXTENSIONS)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -88,11 +84,11 @@ mod tests {
         assert!(!is_unix_disk_image(b"disk.vhd.txt"));
         assert!(!is_unix_disk_image(b"disk.qcow"));
 
-        #[cfg(target_os = "macos")]
         for name in [
             b"install.dmg".as_slice(),
             b"INSTALL.DMG",
             b"backup.sparseimage",
+            b"backup.sparsebundle",
             b"backup.SPARSEBUNDLE",
         ] {
             assert!(is_unix_disk_image(name));

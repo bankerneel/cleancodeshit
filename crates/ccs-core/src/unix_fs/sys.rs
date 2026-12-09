@@ -23,25 +23,90 @@ fn directory_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
-pub(super) fn directory(parent: &OwnedFd, name: &CStr, within_home: bool) -> Result<OwnedFd> {
-    let child = open_child(parent, name, directory_flags(), within_home)?;
+pub(super) fn directory(
+    parent: &OwnedFd,
+    name: &CStr,
+    within_home: bool,
+    allow_fallback: bool,
+) -> Result<OwnedFd> {
+    let child = open_child(parent, name, directory_flags(), within_home, allow_fallback)?;
     if !name.to_bytes().is_ascii() {
         reject_git_alias(parent, &fs::fstat(&child)?)?;
     }
     Ok(child)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+std::thread_local! {
+    static FORCE_NO_OPENAT2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(target_os = "linux")]
-fn open_child(parent: &OwnedFd, name: &CStr, flags: OFlags, within_home: bool) -> Result<OwnedFd> {
+fn openat2_disabled() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_NO_OPENAT2.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn set_force_no_openat2(disabled: bool) -> bool {
+    FORCE_NO_OPENAT2.with(|cell| cell.replace(disabled))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn check_live_cleanup_supported() -> Result<()> {
+    if openat2_disabled() {
+        return Err(FsError::Openat2Unsupported);
+    }
+    let root = anchor()?;
+    let resolve = fs::ResolveFlags::BENEATH
+        | fs::ResolveFlags::NO_SYMLINKS
+        | fs::ResolveFlags::NO_MAGICLINKS
+        | fs::ResolveFlags::NO_XDEV;
+    match fs::openat2(&root, c".", directory_flags(), Mode::empty(), resolve) {
+        Ok(_) => Ok(()),
+        Err(rustix::io::Errno::NOSYS) => Err(FsError::Openat2Unsupported),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn check_live_cleanup_supported() -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_child(
+    parent: &OwnedFd,
+    name: &CStr,
+    flags: OFlags,
+    within_home: bool,
+    allow_fallback: bool,
+) -> Result<OwnedFd> {
     use fs::ResolveFlags;
 
+    if openat2_disabled() {
+        return if allow_fallback {
+            open_child_fallback(parent, name, flags, within_home)
+        } else {
+            Err(FsError::Openat2Unsupported)
+        };
+    }
     let mut resolve =
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS;
     if within_home {
         resolve |= ResolveFlags::NO_XDEV;
     }
     match fs::openat2(parent, name, flags, Mode::empty(), resolve) {
-        Err(rustix::io::Errno::NOSYS) => open_child_fallback(parent, name, flags, within_home),
+        Err(rustix::io::Errno::NOSYS) if allow_fallback => {
+            open_child_fallback(parent, name, flags, within_home)
+        }
+        Err(rustix::io::Errno::NOSYS) => Err(FsError::Openat2Unsupported),
         result => Ok(result?),
     }
 }
@@ -65,7 +130,13 @@ fn open_child_fallback(
 }
 
 #[cfg(target_os = "macos")]
-fn open_child(parent: &OwnedFd, name: &CStr, flags: OFlags, within_home: bool) -> Result<OwnedFd> {
+fn open_child(
+    parent: &OwnedFd,
+    name: &CStr,
+    flags: OFlags,
+    within_home: bool,
+    _allow_fallback: bool,
+) -> Result<OwnedFd> {
     let child = fs::openat(parent, name, flags | OFlags::NOFOLLOW, Mode::empty())?;
     if within_home {
         let parent_mount = fs::fstatfs(parent)?;
@@ -87,8 +158,15 @@ pub(super) fn inspect(
     parent: &OwnedFd,
     name: &CStr,
     birth: bool,
+    allow_fallback: bool,
 ) -> Result<(fs::Stat, Option<BirthTime>)> {
-    let child = open_child(parent, name, OFlags::PATH | OFlags::CLOEXEC, true)?;
+    let child = open_child(
+        parent,
+        name,
+        OFlags::PATH | OFlags::CLOEXEC,
+        true,
+        allow_fallback,
+    )?;
     let stat = fs::fstat(&child)?;
     if !name.to_bytes().is_ascii() {
         reject_git_alias(parent, &stat)?;
@@ -119,6 +197,7 @@ pub(super) fn inspect(
     parent: &OwnedFd,
     name: &CStr,
     birth: bool,
+    allow_fallback: bool,
 ) -> Result<(fs::Stat, Option<BirthTime>)> {
     let stat = fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
     if !name.to_bytes().is_ascii() {
@@ -128,7 +207,7 @@ pub(super) fn inspect(
         return Err(FsError::MountBoundary);
     }
     let current = if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
-        match directory(parent, name, true) {
+        match directory(parent, name, true, allow_fallback) {
             Ok(opened) => {
                 let current = fs::fstat(&opened)?;
                 if current.st_dev != stat.st_dev || current.st_ino != stat.st_ino {
@@ -169,13 +248,13 @@ fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
     }
 }
 
-pub(super) fn readable_self(directory: &OwnedFd) -> Result<OwnedFd> {
+pub(super) fn readable_self(directory: &OwnedFd, allow_fallback: bool) -> Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    open_child(directory, c".", flags, true)
+    open_child(directory, c".", flags, true, allow_fallback)
 }
 
-pub(super) fn entries(directory: &OwnedFd) -> Result<fs::Dir> {
-    Ok(fs::Dir::new(readable_self(directory)?)?)
+pub(super) fn entries(directory: &OwnedFd, allow_fallback: bool) -> Result<fs::Dir> {
+    Ok(fs::Dir::new(readable_self(directory, allow_fallback)?)?)
 }
 
 /// Verify an already-open non-O_PATH descriptor carries no immutable, append or
@@ -192,6 +271,7 @@ pub(super) fn check_protected_entry(
     name: &CStr,
     expected: &fs::Stat,
     kind: EntryKind,
+    _allow_fallback: bool,
 ) -> Result<()> {
     let stat = fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
     let meta = super::metadata(&stat, None)?;
@@ -231,8 +311,15 @@ pub(super) fn check_protected_entry(
     name: &CStr,
     expected: &fs::Stat,
     kind: EntryKind,
+    allow_fallback: bool,
 ) -> Result<()> {
-    let opath = open_child(parent, name, OFlags::PATH | OFlags::CLOEXEC, true)?;
+    let opath = open_child(
+        parent,
+        name,
+        OFlags::PATH | OFlags::CLOEXEC,
+        true,
+        allow_fallback,
+    )?;
     let opath_stat = fs::fstat(&opath)?;
     if opath_stat.st_dev != expected.st_dev || opath_stat.st_ino != expected.st_ino {
         return Err(FsError::Changed);
@@ -243,7 +330,7 @@ pub(super) fn check_protected_entry(
     if kind == EntryKind::Directory {
         flags |= OFlags::DIRECTORY;
     }
-    let fd = open_child(parent, name, flags, true)?;
+    let fd = open_child(parent, name, flags, true, allow_fallback)?;
     let opened_stat = fs::fstat(&fd)?;
     if opened_stat.st_dev != expected.st_dev
         || opened_stat.st_ino != expected.st_ino

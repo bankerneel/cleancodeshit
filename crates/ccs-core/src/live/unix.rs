@@ -175,6 +175,7 @@ pub(crate) struct Unix {
 
 impl Unix {
     fn bind(home: UnixHome, evidence: &Evidence) -> Result<Self, RunError> {
+        Self::available()?;
         if home.uid() != evidence.uid {
             return Err(RunError::Refused(
                 "the account running cleanup is not the account that scanned".to_owned(),
@@ -208,6 +209,11 @@ impl Unix {
 
 impl LiveBackend for Unix {
     type Evidence = Evidence;
+
+    fn available() -> Result<(), RunError> {
+        crate::unix_fs::ensure_live_cleanup_supported()
+            .map_err(|error| RunError::Refused(error.to_string()))
+    }
 
     fn open(evidence: &Evidence) -> Result<Self, RunError> {
         let home =
@@ -331,16 +337,19 @@ impl Unix {
             let expected = root.identities[index];
             let expected_birth = root.births[index];
             let parent = current.as_ref().unwrap_or(self.home.root());
-            let described = parent
-                .describe(name)
-                .map_err(|error| match classify(&error) {
-                    Refusal::Gone => Stop::Gone,
-                    Refusal::Changed => Stop::Skip(format!(
-                        "a parent of {} changed since the scan",
-                        root.display()
-                    )),
-                    _ => Stop::Skip(format!("{} could not be reopened: {error}", root.display())),
-                })?;
+            let described =
+                parent
+                    .describe_verified(name)
+                    .map_err(|error| match classify(&error) {
+                        Refusal::Gone => Stop::Gone,
+                        Refusal::Changed => Stop::Skip(format!(
+                            "a parent of {} changed since the scan",
+                            root.display()
+                        )),
+                        _ => {
+                            Stop::Skip(format!("{} could not be reopened: {error}", root.display()))
+                        }
+                    })?;
             if described.identity != expected
                 || described.kind != EntryKind::Directory
                 || expected_birth.is_some_and(|b| described.birth != Some(b))
@@ -352,7 +361,7 @@ impl Unix {
                 )));
             }
             let next = parent
-                .open_dir(name)
+                .open_dir_verified(name)
                 .map_err(|error| match classify(&error) {
                     Refusal::Gone => Stop::Gone,
                     _ => Stop::Skip(format!("{} could not be reopened: {error}", root.display())),
@@ -380,7 +389,7 @@ fn measure(
     home_device: u64,
     cancel: &CancellationToken,
 ) -> Measured {
-    let entry = match parent.describe(leaf) {
+    let entry = match parent.describe_verified(leaf) {
         Ok(entry) => entry,
         Err(error) => {
             return match classify(&error) {
@@ -405,7 +414,7 @@ fn measure(
             entries: 1,
         }));
     }
-    let directory = match parent.open_dir(leaf) {
+    let directory = match parent.open_dir_verified(leaf) {
         Ok(directory) => directory.with_cancel(cancel),
         Err(error) => {
             return match classify(&error) {
@@ -452,6 +461,7 @@ fn classify(error: &FsError) -> Refusal {
         | FsError::InvalidName
         | FsError::MountBoundary
         | FsError::UnsupportedFilesystem
+        | FsError::Openat2Unsupported
         | FsError::SharedWritableDirectory
         | FsError::CannotDelete
         | FsError::DepthLimit => Refusal::Protected,
@@ -1723,7 +1733,7 @@ mod tests {
         f.write(".bun/install/cache/.GIT/HEAD", b"ref: refs/heads/main");
         f.write(".bun/install/cache/sub/.git", b"gitdir: ../elsewhere");
 
-        let mut images = vec![
+        let images = [
             ".bun/install/cache/a.vhd",
             ".bun/install/cache/b.vhdx",
             ".bun/install/cache/c.avhd",
@@ -1732,14 +1742,11 @@ mod tests {
             ".bun/install/cache/f.vdi",
             ".bun/install/cache/g.qcow2",
             ".bun/install/cache/h.iso",
+            ".bun/install/cache/i.dmg",
+            ".bun/install/cache/j.sparseimage",
+            ".bun/install/cache/k.sparsebundle/Info.plist",
+            ".bun/install/cache/backup.sparsebundle/sentinel.bin",
         ];
-        if cfg!(target_os = "macos") {
-            images.extend([
-                ".bun/install/cache/i.dmg",
-                ".bun/install/cache/j.sparseimage",
-                ".bun/install/cache/k.sparsebundle/Info.plist",
-            ]);
-        }
         for image in &images {
             f.write(image, b"image-bytes");
         }
@@ -1897,6 +1904,56 @@ mod tests {
         assert_eq!(pw_res.outcome, CleanOutcome::Cleaned);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_openat2_keeps_scan_alive_and_refuses_blockers_clean_and_deletion() {
+        let f = Fixture::new();
+        f.write(".bun/install/cache/blob.bin", &[1u8; 8192]);
+
+        let _no_openat2 = crate::unix_fs::NoOpenat2Guard::enable();
+        let snapshot = f.scan(&["bun"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        assert!(snapshot.sealed().is_some());
+
+        let want = "this kernel lacks openat2; live cleanup needs Linux 5.6 or newer".to_owned();
+        assert_eq!(
+            snapshot.live_blockers(),
+            [("bun".to_owned(), Some(want.clone()))]
+        );
+
+        let (out, _) = f.clean_with(
+            &snapshot,
+            Selection::Ids(vec!["bun".to_owned()]),
+            Confirmation::Confirmed,
+            &CancellationToken::default(),
+            |_| {},
+        );
+        assert!(matches!(out, Err(RunError::Refused(ref msg)) if msg == &want));
+        f.assert_intact(".bun/install/cache/blob.bin", &[1u8; 8192]);
+
+        // Verify the lower-level deletion primitives also refuse the fallback directly.
+        let home = UnixHome::open(&f.home).unwrap();
+        let install = home
+            .root()
+            .open_dir(OsStr::new(".bun"))
+            .unwrap()
+            .open_dir(OsStr::new("install"))
+            .unwrap();
+        let cache = install.open_dir(OsStr::new("cache")).unwrap();
+        let meta = cache.inspect(OsStr::new("blob.bin")).unwrap();
+        assert!(matches!(
+            cache.remove_file(OsStr::new("blob.bin"), meta, &|| false),
+            Err(FsError::Openat2Unsupported)
+        ));
+        let cache_meta = install.inspect(OsStr::new("cache")).unwrap();
+        assert!(matches!(
+            install.open_removable(OsStr::new("cache"), cache_meta),
+            Err(FsError::Openat2Unsupported)
+        ));
+        assert!(matches!(cache.entries(), Err(FsError::Openat2Unsupported)));
+        f.assert_intact(".bun/install/cache/blob.bin", &[1u8; 8192]);
+    }
+
     #[test]
     #[ignore = "requires native GitHub-hosted Unix mount, root-owned and immutable fixtures"]
     fn hosted_live_clean_enforces_mounts_permissions_immutable_and_protections() {
@@ -1964,13 +2021,114 @@ mod tests {
         );
         assert_eq!(fs::read(cache.join(".git/config")).unwrap(), b"[core]");
         assert_eq!(fs::read(cache.join("image.iso")).unwrap(), b"data");
-        if cfg!(target_os = "macos") {
-            assert_eq!(fs::read(cache.join("disk.dmg")).unwrap(), b"data");
-        }
+        assert_eq!(fs::read(cache.join("disk.dmg")).unwrap(), b"data");
+        assert_eq!(
+            fs::read(cache.join("backup.sparsebundle/sentinel.bin")).unwrap(),
+            b"data"
+        );
         assert_eq!(fs::read(cache.join("mounted/keep")).unwrap(), b"data");
         assert_eq!(fs::read(cache.join("root-owned/file")).unwrap(), b"data");
         if std::env::var_os("CCS_UNIX_IMMUTABLE") == Some("1".into()) {
             assert_eq!(fs::read(cache.join("immutable")).unwrap(), b"data");
+        }
+
+        if let Some(mount_home_raw) = std::env::var_os("CCS_UNIX_FIXTURE_ROOT_MOUNT") {
+            let mount_home = PathBuf::from(mount_home_raw).canonicalize().unwrap();
+            let root_snapshot = scan_in_fixture(
+                &mount_home,
+                ScanRequest {
+                    run_id: "hosted-root-mount-scan".to_owned(),
+                    item_ids: vec!["bun".to_owned()],
+                    workers: Some(1),
+                },
+                &mut |_| {},
+                &CancellationToken::default(),
+            )
+            .unwrap();
+            assert_eq!(root_snapshot.items()[0].status, ItemStatus::Incomplete);
+            assert!(
+                matches!(
+                    root_snapshot.live_blockers().first(),
+                    Some((id, Some(reason))) if id == "bun" && reason.contains("mount boundary")
+                ),
+                "{:?}",
+                root_snapshot.live_blockers()
+            );
+
+            // Even with a synthesized bound root pointing at the mounted leaf,
+            // live clean skips the mount point without deleting inside it.
+            let opened_mount_home = UnixHome::open(&mount_home).unwrap();
+            let bun_dir = opened_mount_home
+                .root()
+                .open_dir(OsStr::new(".bun"))
+                .unwrap();
+            let bun_meta = opened_mount_home
+                .root()
+                .describe(OsStr::new(".bun"))
+                .unwrap();
+            let install_meta = bun_dir.describe(OsStr::new("install")).unwrap();
+            let forged_binding = RootBinding::new(
+                vec![
+                    OsString::from(".bun"),
+                    OsString::from("install"),
+                    OsString::from("cache"),
+                ],
+                vec![
+                    bun_meta.identity,
+                    install_meta.identity,
+                    FileIdentity::test_value(999_999),
+                ],
+                vec![bun_meta.birth, install_meta.birth, None],
+                EntryKind::Directory,
+                0,
+            );
+            let mut items = HashMap::new();
+            items.insert(
+                "bun".to_owned(),
+                ItemEvidence::new(vec![forged_binding]).unwrap(),
+            );
+            let forged_evidence = Evidence::new(
+                opened_mount_home.uid(),
+                opened_mount_home.path().to_path_buf(),
+                opened_mount_home.root().identity(),
+                items,
+            );
+            let mut complete_item = root_snapshot.items()[0].clone();
+            complete_item.status = ItemStatus::Complete;
+            complete_item.detail = None;
+            let forged_snapshot = ScanSnapshot::new("forged-mount".to_owned(), vec![complete_item])
+                .with_sealed(crate::live::Sealed::new(forged_evidence));
+            let mut mount_events = Vec::new();
+            {
+                let mut sink = |event| mount_events.push(event);
+                let out = live::run::<Unix>(
+                    &CleanRequest {
+                        run_id: "forged-mount-clean".to_owned(),
+                        snapshot: &forged_snapshot,
+                        selection: Selection::Ids(vec!["bun".to_owned()]),
+                        confirmation: Confirmation::Confirmed,
+                        dry_run: false,
+                    },
+                    forged_snapshot.sealed(),
+                    |evidence| Unix::fixture(&mount_home, evidence),
+                    &mut sink,
+                    &CancellationToken::default(),
+                );
+                complete_run(
+                    "forged-mount-clean".to_owned(),
+                    crate::run::Operation::Clean,
+                    &mut sink,
+                    out,
+                )
+                .unwrap();
+            }
+            let (mount_outcome, _, mount_detail) = item_event(&mount_events, "bun");
+            assert_eq!(mount_outcome, CleanOutcome::Skipped, "{mount_detail}");
+            assert!(mount_detail.contains("mount boundary"), "{mount_detail}");
+            assert_eq!(
+                fs::read(mount_home.join(".bun/install/cache/keep")).unwrap(),
+                b"data"
+            );
         }
 
         let elevated = needs_elevation_events(&events, "bun");

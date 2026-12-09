@@ -39,6 +39,7 @@ pub enum FsError {
     SharedWritableDirectory,
     MountBoundary,
     UnsupportedFilesystem,
+    Openat2Unsupported,
     Changed,
     Protected,
     NeedsElevation,
@@ -59,6 +60,9 @@ impl fmt::Display for FsError {
             Self::SharedWritableDirectory => "a directory in the target chain is shared writable",
             Self::MountBoundary => "the entry crosses a mount boundary",
             Self::UnsupportedFilesystem => "safe descriptor-relative opens are unavailable",
+            Self::Openat2Unsupported => {
+                "this kernel lacks openat2; live cleanup needs Linux 5.6 or newer"
+            }
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::Protected => "the entry carries immutable or append-only protection flags",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
@@ -151,6 +155,28 @@ pub fn ensure_standard_user() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn ensure_live_cleanup_supported() -> Result<()> {
+    ensure_standard_user()?;
+    sys::check_live_cleanup_supported()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct NoOpenat2Guard(bool);
+
+#[cfg(all(test, target_os = "linux"))]
+impl NoOpenat2Guard {
+    pub(crate) fn enable() -> Self {
+        Self(sys::set_force_no_openat2(true))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for NoOpenat2Guard {
+    fn drop(&mut self) {
+        sys::set_force_no_openat2(self.0);
+    }
+}
+
 /// Capacity of the filesystem that holds the account's home. This reads
 /// `statvfs` for the home path and opens nothing inside it.
 pub fn volume_space() -> Result<crate::volume::VolumeSpace> {
@@ -210,7 +236,7 @@ impl UnixHome {
             }
         }
         let guard = LockEntryGuard(Some(identity));
-        let lock_fd = sys::readable_self(&self.root.pinned.fd)?;
+        let lock_fd = sys::readable_self(&self.root.pinned.fd, false)?;
         if directory_identity(&fs::fstat(&lock_fd)?)? != identity {
             return Err(FsError::Changed);
         }
@@ -245,7 +271,7 @@ impl UnixHome {
         });
         for name in names {
             let name = component(OsStr::from_bytes(name))?;
-            pinned = PinnedDirectory::open(&pinned, name, false, None)?;
+            pinned = PinnedDirectory::open(&pinned, name, false, None, true)?;
         }
         pinned.verify_chain(false)?;
         if fs::fstat(&pinned.fd)?.st_uid != owner {
@@ -298,11 +324,12 @@ impl PinnedDirectory {
         name: CString,
         within_home: bool,
         expected: Option<FileIdentity>,
+        allow_fallback: bool,
     ) -> Result<Arc<Self>> {
         if parent.depth == MAX_DEPTH {
             return Err(FsError::DepthLimit);
         }
-        let fd = sys::directory(&parent.fd, &name, within_home)?;
+        let fd = sys::directory(&parent.fd, &name, within_home, allow_fallback)?;
         let identity = directory_identity(&fs::fstat(&fd)?)?;
         if expected.is_some_and(|expected| expected != identity) {
             return Err(FsError::Changed);
@@ -323,6 +350,7 @@ impl PinnedDirectory {
         let mut child = self;
         let mut within_home = true;
         let mut trusted_child_owner = false;
+        let allow_fallback = !deleting;
         loop {
             if deleting {
                 let stat = fs::fstat(&child.fd)?;
@@ -342,8 +370,13 @@ impl PinnedDirectory {
             let Some(parent) = &child.parent else {
                 return Ok(());
             };
-            let reopened = sys::directory(&parent.directory.fd, &parent.name, parent.within_home)
-                .map_err(changed_if_missing)?;
+            let reopened = sys::directory(
+                &parent.directory.fd,
+                &parent.name,
+                parent.within_home,
+                allow_fallback,
+            )
+            .map_err(changed_if_missing)?;
             if directory_identity(&fs::fstat(&reopened)?)? != child.identity {
                 return Err(FsError::Changed);
             }
@@ -383,14 +416,28 @@ impl Directory {
     }
 
     pub fn open_dir(&self, name: &OsStr) -> Result<Self> {
+        self.open_dir_with(name, true)
+    }
+
+    pub(crate) fn open_dir_verified(&self, name: &OsStr) -> Result<Self> {
+        self.open_dir_with(name, false)
+    }
+
+    fn open_dir_with(&self, name: &OsStr, allow_fallback: bool) -> Result<Self> {
         let name = component(name)?;
         ensure_standard_user()?;
-        self.pinned.verify_chain(false)?;
-        let before = self.inspect_component(&name, false)?;
+        self.pinned.verify_chain(!allow_fallback)?;
+        let before = self.inspect_component(&name, false, allow_fallback)?;
         if before.kind != EntryKind::Directory {
             return Err(FsError::Changed);
         }
-        let pinned = PinnedDirectory::open(&self.pinned, name, true, Some(before.identity))?;
+        let pinned = PinnedDirectory::open(
+            &self.pinned,
+            name,
+            true,
+            Some(before.identity),
+            allow_fallback,
+        )?;
         Ok(Self {
             pinned,
             cancel: self.cancel.clone(),
@@ -401,15 +448,25 @@ impl Directory {
         let name = component(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain(false)?;
-        self.inspect_component(&name, false)
+        self.inspect_component(&name, false, true)
     }
 
     /// Inspect one component including its birth time when available.
     pub(crate) fn describe(&self, name: &OsStr) -> Result<EntryMetadata> {
+        self.describe_with(name, true)
+    }
+
+    /// Inspect one component strictly for verified live cleanup (`openat2`
+    /// required on Linux; no fallback).
+    pub(crate) fn describe_verified(&self, name: &OsStr) -> Result<EntryMetadata> {
+        self.describe_with(name, false)
+    }
+
+    fn describe_with(&self, name: &OsStr, allow_fallback: bool) -> Result<EntryMetadata> {
         let name = component(name)?;
         ensure_standard_user()?;
-        self.pinned.verify_chain(false)?;
-        self.inspect_component(&name, true)
+        self.pinned.verify_chain(!allow_fallback)?;
+        self.inspect_component(&name, true, allow_fallback)
     }
 
     /// Verify the entire chain and the leaf identity and type before unlink.
@@ -420,7 +477,7 @@ impl Directory {
         let name = component(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain(true)?;
-        let (stat, birth) = sys::inspect(&self.pinned.fd, &name, expected.birth.is_some())
+        let (stat, birth) = sys::inspect(&self.pinned.fd, &name, expected.birth.is_some(), false)
             .map_err(changed_if_missing)?;
         let actual = metadata(&stat, birth)?;
         if actual.identity != expected.identity
@@ -432,10 +489,10 @@ impl Directory {
         if actual.identity.device != self.pinned.identity.device {
             return Err(FsError::MountBoundary);
         }
-        sys::check_protected_entry(&self.pinned.fd, &name, &stat, actual.kind)?;
+        sys::check_protected_entry(&self.pinned.fd, &name, &stat, actual.kind, false)?;
         self.pinned.verify_chain(true)?;
         let current = self
-            .inspect_component(&name, expected.birth.is_some())
+            .inspect_component(&name, expected.birth.is_some(), false)
             .map_err(changed_if_missing)?;
         if current.identity != actual.identity
             || current.kind != actual.kind
@@ -464,7 +521,7 @@ impl Directory {
         let name = component(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain(true)?;
-        let (stat, birth) = sys::inspect(&self.pinned.fd, &name, expected.birth.is_some())?;
+        let (stat, birth) = sys::inspect(&self.pinned.fd, &name, expected.birth.is_some(), false)?;
         let actual = metadata(&stat, birth)?;
         let same_birth = expected.birth.is_none_or(|b| actual.birth == Some(b));
         if actual.identity != expected.identity || actual.kind != EntryKind::File || !same_birth {
@@ -473,12 +530,12 @@ impl Directory {
         if actual.identity.device != self.pinned.identity.device {
             return Err(FsError::MountBoundary);
         }
-        sys::check_protected_entry(&self.pinned.fd, &name, &stat, EntryKind::File)?;
+        sys::check_protected_entry(&self.pinned.fd, &name, &stat, EntryKind::File, false)?;
 
         // Re-verify the parent chain and child right before unlinkat.
         self.pinned.verify_chain(true)?;
         let (current_stat, current_birth) =
-            sys::inspect(&self.pinned.fd, &name, expected.birth.is_some())?;
+            sys::inspect(&self.pinned.fd, &name, expected.birth.is_some(), false)?;
         let current = metadata(&current_stat, current_birth)?;
         if current.identity != actual.identity
             || current.kind != EntryKind::File
@@ -509,7 +566,7 @@ impl Directory {
         let name = component(name)?;
         ensure_standard_user()?;
         self.pinned.verify_chain(true)?;
-        let (stat, birth) = sys::inspect(&self.pinned.fd, &name, expected.birth.is_some())?;
+        let (stat, birth) = sys::inspect(&self.pinned.fd, &name, expected.birth.is_some(), false)?;
         let actual = metadata(&stat, birth)?;
         let same_birth = expected.birth.is_none_or(|b| actual.birth == Some(b));
         if actual.identity != expected.identity
@@ -521,8 +578,8 @@ impl Directory {
         if actual.identity.device != self.pinned.identity.device {
             return Err(FsError::MountBoundary);
         }
-        let pinned = PinnedDirectory::open(&self.pinned, name, true, Some(actual.identity))?;
-        let readable = sys::readable_self(&pinned.fd)?;
+        let pinned = PinnedDirectory::open(&self.pinned, name, true, Some(actual.identity), false)?;
+        let readable = sys::readable_self(&pinned.fd, false)?;
         if directory_identity(&fs::fstat(&readable)?)? != actual.identity {
             return Err(FsError::Changed);
         }
@@ -557,7 +614,7 @@ impl Directory {
         if actual.identity.device != parent_dir.identity.device {
             return Err(FsError::MountBoundary);
         }
-        let readable = sys::readable_self(&self.pinned.fd)?;
+        let readable = sys::readable_self(&self.pinned.fd, false)?;
         if directory_identity(&fs::fstat(&readable)?)? != expected_id {
             return Err(FsError::Changed);
         }
@@ -567,7 +624,7 @@ impl Directory {
 
         // Re-verify parent identity and chain immediately before unlinkat.
         parent_dir.verify_chain(true)?;
-        let (leaf_stat, _) = sys::inspect(&parent_dir.fd, &name, false)?;
+        let (leaf_stat, _) = sys::inspect(&parent_dir.fd, &name, false, false)?;
         let leaf = metadata(&leaf_stat, None)?;
         if leaf.identity != expected_id || leaf.kind != EntryKind::Directory {
             return Err(FsError::Changed);
@@ -585,29 +642,39 @@ impl Directory {
     /// Stream entries with bounded memory. Links, special entries, mount
     /// points, `.git` and excluded disk images are skipped and counted.
     pub fn entries(&self) -> Result<Entries<'_>> {
-        self.entries_with_policy(true)
+        self.entries_with_policy(true, false)
     }
 
     /// Report filesystem exclusions so the scan counts skipped entries without
     /// treating them as incomplete.
     pub(crate) fn scan_entries(&self) -> Result<Entries<'_>> {
-        self.entries_with_policy(true)
+        self.entries_with_policy(true, true)
     }
 
-    fn entries_with_policy(&self, skip_exclusions: bool) -> Result<Entries<'_>> {
+    fn entries_with_policy(
+        &self,
+        skip_exclusions: bool,
+        allow_fallback: bool,
+    ) -> Result<Entries<'_>> {
         ensure_standard_user()?;
-        self.pinned.verify_chain(false)?;
+        self.pinned.verify_chain(!allow_fallback)?;
         Ok(Entries {
             directory: self,
-            stream: sys::entries(&self.pinned.fd)?,
+            stream: sys::entries(&self.pinned.fd, allow_fallback)?,
             finished: false,
             skip_exclusions,
+            allow_fallback,
             skipped: 0,
         })
     }
 
-    fn inspect_component(&self, name: &CStr, birth: bool) -> Result<EntryMetadata> {
-        let (stat, birth) = sys::inspect(&self.pinned.fd, name, birth)?;
+    fn inspect_component(
+        &self,
+        name: &CStr,
+        birth: bool,
+        allow_fallback: bool,
+    ) -> Result<EntryMetadata> {
+        let (stat, birth) = sys::inspect(&self.pinned.fd, name, birth, allow_fallback)?;
         metadata(&stat, birth)
     }
 }
@@ -617,6 +684,7 @@ pub struct Entries<'a> {
     stream: fs::Dir,
     finished: bool,
     skip_exclusions: bool,
+    allow_fallback: bool,
     skipped: u64,
 }
 
@@ -662,7 +730,10 @@ impl Entries<'_> {
                 self.skipped = self.skipped.saturating_add(1);
                 continue;
             }
-            match self.directory.inspect_component(name, false) {
+            match self
+                .directory
+                .inspect_component(name, false, self.allow_fallback)
+            {
                 Ok(metadata) if metadata.identity.inode == entry.ino() => {
                     return Some(Ok(DirectoryEntry {
                         name: OsStr::from_bytes(bytes).to_os_string(),
