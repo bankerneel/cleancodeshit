@@ -188,6 +188,69 @@ def diagnostic_comparison(session, logs):
     return lines
 
 
+def no_scroll_comparison(session, logs):
+    """Opt-in default-compositing run with the list held still during the scan.
+
+    Absent unless the harness flag ran it. Never fails the gate, and never
+    presents its numbers as comparable with another run on its own: pairing
+    needs the same installed app, session and 10,000-item mock fixture.
+    """
+    log = Path(logs, f"{session}-no-scroll.log")
+    if not log.exists():
+        return []
+    lines = ["#### Diagnostic: default compositing, no scroll during scan (not gated)", ""]
+    try:
+        text = log.read_text(errors="replace").splitlines()
+        gate = json.loads(next(line[len(GATE_PREFIX):] for line in text if line.startswith(GATE_PREFIX)))
+        process = json.loads(next(line[len(PROCESS_PREFIX):] for line in text if line.startswith(PROCESS_PREFIX)))
+        if not isinstance(gate, dict) or not isinstance(process, dict):
+            raise ValueError("diagnostic report is not an object")
+        if gate.get("scenario") != "no-scroll" or gate.get("no_scroll") is not True:
+            raise ValueError("diagnostic report is not labelled no-scroll")
+    except (OSError, ValueError, StopIteration):
+        lines.append("The no-scroll diagnostic run did not produce a valid no-scroll report.")
+        return lines
+    rss = process.get("scan_peak_rss_bytes")
+    peak = (f"{rss / 2**20:.2f} MiB" if isinstance(rss, (int, float)) and not isinstance(rss, bool)
+            and math.isfinite(rss) and rss >= 0 else "Unavailable")
+    verified = gate.get("entries") == 10_000 and gate.get("scrolled_during_scan") is False and not gate.get("error")
+    lines += ["| Phase | Frame intervals | p50 (ms) | p95 (ms) | Main thread p50 (ms) | Main thread p95 (ms) |",
+              "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for name, key in (("Idle", "idle"), ("Scan (no scroll)", "scan_no_scroll")):
+        m = gate.get(key) or {}
+        lines.append(f"| {name} | {m.get('frames', 'Missing')} | {m.get('p50_ms', 'Missing')} | {m.get('p95_ms', 'Missing')} "
+                     f"| {m.get('main_p50_ms', 'Missing')} | {m.get('main_p95_ms', 'Missing')} |")
+    lines += ["",
+              f"Scenario: {gate.get('scenario')}. Entries: {gate.get('entries')}. "
+              f"Initial scan scrollTop (px): {gate.get('scan_initial_scroll_top_px')}. "
+              f"Max scrollTop change during scan (px): {gate.get('scan_max_scroll_top_delta_px')}. "
+              f"Scrolled during scan: {gate.get('scrolled_during_scan')}.",
+              f"Scroll verification {'passed' if verified else 'did not pass'}. "
+              f"Peak sampled app tree RSS {peak}. "
+              f"Idle app tree CPU: {process.get('idle_cpu_percent')}. Idle sample (s): {process.get('idle_seconds')}.",
+              "This run keeps default compositing (WEBKIT_DISABLE_COMPOSITING_MODE is not set for it) and holds the "
+              "virtual list scroll position fixed, so its scan covers scan updates without scroll-driven row changes. "
+              "Treat this as a paired measurement with the performance run only when the same installed app binary, "
+              "session and 10,000-item mock fixture were used; this summary does not establish that by itself. "
+              "It is evidence only and does not change the gate.",
+              "", "App tree memory for the no-scroll run:", "",
+              "| Moment | Process | RSS (MiB) | PSS (MiB) |", "| --- | --- | ---: | ---: |"]
+    for label, key in (("Idle end", "idle_end_processes"), ("Scan end", "scan_end_processes")):
+        for row in process.get(key) or []:
+            if isinstance(row, dict):
+                rss_bytes = row.get("rss_bytes")
+                rss_mib = (rss_bytes / 2**20 if isinstance(rss_bytes, (int, float)) and not isinstance(rss_bytes, bool)
+                           and math.isfinite(rss_bytes) and rss_bytes >= 0 else 0.0)
+                pss = row.get("pss_bytes")
+                pss_mib = (f"{pss / 2**20:.1f}" if isinstance(pss, (int, float)) and not isinstance(pss, bool)
+                           and math.isfinite(pss) and pss >= 0 else "Unavailable")
+                lines.append(f"| {label} | {row.get('name')} | {rss_mib:.1f} | {pss_mib} |")
+    if gate.get("error"):
+        lines += ["", f"No-scroll diagnostic error: {gate.get('error')}"]
+    lines.append("")
+    return lines
+
+
 # Machine-readable counterpart to the Markdown summary, written next to it as
 # "<session>-summary.json" (schema "ccs-linux-gate-summary", version 1). Units appear
 # in field or group names. "available" means the source section is nonempty. Each
@@ -269,6 +332,42 @@ def _diagnostic_data(session, logs):
     }
 
 
+def _no_scroll_data(session, logs):
+    # Best-effort copy of the opt-in no-scroll diagnostic. Null when that run
+    # was not requested, produced no report, or did not label itself no-scroll,
+    # so a default run is never presented as no-scroll evidence.
+    try:
+        lines = Path(logs, f"{session}-no-scroll.log").read_text(errors="replace").splitlines()
+        gate = json.loads(next(line[len(GATE_PREFIX):] for line in lines if line.startswith(GATE_PREFIX)))
+        process = json.loads(next(line[len(PROCESS_PREFIX):] for line in lines if line.startswith(PROCESS_PREFIX)))
+    except (OSError, ValueError, StopIteration):
+        return None
+    if not isinstance(gate, dict) or not isinstance(process, dict):
+        return None
+    if gate.get("scenario") != "no-scroll" or gate.get("no_scroll") is not True:
+        return None
+    return {
+        "scenario": "no-scroll",
+        "entries": _count(gate.get("entries")),
+        "mounted_rows": _count(gate.get("mounted_rows")),
+        "no_scroll": True,
+        "scrolled_during_scan": _flag(gate.get("scrolled_during_scan")),
+        "scan_initial_scroll_top_px": _measurement(gate.get("scan_initial_scroll_top_px")),
+        "scan_max_scroll_top_delta_px": _measurement(gate.get("scan_max_scroll_top_delta_px")),
+        "error": _text(gate.get("error")),
+        "frames": {key: _frame_section(gate.get(key)) for key in ("idle", "scan_no_scroll")},
+        "idle": {
+            "cpu_percent": _measurement(process.get("idle_cpu_percent")),
+            "seconds": _measurement(process.get("idle_seconds")),
+            "process_set_stable": _flag(process.get("idle_process_set_stable")),
+        },
+        "peak_sampled_scan_rss_bytes": _count(process.get("scan_peak_rss_bytes")),
+        "scan_rss_samples": _count(process.get("scan_rss_samples")),
+        "idle_end": _memory_snapshot(process.get("idle_end_processes")),
+        "scan_end": _memory_snapshot(process.get("scan_end_processes")),
+    }
+
+
 def summary_data(session, logs, performance, reduced, process, issues):
     launch_epoch_ms = process.get("launch_epoch_ms")
     return {
@@ -323,6 +422,7 @@ def summary_data(session, logs, performance, reduced, process, issues):
             "scan_end": _memory_snapshot(process.get("scan_end_processes")),
         },
         "diagnostic_cpu_raster": _diagnostic_data(session, logs),
+        "diagnostic_no_scroll": _no_scroll_data(session, logs),
     }
 
 
@@ -455,6 +555,7 @@ def summarize(session, logs):
         "", "PSS divides shared pages among the processes that map them, so the PSS sum is a fairer total than the RSS sum. "
         "RSS remains the budget measurement.", "",
         *diagnostic_comparison(session, logs), "",
+        *no_scroll_comparison(session, logs),
         *(f"- {issue}" for issue in issues), "",
     ])
     print(summary)

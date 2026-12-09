@@ -1029,16 +1029,18 @@ const firstRenderOpportunity = afterRenderOpportunity();
 async function start(): Promise<void> {
   try {
     const preview = await invoke<{
-      items: SampleItem[]; paths: Record<string, string>; mode: "live" | "demo" | "linux_gate";
+      items: SampleItem[];
+      paths: Record<string, string>;
+      mode: "live" | "demo" | "linux_gate" | "linux_gate_no_scroll";
     }>("preview_catalog");
     if (preview.mode !== "live" && !preview.items.length) throw new Error("empty catalog");
-    const gate = preview.mode === "linux_gate";
+    const gate = preview.mode === "linux_gate" || preview.mode === "linux_gate_no_scroll";
     const desktop = new Desktop(preview.mode === "live" ? null
       : gate ? gateCatalog(preview.items) : preview.items, gate, preview.paths);
-    if (preview.mode === "linux_gate") {
+    if (gate) {
       const interactive = performance.now();
       const { runGate } = await import("./linux-gate.ts");
-      await runGate(desktop, await firstRenderOpportunity, interactive);
+      await runGate(desktop, await firstRenderOpportunity, interactive, preview.mode === "linux_gate_no_scroll");
     }
   } catch {
     byId("subtitle").textContent = "Could not start the desktop preview.";

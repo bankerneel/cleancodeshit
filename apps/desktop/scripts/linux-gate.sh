@@ -4,6 +4,16 @@ set -euo pipefail
 session=${1:?provide x11 or wayland}
 app=${2:?provide the installed desktop binary}
 logs=${3:?provide the report directory}
+# Opt-in diagnostic, off by default so normal runs keep their current cost:
+#   CCS_LINUX_GATE_NO_SCROLL=1 bash apps/desktop/scripts/linux-gate.sh <session> <app> <logs>
+# It adds one default-compositing run that holds the list scroll position
+# fixed during the same 10,000-item mock scan. See apps/desktop/README.md.
+run_no_scroll=${CCS_LINUX_GATE_NO_SCROLL:-}
+case "$run_no_scroll" in
+  ''|0) run_no_scroll= ;;
+  1) ;;
+  *) printf 'CCS_LINUX_GATE_NO_SCROLL must be 1 or unset.\n' >&2; exit 2 ;;
+esac
 harness=$(dirname -- "${BASH_SOURCE[0]}")/linux-gate.py
 mkdir -p "$logs"
 scratch=$(mktemp -d)
@@ -52,8 +62,12 @@ esac
 
 launch_gate() (
   local scenario=$1 animations=$2
-  # The cpu-raster scenario is diagnostic evidence only: it shows how much of the frame cost is the GL compositing path.
+  # Each diagnostic changes exactly one variable from the performance run and
+  # must not leak its setting into the others: cpu-raster disables compositing,
+  # no-scroll keeps the default GL path with the scroll position held fixed.
+  unset WEBKIT_DISABLE_COMPOSITING_MODE CCS_DESKTOP_GATE_NO_SCROLL
   if [ "$scenario" = cpu-raster ]; then export WEBKIT_DISABLE_COMPOSITING_MODE=1; fi
+  if [ "$scenario" = no-scroll ]; then export CCS_DESKTOP_GATE_NO_SCROLL=1; fi
   export HOME="$scratch/$scenario"
   export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
   mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" || exit
@@ -83,6 +97,12 @@ launch_gate performance true || status=1
 launch_gate reduced false || status=1
 launch_gate cpu-raster true || printf 'The diagnostic cpu-raster run did not finish and does not affect the gate.
 ' >&2
-cat "$logs/$session-performance.log" "$logs/$session-reduced.log" "$logs/$session-cpu-raster.log"
+if [ -n "$run_no_scroll" ]; then
+  launch_gate no-scroll true || printf 'The diagnostic no-scroll run did not finish and does not affect the gate.
+' >&2
+  cat "$logs/$session-performance.log" "$logs/$session-reduced.log" "$logs/$session-cpu-raster.log" "$logs/$session-no-scroll.log"
+else
+  cat "$logs/$session-performance.log" "$logs/$session-reduced.log" "$logs/$session-cpu-raster.log"
+fi
 python3 "$harness" summarize "$session" "$logs" || status=1
 exit "$status"
