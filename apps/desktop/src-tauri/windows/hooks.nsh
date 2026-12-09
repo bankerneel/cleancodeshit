@@ -584,16 +584,16 @@ Var CCSInstallerElevated
       ; /CurrentUser run as AllUsers.
       StrCpy $R9 "current"
     ${EndIf}
-    ${If} $R9 = "0"
+    ${If} $R9 == "0"
       ${If} ${Silent}
         StrCpy $R9 "auto"
       ${EndIf}
     ${EndIf}
-    ${If} $R9 = "0"
+    ${If} $R9 == "0"
     ${AndIf} $PassiveMode = 1
       StrCpy $R9 "auto"
     ${EndIf}
-    ${If} $R9 = "0"
+    ${If} $R9 == "0"
     ${AndIf} $UpdateMode = 1
       StrCpy $R9 "auto"
     ${EndIf}
@@ -666,7 +666,7 @@ Var CCSInstallerElevated
       ; /CurrentUser run as AllUsers.
       StrCpy $R9 "current"
     ${EndIf}
-    ${If} $R9 = "0"
+    ${If} $R9 == "0"
       ReadRegStr $R8 HKLM "${UNINSTKEY}" "AllUsers"
       ${If} $R8 == "1"
         StrCpy $R9 "1"
@@ -814,6 +814,28 @@ Var CCSInstallerElevated
 ; runs also validate any existing AllUsers install here, before any page,
 ; section or previous-uninstaller execution can touch the install directory.
 !macro NSIS_HOOK_ONINIT
+  ; Stock MultiUser hides the install-mode page from standard tokens (its
+  ; page pre-function aborts unless Privileges is Admin/Power), so a
+  ; standard user could never choose All users and reach the relaunch.
+  ; For interactive runs only, present the page with All users preselected:
+  ; spoofing Privileges here (after MULTIUSER_INIT already ran) only affects
+  ; the page pre-function check and the InstallMode.AllUsers function guard,
+  ; both of which must pass for the choice to take effect. CCS_ModePageLeave
+  ; then relaunches elevated when All users is confirmed; the token itself
+  ; is never elevated by this.
+  ${If} $CCSInstallerElevated != "1"
+  ${AndIf} $MultiUser.Privileges != "Admin"
+  ${AndIf} $MultiUser.Privileges != "Power"
+    ${If} ${Silent}
+    ${Else}
+      ${If} $PassiveMode <> 1
+      ${AndIf} $UpdateMode <> 1
+        StrCpy $MultiUser.Privileges "Admin"
+        StrCpy $MultiUser.InstallMode "AllUsers"
+        !insertmacro CCS_LOG_STAGE "stage oninit: showing install-mode page to a standard token with All users preselected"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   ${If} $MultiUser.InstallMode == "CurrentUser"
   ${AndIf} $CCSInstallerElevated == "1"
     !insertmacro CCS_LOG_STAGE "stage oninit: refusing elevated CurrentUser install"

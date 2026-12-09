@@ -248,6 +248,11 @@ function verifyStatic() {
   need(code.includes("!macro CCS_DETECT_ELEVATION"), "hooks.nsh lacks token elevation detection");
   need(code.includes("GetTokenInformation") && code.includes("i 20"), "elevation detection must read TokenElevation (class 20)");
   need(code.includes("Run the installer without administrator rights"), "elevated CurrentUser refusal must explain how to install per-user");
+  need(!code.includes('$R9 = "'), "mode sentinels must use string comparison, never numeric equality");
+  need(
+    code.includes("showing install-mode page to a standard token"),
+    "standard tokens must be offered the install-mode page",
+  );
   need(code.includes('ExecShellWait "runas"'), "AllUsers relaunch must restart elevated via runas");
   need(code.includes("/CCSReloaded"), "elevated relaunch must carry the single-relaunch marker");
   need(
@@ -735,6 +740,48 @@ function verifyFixture(installer) {
     scenario("update-deleteappdata", ["/S", "/UPDATE", "/DELETEAPPDATA"], { expectRegistryKept: true });
     scenario("target-is-junction", ["/S"], { seedOptions: { targetIsJunction: true }, expectRegistryKept: true });
     scenario("target-absent", ["/S"], { seedOptions: { absent: true }, expectRegistryKept: true });
+
+    // A silent per-user install with a registered machine install present
+    // must stay per-user: no elevation request (which would flip the mode
+    // to AllUsers via the appended flag) and no writes to the machine keys
+    // or Program Files. The sentinel-string comparison in the elevation
+    // gate is what decides this; numeric comparison would treat the
+    // sentinel as 0 and relaunch.
+    const hklmUninstallKey = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
+    run(
+      "reg.exe",
+      ["add", hklmUninstallKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `${perMachineDir}\\uninstall.exe`, "/f"],
+      "registered-machine: seed machine uninstall command",
+    );
+    run(
+      "reg.exe",
+      ["add", hklmUninstallKey, "/v", "AllUsers", "/t", "REG_SZ", "/d", "1", "/f"],
+      "registered-machine: seed machine install mode",
+    );
+    run(
+      "reg.exe",
+      ["add", HKLM_REG_KEY, "/ve", "/t", "REG_SZ", "/d", perMachineDir, "/f"],
+      "registered-machine: seed machine install location",
+    );
+    removeTree(installDir);
+    runAsPerUser(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], "registered-machine: silent per-user install");
+    need(
+      existsSync(join(installDir, "cleancodeshit-desktop.exe")),
+      "registered-machine: silent per-user install did not install into the /D directory",
+    );
+    need(!probe(perMachineDir), "registered-machine: silent per-user install wrote into Program Files");
+    need(regExistsPerUser(), "registered-machine: silent per-user install did not write the per-user key");
+    const machineModeQuery = spawnSync("reg.exe", ["query", hklmUninstallKey, "/v", "AllUsers"], { encoding: "utf8", windowsHide: true });
+    need(
+      machineModeQuery.status === 0 && (machineModeQuery.stdout ?? "").includes("1"),
+      "registered-machine: silent per-user install changed the machine install mode value",
+    );
+    runAsPerUser(join(installDir, "uninstall.exe"), ["/S", "/CurrentUser", `_?=${installDir}`], "registered-machine: silent per-user uninstall");
+    need(!existsSync(join(installDir, "cleancodeshit-desktop.exe")), "registered-machine: per-user uninstaller did not run to its end");
+    spawnSync("reg.exe", ["delete", hklmUninstallKey, "/f"], { windowsHide: true });
+    spawnSync("reg.exe", ["delete", HKLM_REG_KEY, "/f"], { windowsHide: true });
+    removeTree(installDir);
+    console.log("ok registered-machine-silent-currentuser (/CurrentUser)");
 
     // Pre-install fail-closed check: a pre-planted junction at the per-machine
     // target must abort before any binary extraction or uninstaller creation.
