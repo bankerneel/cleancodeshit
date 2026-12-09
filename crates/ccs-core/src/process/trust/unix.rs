@@ -118,6 +118,17 @@ pub(super) fn file_problem(owner: u32, gid: u32, mode: u32, who: Account) -> Opt
     None
 }
 
+/// Why a folder made for the runner itself (the private base for temporary
+/// directories) cannot be used: it must belong to the invoking user, not to
+/// root or anyone else, and be closed to every other principal.
+pub(super) fn own_folder_problem(owner: u32, gid: u32, mode: u32) -> Option<&'static str> {
+    let who = account();
+    if owner != who.uid {
+        return Some("not owned by the invoking account");
+    }
+    dir_problem(owner, gid, mode, who)
+}
+
 /// Why a symbolic link cannot be trusted: its owner decides where it points.
 /// The mode of a link means nothing, so only the owner counts.
 pub(super) fn link_problem(owner: u32, who: Account) -> Option<&'static str> {

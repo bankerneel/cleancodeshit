@@ -80,6 +80,13 @@ pub(crate) fn check_directory(dir: &Path) -> Result<(), String> {
     imp::check_directory(dir)
 }
 
+/// Why a folder made for the runner itself cannot hold its temporary
+/// directories. See `unix::own_folder_problem`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn own_folder_problem(owner: u32, gid: u32, mode: u32) -> Option<&'static str> {
+    unix::own_folder_problem(owner, gid, mode)
+}
+
 /// Checks one executable file and the folder it lives in.
 pub(crate) fn check_executable(path: &Path) -> Result<(), String> {
     imp::check_executable(path)

@@ -29,17 +29,18 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs;
-use std::hash::BuildHasher;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub(crate) use scratch::{PrivateDir, ScratchBase};
+
 use crate::run::CancellationToken;
 
+mod scratch;
 pub(crate) mod trust;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
@@ -119,6 +120,8 @@ pub(crate) struct ProcessSpec {
     pub env: Vec<(OsString, OsString)>,
     pub timeout: Duration,
     pub max_capture_bytes: usize,
+    /// Where the child's private working directory is made.
+    pub scratch: ScratchBase,
 }
 
 /// Returns `true` when `path` is a Windows `.cmd` or `.bat` batch shim.
@@ -156,7 +159,7 @@ pub(crate) fn run(
     ensure_standard_user()?;
     validate_spec(spec)?;
     trust::check_executable(&spec.executable).map_err(ProcessError::UntrustedExecutable)?;
-    let workdir = PrivateDir::create().map_err(ProcessError::Spawn)?;
+    let workdir = PrivateDir::create(&spec.scratch).map_err(ProcessError::Spawn)?;
 
     #[cfg(windows)]
     let result = windows::run(spec, workdir.path(), cancel);
@@ -164,78 +167,6 @@ pub(crate) fn run(
     let result = unix::run(spec, workdir.path(), cancel);
     drop(workdir);
     result
-}
-
-static PRIVATE_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// A fresh, empty directory that only this account can enter. It is created
-/// with a random name by a single `mkdir`, so an existing name (or a planted
-/// link) makes creation fail instead of being reused. It is removed, with
-/// anything a child left in it, when the guard is dropped.
-pub(crate) struct PrivateDir {
-    path: PathBuf,
-}
-
-impl PrivateDir {
-    pub(crate) fn create() -> io::Result<Self> {
-        let base = std::env::temp_dir();
-        if !base.is_absolute() {
-            return Err(io::Error::other(
-                "the temporary directory is not an absolute path",
-            ));
-        }
-        let hasher = std::hash::RandomState::new();
-        for _ in 0..32 {
-            let tick = PRIVATE_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let name = format!(
-                "ccs-{:016x}{:016x}",
-                hasher.hash_one((tick, std::process::id())),
-                std::hash::RandomState::new().hash_one(tick)
-            );
-            let path = base.join(name);
-            match create_private(&path) {
-                Ok(()) => return Ok(Self { path }),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::Error::other(
-            "could not create a private working directory",
-        ))
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for PrivateDir {
-    fn drop(&mut self) {
-        // A process that was just killed can still hold the directory open for
-        // a moment on Windows, so retry briefly. A leftover empty directory in
-        // the temp folder is harmless.
-        for attempt in 0..10 {
-            match fs::remove_dir_all(&self.path) {
-                Ok(()) => return,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-                Err(_) if attempt < 9 => std::thread::sleep(Duration::from_millis(20)),
-                Err(_) => return,
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn create_private(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().mode(0o700).create(path)
-}
-
-#[cfg(windows)]
-fn create_private(path: &Path) -> io::Result<()> {
-    // A directory under the user's temp folder inherits an ACL that grants
-    // access to the account, SYSTEM and Administrators only.
-    fs::create_dir(path)
 }
 
 fn validate_spec(spec: &ProcessSpec) -> Result<(), ProcessError> {

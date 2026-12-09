@@ -52,6 +52,27 @@ pub(crate) fn temp_dir() -> TempDir {
     TempDir::new_in(base).expect("create a test directory")
 }
 
+/// A private base for a test: a fresh home inside the test directory.
+fn scratch_in(dir: &TempDir) -> ScratchBase {
+    let home = dir.path().join("scratch-home");
+    fs::create_dir_all(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    ScratchBase::for_home(plain(&fs::canonicalize(&home).unwrap()))
+}
+
+/// A canonical path without the `\?\` prefix Windows adds.
+fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path.to_path_buf(),
+    }
+}
+
 struct FakeBin {
     _dir: TempDir,
     exe: PathBuf,
@@ -458,6 +479,7 @@ fn captures_bounded_output_and_inherits_only_allowlisted_env() {
         env,
         timeout: Duration::from_secs(10),
         max_capture_bytes: 4096,
+        scratch: scratch_in(&dir),
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     let ProcessExit::Exited {
@@ -506,6 +528,7 @@ fn env_clear_prevents_inheriting_unlisted_parent_env() {
         env,
         timeout: Duration::from_secs(10),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     assert!(matches!(exit, ProcessExit::Exited { code: Some(0), .. }));
@@ -569,6 +592,7 @@ fn timeout_kills_entire_process_tree() {
         env,
         timeout: Duration::from_millis(600),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     assert!(matches!(exit, ProcessExit::TimedOut), "{exit:?}");
@@ -658,6 +682,7 @@ fn cancellation_kills_entire_process_tree() {
         env,
         timeout: Duration::from_secs(30),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     let started = Instant::now();
     let exit = run(&spec, &cancel).unwrap();
@@ -711,6 +736,7 @@ fn windows_batch_scripts_reject_unsafe_cmd_characters() {
             env: base_env(&[]),
             timeout: Duration::from_secs(5),
             max_capture_bytes: MAX_OUTPUT_BYTES,
+            scratch: scratch_in(&dir),
         };
         let err = run(&spec, &CancellationToken::default()).unwrap_err();
         assert!(
@@ -728,6 +754,7 @@ fn windows_batch_scripts_reject_unsafe_cmd_characters() {
         env: base_env(&[]),
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     let exit = run(&ok_spec, &CancellationToken::default()).unwrap();
     assert!(matches!(exit, ProcessExit::Exited { code: Some(0), .. }));
@@ -741,6 +768,7 @@ fn relative_executable_is_refused() {
         env: vec![],
         timeout: Duration::from_secs(1),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: ScratchBase::for_home(std::env::temp_dir()),
     };
     let err = run(&spec, &CancellationToken::default()).unwrap_err();
     assert!(matches!(err, ProcessError::InvalidExecutable(_)), "{err:?}");
@@ -760,15 +788,12 @@ fn refuses_elevated_process() {
         env: vec![],
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: ScratchBase::for_home(std::env::temp_dir()),
     };
     assert!(matches!(
         run(&spec, &CancellationToken::default()),
         Err(ProcessError::Elevated)
     ));
-}
-
-fn temp_root() -> PathBuf {
-    std::fs::canonicalize(std::env::temp_dir()).unwrap()
 }
 
 #[test]
@@ -781,6 +806,7 @@ fn child_runs_in_an_empty_private_directory_that_is_removed_afterwards() {
         env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
         timeout: Duration::from_secs(10),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     assert!(matches!(exit, ProcessExit::Exited { code: Some(0), .. }));
@@ -795,16 +821,25 @@ fn child_runs_in_an_empty_private_directory_that_is_removed_afterwards() {
         logged.lines().any(|line| line == "CWD_ENTRIES=0"),
         "working directory was not empty: {logged}"
     );
-    let canonical_parent = fs::canonicalize(cwd.parent().unwrap()).unwrap();
-    assert_eq!(canonical_parent, temp_root(), "{cwd:?}");
+    // The directory is made below the verified private base, not in the
+    // shared system temp folder.
+    let base = scratch_in(&dir).path();
+    assert_eq!(
+        plain(&fs::canonicalize(cwd.parent().unwrap()).unwrap()),
+        plain(&fs::canonicalize(&base).unwrap()),
+        "{cwd:?}"
+    );
+    assert!(!cwd.starts_with(std::env::temp_dir()) || base.starts_with(std::env::temp_dir()));
     assert_ne!(cwd, std::env::current_dir().unwrap());
     assert!(!cwd.exists(), "private directory was not removed: {cwd:?}");
 }
 
 #[test]
 fn private_directories_are_unique_and_empty() {
-    let first = PrivateDir::create().unwrap();
-    let second = PrivateDir::create().unwrap();
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    let first = PrivateDir::create(&base).unwrap();
+    let second = PrivateDir::create(&base).unwrap();
     assert_ne!(first.path(), second.path());
     assert_eq!(fs::read_dir(first.path()).unwrap().count(), 0);
     #[cfg(unix)]
@@ -829,6 +864,7 @@ fn linux_child_has_no_new_privs_set() {
         env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
         timeout: Duration::from_secs(10),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     run(&spec, &CancellationToken::default()).unwrap();
     let logged = fs::read_to_string(&log).unwrap();
@@ -854,6 +890,7 @@ fn setuid_executable_is_refused_before_it_is_spawned() {
         env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     let error = run(&spec, &CancellationToken::default()).unwrap_err();
     assert!(
@@ -882,6 +919,7 @@ fn executable_in_a_world_writable_folder_is_refused_before_it_is_spawned() {
         env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     let error = run(&spec, &CancellationToken::default()).unwrap_err();
     assert!(
@@ -927,6 +965,7 @@ fn wrapper_that_spawns_a_grandchild_and_exits_leaves_nothing_running() {
         env,
         timeout: Duration::from_secs(20),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     assert!(
@@ -969,6 +1008,7 @@ fn pipe_holder_that_left_the_group_does_not_hang_the_run_past_the_deadline() {
         env,
         timeout: Duration::from_secs(30),
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
     };
     let started = Instant::now();
     let exit = run(&spec, &CancellationToken::default()).unwrap();
@@ -1039,4 +1079,135 @@ fn drain_returns_as_soon_as_the_pipe_reaches_end_of_file() {
     let captured = drain.finish(Instant::now() + Duration::from_secs(30));
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(captured.bytes, b"done");
+}
+
+#[test]
+fn the_private_base_is_made_closed_and_reused() {
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    let first = PrivateDir::create(&base).unwrap();
+    let second = PrivateDir::create(&base).unwrap();
+    assert_eq!(first.path().parent(), Some(base.path().as_path()));
+    assert_eq!(second.path().parent(), Some(base.path().as_path()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for folder in [base.path(), base.path().parent().unwrap().to_path_buf()] {
+            let mode = fs::metadata(&folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{}: {mode:o}", folder.display());
+        }
+    }
+    let path = first.path().to_path_buf();
+    drop(first);
+    assert!(!path.exists());
+    assert!(second.path().exists(), "one removal touched the other");
+    assert!(base.path().exists(), "the base is kept for the next run");
+}
+
+#[cfg(unix)]
+#[test]
+fn removal_goes_through_descriptors_and_never_follows_a_link_out() {
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep"), b"keep me").unwrap();
+
+    let private = PrivateDir::create(&base).unwrap();
+    let nested = private.path().join("a").join("b");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("file"), b"x").unwrap();
+    std::os::unix::fs::symlink(&outside, private.path().join("link-to-outside")).unwrap();
+    std::os::unix::fs::symlink(outside.join("keep"), nested.join("link-to-file")).unwrap();
+    let path = private.path().to_path_buf();
+    drop(private);
+
+    assert!(!path.exists(), "the directory was not removed");
+    assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep me");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_base_that_other_principals_can_write_to_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    drop(PrivateDir::create(&base).unwrap());
+    let tmp = base.path();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o777)).unwrap();
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("a world-writable base is refused");
+    assert!(error.to_string().contains("temporary files"), "{error}");
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o750)).unwrap();
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("a group-readable base is refused");
+    assert!(error.to_string().contains("temporary files"), "{error}");
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    PrivateDir::create(&base).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_path_to_the_base_is_never_followed() {
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    let real = dir.path().join("real-cache");
+    fs::create_dir_all(&real).unwrap();
+    // `.cache` is a link to somewhere else.
+    let home = base.path().ancestors().nth(3).unwrap().to_path_buf();
+    let cache = home.join(".cache");
+    let _ = fs::remove_dir_all(&cache);
+    std::os::unix::fs::symlink(&real, &cache).unwrap();
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("a linked cache folder is refused");
+    drop(error);
+    assert!(
+        fs::read_dir(&real).unwrap().next().is_none(),
+        "something was created through the link"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn the_private_base_has_a_protected_acl_for_the_user_system_and_administrators() {
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    let private = PrivateDir::create(&base).unwrap();
+    for folder in [base.path(), private.path().to_path_buf()] {
+        let output = std::process::Command::new("icacls")
+            .arg(&folder)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(output.status.success(), "{text}");
+        assert!(!text.contains("Everyone"), "{text}");
+        assert!(!text.contains(r"BUILTIN\Users"), "{text}");
+        assert!(!text.contains("Authenticated Users"), "{text}");
+        assert!(text.contains(r"NT AUTHORITY\SYSTEM"), "{text}");
+        assert!(text.contains(r"BUILTIN\Administrators"), "{text}");
+        // Protected: nothing is inherited from the parent.
+        assert!(!text.contains("(I)"), "{text}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_base_that_other_accounts_can_write_to_is_refused() {
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    drop(PrivateDir::create(&base).unwrap());
+    let output = std::process::Command::new("icacls")
+        .arg(base.path())
+        .args(["/grant", "*S-1-1-0:(OI)(CI)(W)"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("a writable base is refused");
+    assert!(error.to_string().contains("not private"), "{error}");
 }

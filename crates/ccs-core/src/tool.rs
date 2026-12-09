@@ -84,7 +84,8 @@ use std::time::Duration;
 
 use crate::process::{
     self, CapturedOutput, DEFAULT_TOOL_TIMEOUT, DISCOVERY_TIMEOUT, MAX_OUTPUT_BYTES, PrivateDir,
-    ProcessError, ProcessExit, ProcessSpec, is_batch_script, trust, validate_batch_args,
+    ProcessError, ProcessExit, ProcessSpec, ScratchBase, is_batch_script, trust,
+    validate_batch_args,
 };
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 use crate::{ActionId, Platform};
@@ -274,6 +275,23 @@ impl ToolEnv {
 
     pub(crate) fn home(&self) -> &Path {
         &self.home
+    }
+
+    /// Where child working directories and npm logs directories are made:
+    /// `cleancodeshit/tmp` below `$XDG_CACHE_HOME` (inside the home) or
+    /// `~/.cache` on Unix, and below `%LOCALAPPDATA%` on Windows.
+    pub(crate) fn scratch_base(&self) -> ScratchBase {
+        #[cfg(windows)]
+        let parent_rel = self.local_app_data.as_deref().map_or_else(
+            || vec![OsString::from("AppData"), OsString::from("Local")],
+            path_to_components,
+        );
+        #[cfg(not(windows))]
+        let parent_rel = self
+            .nonempty_var("XDG_CACHE_HOME")
+            .and_then(|raw| validate_in_home_override(&raw, &self.home).ok())
+            .unwrap_or_else(|| vec![OsString::from(".cache")]);
+        ScratchBase::new(self.home.clone(), parent_rel)
     }
 
     pub(crate) fn var(&self, key: &str) -> Option<OsString> {
@@ -505,7 +523,7 @@ fn discover_npm_cache(
 ) -> Result<Option<OsString>, TargetError> {
     // npm prunes old files in its logs directory on every start, so give it a
     // fresh private one. The scan then cannot delete the user's real logs.
-    let Ok(logs_dir) = PrivateDir::create() else {
+    let Ok(logs_dir) = PrivateDir::create(&env.scratch_base()) else {
         return Ok(None);
     };
     let args = [
@@ -529,6 +547,7 @@ fn discover_npm_cache(
         env: minimal_child_env(env, None, false, shim_dir.as_deref(), forbidden_roots),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: env.scratch_base(),
     };
     let result = match process::run(&spec, cancel) {
         Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
@@ -634,6 +653,7 @@ fn discover_pnpm_store(
         env: minimal_child_env(env, None, false, shim_dir.as_deref(), &[pnpm_root]),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: env.scratch_base(),
     };
     match process::run(&spec, cancel) {
         Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
@@ -2010,7 +2030,7 @@ impl ToolRun<'_> {
             .map_err(ToolExecError::Refused)?;
         // npm prunes its logs directory on start. Give it an empty private one.
         let logs_dir = if self.spec.action == ToolAction::NpmCacheClean {
-            let dir = PrivateDir::create()
+            let dir = PrivateDir::create(&self.env.scratch_base())
                 .map_err(|error| ToolExecError::Refused(format!("could not run tool: {error}")))?;
             args.insert(0, npm_logs_dir_arg(dir.path()));
             Some(dir)
@@ -2032,6 +2052,7 @@ impl ToolRun<'_> {
             ),
             timeout,
             max_capture_bytes: MAX_OUTPUT_BYTES,
+            scratch: self.env.scratch_base(),
         };
         let result = process::run(&proc_spec, self.cancel).map_err(map_process_error);
         drop(logs_dir);

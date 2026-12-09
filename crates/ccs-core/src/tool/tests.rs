@@ -1631,7 +1631,7 @@ fn child_path_keeps_only_absolute_existing_trusted_entries_in_original_order() {
 }
 
 #[test]
-fn child_runs_in_an_empty_temp_directory_not_the_home() {
+fn child_runs_in_an_empty_private_directory_not_in_the_home_itself() {
     let setup = FakeToolSetup::new();
     let cache = setup.home.join(".cache").join("go-build");
     fs::create_dir_all(&cache).unwrap();
@@ -1659,12 +1659,20 @@ fn child_runs_in_an_empty_temp_directory_not_the_home() {
         .lines()
         .find_map(|line| line.strip_prefix("CWD="))
         .expect("the tool logged its working directory");
-    assert!(!Path::new(cwd).starts_with(&setup.home), "{cwd}");
+    // Not the home itself (with its `package.json`), but a fresh folder made
+    // below the verified private base.
+    let cwd = Path::new(cwd);
+    assert_ne!(cwd, setup.home.as_path(), "{cwd:?}");
+    assert_eq!(
+        cwd.parent(),
+        Some(env.scratch_base().path().as_path()),
+        "{cwd:?}"
+    );
     assert!(
         logged.lines().any(|line| line == "CWD_ENTRIES=0"),
         "{logged}"
     );
-    assert!(!Path::new(cwd).exists(), "{cwd}");
+    assert!(!cwd.exists(), "{cwd:?}");
 }
 
 #[test]
@@ -1738,7 +1746,15 @@ fn npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone() 
     assert_ne!(logs_dirs[0], logs_dirs[1], "{reported}");
     for dir in &logs_dirs {
         let dir = Path::new(dir);
-        assert!(!dir.starts_with(&setup.home), "{}", dir.display());
+        // Made below the private base, never in a folder npm would prune.
+        assert_eq!(
+            dir.parent(),
+            Some(env.scratch_base().path().as_path()),
+            "{}",
+            dir.display()
+        );
+        assert!(!dir.starts_with(&default_logs), "{}", dir.display());
+        assert!(!dir.starts_with(&rc_logs), "{}", dir.display());
         assert!(!dir.exists(), "{} was not removed", dir.display());
     }
     assert!(
