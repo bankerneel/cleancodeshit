@@ -759,9 +759,11 @@ function verifyFixture(installer) {
     removeTree(perMachineDir);
     removeTree(junctionSink);
 
-    // Fresh per-machine install in Program Files. Starts as the disposable
-    // standard user so the installer must restart itself elevated.
-    runAsPerUser(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh install");
+    // Fresh per-machine install in Program Files. The runner token is
+    // elevated, so the installer inherits elevation directly; the
+    // unelevated-relaunch path needs interactive UAC credential entry and
+    // cannot run unattended here.
+    runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh install");
     const pmExe = join(perMachineDir, "cleancodeshit-desktop.exe");
     const pmElevateExe = join(perMachineDir, "ccs-elevate.exe");
     const pmUninstallExe = join(perMachineDir, "uninstall.exe");
