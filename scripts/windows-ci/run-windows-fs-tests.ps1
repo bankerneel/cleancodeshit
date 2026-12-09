@@ -174,6 +174,7 @@ $processStandardTests = @(
     'process::tests::a_windows_base_that_inherits_its_access_list_is_refused'
     'process::tests::a_chain_that_other_accounts_can_modify_is_refused_before_anything_is_created'
     'process::tests::a_junction_in_the_chain_is_refused_before_anything_is_created'
+    'process::tests::an_inherit_only_ace_on_an_ancestor_does_not_make_the_created_intermediates_writable'
     'process::tests::the_folders_above_a_run_directory_cannot_be_renamed_while_it_exists'
     'process::tests::wrapper_that_spawns_a_grandchild_and_exits_leaves_nothing_running'
     'process::tests::drain_stops_at_its_deadline_and_keeps_what_it_read'
@@ -190,6 +191,7 @@ $trustStandardTests = @(
     'process::trust::tests::windows_trusted_accounts::a_foreign_entry_is_still_refused_when_a_different_account_is_trusted'
     'process::trust::tests::windows_trusted_accounts::broad_and_well_known_principals_cannot_be_trusted'
     'process::trust::tests::windows_trusted_accounts::a_trusted_account_may_also_own_the_file_like_the_user'
+    'process::trust::tests::windows_trusted_accounts::a_domain_controller_refuses_a_nonempty_trust_list_and_strict_mode_is_unaffected'
 )
 $toolStandardTests = @(
     'tool::tests::resolves_tool_from_path_ignoring_relative_and_cache_entries'
@@ -205,7 +207,7 @@ $toolStandardTests = @(
     'tool::tests::child_path_keeps_only_absolute_existing_trusted_entries_in_original_order'
     'tool::tests::the_first_candidate_decides_and_a_failing_one_is_refused_not_skipped'
     'tool::tests::a_shim_that_names_its_sibling_node_uses_the_sibling_and_checks_it'
-    'tool::tests::a_shim_that_does_not_name_a_sibling_gets_the_first_node_on_the_search_path'
+    'tool::tests::a_shim_whose_sibling_is_missing_gets_the_first_node_on_the_search_path'
     'tool::tests::pnpm_under_a_corepack_folder_is_blocked_and_never_launched'
     'tool::tests::pnpm_script_that_references_corepack_is_blocked_and_never_launched'
     'tool::tests::an_ordinary_pnpm_is_not_mistaken_for_a_corepack_shim'
@@ -220,6 +222,7 @@ $toolStandardTests = @(
     'tool::tests::force_flag_parser_matches_bash_rules'
     'tool::tests::a_uv_retry_cancelled_after_launch_reports_the_remaining_count_as_unknown'
     'tool::tests::shim_parser_accepts_the_stock_npm_and_pnpm_forms'
+    'tool::tests::shim_parser_refuses_a_second_unconditional_launch_a_reordering_and_an_extra_line'
     'tool::tests::shim_parser_refuses_every_other_form_with_a_reason'
     'tool::tests::shim_parser_does_not_trust_text_that_only_mentions_the_sibling'
     'tool::tests::a_shim_of_an_unknown_form_is_refused_with_a_reason'

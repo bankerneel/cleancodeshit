@@ -217,11 +217,12 @@ pub(super) fn create(base: &ScratchBase, name: &str) -> io::Result<(PathBuf, Hel
         .collect();
     missing.reverse();
     for level in missing {
-        match fs::create_dir(level) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
+        // Made with a protected access list of their own, never with the
+        // permissions inherited from the vetted ancestor: an inherit-only
+        // entry on that ancestor would otherwise reach these folders.
+        // `ensure_protected` verifies the created list before the folder
+        // is held and used.
+        ensure_protected(level)?;
         chain.push(open_held(level)?);
     }
     let mut path = intended;
@@ -232,6 +233,13 @@ pub(super) fn create(base: &ScratchBase, name: &str) -> io::Result<(PathBuf, Hel
     }
     path.push(name);
     create_protected(&path)?;
+    // The protected list given at creation is verified before the
+    // per-run directory is used.
+    trust::check_private_directory(&path).map_err(|reason| {
+        io::Error::other(format!(
+            "a folder for temporary files is not private: {reason}"
+        ))
+    })?;
     let file = fs::OpenOptions::new()
         .access_mode(DELETE | FILE_LIST_DIRECTORY)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)

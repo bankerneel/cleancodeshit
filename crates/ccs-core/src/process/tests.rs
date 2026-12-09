@@ -1267,6 +1267,49 @@ fn a_chain_that_other_accounts_can_modify_is_refused_before_anything_is_created(
 
 #[cfg(windows)]
 #[test]
+fn an_inherit_only_ace_on_an_ancestor_does_not_make_the_created_intermediates_writable() {
+    let dir = temp_dir();
+    let _ = scratch_in(&dir);
+    let home = dir.path().join("scratch-home");
+    // Everyone may write to subfolders created below the home, but not to
+    // the home itself: an inherit-only entry on a vetted ancestor.
+    let output = std::process::Command::new("icacls")
+        .arg(&home)
+        .args(["/grant", "*S-1-1-0:(IO)(OI)(CI)(W)"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "icacls failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let base = ScratchBase::for_home(plain(&fs::canonicalize(&home).unwrap()));
+    let private = PrivateDir::create(&base).unwrap();
+    // Every folder made below the home, intermediates and per-run alike,
+    // carries a protected list of its own, so the ancestor entry does not
+    // reach them.
+    let folders = [
+        home.join("AppData"),
+        home.join("AppData").join("Local"),
+        home.join("AppData").join("Local").join("cleancodeshit"),
+        base.path(),
+        private.path().to_path_buf(),
+    ];
+    for folder in &folders {
+        let output = std::process::Command::new("icacls")
+            .arg(folder)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(output.status.success(), "{text}");
+        assert!(!text.contains("Everyone"), "{}: {text}", folder.display());
+        assert!(!text.contains("(I)"), "{}: {text}", folder.display());
+        assert!(text.contains("NT AUTHORITY\\SYSTEM"), "{text}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn a_junction_in_the_chain_is_refused_before_anything_is_created() {
     let dir = temp_dir();
     let target = dir.path().join("real-home");

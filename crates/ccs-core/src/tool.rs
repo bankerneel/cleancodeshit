@@ -1359,7 +1359,7 @@ fn find_in_dir(dir: &Path, binary: &str, search: &SearchPath) -> Lookup {
 
 /// What a recognised npm or pnpm `.cmd` shim starts.
 #[cfg(any(windows, test))]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShimLaunch {
     /// It runs the `node.exe` beside itself, when that file exists.
     sibling: bool,
@@ -1372,120 +1372,135 @@ struct ShimLaunch {
 #[cfg(windows)]
 const MAX_SHIM_BYTES: usize = 16 * 1024;
 
-/// Parses the shim forms npm's `cmd-shim` writes for `npm`, `npx` and `pnpm`,
-/// old and current, and refuses everything else with a reason.
+/// Parses the exact stock `.cmd` shim templates npm's `cmd-shim` package
+/// writes for `npm`, `npx` and `pnpm` (old, current, and the variant pnpm
+/// installs), and refuses everything else as "unrecognised command shim".
 ///
-/// Every line must be one of the fixed lines of those forms, or a launch line.
-/// A launch line starts `node`, `"%dp0%\node.exe"`, `"%~dp0\node.exe"` or
-/// `"%_prog%"` (with `_prog` set to one of those or to `node`), ends with
-/// `%*`, and has no command separator or redirection. A shim that starts
-/// anything else, or has any other line, is not modelled and is refused, so
-/// the text of the file cannot hide a second program or a different `node`.
+/// The comparison is line by line against the templates below, after
+/// normalising only line endings and the target script path (the quoted
+/// `%dp0%\...` or `%~dp0%\...` argument handed to node). Any extra,
+/// missing, reordered or edited line is refused, so the text of the file
+/// cannot hide a second program, an unconditional launch or a different
+/// `node`: the stock control flow (`IF EXIST` the sibling `node.exe`, else
+/// `node` from `PATH`) is the only flow an accepted shim can have.
 #[cfg(any(windows, test))]
 fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
-    const FIXED: &[&str] = &[
-        "echo off",
-        "setlocal",
-        "goto start",
+    // `{SCRIPT}` stands for the quoted target script path, the one part of
+    // a stock shim that differs between npm, npx and pnpm installations.
+    const SCRIPT: &str = "{SCRIPT}";
+    // The current cmd-shim form: `find_dp0` subroutine, `_prog` chosen by
+    // `IF EXIST "%dp0%\node.exe"`, `PATHEXT` trimmed on the launch line.
+    const MODERN_CURRENT: &[&str] = &[
+        "@ECHO off",
+        "GOTO start",
         ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
         ":start",
-        "set dp0=%~dp0",
-        "exit /b",
-        "call :find_dp0",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        "",
+        "IF EXIST \"%dp0%\\node.exe\" (",
+        "  SET \"_prog=%dp0%\\node.exe\"",
+        ") ELSE (",
+        "  SET \"_prog=node\"",
         ")",
-        ") else (",
-        "else (",
-        "if not defined node_path (",
-        "set pathext=%pathext:;.js;=;%",
+        "",
+        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\"  {SCRIPT} %*",
     ];
-    const SIBLING: [&str; 2] = ["%dp0%\\node.exe", "%~dp0\\node.exe"];
-    const ENDLOCAL_PREFIX: &str = "endlocal & goto #_undefined_# 2>nul || title %comspec% & ";
+    // The cmd-shim form before it: `PATHEXT` trimmed inside the `ELSE`
+    // branch instead of on the launch line.
+    const MODERN_PATHEXT_IN_ELSE: &[&str] = &[
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        "",
+        "IF EXIST \"%dp0%\\node.exe\" (",
+        "  SET \"_prog=%dp0%\\node.exe\"",
+        ") ELSE (",
+        "  SET \"_prog=node\"",
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+        ")",
+        "",
+        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  {SCRIPT} %*",
+    ];
+    // The form older npm bundled: the sibling is launched directly in the
+    // `IF EXIST` branch and bare `node` in the `ELSE` branch.
+    const NPM6: &[&str] = &[
+        "@IF EXIST \"%~dp0\\node.exe\" (",
+        "  \"%~dp0\\node.exe\"  {SCRIPT} %*",
+        ") ELSE (",
+        "  @SETLOCAL",
+        "  @SET PATHEXT=%PATHEXT:;.JS;=;%",
+        "  node  {SCRIPT} %*",
+        ")",
+    ];
+    // The variant pnpm installs: a `NODE_PATH` prologue, then `_prog`
+    // chosen by `IF EXIST`, then one `"%_prog%"` launch line.
+    const PNPM_VARIANT: &[&str] = &[
+        "@SETLOCAL",
+        "@IF NOT DEFINED NODE_PATH (",
+        "  @SET \"NODE_PATH=%~dp0\\node_modules\\pnpm\\bin\\node_modules;%~dp0\\node_modules\"",
+        ") ELSE (",
+        "  @SET \"NODE_PATH=%~dp0\\node_modules;%NODE_PATH%\"",
+        ")",
+        "@IF EXIST \"%~dp0\\node.exe\" (",
+        "  @SET \"_prog=%~dp0\\node.exe\"",
+        ") ELSE (",
+        "  @SET _prog=node",
+        "  @SET PATHEXT=%PATHEXT:;.JS;=;%",
+        ")",
+        "",
+        "@\"%_prog%\" {SCRIPT} %*",
+    ];
+    const TEMPLATES: &[&[&str]] = &[MODERN_CURRENT, MODERN_PATHEXT_IN_ELSE, NPM6, PNPM_VARIANT];
 
-    let mut prog_sibling = false;
-    let mut prog_node = false;
-    let mut launch = ShimLaunch {
-        sibling: false,
-        fallback: false,
-    };
-    let mut launches = 0usize;
-    for raw in text.trim_start_matches('\u{feff}').split('\n') {
-        let lowered = raw
-            .trim()
-            .trim_start_matches('@')
-            .trim()
-            .to_ascii_lowercase();
-        let line = lowered.as_str();
-        if line.is_empty() || FIXED.contains(&line) || line.starts_with("rem ") {
-            continue;
-        }
-        if let Some(path) = line
-            .strip_prefix("if exist \"")
-            .and_then(|rest| rest.strip_suffix("\" ("))
-        {
-            if !SIBLING.contains(&path) {
-                return Err("it tests for a file other than node.exe beside itself");
-            }
-            continue;
-        }
-        if let Some(value) = line
-            .strip_prefix("set \"node_path=")
-            .and_then(|rest| rest.strip_suffix('"'))
-            .or_else(|| line.strip_prefix("set node_path="))
-        {
-            if value.contains(['&', '|', '<', '>', '^', '"']) {
-                return Err("its NODE_PATH line contains a command separator");
-            }
-            continue;
-        }
-        if let Some(value) = line
-            .strip_prefix("set \"_prog=")
-            .and_then(|rest| rest.strip_suffix('"'))
-            .or_else(|| line.strip_prefix("set _prog="))
-        {
-            if SIBLING.contains(&value) {
-                prog_sibling = true;
-            } else if value == "node" {
-                prog_node = true;
-            } else {
-                return Err("it sets its program to something other than node");
-            }
-            continue;
-        }
-        let command = line.strip_prefix(ENDLOCAL_PREFIX).unwrap_or(line);
-        let rest = if let Some(rest) = command.strip_prefix("\"%_prog%\"") {
-            if !prog_sibling && !prog_node {
-                return Err("it launches a program it never set");
-            }
-            launch.sibling |= prog_sibling;
-            launch.fallback |= prog_node;
-            rest
-        } else if let Some(rest) = SIBLING.iter().find_map(|path| {
-            command
-                .strip_prefix('"')
-                .and_then(|c| c.strip_prefix(path))
-                .and_then(|c| c.strip_prefix('"'))
-        }) {
-            launch.sibling = true;
-            rest
-        } else if let Some(rest) = command
-            .strip_prefix("\"node\"")
-            .or_else(|| command.strip_prefix("node"))
-            .filter(|rest| rest.starts_with(' '))
-        {
-            launch.fallback = true;
-            rest
-        } else {
-            return Err("it has a line that is not part of a known npm or pnpm shim");
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = normalized.split('\n').collect();
+    // One trailing newline ends the last line; it is not an extra line.
+    if lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+
+    let is_script_argument = |value: &str| -> bool {
+        let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+            return false;
         };
-        if !rest.trim_end().ends_with("%*") || rest.contains(['&', '|', '<', '>', '^', '!']) {
-            return Err("a launch line has a command separator or does not pass the arguments");
-        }
-        launches += 1;
+        let Some(rest) = inner
+            .strip_prefix("%dp0%\\")
+            .or_else(|| inner.strip_prefix("%~dp0\\"))
+        else {
+            return false;
+        };
+        !rest.is_empty() && !rest.contains(['"', '&', '|', '<', '>', '^', '%', '!'])
+    };
+
+    if TEMPLATES.iter().any(|template| {
+        template.len() == lines.len()
+            && template.iter().zip(&lines).all(|(expected, actual)| {
+                let Some(at) = expected.find(SCRIPT) else {
+                    return actual == expected;
+                };
+                let (prefix, suffix) = (&expected[..at], &expected[at + SCRIPT.len()..]);
+                actual
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix(suffix))
+                    .is_some_and(is_script_argument)
+            })
+    }) {
+        // Every stock template tests for the sibling `node.exe` first and
+        // falls back to `node` on `PATH`.
+        return Ok(ShimLaunch {
+            sibling: true,
+            fallback: true,
+        });
     }
-    if launches == 0 || (!launch.sibling && !launch.fallback) {
-        return Err("it never launches node");
-    }
-    Ok(launch)
+    Err("unrecognised command shim")
 }
 
 /// Checks the interpreter a Windows `.cmd` shim of `npm` or `pnpm` will start.

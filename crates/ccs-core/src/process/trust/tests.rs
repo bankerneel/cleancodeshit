@@ -644,7 +644,7 @@ mod windows_trusted_accounts {
 
     use crate::process::tests::temp_dir;
 
-    use super::super::windows::TRUSTED_ACCOUNTS_OVERRIDE;
+    use super::super::windows::{PRODUCT_TYPE_OVERRIDE, TRUSTED_ACCOUNTS_OVERRIDE};
     use super::super::{check_directory, check_executable};
 
     /// This computer's own account prefix, as the policy reads it.
@@ -885,6 +885,39 @@ mod windows_trusted_accounts {
             assert!(reason.contains("cannot be added"), "{name}: {reason}");
             assert!(check_executable(&exe).is_err(), "{name}");
         }
+        not_trusting();
+    }
+
+    #[test]
+    fn a_domain_controller_refuses_a_nonempty_trust_list_and_strict_mode_is_unaffected() {
+        let sandbox = local_sid(4242);
+        let dir = temp_dir();
+        let inject = |product_type: Option<u16>| {
+            PRODUCT_TYPE_OVERRIDE.with(|value| *value.borrow_mut() = product_type);
+        };
+
+        // Product type 2 (`VER_NT_DOMAIN_CONTROLLER`): an empty list runs
+        // under the strict checks as usual.
+        inject(Some(2));
+        not_trusting();
+        check_directory(dir.path()).unwrap();
+
+        // A non-empty list is refused outright with the fixed message,
+        // however the folder itself is arranged.
+        trusting(&sandbox);
+        let reason = check_directory(dir.path()).unwrap_err();
+        assert!(
+            reason.contains("trusting extra accounts is not supported on a domain controller"),
+            "{reason}"
+        );
+
+        // A workstation (1) and a non-controller server (3) read the list
+        // as usual, so this private folder passes again.
+        for product_type in [1u16, 3] {
+            inject(Some(product_type));
+            check_directory(dir.path()).unwrap();
+        }
+        inject(None);
         not_trusting();
     }
 

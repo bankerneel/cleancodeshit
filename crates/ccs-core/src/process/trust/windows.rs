@@ -26,6 +26,9 @@ use windows_sys::Win32::Security::{
     WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::System::SystemInformation::{
+    GetVersionExW, OSVERSIONINFOEXW, OSVERSIONINFOW,
+};
 use windows_sys::Win32::System::WindowsProgramming::GetComputerNameW;
 
 use crate::trusted_accounts::{self, Entry, VARIABLE};
@@ -82,6 +85,41 @@ const TRUSTED_INSTALLER_SID: &str =
 thread_local! {
     pub(super) static TRUSTED_ACCOUNTS_OVERRIDE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    pub(super) static PRODUCT_TYPE_OVERRIDE: std::cell::RefCell<Option<u16>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `VER_NT_DOMAIN_CONTROLLER`: the machine is its own account domain, so the
+/// domain SID it reports is not a local machine prefix.
+const VER_NT_DOMAIN_CONTROLLER: u16 = 2;
+
+/// The installed Windows product type, as `OSVERSIONINFOEXW.wProductType`
+/// reports it (the same injectable reading PR #29 keeps behind its
+/// `Directory::product_type`): 1 is a workstation, 2 a domain controller,
+/// 3 a server that is not one. Zero when the call fails, which trusts
+/// nothing extra rather than guessing.
+fn product_type() -> u16 {
+    #[cfg(test)]
+    if let Some(value) = PRODUCT_TYPE_OVERRIDE.with(|value| *value.borrow()) {
+        return value;
+    }
+    let mut info = OSVERSIONINFOEXW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOEXW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a live, zeroed buffer with its extended size set. The
+    // call takes the base struct pointer it shares the prefix with and fills
+    // the extended fields, `wProductType` included, because the size says
+    // so. Nothing is read on failure.
+    let read = unsafe { GetVersionExW((&raw mut info).cast::<OSVERSIONINFOW>()) };
+    if read == 0 {
+        return 0;
+    }
+    u16::from(info.wProductType)
+}
+
+fn on_domain_controller() -> bool {
+    product_type() == VER_NT_DOMAIN_CONTROLLER
 }
 
 fn trusted_accounts_setting() -> Option<String> {
@@ -125,6 +163,18 @@ impl Allowed {
     /// Reads the list fresh on every check, so a change to the variable
     /// between two runs is never hidden behind a cache.
     fn current() -> Result<Self, String> {
+        // On a domain controller the account-domain SID the local policy
+        // reports is the domain SID, so domain principals would pass the
+        // machine-prefix check as if they were local. A non-empty trust
+        // list is refused outright there. An empty list (strict mode) is
+        // unaffected.
+        let list_is_nonempty = trusted_accounts_setting()
+            .is_some_and(|raw| !trusted_accounts::parse_entries(&raw).is_empty());
+        if list_is_nonempty && on_domain_controller() {
+            return Err(
+                "trusting extra accounts is not supported on a domain controller".to_owned(),
+            );
+        }
         let (user, trusted_installer) = fixed_sids()?;
         Ok(Self {
             user: user.clone(),
@@ -353,6 +403,9 @@ fn sid_of_name(name: &str) -> Option<(Box<[u8]>, String)> {
 /// An entry that is refused, or does not resolve to a local account or group,
 /// is left out, so it trusts nobody.
 fn trusted_extras() -> Vec<Box<[u8]>> {
+    if on_domain_controller() {
+        return Vec::new();
+    }
     let Some(raw) = trusted_accounts_setting() else {
         return Vec::new();
     };
@@ -403,6 +456,14 @@ fn describe(sid: *mut c_void) -> String {
 /// What to do about a principal the policy refused: add it to the list, or
 /// why it cannot be added.
 fn advice(sid: *mut c_void) -> String {
+    if on_domain_controller()
+        && trusted_accounts_setting()
+            .is_some_and(|raw| !trusted_accounts::parse_entries(&raw).is_empty())
+    {
+        return format!(
+            "it cannot be added to {VARIABLE}: trusting extra accounts is not supported on a domain controller"
+        );
+    }
     let text = sid_text(sid);
     if let Some(why) = trusted_accounts::refusal(&text) {
         return format!("it cannot be added to {VARIABLE}: {why}");
