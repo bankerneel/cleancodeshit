@@ -1921,8 +1921,10 @@ fn e2e_windows_npx_uses_the_default_cache_and_requires_a_directory() {
     assert_eq!(fs::read(real.join("tool.js")).unwrap(), b"tool");
 
     // A junction at the default root is the same: unavailable, target intact.
+    // Native separators matter here: `mklink` reads a `/` in a path as a
+    // switch separator when cmd hands it the command line.
     let setup = FakeToolSetup::new();
-    let root = setup.home.join("AppData/Local/npm-cache");
+    let root = setup.home.join("AppData").join("Local").join("npm-cache");
     let real = setup.home.join("real-tools");
     fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&real).unwrap();
