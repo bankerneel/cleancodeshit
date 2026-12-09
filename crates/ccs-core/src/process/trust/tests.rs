@@ -647,10 +647,21 @@ mod windows_trusted_accounts {
     use super::super::windows::TRUSTED_ACCOUNTS_OVERRIDE;
     use super::super::{check_directory, check_executable};
 
-    /// A local-looking account SID that exists on no machine: the stand-in for
-    /// the unnamed account of a removed sandbox user.
-    const SANDBOX: &str = "S-1-5-21-111-222-333-4242";
-    const OTHER: &str = "S-1-5-21-111-222-333-9999";
+    /// This computer's own account prefix, as the policy reads it.
+    fn machine() -> String {
+        super::super::windows::machine_account_prefix()
+            .expect("the account prefix of this computer can be read")
+    }
+
+    /// An account SID under this computer's prefix that no account has: the
+    /// stand-in for the unnamed account of a removed sandbox user.
+    fn local_sid(rid: u32) -> String {
+        format!("{}-{rid}", machine())
+    }
+
+    /// A made-up prefix. Nothing about the SID text says it is not local; only
+    /// the prefix of this computer tells it apart.
+    const FABRICATED: &str = "S-1-5-21-111-222-333-4242";
     /// FILE_WRITE_DATA, FILE_APPEND_DATA and DELETE.
     const MODIFY: u32 = 0x0000_0002 | 0x0000_0004 | 0x0001_0000;
     /// FILE_WRITE_DATA and FILE_APPEND_DATA.
@@ -766,16 +777,17 @@ mod windows_trusted_accounts {
 
     #[test]
     fn a_listed_local_sid_is_treated_like_the_user_and_an_unlisted_one_is_refused() {
+        let sandbox = local_sid(4242);
         not_trusting();
         let dir = temp_dir();
         let exe = dir.path().join("tool.exe");
         fs::write(&exe, b"MZ").unwrap();
-        grant_raw_sid(dir.path(), SANDBOX, MODIFY);
+        grant_raw_sid(dir.path(), &sandbox, MODIFY);
 
         // Strict by default. The reason names the account and the SID and says
         // how to trust it.
         let reason = check_directory(dir.path()).unwrap_err();
-        assert!(reason.contains(SANDBOX), "{reason}");
+        assert!(reason.contains(&sandbox), "{reason}");
         assert!(reason.contains("unnamed account"), "{reason}");
         assert!(
             reason.contains("CLEANCODESHIT_TRUSTED_ACCOUNTS"),
@@ -783,7 +795,7 @@ mod windows_trusted_accounts {
         );
         assert!(check_executable(&exe).is_err());
 
-        trusting(SANDBOX);
+        trusting(&sandbox);
         check_directory(dir.path()).unwrap();
         check_executable(&exe).unwrap();
 
@@ -795,14 +807,64 @@ mod windows_trusted_accounts {
 
     #[test]
     fn a_foreign_entry_is_still_refused_when_a_different_account_is_trusted() {
+        let (sandbox, other) = (local_sid(4242), local_sid(9999));
         let dir = temp_dir();
-        grant_raw_sid(dir.path(), OTHER, WRITE);
-        trusting(SANDBOX);
+        grant_raw_sid(dir.path(), &other, WRITE);
+        trusting(&sandbox);
         let reason = check_directory(dir.path()).unwrap_err();
-        assert!(reason.contains(OTHER), "{reason}");
-        trusting(&format!("{SANDBOX};{OTHER}"));
+        assert!(reason.contains(&other), "{reason}");
+        trusting(&format!("{sandbox};{other}"));
         check_directory(dir.path()).unwrap();
         not_trusting();
+    }
+
+    #[test]
+    fn the_refusal_carries_the_exact_powershell_line() {
+        let sandbox = local_sid(4242);
+        not_trusting();
+        let dir = temp_dir();
+        grant_raw_sid(dir.path(), &sandbox, MODIFY);
+        let line = |value: &str| {
+            format!(
+                "[Environment]::SetEnvironmentVariable('CLEANCODESHIT_TRUSTED_ACCOUNTS', '{value}', 'User')"
+            )
+        };
+        let reason = check_directory(dir.path()).unwrap_err();
+        assert!(reason.contains(&line(&sandbox)), "{reason}");
+        // With a list already set, the pasted line keeps its entries.
+        let kept = local_sid(5151);
+        trusting(&kept);
+        let reason = check_directory(dir.path()).unwrap_err();
+        assert!(
+            reason.contains(&line(&format!("{kept};{sandbox}"))),
+            "{reason}"
+        );
+        not_trusting();
+    }
+
+    #[test]
+    fn a_sid_with_a_foreign_or_made_up_prefix_is_refused_and_cannot_be_added() {
+        let dir = temp_dir();
+        grant_raw_sid(dir.path(), FABRICATED, MODIFY);
+        trusting(FABRICATED);
+        let reason = check_directory(dir.path()).unwrap_err();
+        assert!(reason.contains(FABRICATED), "{reason}");
+        assert!(
+            reason.contains("not a local account or group of this computer"),
+            "{reason}"
+        );
+        assert!(!reason.contains("SetEnvironmentVariable"), "{reason}");
+        // Listing it beside a real local entry changes nothing.
+        trusting(&format!("{FABRICATED};{}", local_sid(4242)));
+        assert!(check_directory(dir.path()).is_err());
+        not_trusting();
+    }
+
+    #[test]
+    fn the_machine_prefix_is_read_from_the_local_policy() {
+        let prefix = machine();
+        assert!(prefix.starts_with("S-1-5-21-"), "{prefix}");
+        assert_eq!(prefix.split('-').count(), 7, "{prefix}");
     }
 
     #[test]

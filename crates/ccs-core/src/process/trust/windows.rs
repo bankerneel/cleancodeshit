@@ -10,6 +10,11 @@ use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Security::Authentication::Identity::{
+    LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LsaClose, LsaFreeMemory, LsaOpenPolicy,
+    LsaQueryInformationPolicy, POLICY_ACCOUNT_DOMAIN_INFO, POLICY_VIEW_LOCAL_INFORMATION,
+    PolicyAccountDomainInformation,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
@@ -262,6 +267,54 @@ fn computer_name() -> Option<String> {
         .then(|| utf16_prefix(&buffer, length))
 }
 
+/// This computer's account-domain prefix `S-1-5-21-A-B-C`, read from the
+/// local security policy, or `None` when it cannot be read. Local accounts and
+/// local groups are created under this prefix and no other.
+pub(super) fn machine_account_prefix() -> Option<String> {
+    let attributes = LSA_OBJECT_ATTRIBUTES::default();
+    let mut policy: LSA_HANDLE = 0;
+    // SAFETY: a null system name means the local computer, `attributes` is a
+    // zeroed LSA_OBJECT_ATTRIBUTES as the call requires, and `policy` is a
+    // writable output.
+    let status = unsafe {
+        LsaOpenPolicy(
+            std::ptr::null(),
+            &attributes,
+            POLICY_VIEW_LOCAL_INFORMATION as u32,
+            &mut policy,
+        )
+    };
+    if status != 0 || policy == 0 {
+        return None;
+    }
+    let mut buffer: *mut c_void = null_mut();
+    // SAFETY: `policy` is the open handle from above and `buffer` is a
+    // writable output that receives an LSA allocation on success.
+    let status =
+        unsafe { LsaQueryInformationPolicy(policy, PolicyAccountDomainInformation, &mut buffer) };
+    let prefix = if status == 0 && !buffer.is_null() {
+        // SAFETY: for PolicyAccountDomainInformation the buffer holds a
+        // POLICY_ACCOUNT_DOMAIN_INFO whose DomainSid points into the same
+        // allocation, valid until LsaFreeMemory below.
+        let sid = unsafe { (*buffer.cast::<POLICY_ACCOUNT_DOMAIN_INFO>()).DomainSid };
+        (!sid.is_null())
+            .then(|| trusted_accounts::account_domain_prefix(&sid_text(sid)))
+            .flatten()
+    } else {
+        None
+    };
+    // SAFETY: `buffer` came from LsaQueryInformationPolicy (or is null, which
+    // LsaFreeMemory refuses harmlessly) and `policy` is open; each is
+    // released once.
+    unsafe {
+        if !buffer.is_null() {
+            LsaFreeMemory(buffer);
+        }
+        LsaClose(policy);
+    }
+    prefix
+}
+
 fn is_local_domain(domain: &str) -> bool {
     computer_name().is_some_and(|computer| computer.eq_ignore_ascii_case(domain))
 }
@@ -303,7 +356,17 @@ fn trusted_extras() -> Vec<Box<[u8]>> {
     let Some(raw) = trusted_accounts_setting() else {
         return Vec::new();
     };
-    trusted_accounts::parse_entries(&raw)
+    let entries = trusted_accounts::parse_entries(&raw);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    // Local accounts and groups carry this computer's prefix. Without it
+    // nothing can be told apart from a made-up or foreign one, so nothing is
+    // trusted.
+    let Some(machine) = machine_account_prefix() else {
+        return Vec::new();
+    };
+    entries
         .into_iter()
         .filter_map(|entry| match entry {
             Entry::Sid(text) => trusted_accounts::refusal(&text)
@@ -314,12 +377,15 @@ fn trusted_extras() -> Vec<Box<[u8]>> {
                     .then_some(sid)
             }),
         })
-        // A listed SID that resolves must be a local account or group. One
-        // that does not resolve names no one who can sign in, so the user's
-        // say-so is enough.
+        // Resolved or not, a trusted SID must carry this computer's prefix. A
+        // domain account, another computer's account and a made-up prefix are
+        // refused. One that has the prefix but no longer resolves names no one
+        // who can sign in, so the user's say-so is enough. One that resolves
+        // must also be an account of this computer.
         .filter(|sid| {
-            account_of_sid(sid.as_ptr().cast_mut().cast())
-                .is_none_or(|(domain, _)| is_local_domain(&domain))
+            let sid = sid.as_ptr().cast_mut().cast();
+            trusted_accounts::belongs_to_machine(&sid_text(sid), &machine)
+                && account_of_sid(sid).is_none_or(|(domain, _)| is_local_domain(&domain))
         })
         .collect()
 }
@@ -337,9 +403,24 @@ fn describe(sid: *mut c_void) -> String {
 /// What to do about a principal the policy refused: add it to the list, or
 /// why it cannot be added.
 fn advice(sid: *mut c_void) -> String {
-    match trusted_accounts::refusal(&sid_text(sid)) {
-        None => format!("add it to {VARIABLE} to trust it"),
-        Some(why) => format!("it cannot be added to {VARIABLE}: {why}"),
+    let text = sid_text(sid);
+    if let Some(why) = trusted_accounts::refusal(&text) {
+        return format!("it cannot be added to {VARIABLE}: {why}");
+    }
+    match machine_account_prefix() {
+        None => format!(
+            "it cannot be added to {VARIABLE}: this computer's account prefix could not be read"
+        ),
+        Some(machine) if !trusted_accounts::belongs_to_machine(&text, &machine) => format!(
+            "it cannot be added to {VARIABLE}: it is not a local account or group of this computer"
+        ),
+        Some(_) => {
+            let existing = trusted_accounts_setting();
+            format!(
+                "to trust it, run this in PowerShell and start a new session: {}",
+                trusted_accounts::powershell_line(existing.as_deref(), &text)
+            )
+        }
     }
 }
 

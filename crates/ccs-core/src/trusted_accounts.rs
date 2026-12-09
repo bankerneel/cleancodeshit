@@ -27,14 +27,22 @@
 //!    (`S-1-5-4`), Guests (`S-1-5-32-546`), Anonymous (`S-1-5-7`), every other
 //!    `BUILTIN` alias (`S-1-5-32-*`), every capability and AppContainer SID
 //!    (`S-1-15-*`), and every other well-known or service SID.
-//! 4. A name or SID that the system resolves must belong to the local machine
-//!    (its domain is the computer name). A resolved domain account or group is
-//!    refused. A SID the system cannot resolve, such as the account of a
-//!    removed sandbox user, is accepted on the user's explicit say-so, because
-//!    it names no one who can sign in.
+//! 4. Local accounts and local groups only. The SID must carry this
+//!    computer's own account-domain prefix `S-1-5-21-A-B-C`, read from the
+//!    local security policy (`LsaQueryInformationPolicy`,
+//!    `PolicyAccountDomainInformation`), and a name the system resolves must
+//!    belong to the computer (its domain is the computer name). A domain
+//!    account or group, an account of another computer, and a SID with a
+//!    prefix that is not this computer's are refused, whether or not the SID
+//!    resolves. A SID that has this computer's prefix but no longer resolves,
+//!    such as the account of a removed sandbox user, is accepted on the user's
+//!    explicit say-so, because it names no one who can sign in. When the
+//!    computer's prefix cannot be read, no `S-1-5-21` SID is trusted.
 //!
 //! Refusal reasons from the trust policy name the offending account and SID
-//! and say to add it to [`VARIABLE`].
+//! and, for an account that can be trusted, give the exact PowerShell line to
+//! set [`VARIABLE`] (see [`powershell_line`]). For one that cannot, they say
+//! why.
 
 /// The per-user environment variable that holds the list.
 pub const VARIABLE: &str = "CLEANCODESHIT_TRUSTED_ACCOUNTS";
@@ -93,6 +101,46 @@ fn parse_sid(text: &str) -> Option<Vec<u64>> {
     (numbers.len() >= 2).then_some(numbers)
 }
 
+/// The account-domain prefix `S-1-5-21-A-B-C` of a SID string, in upper case,
+/// or `None` for a SID that is not under `S-1-5-21`. The machine's own prefix
+/// is what the local account database hands out RIDs under.
+pub fn account_domain_prefix(sid: &str) -> Option<String> {
+    let parts = parse_sid(sid)?;
+    match parts.as_slice() {
+        [5, 21, a, b, c, ..] => Some(format!("S-1-5-21-{a}-{b}-{c}")),
+        _ => None,
+    }
+}
+
+/// Whether `sid` carries exactly `machine_prefix`, the account-domain prefix
+/// of this computer. A prefix that does not match is a domain account, an
+/// account of another computer, or a made-up one, and none of those is local.
+pub fn belongs_to_machine(sid: &str, machine_prefix: &str) -> bool {
+    account_domain_prefix(sid).is_some_and(|prefix| prefix == machine_prefix)
+}
+
+/// The PowerShell line that sets the per-user list to `existing` (the current
+/// value, if any) plus `sid`, ready to paste. A single quote in the value is
+/// doubled, the way PowerShell wants it inside a single-quoted string.
+pub fn powershell_line(existing: Option<&str>, sid: &str) -> String {
+    let mut value = existing
+        .map(|current| current.trim().trim_end_matches(';').to_owned())
+        .unwrap_or_default();
+    if !parse_entries(&value)
+        .iter()
+        .any(|entry| matches!(entry, Entry::Sid(listed) if listed.eq_ignore_ascii_case(sid)))
+    {
+        if !value.is_empty() {
+            value.push(';');
+        }
+        value.push_str(sid);
+    }
+    format!(
+        "[Environment]::SetEnvironmentVariable('{VARIABLE}', '{}', 'User')",
+        value.replace('\'', "''")
+    )
+}
+
 /// Why a SID cannot be trusted by this list, or `None` when rule 3 accepts it.
 /// A SID string that is not well formed is also refused.
 pub fn refusal(sid: &str) -> Option<&'static str> {
@@ -148,6 +196,51 @@ mod tests {
         assert_eq!(parse_entries(&many).len(), MAX_ENTRIES);
         let long = "x".repeat(MAX_ENTRY_CHARS + 1);
         assert!(parse_entries(&long).is_empty());
+    }
+
+    #[test]
+    fn only_a_sid_with_the_machine_prefix_belongs_to_the_machine() {
+        let machine = "S-1-5-21-3634899114-1942586298-3026011395";
+        assert_eq!(
+            account_domain_prefix("S-1-5-21-3634899114-1942586298-3026011395-1001").as_deref(),
+            Some(machine)
+        );
+        assert_eq!(account_domain_prefix("S-1-5-32-544"), None);
+        assert_eq!(account_domain_prefix("S-1-5-21-1-2"), None);
+        assert!(belongs_to_machine(
+            "S-1-5-21-3634899114-1942586298-3026011395-1001",
+            machine
+        ));
+        // A made-up prefix, a prefix that differs in one part, and a prefix
+        // that only starts the same way are all foreign.
+        for foreign in [
+            "S-1-5-21-111-222-333-4242",
+            "S-1-5-21-3634899114-1942586298-3026011396-1001",
+            "S-1-5-21-3634899114-1942586298-30260113950-1001",
+        ] {
+            assert!(!belongs_to_machine(foreign, machine), "{foreign}");
+        }
+    }
+
+    #[test]
+    fn the_powershell_line_keeps_the_list_and_never_repeats_a_sid() {
+        let sid = "S-1-5-21-1-2-3-1001";
+        let set = |value: &str| {
+            format!(
+                "[Environment]::SetEnvironmentVariable('CLEANCODESHIT_TRUSTED_ACCOUNTS', '{value}', 'User')"
+            )
+        };
+        assert_eq!(powershell_line(None, sid), set(sid));
+        assert_eq!(powershell_line(Some("  "), sid), set(sid));
+        assert_eq!(
+            powershell_line(Some("PC\\Group;"), sid),
+            set(&format!("PC\\Group;{sid}"))
+        );
+        assert_eq!(powershell_line(Some(sid), sid), set(sid));
+        assert_eq!(
+            powershell_line(Some("O'Brien"), sid),
+            set(&format!("O''Brien;{sid}"))
+        );
     }
 
     #[test]
