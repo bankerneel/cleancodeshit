@@ -254,6 +254,14 @@ function verifyStatic() {
     code.includes("{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}") && code.includes("developer.microsoft.com/en-us/microsoft-edge/webview2/"),
     "WebView2 pre-check must use the documented EdgeUpdate client keys and link Microsoft guidance",
   );
+  need(
+    code.includes('HKLM "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"'),
+    "WebView2 pre-check must read the 64-bit-view machine client key",
+  );
+  need(
+    code.includes('"0.0.0.0"'),
+    "WebView2 pre-check must reject the zero pv version",
+  );
   const webviewCheckIdx = code.indexOf("!macro CCS_REQUIRE_WEBVIEW2_RUNTIME");
   const earlyMacroIdx = code.indexOf("!macro NSIS_HOOK_ONINIT_EARLY");
   need(

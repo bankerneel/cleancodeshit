@@ -578,15 +578,31 @@ Var CCSChainRoot
 ; CCS_ModePageLeave in the template.
 ; The installer never downloads or runs a WebView2 bootstrapper (the bundle
 ; sets webviewInstallMode to skip). Require the Evergreen runtime up front,
-; detected through its documented EdgeUpdate client registration keys
-; (per-machine WOW6432Node and per-user HKCU, pv version value), before any
-; elevation request or write.
+; detected through all documented EdgeUpdate client registration keys
+; (machine WOW6432Node, machine 64-bit view, and per-user HKCU; pv must be
+; non-empty and not 0.0.0.0), before any elevation request or write.
 !macro CCS_REQUIRE_WEBVIEW2_RUNTIME
+  StrCpy $R1 "0"
   ReadRegStr $R0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
-  ${If} $R0 == ""
-    ReadRegStr $R0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${If} $R0 != ""
+  ${AndIf} $R0 != "0.0.0.0"
+    StrCpy $R1 "1"
   ${EndIf}
-  ${If} $R0 == ""
+  ${If} $R1 == "0"
+    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+    ${If} $R0 != ""
+    ${AndIf} $R0 != "0.0.0.0"
+      StrCpy $R1 "1"
+    ${EndIf}
+  ${EndIf}
+  ${If} $R1 == "0"
+    ReadRegStr $R0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+    ${If} $R0 != ""
+    ${AndIf} $R0 != "0.0.0.0"
+      StrCpy $R1 "1"
+    ${EndIf}
+  ${EndIf}
+  ${If} $R1 == "0"
     !insertmacro CCS_LOG_STAGE "stage oninit: Microsoft Edge WebView2 Runtime not found"
     ${If} ${Silent}
     ${OrIf} $PassiveMode = 1
