@@ -316,6 +316,22 @@ impl Backend {
     }
 
     fn base(&self, root: RootKey) -> Result<PathBuf, FsError> {
+        // A fixture home is not the runner's real profile, so the real known
+        // folders cannot be relativized against it. Hermetic fixtures use
+        // the same profile-relative folders `ToolEnv::for_test` assumes.
+        #[cfg(test)]
+        if self.hermetic {
+            match root {
+                RootKey::LocalAppData => return Ok(PathBuf::from("AppData/Local")),
+                RootKey::RoamingAppData => return Ok(PathBuf::from("AppData/Roaming")),
+                RootKey::Temp => return Ok(PathBuf::from("AppData/Local/Temp")),
+                RootKey::NpmCache => return Ok(PathBuf::from("AppData/Local/npm-cache")),
+                RootKey::YarnCache => return Ok(PathBuf::from("AppData/Local/Yarn/Cache")),
+                RootKey::GoCache => return Ok(PathBuf::from("AppData/Local/go-build")),
+                RootKey::NugetCache => return Ok(PathBuf::from("AppData/Local/NuGet")),
+                _ => {}
+            }
+        }
         match root {
             RootKey::Home => Ok(PathBuf::new()),
             RootKey::LocalAppData => self.home.app_data(false),
