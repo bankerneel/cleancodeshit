@@ -1,0 +1,666 @@
+// Elevated Windows cleanup retry state and UI rendering.
+//
+// Keeps retryable scan evidence sealed in Rust: the window only shows the
+// read-only entry preview returned from the clean report, collects explicit
+// confirmation, triggers the Tauri command, and merges verified outcomes back
+// into the cleanup summary.
+import { formatSize } from "./clean-flow.ts";
+import type { ResultSummary } from "./clean-flow.ts";
+
+export type ElevatedEntryKind = "file" | "directory";
+
+export interface ElevatedTargetEntry {
+  item_id: string;
+  path: string;
+  kind: ElevatedEntryKind;
+  logical_bytes: number;
+  estimated_bytes: number;
+}
+
+export interface ElevatedRetryPreview {
+  scan_id: string;
+  clean_run_id: string;
+  total_bytes: number;
+  total_entries: number;
+  entries: ElevatedTargetEntry[];
+  too_many: boolean;
+  expired: boolean;
+}
+
+export interface RetryElevatedRequest {
+  clean_run_id: string;
+  confirmed: boolean;
+  typed_confirmation: string | null;
+}
+
+export type RetryEntryStatus = "removed" | "refused" | "failed" | "not_attempted" | "unknown";
+
+export interface RetryEntryOutcome {
+  item_id: string;
+  path: string;
+  status: RetryEntryStatus;
+  logical_bytes: number | null;
+  estimated_reclaimed_bytes: number | null;
+  refusal_reason: string | null;
+  failure_code: number | null;
+}
+
+export type RetryOutcomeKind = "complete" | "partial" | "cancelled" | "uac_declined" | "outcome_unknown";
+
+export interface RetryElevatedReport {
+  status: RetryOutcomeKind;
+  finished: boolean;
+  logical_bytes_removed: number;
+  estimated_reclaimed_bytes: number;
+  removed_count: number;
+  entry_count: number;
+  entries: RetryEntryOutcome[];
+  detail: string;
+}
+
+export interface ElevatedFailure {
+  kind: string;
+  message: string;
+  retryable: boolean;
+  rescan: boolean;
+}
+
+export type ElevatedRetryStage = "unavailable" | "ready" | "confirm" | "running" | "done" | "failed";
+
+export interface ElevatedRetryState {
+  preview: ElevatedRetryPreview | null;
+  stage: ElevatedRetryStage;
+  cancelling: boolean;
+  typed: string;
+  notice: string | null;
+  report: RetryElevatedReport | null;
+  failure: ElevatedFailure | null;
+}
+
+export function pluralCount(count: number, singular: string, pluralWord: string): string {
+  return `${count} ${count === 1 ? singular : pluralWord}`;
+}
+
+export function initialElevatedState(preview: ElevatedRetryPreview | null | undefined): ElevatedRetryState {
+  const normalized = preview ?? null;
+  const stage: ElevatedRetryStage = normalized && normalized.entries.length > 0 ? "ready" : "unavailable";
+  return {
+    preview: normalized,
+    stage,
+    cancelling: false,
+    typed: "",
+    notice: null,
+    report: null,
+    failure: null,
+  };
+}
+
+export function elevatedNeedsDangerWord(
+  rows: readonly { id: string; risk: string }[],
+  preview: ElevatedRetryPreview | null,
+): boolean {
+  if (!preview || preview.entries.length === 0) return false;
+  const targetItems = new Set(preview.entries.map(entry => entry.item_id));
+  return rows.some(row => targetItems.has(row.id) && row.risk === "danger");
+}
+
+export function elevatedRetryAvailable(state: ElevatedRetryState): boolean {
+  return (
+    state.stage === "ready"
+    && state.preview !== null
+    && !state.preview.too_many
+    && !state.preview.expired
+    && state.preview.entries.length > 0
+  );
+}
+
+export function elevatedConfirmReady(state: ElevatedRetryState, hasDanger: boolean): boolean {
+  return (
+    state.stage === "confirm"
+    && state.preview !== null
+    && !state.preview.too_many
+    && !state.preview.expired
+    && state.preview.entries.length > 0
+    && (!hasDanger || state.typed === "yes")
+  );
+}
+
+export function openElevatedConfirm(state: ElevatedRetryState): ElevatedRetryState {
+  if (!elevatedRetryAvailable(state)) return state;
+  return { ...state, stage: "confirm", typed: "", notice: null };
+}
+
+export function cancelElevatedConfirm(state: ElevatedRetryState): ElevatedRetryState {
+  if (state.stage !== "confirm") return state;
+  return { ...state, stage: "ready", typed: "", notice: null };
+}
+
+export function typeElevatedConsent(state: ElevatedRetryState, typed: string): ElevatedRetryState {
+  if (state.stage !== "confirm") return state;
+  return { ...state, typed, notice: null };
+}
+
+export function startElevatedRetry(state: ElevatedRetryState, hasDanger: boolean): ElevatedRetryState {
+  if (!elevatedConfirmReady(state, hasDanger)) return state;
+  return { ...state, stage: "running", cancelling: false, notice: null };
+}
+
+export function markElevatedCancelling(state: ElevatedRetryState): ElevatedRetryState {
+  if (state.stage !== "running" || state.cancelling) return state;
+  return { ...state, cancelling: true };
+}
+
+export function applyElevatedReport(state: ElevatedRetryState, report: RetryElevatedReport): ElevatedRetryState {
+  if (report.status === "uac_declined") {
+    return {
+      ...state,
+      stage: "ready",
+      cancelling: false,
+      typed: "",
+      notice: report.detail,
+      report: null,
+      failure: null,
+    };
+  }
+  return {
+    ...state,
+    stage: "done",
+    cancelling: false,
+    typed: "",
+    notice: null,
+    report,
+    failure: null,
+  };
+}
+
+export function elevatedErrorFrom(error: unknown): ElevatedFailure {
+  if (typeof error === "object" && error !== null) {
+    const raw = error as Record<string, unknown>;
+    const kind = typeof raw.kind === "string" ? raw.kind : "unknown";
+    const backendMessage = typeof raw.message === "string" ? raw.message : null;
+    switch (kind) {
+      case "unsupported":
+        return { kind, message: "Administrator retry is only supported on Windows.", retryable: false, rescan: false };
+      case "not_available":
+        return {
+          kind,
+          message: "This administrator retry session is no longer available. Scan again to review needs-admin items.",
+          retryable: false,
+          rescan: true,
+        };
+      case "already_retired":
+        return {
+          kind,
+          message: "This administrator retry has already completed or been retired. Scan again before retrying.",
+          retryable: false,
+          rescan: true,
+        };
+      case "busy":
+        return {
+          kind,
+          message: "Another cleanup or elevated helper is currently running. Wait for it to finish and try again.",
+          retryable: true,
+          rescan: false,
+        };
+      case "run_in_progress":
+        return {
+          kind,
+          message: "An administrator retry is already waiting on Windows.",
+          retryable: true,
+          rescan: false,
+        };
+      case "confirmation_required":
+        return {
+          kind,
+          message: "Explicit confirmation is required before requesting Windows administrator rights.",
+          retryable: true,
+          rescan: false,
+        };
+      case "expired":
+        return {
+          kind,
+          message: "This scan is older than 30 minutes and can no longer authorize administrator removal. Scan again.",
+          retryable: false,
+          rescan: true,
+        };
+      case "consent_refused":
+        return {
+          kind,
+          message: backendMessage ?? "The elevated helper refused the consent record. Scan again.",
+          retryable: false,
+          rescan: true,
+        };
+      case "refused":
+      case "helper_failed":
+        return {
+          kind,
+          message: backendMessage ?? "The Windows elevated helper could not complete.",
+          retryable: false,
+          rescan: false,
+        };
+      case "worker_failed":
+        return {
+          kind,
+          message: "The administrator retry worker stopped unexpectedly. Scan again to verify disk state.",
+          retryable: false,
+          rescan: true,
+        };
+    }
+  }
+  return {
+    kind: "unknown",
+    message: "The administrator retry could not complete. Scan again to verify disk state.",
+    retryable: false,
+    rescan: true,
+  };
+}
+
+export function applyElevatedFailure(state: ElevatedRetryState, error: unknown): ElevatedRetryState {
+  const failure = elevatedErrorFrom(error);
+  if (failure.retryable) {
+    return {
+      ...state,
+      stage: "ready",
+      cancelling: false,
+      typed: "",
+      notice: failure.message,
+      failure: null,
+    };
+  }
+  return {
+    ...state,
+    stage: "failed",
+    cancelling: false,
+    typed: "",
+    notice: null,
+    failure,
+  };
+}
+
+export function mergeElevatedIntoResult(
+  summary: ResultSummary,
+  report: RetryElevatedReport,
+  preview: ElevatedRetryPreview | null,
+): ResultSummary {
+  if (report.status === "uac_declined") return summary;
+
+  const reclaimed = report.estimated_reclaimed_bytes;
+  const removedEntries = report.entries.filter(entry => entry.status === "removed");
+  const removedAllExact = removedEntries.every(entry => entry.estimated_reclaimed_bytes !== null);
+  const freedBytes = summary.freedBytes + reclaimed;
+  const freedExact = summary.freedExact && removedAllExact && report.status !== "outcome_unknown";
+  const freedText = formatSize(freedBytes);
+  const none = freedBytes === 0;
+  const lead = none
+    ? (report.status === "outcome_unknown"
+      ? "Administrator retry status is unknown"
+      : (summary.cancelled || report.status === "cancelled")
+        ? "Cancelled. Nothing was freed"
+        : "Nothing was freed")
+    : `${summary.cancelled ? "Cancelled. " : ""}Freed${freedExact ? "" : " at least"}`;
+  const figure = none ? null : freedText;
+  const headline = figure === null ? lead : `${lead} ${figure}`;
+
+  let heldBytes = summary.needsAdmin.heldBytes;
+  let heldExact = summary.needsAdmin.heldExact;
+  let sentence = summary.needsAdmin.sentence;
+
+  if (report.entry_count > 0) {
+    const leftCount = Math.max(0, report.entry_count - report.removed_count);
+    if (leftCount === 0 && report.status === "complete") {
+      const previewMatchesRows = preview === null || preview.entries.length >= summary.needsAdmin.rows.length;
+      if (previewMatchesRows) {
+        heldBytes = 0;
+        heldExact = true;
+      }
+      sentence = `Administrator retry removed all ${pluralCount(report.removed_count, "entry", "entries")}`;
+    } else if (report.removed_count > 0) {
+      heldBytes = Math.max(0, summary.needsAdmin.heldBytes - reclaimed);
+      sentence = `Administrator retry finished: ${report.removed_count} removed, ${leftCount} left in place`;
+    } else if (report.status === "outcome_unknown") {
+      sentence = "Administrator retry status is unknown; scan again to verify";
+    } else {
+      sentence = `Administrator retry left ${pluralCount(leftCount, "entry", "entries")} in place`;
+    }
+  }
+
+  return {
+    ...summary,
+    freedBytes,
+    freedExact,
+    freedText,
+    lead,
+    figure,
+    headline,
+    needsAdmin: {
+      ...summary.needsAdmin,
+      heldBytes,
+      heldExact,
+      sentence,
+    },
+  };
+}
+
+export function formatEntrySize(entry: Pick<ElevatedTargetEntry, "estimated_bytes" | "logical_bytes">): string {
+  if (entry.estimated_bytes === 0 && entry.logical_bytes > 0) {
+    return `${formatSize(entry.logical_bytes)} logical`;
+  }
+  return formatSize(entry.estimated_bytes);
+}
+
+export function entryOutcomeBadge(entry: RetryEntryOutcome): string {
+  switch (entry.status) {
+    case "removed":
+      if (entry.estimated_reclaimed_bytes !== null) {
+        return `Removed, ${formatSize(entry.estimated_reclaimed_bytes)}`;
+      }
+      if (entry.logical_bytes !== null) {
+        return `Removed, ${formatSize(entry.logical_bytes)} logical`;
+      }
+      return "Removed";
+    case "refused":
+      return "Refused";
+    case "failed":
+      return "Failed";
+    case "not_attempted":
+      return "Not attempted";
+    case "unknown":
+      return "Unknown";
+  }
+}
+
+export function entryOutcomeDetail(entry: RetryEntryOutcome): string | null {
+  switch (entry.status) {
+    case "removed":
+      return null;
+    case "refused":
+      return entry.refusal_reason ?? "Refused by elevated safety checks.";
+    case "failed":
+      return entry.failure_code === null
+        ? "Windows could not delete this entry."
+        : `Windows error code ${entry.failure_code}.`;
+    case "not_attempted":
+      return "Stopped before this entry.";
+    case "unknown":
+      return "Connection ended before completion; scan again to confirm disk state.";
+  }
+}
+
+export function reportSummaryHeading(report: RetryElevatedReport): string {
+  switch (report.status) {
+    case "complete":
+      return `Removed ${pluralCount(report.removed_count, "entry", "entries")} (${formatSize(report.estimated_reclaimed_bytes)})`;
+    case "partial":
+      return `Removed ${report.removed_count} of ${pluralCount(report.entry_count, "entry", "entries")} (${formatSize(report.estimated_reclaimed_bytes)})`;
+    case "cancelled":
+      return report.removed_count > 0
+        ? `Cancelled after removing ${pluralCount(report.removed_count, "entry", "entries")}`
+        : "Administrator retry cancelled";
+    case "uac_declined":
+      return "Administrator approval declined";
+    case "outcome_unknown":
+      return "Administrator retry status unknown";
+  }
+}
+
+export interface ElevatedDomActions {
+  onOpenConfirm: () => void;
+  onCancelConfirm: () => void;
+  onTypeConfirm: (value: string) => void;
+  onSubmitConfirm: () => void;
+  onCancelRun: () => void;
+}
+
+export interface ElevatedMount {
+  dangerInput: HTMLInputElement | null;
+  submitButton: HTMLButtonElement | null;
+  noticeElement: HTMLElement | null;
+  focusTarget: HTMLElement | null;
+}
+
+function makeEl<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className = "",
+  text = "",
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (tag === "ul") node.setAttribute("role", "list");
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+
+function renderEntryPreviewList(entries: readonly ElevatedTargetEntry[], ariaLabel: string): HTMLElement {
+  const list = makeEl("ul", "sheet-list sheet-admin-entries");
+  list.setAttribute("aria-label", ariaLabel);
+  for (const entry of entries) {
+    const item = makeEl("li", "sheet-row");
+    const name = makeEl("span", "sheet-name");
+    name.append(makeEl("span", "sheet-label", entry.path), makeEl("small", "", entry.kind));
+    item.append(name, makeEl("span", "sheet-size", formatEntrySize(entry)));
+    list.append(item);
+  }
+  return list;
+}
+
+/**
+ * Renders the administrator retry panel inside `.sheet-admin` for all interactive
+ * stages (`ready`, `confirm`, `running`, `done`, `failed`), returning references for
+ * incremental updates (danger input typing) and accessible focus management.
+ */
+export function renderElevatedPanel(
+  container: HTMLElement,
+  summary: ResultSummary,
+  state: ElevatedRetryState,
+  actions: ElevatedDomActions,
+): ElevatedMount {
+  const preview = state.preview;
+  if (!preview || state.stage === "unavailable") {
+    container.replaceChildren();
+    return { dangerInput: null, submitButton: null, noticeElement: null, focusTarget: null };
+  }
+
+  const hasDanger = elevatedNeedsDangerWord(summary.needsAdmin.rows, preview);
+
+  if (state.stage === "ready") {
+    const notice = state.notice ? makeEl("p", "sheet-notice sheet-admin-notice", state.notice) : null;
+    if (notice) notice.setAttribute("role", "status");
+
+    const list = renderEntryPreviewList(preview.entries, "Entries eligible for administrator retry");
+    const total = makeEl(
+      "p",
+      "sheet-total",
+      `Total eligible: ${pluralCount(preview.entries.length, "entry", "entries")}, ${formatSize(preview.total_bytes)}.`,
+    );
+
+    const nodes: HTMLElement[] = [];
+    if (notice) nodes.push(notice);
+    nodes.push(list, total);
+
+    let focusTarget: HTMLElement | null = null;
+    const actionRow = makeEl("div", "sheet-admin-actions");
+    const button = makeEl("button", "primary sheet-admin-retry", "Retry with administrator rights");
+    button.type = "button";
+
+    if (preview.too_many) {
+      const limitNote = makeEl(
+        "p",
+        "sheet-hint",
+        `Too many denied entries (${preview.total_entries}) for one elevated retry. Clean smaller selections or remove them manually.`,
+      );
+      limitNote.id = "sheet-admin-block-note";
+      button.disabled = true;
+      button.setAttribute("aria-describedby", limitNote.id);
+      nodes.push(limitNote);
+    } else if (preview.expired) {
+      const staleNote = makeEl(
+        "p",
+        "sheet-hint",
+        "This scan is older than 30 minutes and can no longer authorize administrator removal. Click Done to start a new scan.",
+      );
+      staleNote.id = "sheet-admin-block-note";
+      button.disabled = true;
+      button.setAttribute("aria-describedby", staleNote.id);
+      nodes.push(staleNote);
+    } else {
+      button.addEventListener("click", () => actions.onOpenConfirm());
+      focusTarget = button;
+    }
+
+    actionRow.append(button);
+    nodes.push(actionRow);
+    container.replaceChildren(...nodes);
+    return { dangerInput: null, submitButton: button, noticeElement: notice, focusTarget };
+  }
+
+  if (state.stage === "confirm") {
+    const region = makeEl("div", "sheet-admin-confirm");
+    region.setAttribute("role", "region");
+    const heading = makeEl(
+      "h4",
+      "",
+      `Approve administrator removal for ${pluralCount(preview.entries.length, "entry", "entries")}?`,
+    );
+    heading.id = "sheet-admin-confirm-title";
+    heading.tabIndex = -1;
+    region.setAttribute("aria-labelledby", heading.id);
+
+    const warn = makeEl(
+      "p",
+      "sheet-hint",
+      `Windows will show an Administrator approval prompt (UAC) for these listed entries (${formatSize(preview.total_bytes)}). Only entries inside your user profile that Windows denied to your standard account will be removed. Reparse points, protected attributes, .git folders, and entries you can already delete will be left untouched.`,
+    );
+    const list = renderEntryPreviewList(preview.entries, "Entries to verify and remove with administrator rights");
+
+    let dangerInput: HTMLInputElement | null = null;
+    const nodes: HTMLElement[] = [heading, warn, list];
+    if (hasDanger) {
+      const danger = makeEl("div", "sheet-danger");
+      const dangerNote = makeEl(
+        "p",
+        "sheet-hint",
+        "At least one item is marked danger and cannot be recovered once removed.",
+      );
+      dangerNote.id = "sheet-admin-danger-note";
+      const label = makeEl("label", "", "Type ");
+      dangerInput = makeEl("input");
+      dangerInput.id = "sheet-admin-yes";
+      dangerInput.type = "text";
+      dangerInput.autocomplete = "off";
+      dangerInput.spellcheck = false;
+      dangerInput.setAttribute("autocapitalize", "off");
+      dangerInput.setAttribute("aria-describedby", dangerNote.id);
+      dangerInput.value = state.typed;
+      label.htmlFor = dangerInput.id;
+      label.append(makeEl("strong", "", "yes"), " to authorize administrator retry");
+
+      const currentInput = dangerInput;
+      currentInput.addEventListener("input", () => actions.onTypeConfirm(currentInput.value));
+      currentInput.addEventListener("keydown", event => {
+        if (event.key === "Enter" && currentInput.value === "yes") {
+          event.preventDefault();
+          actions.onSubmitConfirm();
+        }
+      });
+      danger.append(dangerNote, label, dangerInput);
+      nodes.push(danger);
+    }
+
+    const notice = makeEl("p", "sheet-notice", state.notice ?? "");
+    notice.setAttribute("role", "alert");
+    notice.hidden = state.notice === null;
+    nodes.push(notice);
+
+    const actionRow = makeEl("div", "sheet-admin-actions");
+    const cancelBtn = makeEl("button", "", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.addEventListener("click", () => actions.onCancelConfirm());
+
+    const submitBtn = makeEl("button", "primary", "Continue to Windows UAC");
+    submitBtn.type = "button";
+    submitBtn.disabled = !elevatedConfirmReady(state, hasDanger);
+    submitBtn.addEventListener("click", () => actions.onSubmitConfirm());
+    actionRow.append(cancelBtn, submitBtn);
+    nodes.push(actionRow);
+
+    region.append(...nodes);
+    container.replaceChildren(region);
+    return { dangerInput, submitButton: submitBtn, noticeElement: notice, focusTarget: heading };
+  }
+
+  if (state.stage === "running") {
+    const running = makeEl("div", "sheet-admin-running");
+    running.setAttribute("role", "status");
+    running.setAttribute("aria-live", "polite");
+    const heading = makeEl(
+      "h4",
+      "",
+      state.cancelling
+        ? "Stopping administrator retry..."
+        : "Waiting for Windows administrator approval (UAC)...",
+    );
+    heading.tabIndex = -1;
+    const hint = makeEl(
+      "p",
+      "sheet-hint",
+      state.cancelling
+        ? "Waiting for the elevated helper to stop cleanly. Entries already deleted stay removed."
+        : "Respond to the Windows User Account Control prompt to continue, or stop waiting to cancel.",
+    );
+    const actionRow = makeEl("div", "sheet-admin-actions");
+    const stopBtn = makeEl("button", "", state.cancelling ? "Stopping..." : "Stop waiting");
+    stopBtn.type = "button";
+    stopBtn.disabled = state.cancelling;
+    stopBtn.addEventListener("click", () => actions.onCancelRun());
+    actionRow.append(stopBtn);
+    running.append(heading, hint, actionRow);
+    container.replaceChildren(running);
+    return { dangerInput: null, submitButton: null, noticeElement: null, focusTarget: heading };
+  }
+
+  if (state.stage === "done" && state.report) {
+    const report = state.report;
+    const done = makeEl("div", "sheet-admin-done");
+    done.setAttribute("role", "region");
+    const heading = makeEl("h4", "", reportSummaryHeading(report));
+    heading.id = "sheet-admin-done-title";
+    heading.tabIndex = -1;
+    done.setAttribute("aria-labelledby", heading.id);
+
+    const detail = makeEl("p", "sheet-hint", report.detail);
+    done.append(heading, detail);
+
+    if (report.entries.length > 0) {
+      const list = makeEl("ul", "sheet-list sheet-admin-entries");
+      list.setAttribute("aria-label", "Administrator retry per-entry results");
+      for (const entry of report.entries) {
+        const row = makeEl("li", "sheet-row");
+        row.dataset.outcome = entry.status;
+        const name = makeEl("span", "sheet-name");
+        name.append(makeEl("span", "sheet-label", entry.path));
+        const reason = entryOutcomeDetail(entry);
+        if (reason) name.append(makeEl("small", "", reason));
+        row.append(name, makeEl("span", "sheet-size", entryOutcomeBadge(entry)));
+        list.append(row);
+      }
+      done.append(list);
+    }
+
+    container.replaceChildren(done);
+    return { dangerInput: null, submitButton: null, noticeElement: null, focusTarget: heading };
+  }
+
+  const failure = state.failure;
+  const alertBox = makeEl(
+    "div",
+    "sheet-notice sheet-admin-failed",
+    failure?.message ?? "Administrator retry could not finish.",
+  );
+  alertBox.setAttribute("role", "alert");
+  alertBox.tabIndex = -1;
+  if (failure?.rescan) {
+    alertBox.append(makeEl("p", "sheet-hint", "Click Done to scan again."));
+  }
+  container.replaceChildren(alertBox);
+  return { dangerInput: null, submitButton: null, noticeElement: alertBox, focusTarget: alertBox };
+}

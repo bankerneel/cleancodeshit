@@ -1,0 +1,628 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { CleanController } from "../src/clean-controller.ts";
+import type { CleanApi } from "../src/clean-controller.ts";
+import {
+  applyElevatedFailure,
+  applyElevatedReport,
+  cancelElevatedConfirm,
+  elevatedConfirmReady,
+  elevatedErrorFrom,
+  elevatedNeedsDangerWord,
+  elevatedRetryAvailable,
+  entryOutcomeBadge,
+  entryOutcomeDetail,
+  formatEntrySize,
+  initialElevatedState,
+  mergeElevatedIntoResult,
+  openElevatedConfirm,
+  renderElevatedPanel,
+  reportSummaryHeading,
+  typeElevatedConsent,
+} from "../src/clean-elevated.ts";
+import type {
+  ElevatedRetryPreview,
+  RetryElevatedReport,
+  RetryElevatedRequest,
+} from "../src/clean-elevated.ts";
+import { summarize } from "../src/clean-flow.ts";
+import type { CleanCandidate, CleanReport, FlowState } from "../src/clean-flow.ts";
+
+const KiB = 1024;
+const MiB = 1024 ** 2;
+
+const safeItem: CleanCandidate = { id: "cargo", label: "Cargo cache", group: "Packages", risk: "safe", bytes: 4 * KiB };
+const dangerItem: CleanCandidate = { id: "codex_logs", label: "Codex logs", group: "Agents", risk: "danger", bytes: 8 * KiB };
+
+function preview(patch: Partial<ElevatedRetryPreview> = {}): ElevatedRetryPreview {
+  return {
+    scan_id: "scan-1",
+    clean_run_id: "clean-run-1",
+    total_bytes: 6 * KiB,
+    total_entries: 2,
+    entries: [
+      {
+        item_id: "cargo",
+        path: "C:\\Users\\alice\\.cargo\\registry\\locked.dat",
+        kind: "file",
+        logical_bytes: 4 * KiB,
+        estimated_bytes: 4 * KiB,
+      },
+      {
+        item_id: "cargo",
+        path: "C:\\Users\\alice\\.cargo\\registry\\dir-denied",
+        kind: "directory",
+        logical_bytes: 0,
+        estimated_bytes: 2 * KiB,
+      },
+    ],
+    too_many: false,
+    expired: false,
+    ...patch,
+  };
+}
+
+function cleanReportWithElevated(
+  elevated: ElevatedRetryPreview | null = preview(),
+  patch: Partial<CleanReport> = {},
+): CleanReport {
+  return {
+    status: "complete",
+    freed_bytes: KiB,
+    freed_exact: true,
+    held_bytes: 6 * KiB,
+    held_exact: true,
+    items: [
+      {
+        id: "cargo",
+        label: "Cargo cache",
+        group: "Packages",
+        risk: "safe",
+        scanned_bytes: 7 * KiB,
+        outcome: "needs_elevation",
+        freed_bytes: KiB,
+        detail: null,
+        held: {
+          bytes: 6 * KiB,
+          bytes_exact: true,
+          paths: [
+            "C:\\Users\\alice\\.cargo\\registry\\locked.dat",
+            "C:\\Users\\alice\\.cargo\\registry\\dir-denied",
+          ],
+          paths_omitted: 0,
+        },
+      },
+    ],
+    elevated,
+    ...patch,
+  };
+}
+
+const flush = () => new Promise<void>(done => setImmediate(done));
+
+function elevatedHarness() {
+  const states: FlowState[] = [];
+  const retryRequests: RetryElevatedRequest[] = [];
+  const cancelElevatedCalls: string[] = [];
+  const clock = { now: 10_000 };
+  let finishRetry: (report: RetryElevatedReport) => void = () => {};
+  let failRetry: (error: unknown) => void = () => {};
+  let finishClean: (report: CleanReport) => void = () => {};
+
+  const api: CleanApi = {
+    plan: async () => ({ supported: true, reason: null, expires_in_secs: 1800, items: [] }),
+    clean: (_request, _onEvents) => new Promise<CleanReport>(ok => { finishClean = ok; }),
+    cancel: async () => {},
+    retryElevated: request => {
+      retryRequests.push(request);
+      return new Promise<RetryElevatedReport>((ok, no) => {
+        finishRetry = ok;
+        failRetry = no;
+      });
+    },
+    cancelElevated: async cleanRunId => {
+      cancelElevatedCalls.push(cleanRunId);
+    },
+  };
+
+  const controller = new CleanController(
+    api,
+    { runId: () => "clean-run-1", now: () => clock.now },
+    state => states.push(state),
+  );
+
+  return {
+    controller,
+    states,
+    retryRequests,
+    cancelElevatedCalls,
+    clock,
+    finishClean: (report: CleanReport) => finishClean(report),
+    finishRetry: (report: RetryElevatedReport) => finishRetry(report),
+    failRetry: (error: unknown) => failRetry(error),
+  };
+}
+
+test("initial elevated state requires non-empty preview and respects too_many / expired caps", () => {
+  assert.equal(initialElevatedState(null).stage, "unavailable");
+  assert.equal(initialElevatedState(preview({ entries: [], total_entries: 0 })).stage, "unavailable");
+
+  const ready = initialElevatedState(preview());
+  assert.equal(ready.stage, "ready");
+  assert.equal(elevatedRetryAvailable(ready), true);
+
+  const tooMany = initialElevatedState(preview({ too_many: true }));
+  assert.equal(elevatedRetryAvailable(tooMany), false);
+  assert.equal(openElevatedConfirm(tooMany), tooMany);
+
+  const expired = initialElevatedState(preview({ expired: true }));
+  assert.equal(elevatedRetryAvailable(expired), false);
+  assert.equal(openElevatedConfirm(expired), expired);
+});
+
+test("confirm step gates danger items behind exact 'yes' and allows safe items with click", () => {
+  const safeReady = initialElevatedState(preview());
+  assert.equal(elevatedNeedsDangerWord([{ id: "cargo", risk: "safe" }], safeReady.preview), false);
+
+  const safeConfirm = openElevatedConfirm(safeReady);
+  assert.equal(safeConfirm.stage, "confirm");
+  assert.equal(elevatedConfirmReady(safeConfirm, false), true);
+  assert.equal(cancelElevatedConfirm(safeConfirm).stage, "ready");
+
+  const dangerPreview = preview({
+    entries: [{
+      item_id: "codex_logs",
+      path: "C:\\Users\\alice\\.codex\\log\\locked.log",
+      kind: "file",
+      logical_bytes: MiB,
+      estimated_bytes: MiB,
+    }],
+    total_entries: 1,
+    total_bytes: MiB,
+  });
+  assert.equal(elevatedNeedsDangerWord([{ id: "codex_logs", risk: "danger" }], dangerPreview), true);
+
+  let dangerConfirm = openElevatedConfirm(initialElevatedState(dangerPreview));
+  for (const wrong of ["", "Yes", "YES", "yes ", "no"]) {
+    dangerConfirm = typeElevatedConsent(dangerConfirm, wrong);
+    assert.equal(elevatedConfirmReady(dangerConfirm, true), false, `unexpected ready for ${JSON.stringify(wrong)}`);
+  }
+  dangerConfirm = typeElevatedConsent(dangerConfirm, "yes");
+  assert.equal(elevatedConfirmReady(dangerConfirm, true), true);
+});
+
+test("UAC decline returns calmly to ready state, keeps retry available, and changes zero bytes", async () => {
+  const h = elevatedHarness();
+  h.controller.open("scan-1", [safeItem], 1_800_000);
+  const doneClean = h.controller.confirm();
+  await flush();
+  h.finishClean(cleanReportWithElevated());
+  await doneClean;
+
+  assert.equal(h.controller.elevatedState?.stage, "ready");
+  h.controller.openElevatedConfirm();
+  assert.equal(h.controller.elevatedState?.stage, "confirm");
+
+  const doneRetry = h.controller.confirmElevated();
+  await flush();
+  assert.equal(h.retryRequests.length, 1);
+  assert.deepEqual(h.retryRequests[0], {
+    clean_run_id: "clean-run-1",
+    confirmed: true,
+    typed_confirmation: null,
+  });
+  assert.equal(h.controller.elevatedState?.stage, "running");
+
+  // Sheet cannot dismiss while elevated retry waits on Windows.
+  h.controller.close();
+  assert.equal(h.controller.current.phase, "result");
+
+  h.finishRetry({
+    status: "uac_declined",
+    finished: false,
+    logical_bytes_removed: 0,
+    estimated_reclaimed_bytes: 0,
+    removed_count: 0,
+    entry_count: 0,
+    entries: [],
+    detail: "Administrator approval was declined at the Windows prompt. Nothing changed; needs-admin items remain in place.",
+  });
+  await doneRetry;
+
+  const current = h.controller.current;
+  assert(current.phase === "result");
+  assert.equal(current.summary.freedBytes, KiB);
+  assert.equal(current.elevated?.stage, "ready");
+  assert.match(current.elevated?.notice ?? "", /declined at the Windows prompt/i);
+  assert.equal(elevatedRetryAvailable(current.elevated!), true);
+});
+
+test("successful elevated retry merges reclaimed bytes into freed total and updates held state", async () => {
+  const h = elevatedHarness();
+  h.controller.open("scan-1", [safeItem], 1_800_000);
+  const doneClean = h.controller.confirm();
+  await flush();
+  h.finishClean(cleanReportWithElevated());
+  await doneClean;
+
+  h.controller.openElevatedConfirm();
+  const doneRetry = h.controller.confirmElevated();
+  await flush();
+  h.finishRetry({
+    status: "complete",
+    finished: true,
+    logical_bytes_removed: 4 * KiB,
+    estimated_reclaimed_bytes: 6 * KiB,
+    removed_count: 2,
+    entry_count: 2,
+    entries: [
+      {
+        item_id: "cargo",
+        path: "C:\\Users\\alice\\.cargo\\registry\\locked.dat",
+        status: "removed",
+        logical_bytes: 4 * KiB,
+        estimated_reclaimed_bytes: 4 * KiB,
+        refusal_reason: null,
+        failure_code: null,
+      },
+      {
+        item_id: "cargo",
+        path: "C:\\Users\\alice\\.cargo\\registry\\dir-denied",
+        status: "removed",
+        logical_bytes: 0,
+        estimated_reclaimed_bytes: 2 * KiB,
+        refusal_reason: null,
+        failure_code: null,
+      },
+    ],
+    detail: "Removed 2 entries with administrator rights.",
+  });
+  await doneRetry;
+
+  const current = h.controller.current;
+  assert(current.phase === "result");
+  assert.equal(current.elevated?.stage, "done");
+  assert.equal(current.summary.freedBytes, 7 * KiB);
+  assert.equal(current.summary.freedExact, true);
+  assert.equal(current.summary.figure, "7 KiB");
+  assert.equal(current.summary.headline, "Freed 7 KiB");
+  assert.equal(current.summary.needsAdmin.heldBytes, 0);
+  assert.match(current.summary.needsAdmin.sentence, /removed all 2 entries/i);
+});
+
+test("cancelElevated notifies backend once and danger item requires 'yes' over IPC", async () => {
+  const h = elevatedHarness();
+  const dangerPreview = preview({
+    entries: [{
+      item_id: "codex_logs",
+      path: "C:\\Users\\alice\\.codex\\log\\locked.log",
+      kind: "file",
+      logical_bytes: MiB,
+      estimated_bytes: MiB,
+    }],
+    total_entries: 1,
+    total_bytes: MiB,
+  });
+  h.controller.open("scan-1", [dangerItem], 1_800_000);
+  h.controller.type("yes");
+  const doneClean = h.controller.confirm();
+  await flush();
+  h.finishClean({
+    status: "complete",
+    freed_bytes: 0,
+    freed_exact: true,
+    held_bytes: MiB,
+    held_exact: true,
+    items: [{
+      id: "codex_logs",
+      label: "Codex logs",
+      group: "Agents",
+      risk: "danger",
+      scanned_bytes: MiB,
+      outcome: "needs_elevation",
+      freed_bytes: null,
+      detail: null,
+      held: { bytes: MiB, bytes_exact: true, paths: [], paths_omitted: 0 },
+    }],
+    elevated: dangerPreview,
+  });
+  await doneClean;
+
+  const initialSummary = h.controller.current;
+  assert(initialSummary.phase === "result");
+  assert.equal(initialSummary.summary.figure, null);
+  assert.equal(initialSummary.summary.headline, "Nothing was freed");
+
+  h.controller.openElevatedConfirm();
+  await h.controller.confirmElevated();
+  assert.equal(h.retryRequests.length, 0, "cannot start danger retry without typing yes");
+
+  h.controller.typeElevated("yes");
+  const retryDone = h.controller.confirmElevated();
+  await flush();
+  assert.deepEqual(h.retryRequests[0], {
+    clean_run_id: "clean-run-1",
+    confirmed: true,
+    typed_confirmation: "yes",
+  });
+
+  h.controller.cancelElevated();
+  h.controller.cancelElevated();
+  assert.deepEqual(h.cancelElevatedCalls, ["clean-run-1"]);
+  assert.equal(h.controller.elevatedState?.cancelling, true);
+
+  h.finishRetry({
+    status: "partial",
+    finished: true,
+    logical_bytes_removed: MiB,
+    estimated_reclaimed_bytes: MiB,
+    removed_count: 1,
+    entry_count: 1,
+    entries: [{
+      item_id: "codex_logs",
+      path: "C:\\Users\\alice\\.codex\\log\\locked.log",
+      status: "removed",
+      logical_bytes: MiB,
+      estimated_reclaimed_bytes: MiB,
+      refusal_reason: null,
+      failure_code: null,
+    }],
+    detail: "Removed 1 entry with administrator rights.",
+  });
+  await retryDone;
+
+  const merged = h.controller.current;
+  assert(merged.phase === "result");
+  assert.equal(merged.summary.freedBytes, MiB);
+  assert.equal(merged.summary.lead, "Freed");
+  assert.equal(merged.summary.figure, "1 MiB");
+});
+
+test("mergeElevatedIntoResult handles refused, failed, not_attempted, and outcome_unknown honestly", () => {
+  const baseSummary = summarize(cleanReportWithElevated());
+  const partial: RetryElevatedReport = {
+    status: "partial",
+    finished: true,
+    logical_bytes_removed: 4 * KiB,
+    estimated_reclaimed_bytes: 4 * KiB,
+    removed_count: 1,
+    entry_count: 2,
+    entries: [
+      {
+        item_id: "cargo",
+        path: "C:\\Users\\alice\\.cargo\\registry\\locked.dat",
+        status: "removed",
+        logical_bytes: 4 * KiB,
+        estimated_reclaimed_bytes: 4 * KiB,
+        refusal_reason: null,
+        failure_code: null,
+      },
+      {
+        item_id: "cargo",
+        path: "C:\\Users\\alice\\.cargo\\registry\\dir-denied",
+        status: "refused",
+        logical_bytes: null,
+        estimated_reclaimed_bytes: null,
+        refusal_reason: "symbolic links and junctions are not followed",
+        failure_code: null,
+      },
+    ],
+    detail: "Removed 1 entry; 1 entry was refused.",
+  };
+
+  const mergedPartial = mergeElevatedIntoResult(baseSummary, partial, preview());
+  assert.equal(mergedPartial.freedBytes, 5 * KiB);
+  assert.equal(mergedPartial.freedExact, true);
+  assert.equal(mergedPartial.needsAdmin.heldBytes, 2 * KiB);
+  assert.match(mergedPartial.needsAdmin.sentence, /1 removed, 1 left in place/);
+
+  const unknownRemoved: RetryElevatedReport = {
+    status: "outcome_unknown",
+    finished: false,
+    logical_bytes_removed: 0,
+    estimated_reclaimed_bytes: 0,
+    removed_count: 0,
+    entry_count: 1,
+    entries: [{
+      item_id: "cargo",
+      path: "a",
+      status: "unknown",
+      logical_bytes: null,
+      estimated_reclaimed_bytes: null,
+      refusal_reason: null,
+      failure_code: null,
+    }],
+    detail: "Elevated helper status is unknown. Rescan before relying on free space.",
+  };
+  const mergedUnknown = mergeElevatedIntoResult(summarize(cleanReportWithElevated(preview(), { freed_bytes: 0 })), unknownRemoved, preview());
+  assert.equal(mergedUnknown.freedBytes, 0);
+  assert.equal(mergedUnknown.freedExact, false);
+  assert.equal(mergedUnknown.figure, null);
+  assert.equal(mergedUnknown.headline, "Administrator retry status is unknown");
+
+  assert.equal(entryOutcomeBadge({
+    item_id: "cargo", path: "x", status: "failed", logical_bytes: null, estimated_reclaimed_bytes: null,
+    refusal_reason: null, failure_code: 32,
+  }), "Failed");
+  assert.equal(entryOutcomeDetail({
+    item_id: "cargo", path: "x", status: "failed", logical_bytes: null, estimated_reclaimed_bytes: null,
+    refusal_reason: null, failure_code: 32,
+  }), "Windows error code 32.");
+  assert.equal(entryOutcomeDetail({
+    item_id: "cargo", path: "x", status: "not_attempted", logical_bytes: null, estimated_reclaimed_bytes: null,
+    refusal_reason: null, failure_code: null,
+  }), "Stopped before this entry.");
+  assert.equal(formatEntrySize({ estimated_bytes: 0, logical_bytes: 512 }), "512 B logical");
+  assert.equal(reportSummaryHeading(partial), "Removed 1 of 2 entries (4 KiB)");
+});
+
+test("elevated errors separate retryable busy/run_in_progress from fatal/expired failures", async () => {
+  const ready = initialElevatedState(preview());
+  const busy = applyElevatedFailure(ready, { kind: "busy" });
+  assert.equal(busy.stage, "ready");
+  assert.match(busy.notice ?? "", /currently running/i);
+
+  const expired = applyElevatedFailure(ready, { kind: "expired" });
+  assert.equal(expired.stage, "failed");
+  assert.equal(expired.failure?.rescan, true);
+
+  assert.equal(elevatedErrorFrom({ kind: "consent_refused", message: "replay blocked" }).rescan, true);
+  assert.equal(elevatedErrorFrom({ kind: "refused", message: "too many entries" }).rescan, false);
+
+  const h = elevatedHarness();
+  h.controller.open("scan-1", [safeItem], 20_000);
+  const doneClean = h.controller.confirm();
+  await flush();
+  h.finishClean(cleanReportWithElevated());
+  await doneClean;
+
+  h.controller.openElevatedConfirm();
+  h.clock.now = 20_000;
+  await h.controller.confirmElevated();
+  assert.equal(h.retryRequests.length, 0, "expired scan clock guard stops before IPC");
+  assert.equal(h.controller.elevatedState?.stage, "failed");
+  assert.equal(h.controller.elevatedState?.failure?.kind, "expired");
+});
+
+test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UAC decline, and outcomes", () => {
+  interface MockElement {
+    tagName: string;
+    className: string;
+    textContent: string;
+    id: string;
+    tabIndex: number;
+    disabled: boolean;
+    hidden: boolean;
+    value: string;
+    type: string;
+    autocomplete: string;
+    spellcheck: boolean;
+    htmlFor: string;
+    dataset: Record<string, string>;
+    attrs: Record<string, string>;
+    children: (MockElement | string)[];
+    listeners: Record<string, ((event?: unknown) => void)[]>;
+    setAttribute(name: string, value: string): void;
+    append(...nodes: (MockElement | string)[]): void;
+    replaceChildren(...nodes: (MockElement | string)[]): void;
+    addEventListener(type: string, fn: (event?: unknown) => void): void;
+    click(): void;
+  }
+
+  function createMockElement(tagName: string): MockElement {
+    const node: MockElement = {
+      tagName: tagName.toUpperCase(),
+      className: "",
+      textContent: "",
+      id: "",
+      tabIndex: 0,
+      disabled: false,
+      hidden: false,
+      value: "",
+      type: "",
+      autocomplete: "",
+      spellcheck: false,
+      htmlFor: "",
+      dataset: {},
+      attrs: {},
+      children: [],
+      listeners: {},
+      setAttribute(name: string, value: string) {
+        this.attrs[name] = value;
+      },
+      append(...nodes: (MockElement | string)[]) {
+        this.children.push(...nodes);
+      },
+      replaceChildren(...nodes: (MockElement | string)[]) {
+        this.children = [...nodes];
+      },
+      addEventListener(type: string, fn: (event?: unknown) => void) {
+        this.listeners[type] ??= [];
+        this.listeners[type].push(fn);
+      },
+      click() {
+        for (const fn of this.listeners.click ?? []) fn();
+      },
+    };
+    return node;
+  }
+
+  function collectText(node: MockElement | string): string {
+    if (typeof node === "string") return node;
+    const own = node.textContent;
+    const nested = node.children.map(collectText).join(" ");
+    return `${own} ${nested}`.trim();
+  }
+
+  function findByText(node: MockElement, text: string): MockElement | null {
+    if (node.textContent === text) return node;
+    for (const child of node.children) {
+      if (typeof child !== "string") {
+        const hit = findByText(child, text);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = {
+    createElement: (tag: string) => createMockElement(tag),
+  };
+
+  try {
+    const container = createMockElement("div");
+    const summary = summarize(cleanReportWithElevated());
+    let opened = 0;
+    let submitted = 0;
+    const actions = {
+      onOpenConfirm: () => { opened++; },
+      onCancelConfirm: () => {},
+      onTypeConfirm: () => {},
+      onSubmitConfirm: () => { submitted++; },
+      onCancelRun: () => {},
+    };
+
+    const readyMount = renderElevatedPanel(
+      container as unknown as HTMLElement,
+      summary,
+      initialElevatedState(preview()),
+      actions,
+    );
+    const allReadyText = collectText(container);
+    assert.match(allReadyText, /locked\.dat/);
+    assert.match(allReadyText, /dir-denied/);
+    assert.match(allReadyText, /4 KiB/);
+    assert.match(allReadyText, /Retry with administrator rights/);
+    assert(readyMount.submitButton);
+    (readyMount.submitButton as unknown as MockElement).click();
+    assert.equal(opened, 1);
+
+    const confirmMount = renderElevatedPanel(
+      container as unknown as HTMLElement,
+      summary,
+      openElevatedConfirm(initialElevatedState(preview())),
+      actions,
+    );
+    assert.match(collectText(container), /Approve administrator removal for 2 entries/);
+    assert(confirmMount.submitButton);
+    (confirmMount.submitButton as unknown as MockElement).click();
+    assert.equal(submitted, 1);
+
+    const declinedState = applyElevatedReport(initialElevatedState(preview()), {
+      status: "uac_declined",
+      finished: false,
+      logical_bytes_removed: 0,
+      estimated_reclaimed_bytes: 0,
+      removed_count: 0,
+      entry_count: 0,
+      entries: [],
+      detail: "Administrator approval was declined at the Windows prompt. Nothing changed; needs-admin items remain in place.",
+    });
+    renderElevatedPanel(container as unknown as HTMLElement, summary, declinedState, actions);
+    assert.match(collectText(container), /Administrator approval was declined at the Windows prompt/);
+    assert(findByText(container, "Retry with administrator rights"));
+  } finally {
+    (globalThis as { document?: unknown }).document = prevDocument;
+  }
+});

@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { CleanApi } from "./clean-controller.ts";
+import type { RetryElevatedReport, RetryElevatedRequest } from "./clean-elevated.ts";
 import type { CleanPlan, CleanReport, CleanRequest } from "./clean-flow.ts";
 import type { RunEvent } from "./events.ts";
 
@@ -31,4 +32,16 @@ export const tauriCleanApi: CleanApi = {
   },
 
   cancel: runId => invoke<void>("cancel_clean", { runId }),
+
+  async retryElevated(request: RetryElevatedRequest): Promise<RetryElevatedReport> {
+    const cancel = () => void invoke("cancel_elevated", { cleanRunId: request.clean_run_id }).catch(() => {});
+    addEventListener("pagehide", cancel, { once: true });
+    try {
+      return await invoke<RetryElevatedReport>("retry_elevated", { request });
+    } finally {
+      removeEventListener("pagehide", cancel);
+    }
+  },
+
+  cancelElevated: cleanRunId => invoke<void>("cancel_elevated", { cleanRunId }),
 };

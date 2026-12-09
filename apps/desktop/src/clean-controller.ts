@@ -2,6 +2,14 @@
 // tests can use a fake that never deletes anything.
 import type { RunEvent } from "./events.ts";
 import {
+  applyElevatedFailure, applyElevatedReport, cancelElevatedConfirm, elevatedConfirmReady,
+  elevatedNeedsDangerWord, initialElevatedState, markElevatedCancelling,
+  mergeElevatedIntoResult, openElevatedConfirm, startElevatedRetry, typeElevatedConsent,
+} from "./clean-elevated.ts";
+import type {
+  ElevatedRetryState, RetryElevatedReport, RetryElevatedRequest,
+} from "./clean-elevated.ts";
+import {
   consentFor, consentReady, failureFrom, idle, reduce, staleFailure,
 } from "./clean-flow.ts";
 import type {
@@ -12,6 +20,8 @@ export interface CleanApi {
   plan(scanId: string): Promise<CleanPlan>;
   clean(request: CleanRequest, onEvents: (events: RunEvent[]) => void): Promise<CleanReport>;
   cancel(runId: string): Promise<void>;
+  retryElevated?(request: RetryElevatedRequest): Promise<RetryElevatedReport>;
+  cancelElevated?(cleanRunId: string): Promise<void>;
 }
 
 export interface CleanEnv {
@@ -42,6 +52,16 @@ export class CleanController {
 
   get canConfirm(): boolean {
     return this.state.phase === "confirm" && consentReady(this.state.plan, this.state.typed);
+  }
+
+  get elevatedState(): ElevatedRetryState | null {
+    return this.state.phase === "result" ? (this.state.elevated ?? null) : null;
+  }
+
+  get canConfirmElevated(): boolean {
+    if (this.state.phase !== "result" || !this.state.elevated?.preview) return false;
+    const hasDanger = elevatedNeedsDangerWord(this.state.summary.needsAdmin.rows, this.state.elevated.preview);
+    return elevatedConfirmReady(this.state.elevated, hasDanger);
   }
 
   private dispatch(action: Action): void {
@@ -92,7 +112,7 @@ export class CleanController {
         }
         this.dispatch({ type: "events", events });
       });
-      this.dispatch({ type: "finished", report });
+      this.dispatch({ type: "finished", report, elevated: initialElevatedState(report.elevated ?? null) });
     } catch (error) {
       this.dispatch({ type: "failed", failure: failureFrom(error) });
     }
@@ -103,6 +123,88 @@ export class CleanController {
     if (state.phase !== "running" || state.cancelling) return;
     this.dispatch({ type: "cancelling" });
     void this.api.cancel(state.runId).catch(() => {});
+  }
+
+  openElevatedConfirm(): void {
+    const state = this.state;
+    if (state.phase !== "result" || !state.elevated) return;
+    const next = openElevatedConfirm(state.elevated);
+    if (next !== state.elevated) this.dispatch({ type: "elevated", elevated: next });
+  }
+
+  cancelElevatedConfirm(): void {
+    const state = this.state;
+    if (state.phase !== "result" || !state.elevated) return;
+    const next = cancelElevatedConfirm(state.elevated);
+    if (next !== state.elevated) this.dispatch({ type: "elevated", elevated: next });
+  }
+
+  typeElevated(text: string): void {
+    const state = this.state;
+    if (state.phase !== "result" || !state.elevated) return;
+    const next = typeElevatedConsent(state.elevated, text);
+    if (next !== state.elevated) this.dispatch({ type: "elevated", elevated: next });
+  }
+
+  async confirmElevated(): Promise<void> {
+    const state = this.state;
+    if (state.phase !== "result" || !state.elevated?.preview) return;
+    const preview = state.elevated.preview;
+    const hasDanger = elevatedNeedsDangerWord(state.summary.needsAdmin.rows, preview);
+    if (!elevatedConfirmReady(state.elevated, hasDanger)) return;
+    if (!this.api.retryElevated) {
+      this.dispatch({
+        type: "elevated",
+        elevated: applyElevatedFailure(state.elevated, { kind: "unsupported" }),
+      });
+      return;
+    }
+    if (this.expiresAt !== null && this.env.now() >= this.expiresAt) {
+      this.dispatch({
+        type: "elevated",
+        elevated: applyElevatedFailure(state.elevated, { kind: "expired" }),
+      });
+      return;
+    }
+    const request: RetryElevatedRequest = {
+      clean_run_id: preview.clean_run_id,
+      confirmed: true,
+      typed_confirmation: hasDanger ? state.elevated.typed : null,
+    };
+    this.dispatch({
+      type: "elevated",
+      elevated: startElevatedRetry(state.elevated, hasDanger),
+    });
+    try {
+      const report = await this.api.retryElevated(request);
+      const current = this.state;
+      if (current.phase !== "result" || !current.elevated) return;
+      this.dispatch({
+        type: "elevated",
+        elevated: applyElevatedReport(current.elevated, report),
+        summary: mergeElevatedIntoResult(current.summary, report, preview),
+      });
+    } catch (error) {
+      const current = this.state;
+      if (current.phase !== "result" || !current.elevated) return;
+      this.dispatch({
+        type: "elevated",
+        elevated: applyElevatedFailure(current.elevated, error),
+      });
+    }
+  }
+
+  cancelElevated(): void {
+    const state = this.state;
+    if (state.phase !== "result" || !state.elevated?.preview || state.elevated.stage !== "running" || state.elevated.cancelling) {
+      return;
+    }
+    const cleanRunId = state.elevated.preview.clean_run_id;
+    this.dispatch({
+      type: "elevated",
+      elevated: markElevatedCancelling(state.elevated),
+    });
+    void this.api.cancelElevated?.(cleanRunId).catch(() => {});
   }
 
   close(): void {
