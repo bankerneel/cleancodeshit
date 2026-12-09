@@ -2,10 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import type { CleanOutcome, ItemInfo, ItemStatus, RunEvent, Totals } from "./events.ts";
 import { LiveClean } from "./clean.ts";
 import { liveRunId, scanLive } from "./live.ts";
-import { gateCatalog, isPresetItem, replayClean, replayScan, sampleDiskFree, sampleDiskTotal } from "./mock.ts";
+import { gateCatalog, replayClean, replayScan, sampleDiskFree, sampleDiskTotal } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
 import { Pile } from "./pile.ts";
 import type { PileEntry } from "./pile.ts";
+import {
+  buildReviewRows, classifyReviewItem, createReviewRow, detectPlatform, presetSelectionIds,
+} from "./review.ts";
+import type { ReasonPlatform, ReviewItemLike, ReviewRow } from "./review.ts";
 import { Terminal } from "./terminal.ts";
 import type { LineClass } from "./terminal.ts";
 import { VirtualList } from "./virtual-list.ts";
@@ -21,29 +25,9 @@ type Run = { id: string; control: AbortController; terminal?: TerminalEvent };
 type Preset = "safe" | "all" | "clear";
 type Tally = { count: number; bytes: number };
 
-interface Item {
-  info: ItemInfo;
-  kind: Kind;
-  path: string | undefined;
-  totals: Totals;
-  status: ItemStatus | "waiting" | "scanning";
-  detail: string | null;
-  outcome?: CleanOutcome;
-  freed?: number | null;
-  held?: number;
-  cleaned?: boolean;
-}
+type Item = ReviewItemLike & { reason: string | null };
 
-type Row = { risk: Kind; count: number } | Item;
-const outcomeLabels: Record<CleanOutcome, string> = {
-  cleaned: "Simulated cleanup", needs_elevation: "Needs admin", skipped: "Skipped",
-  failed: "Failed", cancelled: "Cancelled", dry_run: "Would be cleaned",
-};
-const scanStatusLabels: Record<Item["status"], string> = {
-  waiting: "Waiting", scanning: "Scanning", complete: "Complete", missing: "Not found",
-  unavailable: "Unavailable", incomplete: "Incomplete",
-};
-const kindLabels: Record<Kind, string> = { safe: "safe", caution: "caution", stale: "stale, opt in", danger: "danger" };
+type Row = ReviewRow;
 const shown = new WeakMap<Node, string>();
 const recountDelay = 350;
 const lineBudget = 10;
@@ -93,8 +77,11 @@ export class Desktop {
   readonly pile = new Pile(byId<HTMLCanvasElement>("pile"));
   private readonly terminal = new Terminal(byId("term-log"), byId("term-summary"));
   private readonly items = new Map<string, Item>();
-  private readonly selected = new Set<Item>();
+  // Selection is keyed by item ID, never by row object identity, so recycling
+  // a row view or rebuilding the row list cannot lose or move a selection.
   private readonly selectedIds = new Set<string>();
+  private readonly platform: ReasonPlatform | undefined =
+    detectPlatform(typeof navigator === "undefined" ? undefined : navigator.userAgent);
   private readonly paths = new Map<string, string>();
   private readonly filter = new Set<Kind>(kinds);
   private readonly kindTally: Record<Kind, Tally> = {
@@ -113,7 +100,6 @@ export class Desktop {
   private readonly detailsToggle = byId<HTMLButtonElement>("details-toggle");
   private readonly chips = new Map<Kind, HTMLButtonElement>();
   private phase: Phase = "scan";
-  private rowSerial = 0;
   private serial = 0;
   private run?: Run;
   private scanned = 0;
@@ -130,6 +116,8 @@ export class Desktop {
   private pileIds = new Set<string>();
   private bandWidth = 0;
   private lastCap = 0;
+  private readyCount = 0;
+  private foundCount = 0;
   private measuredTotal = 0;
   private largest: Item | undefined;
   private largestSize = 0;
@@ -261,14 +249,10 @@ export class Desktop {
     button.addEventListener("blur", () => hover(false));
   }
 
-  private presetItem(info: ItemInfo, preset: "safe" | "all"): boolean {
-    return isPresetItem(info, preset, !this.interactive);
-  }
-
   private previews(id: string, preset: "safe" | "all"): boolean {
     const item = this.items.get(id);
     if (item === undefined || item.status !== "complete" || item.cleaned) return false;
-    // The same test as presetItem, read from the cached kind: the pile mark
+    // The same test as the preset selection, read from the cached kind: the pile mark
     // callback runs for every chip on every animated frame.
     if (item.kind !== "safe" && !(preset === "all" && item.kind === "caution")) return false;
     return !this.interactive || item.info.selectable;
@@ -443,11 +427,22 @@ export class Desktop {
     for (const tally of Object.values(this.kindTally)) tally.count = tally.bytes = 0;
     this.safePlan.count = this.safePlan.bytes = this.allPlan.count = this.allPlan.bytes = 0;
     this.measuredTotal = 0;
+    this.readyCount = 0;
+    this.foundCount = 0;
     this.largest = undefined;
     this.largestSize = 0;
     const planOnly = !this.interactive;
     for (const item of this.items.values()) {
       if (item.cleaned) continue;
+      // The review header counts, from the same classification the rows use.
+      // Reason text is not needed here, so the mapping is skipped in this pass.
+      const row = classifyReviewItem(item, {
+        interactive: !planOnly, includeStale: this.includeStale, platform: this.platform, withReason: false,
+      });
+      if (!row.hidden) {
+        this.foundCount++;
+        if (row.cleanable) this.readyCount++;
+      }
       const size = measured(item.totals);
       if (item.status === "complete" && (planOnly || item.info.selectable)) {
         // The presetItem test for both plans, read from the cached kind. Stale
@@ -508,7 +503,10 @@ export class Desktop {
     for (const kind of kinds) setText(byId(`count-${kind}`), String(this.kindTally[kind].count));
     setText(byId("stat-items"), scanning
       ? `${this.scanned}/${this.items.size} checked`
-      : this.items.size ? plural(this.measuredCount(), "item") + " found" : "0 items");
+      : this.phase === "review" && this.items.size
+        ? `${this.readyCount} of ${plural(this.foundCount, "item")} ready to clean`
+        : this.items.size ? plural(this.measuredCount(), "item") + " found" : "0 items");
+    this.safeButton.disabled = this.allButton.disabled = !ready;
     setText(byId("stat-largest"), this.largest
       ? `Largest ${this.largest.info.label} ${formatBytes(measured(this.largest.totals))}`
       : scanning ? "Measuring..." : ready ? "Nothing found" : "No scan yet");
@@ -575,9 +573,15 @@ export class Desktop {
   private toggleStale(): void {
     this.includeStale = this.staleBox.checked;
     if (!this.includeStale) {
-      for (const item of [...this.selected]) if (item.kind === "stale") this.selected.delete(item);
+      for (const item of this.items.values()) if (item.kind === "stale") this.selectedIds.delete(item.info.id);
     }
     this.updateSelection();
+  }
+
+  private selectedItems(): Item[] {
+    const selected: Item[] = [];
+    for (const item of this.items.values()) if (this.selectedIds.has(item.info.id)) selected.push(item);
+    return selected;
   }
 
   /* ---------- run events ---------- */
@@ -591,7 +595,7 @@ export class Desktop {
         case "scan_started": {
           for (const info of event.items) this.items.set(info.id, {
             info, kind: kindOf(info), path: pathFor(this.paths, info.id), totals: { logical_bytes: 0, allocated_bytes: null, entries: 0 },
-            status: "waiting", detail: null,
+            status: "waiting", detail: null, reason: null,
           });
           this.list.setRows([...this.items.values()]);
           this.terminal.write("$ scan", "p");
@@ -686,22 +690,15 @@ export class Desktop {
   };
 
   private reviewRows(): Row[] {
-    const rows: Row[] = [];
-    const groups: Record<Kind, Item[]> = { safe: [], caution: [], stale: [], danger: [] };
-    for (const item of this.items.values()) if (this.filter.has(item.kind)) groups[item.kind].push(item);
-    for (const kind of kinds) {
-      const group = groups[kind];
-      if (!group.length && !this.filter.has(kind)) continue;
-      rows.push({ risk: kind, count: group.length });
-      for (const item of group) rows.push(item);
-    }
-    return rows;
+    return buildReviewRows(this.items.values(), {
+      showKinds: kinds.filter(kind => this.filter.has(kind)),
+      interactive: this.interactive, includeStale: this.includeStale, platform: this.platform,
+    });
   }
 
   private async scan(): Promise<void> {
     if (this.run) return;
     this.items.clear();
-    this.selected.clear();
     this.selectedIds.clear();
     this.dry.checked = true;
     this.typedNeeded = false;
@@ -732,9 +729,14 @@ export class Desktop {
       this.recountTimer = 0;
     }
     if (terminal?.type === "done" && this.live) {
-      // The backend keeps this scan sealed. Ask which items a cleanup can act on.
-      const cleanable = await this.live.load(run.id);
-      for (const item of this.items.values()) item.info.selectable = cleanable.has(item.info.id);
+      // The backend keeps this scan sealed. Ask which items a cleanup can act
+      // on, and why it would skip each other item. The reason is translated
+      // for display in review.ts; the raw text never reaches a row.
+      const plan = await this.live.load(run.id);
+      for (const item of this.items.values()) {
+        item.info.selectable = plan.cleanable.has(item.info.id);
+        item.reason = plan.reasons.get(item.info.id) ?? null;
+      }
     }
     if (terminal?.type === "done") {
       this.setDetails(true);
@@ -764,16 +766,14 @@ export class Desktop {
   }
 
   private preset(preset: Preset): void {
-    this.selected.clear();
+    this.selectedIds.clear();
     if (preset !== "clear") {
-      for (const item of this.items.values()) {
-        if (item.status === "complete" && !item.cleaned && this.presetItem(item.info, preset)) this.selected.add(item);
-      }
+      for (const id of presetSelectionIds(this.items.values(), preset, this.interactive)) this.selectedIds.add(id);
     }
     this.updateSelection();
     this.terminal.write(`$ plan ${preset}`, "p");
     if (preset !== "clear") {
-      const plan = summarizePlan(this.selected);
+      const plan = summarizePlan(this.selectedItems());
       this.terminal.write(`  ${plural(plan.count, "item")}, ${formatBytes(plan.bytes)} measured`, "ok");
       this.terminal.write(this.catalog
         ? "  Simulation only. Danger items are never in a preset."
@@ -783,20 +783,16 @@ export class Desktop {
   }
 
   private updateSelection(): void {
-    this.typedNeeded = false;
-    this.selectedIds.clear();
-    for (const item of this.selected) {
-      if (item.info.risk === "danger" && this.catalog) this.typedNeeded = true;
-      this.selectedIds.add(item.info.id);
-    }
-    const plan = summarizePlan(this.selected);
+    const selected = this.selectedItems();
+    this.typedNeeded = this.catalog !== null && selected.some(item => item.info.risk === "danger");
+    const plan = summarizePlan(selected);
     this.danger.value = "";
     byId("confirmation").hidden = this.phase !== "review" || !this.typedNeeded;
     this.updateConfirmation();
     setText(byId("stat-selected"), `${plural(plan.count, "item")} selected, ${formatBytes(plan.bytes)}`);
     setText(byId("announcer"), `${plural(plan.count, "item")} selected, ${formatBytes(plan.bytes)} estimated`);
     this.applyMark();
-    this.live?.setSelection([...this.selected].map(item => ({
+    this.live?.setSelection(selected.map(item => ({
       id: item.info.id, label: item.info.label, group: item.info.group,
       risk: item.info.risk, bytes: measured(item.totals),
     })));
@@ -804,19 +800,19 @@ export class Desktop {
   }
 
   private updateConfirmation(): void {
-    const plan = summarizePlan(this.selected);
+    const plan = summarizePlan(this.selectedItems());
     const typed = this.danger.value === "yes";
     let text = `${plan.count} selected · ${formatBytes(plan.bytes)} estimated`;
     if (this.typedNeeded) text += typed ? " · yes recorded" : " · danger items need typed yes";
     setText(byId("selection"), text);
     if (!this.catalog) return;
-    this.primary.disabled = !this.selected.size || (this.typedNeeded && !typed);
+    this.primary.disabled = !this.selectedIds.size || (this.typedNeeded && !typed);
     this.primary.textContent = this.dry.checked ? "Preview cleanup" : "Simulate cleanup";
   }
 
   private async clean(): Promise<void> {
     if (!this.catalog || this.run || this.primary.disabled) return;
-    const items = [...this.selected];
+    const items = this.selectedItems();
     const dryRun = this.dry.checked;
     this.done = 0;
     this.freed = 0;
@@ -863,153 +859,19 @@ export class Desktop {
   }
 
   private createRow() {
-    const node = document.createElement("div");
-    node.tabIndex = -1;
-    node.setAttribute("role", "listitem");
-    const risk = document.createElement("strong");
-    const count = document.createElement("span");
-    const check = document.createElement("input");
-    check.type = "checkbox";
-    check.id = `item-${++this.rowSerial}`;
-    const label = document.createElement("label");
-    label.htmlFor = check.id;
-    const tag = document.createElement("span");
-    const name = document.createElement("div");
-    name.className = "item__name";
-    const status = document.createElement("small");
-    name.append(label, status);
-    const value = document.createElement("div");
-    value.className = "value";
-    status.id = `item-status-${this.rowSerial}`;
-    value.id = `item-value-${this.rowSerial}`;
-    check.setAttribute("aria-describedby", `${status.id} ${value.id}`);
-    const logical = document.createElement("div");
-    const allocated = document.createElement("small");
-    value.append(logical, allocated);
-    node.append(risk, count, check, name, tag, value);
-    let row: Row | undefined;
-    let isGroup: boolean | undefined;
-    let phase: Phase | undefined;
-    let totals: Totals | undefined;
-    let outcome: CleanOutcome | undefined;
-    let held: number | undefined;
-    let stale: boolean | undefined;
-    let lastKind: Kind | undefined;
-    let lastLabel = "";
-    let lastStatus = "";
-    let lastStatusTitle = "";
-    let lastLogical = "";
-    let lastAllocated = "";
-    let lastHeld = false;
-    let lastCheckHidden: boolean | undefined;
-    let lastCheckDisabled: boolean | undefined;
-    check.addEventListener("change", () => {
-      if (!row || "risk" in row) return;
-      if (check.checked) this.selected.add(row);
-      else this.selected.delete(row);
-      this.updateSelection();
-    });
-    return {
-      node,
-      update: (updated: Row) => {
-        const rebound = row !== updated;
-        row = updated;
-        if ("risk" in updated) {
-          if (isGroup !== true) {
-            isGroup = true;
-            node.className = "group";
-            risk.hidden = count.hidden = false;
-            check.hidden = name.hidden = tag.hidden = value.hidden = true;
-            lastCheckHidden = true;
-          }
-          if (!rebound) return;
-          risk.className = updated.risk === "stale" ? "stale-kind" : updated.risk;
-          risk.textContent = kindLabels[updated.risk];
-          count.textContent = plural(updated.count, "item");
-          return;
-        }
-        if (isGroup !== false) {
-          isGroup = false;
-          node.className = "item";
-          risk.hidden = count.hidden = true;
-          name.hidden = tag.hidden = value.hidden = false;
-        }
-        if (rebound) {
-          if (lastLabel !== updated.info.label) {
-            lastLabel = updated.info.label;
-            label.title = label.textContent = updated.info.label;
-          }
-          if (lastKind !== updated.kind) {
-            lastKind = updated.kind;
-            tag.className = `tag ${updated.kind === "stale" ? "stale-kind" : updated.kind}`;
-            tag.textContent = kindLabels[updated.kind];
-          }
-        }
-        const selected = this.selected.has(updated);
-        if (check.checked !== selected) check.checked = selected;
-        if (!rebound && phase === this.phase && totals === updated.totals
-            && outcome === updated.outcome && held === updated.held && stale === this.includeStale) return;
-        phase = this.phase;
-        totals = updated.totals;
-        outcome = updated.outcome;
-        held = updated.held;
-        stale = this.includeStale;
-        const hidden = this.phase !== "review";
-        const disabled = (this.interactive && !updated.info.selectable) || updated.status !== "complete"
-          || (updated.kind === "stale" && !this.includeStale);
-        if (lastCheckHidden !== hidden) {
-          lastCheckHidden = hidden;
-          check.hidden = hidden;
-        }
-        if (lastCheckDisabled !== disabled) {
-          lastCheckDisabled = disabled;
-          check.disabled = disabled;
-        }
-        const isHeld = updated.held !== undefined;
-        if (lastHeld !== isHeld) {
-          lastHeld = isHeld;
-          status.classList.toggle("held", isHeld);
-        }
-        let statusText = "";
-        let statusTitle = "";
-        let logicalText = "";
-        let allocatedText = "";
-        if (this.detailed && this.phase !== "result") {
-          const where = updated.path ?? updated.info.group;
-          const text = updated.status === "complete" ? where : scanStatusLabels[updated.status];
-          statusText = statusTitle = updated.detail ? `${text} - ${updated.detail}` : text;
-          if (hasMeasurement(updated)) {
-            logicalText = `${formatBytes(updated.totals.logical_bytes)} logical`;
-            allocatedText = `${formatBytes(updated.totals.allocated_bytes)} allocated`;
-          }
-        } else if (this.phase === "result") {
-          statusText = updated.held !== undefined ? `Needs admin · ${formatBytes(updated.held)} held`
-            : updated.outcome ? outcomeLabels[updated.outcome] : "Pending when stopped";
-          logicalText = updated.outcome === "dry_run" ? formatBytes(measured(updated.totals)) + " est."
-            : updated.outcome ? formatBytes(updated.freed) : "…";
-        } else {
-          statusText = statusTitle = updated.detail ?? (updated.status === "waiting" ? "Waiting" : updated.status === "scanning"
-            ? "Scanning" : updated.status === "complete" ? (updated.path ?? updated.info.group) : updated.status);
-          logicalText = updated.status === "waiting" ? "…" : updated.status === "unavailable" ? "" : formatBytes(measured(updated.totals));
-        }
-        if (lastStatus !== statusText) {
-          lastStatus = statusText;
-          status.textContent = statusText;
-        }
-        if (lastStatusTitle !== statusTitle) {
-          lastStatusTitle = statusTitle;
-          status.title = statusTitle;
-        }
-        if (lastLogical !== logicalText) {
-          lastLogical = logicalText;
-          logical.textContent = logicalText;
-        }
-        if (lastAllocated !== allocatedText) {
-          lastAllocated = allocatedText;
-          allocated.textContent = allocatedText;
-        }
+    return createReviewRow({
+      phase: () => this.phase,
+      detailed: this.detailed,
+      interactive: () => this.interactive,
+      includeStale: () => this.includeStale,
+      platform: this.platform,
+      isSelected: item => this.selectedIds.has(item.info.id),
+      onToggle: (item, checked) => {
+        if (checked) this.selectedIds.add(item.info.id);
+        else this.selectedIds.delete(item.info.id);
+        this.updateSelection();
       },
-    };
+    });
   }
 }
 
