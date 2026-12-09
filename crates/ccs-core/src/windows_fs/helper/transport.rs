@@ -447,15 +447,15 @@ pub(super) fn launch(
     Ok((statuses, true, Some(outcome)))
 }
 
-/// Whether a helper exit code can belong to the terminal outcome it sent.
-/// The helper exits 0 only on full success and 1 on any refusal or
-/// incomplete/cancelled/expired return, so a completed loop may exit 0
-/// (every entry removed) or 1 (some entries refused, reported per entry),
-/// while cancelled and expired always exit 1. Any other code (usage errors,
-/// crashes, still-active) contradicts the reported outcome.
+/// Whether a helper exit code exactly agrees with the terminal outcome it
+/// sent. The helper exits 0 only when its run returned Ok (completed with
+/// every entry removed) and 1 on any error return (incomplete, cancelled,
+/// or expired consent). A Completed terminal with exit 1, any other code,
+/// or a still-active process therefore contradicts the report and is
+/// treated as outcome unknown by the caller.
 fn terminal_exit_consistent(outcome: TerminalOutcome, code: u32) -> bool {
     match outcome {
-        TerminalOutcome::Completed => code <= 1,
+        TerminalOutcome::Completed => code == 0,
         TerminalOutcome::Cancelled | TerminalOutcome::Expired => code == 1,
     }
 }
@@ -1418,17 +1418,19 @@ mod tests {
 
     #[test]
     fn terminal_outcome_must_match_helper_exit_status() {
-        // Completed may exit 0 (all removed) or 1 (incomplete, per-entry
-        // refusals already reported exactly).
+        // Exact agreement only: Completed pairs with exit 0 (full success),
+        // cancelled/expired pair with exit 1 (the helper's error return).
+        // Every other combination is inconsistent and must surface as
+        // outcome unknown, never as success.
         assert!(terminal_exit_consistent(TerminalOutcome::Completed, 0));
-        assert!(terminal_exit_consistent(TerminalOutcome::Completed, 1));
+        assert!(!terminal_exit_consistent(TerminalOutcome::Completed, 1));
         assert!(!terminal_exit_consistent(TerminalOutcome::Completed, 2));
         assert!(!terminal_exit_consistent(TerminalOutcome::Completed, 259));
-        // Cancelled and expired always return an error from the helper.
         assert!(terminal_exit_consistent(TerminalOutcome::Cancelled, 1));
         assert!(terminal_exit_consistent(TerminalOutcome::Expired, 1));
         assert!(!terminal_exit_consistent(TerminalOutcome::Cancelled, 0));
         assert!(!terminal_exit_consistent(TerminalOutcome::Expired, 0));
+        assert!(!terminal_exit_consistent(TerminalOutcome::Cancelled, 2));
         assert!(!terminal_exit_consistent(TerminalOutcome::Expired, 2));
     }
 
