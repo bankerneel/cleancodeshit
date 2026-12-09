@@ -582,6 +582,7 @@ fn dialog_summary_formats_requester_verified_bytes_and_all_paths() {
         total_bytes: 3 * 1024 * 1024,
         all_paths,
         remaining_secs: 900,
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(900),
     };
     let header = dialog::format_confirmation_header(&summary);
     assert!(header.contains(r"TESTPC\alice (S-1-5-21-1)"), "{header}");
@@ -664,17 +665,11 @@ fn production_helper_trust_requires_program_files_and_cross_account_fails_closed
 
 #[test]
 fn deadline_expiry_during_confirmation_refuses_before_deletion() {
-    let target = selected(
-        "bun",
-        &[".bun", "install", "cache", "sample.bin"],
-        EntryKind::File,
-    );
-    let start = unix_now().unwrap();
-    let targets = vec![target];
-    let consent = Consent::for_test(&["bun"], &targets, start, start);
+    let start_mono = std::time::Instant::now();
+    let deadline = start_mono + std::time::Duration::from_secs(60);
+    let mono = std::sync::Mutex::new(start_mono);
+    let mono_ref = &mono;
     let principal = transport::current_principal().unwrap();
-    let clock = std::sync::atomic::AtomicU64::new(start);
-    let clock_ref = &clock;
     let endpoint = transport::new_endpoint(&principal.sid).unwrap();
     let ep_server = endpoint.clone();
     let summary = ConfirmationSummary {
@@ -682,26 +677,21 @@ fn deadline_expiry_during_confirmation_refuses_before_deletion() {
         entry_count: 1,
         total_bytes: 7,
         all_paths: vec![r"C:\Users\alice\.bun\install\cache\sample.bin".to_owned()],
-        remaining_secs: MAX_SNAPSHOT_AGE.as_secs(),
+        remaining_secs: 60,
+        deadline,
     };
-    let targets_server = targets;
     let summary_server = summary;
-    let consent_server = consent;
 
     std::thread::scope(|scope| {
         let server = scope.spawn(move || {
             let channel = transport::accept_test_channel(&ep_server, &principal.sid);
             request_confirmation(
-                &consent_server,
-                &targets_server,
+                deadline,
                 &summary_server,
                 &channel,
-                &|| Ok(clock_ref.load(std::sync::atomic::Ordering::SeqCst)),
+                &|| *mono_ref.lock().unwrap(),
                 |_summary| {
-                    clock_ref.store(
-                        start + MAX_SNAPSHOT_AGE.as_secs() + 10,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                    *mono_ref.lock().unwrap() = deadline + std::time::Duration::from_secs(1);
                     Ok(true)
                 },
             )
@@ -882,6 +872,7 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
         fail_set_text_for: Option<i32>,
         reported_paths_len: Option<usize>,
         fail_timer: bool,
+        now: Cell<std::time::Instant>,
         ended_with: RefCell<Vec<isize>>,
         timer_killed: Cell<bool>,
     }
@@ -912,14 +903,21 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
         fn end_dialog(&self, result: isize) {
             self.ended_with.borrow_mut().push(result);
         }
+
+        fn monotonic_now(&self) -> std::time::Instant {
+            self.now.get()
+        }
     }
 
+    let base_now = std::time::Instant::now();
+    let deadline = base_now + std::time::Duration::from_secs(600);
     let summary = ConfirmationSummary {
         requester: "TEST\\alice".to_owned(),
         entry_count: 1,
         total_bytes: 128,
         all_paths: vec![r"C:\Users\alice\.bun\install\cache\blocked.bin".to_owned()],
         remaining_secs: 600,
+        deadline,
     };
     let expected_len = super::dialog::format_confirmation_paths(&summary)
         .encode_utf16()
@@ -931,6 +929,7 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
             fail_set_text_for: None,
             reported_paths_len: Some(expected_len),
             fail_timer: false,
+            now: Cell::new(base_now),
             ended_with: RefCell::new(Vec::new()),
             timer_killed: Cell::new(false),
         },
@@ -939,6 +938,7 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
             fail_set_text_for: Some(super::dialog::ID_PATHS),
             reported_paths_len: Some(expected_len),
             fail_timer: false,
+            now: Cell::new(base_now),
             ended_with: RefCell::new(Vec::new()),
             timer_killed: Cell::new(false),
         },
@@ -947,6 +947,7 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
             fail_set_text_for: None,
             reported_paths_len: Some(expected_len.saturating_sub(1)),
             fail_timer: false,
+            now: Cell::new(base_now),
             ended_with: RefCell::new(Vec::new()),
             timer_killed: Cell::new(false),
         },
@@ -955,13 +956,14 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
             fail_set_text_for: None,
             reported_paths_len: Some(expected_len),
             fail_timer: true,
+            now: Cell::new(base_now),
             ended_with: RefCell::new(Vec::new()),
             timer_killed: Cell::new(false),
         },
     ];
 
     for ops in &failure_cases {
-        let state = super::dialog::DialogState::from_summary(&summary);
+        let state = super::dialog::DialogState::from_summary_at(&summary, base_now);
         assert!(!state.handle_init(ops));
         assert!(state.init_failed.get());
         assert!(!state.initialized.get());
@@ -996,10 +998,11 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
         fail_set_text_for: None,
         reported_paths_len: Some(expected_len),
         fail_timer: false,
+        now: Cell::new(base_now),
         ended_with: RefCell::new(Vec::new()),
         timer_killed: Cell::new(false),
     };
-    let expired_state = super::dialog::DialogState::from_summary(&summary);
+    let expired_state = super::dialog::DialogState::from_summary_at(&summary, base_now);
     assert!(expired_state.handle_init(&ok_ops));
     expired_state.handle_timer(&ok_ops);
     assert!(expired_state.handle_command(IDOK, &ok_ops));
@@ -1017,16 +1020,49 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
         Err(HelperError::Consent(_))
     ));
 
+    // Monotonic deadline expiry blocks Delete (IDOK) immediately even before WM_TIMER fires.
+    let mono_expired_ops = FakeDialogOps {
+        missing_control: None,
+        fail_set_text_for: None,
+        reported_paths_len: Some(expected_len),
+        fail_timer: false,
+        now: Cell::new(base_now),
+        ended_with: RefCell::new(Vec::new()),
+        timer_killed: Cell::new(false),
+    };
+    let mono_state = super::dialog::DialogState::from_summary_at(&summary, base_now);
+    assert!(mono_state.handle_init(&mono_expired_ops));
+    mono_expired_ops
+        .now
+        .set(deadline + std::time::Duration::from_millis(1));
+    assert!(mono_state.handle_command(IDOK, &mono_expired_ops));
+    assert!(mono_state.expired.get());
+    assert!(mono_expired_ops.timer_killed.get());
+    assert_eq!(
+        mono_expired_ops.ended_with.borrow().last().copied(),
+        Some(IDCANCEL as isize)
+    );
+    assert!(matches!(
+        super::dialog::resolve_dialog_outcome(
+            mono_state.initialized.get(),
+            mono_state.init_failed.get(),
+            mono_state.expired.get(),
+            IDOK as isize,
+        ),
+        Err(HelperError::Consent(_))
+    ));
+
     // Clean init + IDOK returns Ok(true); IDCANCEL returns Ok(false).
     let happy_ops = FakeDialogOps {
         missing_control: None,
         fail_set_text_for: None,
         reported_paths_len: Some(expected_len),
         fail_timer: false,
+        now: Cell::new(base_now),
         ended_with: RefCell::new(Vec::new()),
         timer_killed: Cell::new(false),
     };
-    let ready = super::dialog::DialogState::from_summary(&summary);
+    let ready = super::dialog::DialogState::from_summary_at(&summary, base_now);
     assert!(ready.handle_init(&happy_ops));
     assert!(ready.handle_command(IDOK, &happy_ops));
     assert_eq!(happy_ops.ended_with.borrow().as_slice(), &[IDOK as isize]);

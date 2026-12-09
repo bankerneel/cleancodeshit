@@ -122,12 +122,8 @@ impl PipeChannel {
             )
         };
         if ok == 0 {
-            let code = io::Error::last_os_error().raw_os_error().map(|c| c as u32);
-            return if matches!(code, Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)) {
-                PollStop::ChannelLost
-            } else {
-                PollStop::Continue
-            };
+            // Treat any failed cancellation poll as a lost channel / stop cleanly.
+            return PollStop::ChannelLost;
         }
         if avail > 0 {
             PollStop::Cancelled
@@ -1434,5 +1430,14 @@ mod tests {
         assert!(!terminal_exit_consistent(TerminalOutcome::Cancelled, 0));
         assert!(!terminal_exit_consistent(TerminalOutcome::Expired, 0));
         assert!(!terminal_exit_consistent(TerminalOutcome::Expired, 2));
+    }
+
+    #[test]
+    fn failed_cancellation_poll_is_treated_as_channel_lost_stop() {
+        let non_pipe = tempfile::tempfile().unwrap();
+        let channel = PipeChannel {
+            pipe: OwnedHandle::from(non_pipe),
+        };
+        assert_eq!(channel.poll_stop(), PollStop::ChannelLost);
     }
 }

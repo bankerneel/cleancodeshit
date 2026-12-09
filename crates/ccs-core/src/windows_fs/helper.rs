@@ -221,6 +221,7 @@ struct Accepted {
     home: WindowsHome,
     manifest: Manifest,
     _lock: ElevatedCleanLock,
+    deadline: Instant,
 }
 
 pub(crate) fn verify_launcher_trust() -> HelperResult<()> {
@@ -267,12 +268,13 @@ pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
                 return Err(error);
             }
         };
-        execute_with_confirmer_at_clock(
+        execute_with_confirmer_at_deadline(
             &accepted.home,
             &accepted.manifest,
             &principal.token,
             channel,
-            &consent::unix_now,
+            accepted.deadline,
+            &Instant::now,
             dialog::default_confirmer,
         )
     })
@@ -300,7 +302,9 @@ fn admit(
     // Digest, timestamps, and single-use nonce enforce IPC manifest integrity,
     // freshness, and replay resistance; deletion authorization happens only
     // after full validation via the administrator confirmation dialog below.
-    manifest.consent.check(now, &manifest.targets)?;
+    let deadline = manifest
+        .consent
+        .monotonic_deadline(now, Instant::now(), &manifest.targets)?;
     let lock = home
         .lock_cleanup_elevated(&principal.sid, None)
         .map_err(|error| match error {
@@ -315,6 +319,7 @@ fn admit(
         home,
         manifest,
         _lock: lock,
+        deadline,
     })
 }
 
@@ -329,12 +334,18 @@ fn execute_with_confirmer<F>(
 where
     F: FnMut(&ConfirmationSummary) -> HelperResult<bool>,
 {
-    execute_with_confirmer_at_clock(
+    let deadline = manifest.consent.monotonic_deadline(
+        consent::unix_now()?,
+        Instant::now(),
+        &manifest.targets,
+    )?;
+    execute_with_confirmer_at_deadline(
         home,
         manifest,
         client_token,
         channel,
-        &consent::unix_now,
+        deadline,
+        &Instant::now,
         confirmer,
     )
 }
@@ -377,12 +388,13 @@ fn send_remaining_with_default(
     Ok(())
 }
 
-fn execute_with_confirmer_at_clock<F>(
+fn execute_with_confirmer_at_deadline<F>(
     home: &WindowsHome,
     manifest: &Manifest,
     client_token: &OwnedHandle,
     channel: &transport::PipeChannel,
-    now_fn: &dyn Fn() -> HelperResult<u64>,
+    deadline: Instant,
+    mono_now: &dyn Fn() -> Instant,
     confirmer: F,
 ) -> HelperResult<()>
 where
@@ -407,6 +419,13 @@ where
             }
             PollStop::ChannelLost => return Err(HelperError::Cancelled),
         }
+        if mono_now() > deadline {
+            let err = HelperError::Consent("the consent record has expired; scan again");
+            let _ = channel.send(&Message::Refused {
+                reason: Refusal::Consent,
+            });
+            return Err(err);
+        }
         match validate_one(home, target, client_token) {
             Ok((_logical_bytes, estimated_reclaimed)) => {
                 validated_count += 1;
@@ -424,35 +443,24 @@ where
     }
 
     if validated_count > 0 {
-        let now_before = now_fn()?;
-        if let Err(error) = manifest.consent.check(now_before, &manifest.targets) {
-            let _ = channel.send(&Message::Refused {
-                reason: classify_admission_refusal(&error),
-            });
-            return Err(error);
-        }
-        let Some(remaining_secs) = manifest.consent.remaining_secs(now_before) else {
+        let now_before = mono_now();
+        if now_before > deadline {
             let err = HelperError::Consent("the consent record has expired; scan again");
             let _ = channel.send(&Message::Refused {
                 reason: Refusal::Consent,
             });
             return Err(err);
-        };
+        }
+        let remaining_secs = deadline.saturating_duration_since(now_before).as_secs();
         let summary = ConfirmationSummary {
             requester,
             entry_count: validated_count,
             total_bytes: validated_total_bytes,
             all_paths,
             remaining_secs,
+            deadline,
         };
-        request_confirmation(
-            &manifest.consent,
-            &manifest.targets,
-            &summary,
-            channel,
-            now_fn,
-            confirmer,
-        )?;
+        request_confirmation(deadline, &summary, channel, mono_now, confirmer)?;
     }
 
     if !channel.send(&Message::Accepted) {
@@ -463,11 +471,7 @@ where
     let mut cancelled = false;
     let mut expired = false;
     let stop_check = || !matches!(channel.poll_stop(), PollStop::Continue);
-    let expired_check = || {
-        now_fn()
-            .map(|now| manifest.consent.deadline_expired(now))
-            .unwrap_or(true)
-    };
+    let expired_check = || mono_now() > deadline;
     for (index, target) in manifest.targets.iter().enumerate() {
         let outcome = if let Some(refused) = pre_refused[index].take() {
             all_removed = false;
@@ -538,8 +542,12 @@ where
     if !expired && !cancelled {
         if expired_check() {
             expired = true;
-        } else if matches!(channel.poll_stop(), PollStop::Cancelled) {
-            cancelled = true;
+        } else {
+            match channel.poll_stop() {
+                PollStop::Continue => {}
+                PollStop::Cancelled => cancelled = true,
+                PollStop::ChannelLost => return Err(HelperError::Cancelled),
+            }
         }
     }
     let terminal = if expired {
@@ -564,16 +572,22 @@ where
 }
 
 fn request_confirmation<F>(
-    consent: &Consent,
-    targets: &[SelectedEntry],
+    deadline: Instant,
     summary: &ConfirmationSummary,
     channel: &transport::PipeChannel,
-    now_fn: &dyn Fn() -> HelperResult<u64>,
+    mono_now: &dyn Fn() -> Instant,
     mut confirmer: F,
 ) -> HelperResult<()>
 where
     F: FnMut(&ConfirmationSummary) -> HelperResult<bool>,
 {
+    if mono_now() > deadline {
+        let err = HelperError::Consent("the consent record has expired; scan again");
+        let _ = channel.send(&Message::Refused {
+            reason: Refusal::Consent,
+        });
+        return Err(err);
+    }
     if !channel.send(&Message::Confirming) {
         return Err(HelperError::Cancelled);
     }
@@ -592,13 +606,14 @@ where
         });
         return Err(HelperError::ConsentCancelled);
     }
-    // Re-check the 30-minute snapshot/consent deadline after the native
-    // dialog closes so an expired dialog confirmation never deletes entries.
-    if let Err(error) = consent.check(now_fn()?, targets) {
+    // Re-check the single monotonic 30-minute deadline after confirmation
+    // closes so a stale approval never reaches disposition.
+    if mono_now() > deadline {
+        let err = HelperError::Consent("the consent record has expired; scan again");
         let _ = channel.send(&Message::Refused {
-            reason: classify_admission_refusal(&error),
+            reason: Refusal::Consent,
         });
-        return Err(error);
+        return Err(err);
     }
     Ok(())
 }

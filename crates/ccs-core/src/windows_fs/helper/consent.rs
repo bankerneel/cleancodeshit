@@ -12,7 +12,7 @@
 //! `NotElevatedWork` validation.
 
 use std::collections::HashSet;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -219,11 +219,21 @@ impl Consent {
         Some(cap.saturating_sub(since_scan.max(since_confirm)))
     }
 
-    pub(super) fn deadline_expired(&self, now: u64) -> bool {
-        let cap = MAX_SNAPSHOT_AGE.as_secs();
-        now.saturating_sub(self.scanned_at) > cap
-            || now.saturating_sub(self.confirmed_at) > cap
-            || self.confirmed_at.saturating_sub(self.scanned_at) > cap
+    /// Computes a single monotonic `Instant` deadline from the consent record at
+    /// admission time so subsequent clock jumps cannot extend approval lifetime.
+    pub(super) fn monotonic_deadline(
+        &self,
+        admit_unix: u64,
+        admit_mono: Instant,
+        targets: &[SelectedEntry],
+    ) -> HelperResult<Instant> {
+        self.check(admit_unix, targets)?;
+        let remaining = self
+            .remaining_secs(admit_unix)
+            .ok_or_else(|| refused("the consent record has expired; scan again"))?;
+        admit_mono
+            .checked_add(Duration::from_secs(remaining))
+            .ok_or_else(|| refused("the consent record has expired; scan again"))
     }
 
     pub(super) fn check(&self, now: u64, targets: &[SelectedEntry]) -> HelperResult<()> {
@@ -235,7 +245,7 @@ impl Consent {
         if self.confirmed_at < self.scanned_at {
             return Err(refused("the consent predates the scan it names"));
         }
-        if self.deadline_expired(now) {
+        if self.remaining_secs(now).is_none() {
             return Err(refused("the consent record has expired; scan again"));
         }
         if targets

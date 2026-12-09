@@ -15,6 +15,7 @@ use std::cell::Cell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -42,6 +43,7 @@ pub(super) struct ConfirmationSummary {
     pub total_bytes: u64,
     pub all_paths: Vec<String>,
     pub remaining_secs: u64,
+    pub deadline: Instant,
 }
 
 pub(super) fn format_iec_bytes(bytes: u64) -> String {
@@ -245,6 +247,7 @@ pub(super) struct DialogState {
     paths: Vec<u16>,
     footer: Vec<u16>,
     expected_paths_len: usize,
+    deadline: Instant,
     deadline_ms: u32,
     pub(super) initialized: Cell<bool>,
     pub(super) init_failed: Cell<bool>,
@@ -259,6 +262,7 @@ pub(super) trait DialogOps {
     fn start_deadline_timer(&self, deadline_ms: u32) -> bool;
     fn kill_deadline_timer(&self);
     fn end_dialog(&self, result: isize);
+    fn monotonic_now(&self) -> Instant;
 }
 
 struct Win32DialogOps {
@@ -312,21 +316,28 @@ impl DialogOps for Win32DialogOps {
             EndDialog(self.hwnd, result);
         }
     }
+
+    fn monotonic_now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 impl DialogState {
-    pub(super) fn from_summary(summary: &ConfirmationSummary) -> Self {
+    pub(super) fn from_summary_at(summary: &ConfirmationSummary, now: Instant) -> Self {
         let paths = wide_nul(&format_confirmation_paths(summary));
         let expected_paths_len = paths.len().saturating_sub(1);
-        let deadline_ms = summary
-            .remaining_secs
-            .saturating_mul(1000)
-            .min(i32::MAX as u64) as u32;
+        let remaining = summary.deadline.saturating_duration_since(now);
+        let deadline_ms = if remaining.is_zero() {
+            0
+        } else {
+            remaining.as_millis().clamp(1, i32::MAX as u128) as u32
+        };
         Self {
             header: wide_nul(&format_confirmation_header(summary)),
             paths,
             footer: wide_nul(&format_confirmation_footer(summary)),
             expected_paths_len,
+            deadline: summary.deadline,
             deadline_ms,
             initialized: Cell::new(false),
             init_failed: Cell::new(false),
@@ -335,8 +346,12 @@ impl DialogState {
     }
 
     pub(super) fn handle_init(&self, ops: &impl DialogOps) -> bool {
-        if self.deadline_ms == 0
-            || !ops.has_control(ID_HEADER)
+        if self.deadline_ms == 0 || ops.monotonic_now() > self.deadline {
+            self.expired.set(true);
+            self.fail_init(ops);
+            return false;
+        }
+        if !ops.has_control(ID_HEADER)
             || !ops.has_control(ID_PATHS)
             || !ops.has_control(ID_FOOTER)
             || !ops.set_item_text(ID_HEADER, &self.header)
@@ -374,6 +389,11 @@ impl DialogState {
     pub(super) fn handle_command(&self, control_id: i32, ops: &impl DialogOps) -> bool {
         if control_id == IDOK {
             ops.kill_deadline_timer();
+            if ops.monotonic_now() > self.deadline {
+                self.expired.set(true);
+                ops.end_dialog(IDCANCEL as isize);
+                return true;
+            }
             let result = if self.can_confirm() { IDOK } else { IDCANCEL };
             ops.end_dialog(result as isize);
             return true;
@@ -476,13 +496,14 @@ unsafe extern "system" fn confirm_dialog_proc(
 }
 
 pub(super) fn native_confirm_dialog(summary: &ConfirmationSummary) -> HelperResult<bool> {
-    if summary.remaining_secs == 0 {
+    let now = Instant::now();
+    if summary.remaining_secs == 0 || now > summary.deadline {
         return Err(HelperError::Consent(
             "the consent record has expired; scan again",
         ));
     }
     let template = DialogTemplateBuilder::build_confirmation_template();
-    let state = DialogState::from_summary(summary);
+    let state = DialogState::from_summary_at(summary, now);
     // SAFETY: `template` is DWORD-aligned DLGTEMPLATE storage, `hwndParent` is
     // null (unowned), and `state` outlives the synchronous modal loop.
     let choice = unsafe {
@@ -494,17 +515,18 @@ pub(super) fn native_confirm_dialog(summary: &ConfirmationSummary) -> HelperResu
             (&state as *const DialogState) as LPARAM,
         )
     };
+    let timed_out = state.expired.get() || Instant::now() > state.deadline;
     resolve_dialog_outcome(
         state.initialized.get(),
         state.init_failed.get(),
-        state.expired.get(),
+        timed_out,
         choice,
     )
 }
 
 #[cfg(all(feature = "ci-autoconfirm", debug_assertions))]
 pub(super) fn default_confirmer(summary: &ConfirmationSummary) -> HelperResult<bool> {
-    if summary.remaining_secs == 0 {
+    if summary.remaining_secs == 0 || Instant::now() > summary.deadline {
         return Err(HelperError::Consent(
             "the consent record has expired; scan again",
         ));
