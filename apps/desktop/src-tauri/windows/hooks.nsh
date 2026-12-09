@@ -545,9 +545,21 @@ Var CCSLogHandle
       !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "${FAIL_MODE}"
       !insertmacro CCS_LOG_STAGE "stage validate-existing: ancestors validated"
       ${If} $ExistingUninstallString != ""
-        !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" 0x00020080 0 "${FAIL_MODE}"
-        !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
-        !insertmacro CCS_CLOSE_HANDLE $R1
+        ; A present uninstaller must pass handle verification before stock
+        ; maintenance may execute it. An absent one cannot run at all, so a
+        ; leftover uninstall registration with no install directory falls
+        ; through to the reinstall path instead of blocking recovery.
+        !insertmacro CCS_GET_FILE_ATTRS "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe"
+        ${If} $0 <> -1
+          !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" 0x00020080 0 "${FAIL_MODE}"
+          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+          !insertmacro CCS_CLOSE_HANDLE $R1
+        ${ElseIf} $1 <> 2
+        ${AndIf} $1 <> 3
+          !insertmacro CCS_FAIL "${FAIL_MODE}" "Inaccessible registered uninstaller during maintenance validation."
+        ${Else}
+          !insertmacro CCS_LOG_STAGE "stage validate-existing: registered uninstaller absent, nothing to execute"
+        ${EndIf}
       ${EndIf}
       !insertmacro CCS_GET_FILE_ATTRS "$INSTDIR"
       ${If} $0 <> -1

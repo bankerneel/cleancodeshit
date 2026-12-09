@@ -186,6 +186,10 @@ function verifyStatic() {
     validateExistingBody.includes("UninstallString") && validateExistingBody.includes("CCS_VALIDATE_EXISTING_TREE"),
     "existing-install validation must verify registered uninstall command and prior tree before execution",
   );
+  need(
+    validateExistingBody.includes("registered uninstaller absent"),
+    "existing-install validation must tolerate a leftover registration whose uninstaller file is absent",
+  );
   need(preInstallBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "PREINSTALL must require AllUsers mode");
   need(preInstallBody.includes('${If} $INSTDIR == "$PROGRAMFILES64\\${PRODUCTNAME}"'), "PREINSTALL must validate exact Program Files root");
   need(
