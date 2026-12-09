@@ -89,7 +89,7 @@ load test_helper
     '#!/usr/bin/env bash' \
     'printf "%s\n" invoked >> "${CCS_FAKE_GIT_MARKER:-/dev/null}"' \
     'exit 99' > "$CASE_ROOT/usr/bin/git"
-  chmod +x -- "$CASE_ROOT/usr/bin/git"
+  chmod +x "$CASE_ROOT/usr/bin/git"
   export CCS_FAKE_UNAME=Darwin CCS_FAKE_XCODE_SELECT=fail
   export CCS_FAKE_GIT_MARKER="$CASE_ROOT/git-invoked"
   export PATH="$CASE_ROOT/usr/bin:$PATH"
@@ -114,7 +114,7 @@ load test_helper
     '  esac' \
     'done' \
     'exit 99' > "$CASE_ROOT/homebrew/bin/git"
-  chmod +x -- "$CASE_ROOT/homebrew/bin/git"
+  chmod +x "$CASE_ROOT/homebrew/bin/git"
   export CCS_FAKE_UNAME=Darwin CCS_FAKE_XCODE_SELECT=fail
   export CCS_FAKE_GIT_MARKER="$CASE_ROOT/git-invoked"
   export PATH="$CASE_ROOT/homebrew/bin:$PATH"
