@@ -63,3 +63,45 @@ if [[ ${CCS_UNIX_IMMUTABLE:-} == 1 ]]; then
     run_fixture unix_fs::tests::hosted_immutable_file_is_refused
     test "$(cat "$CCS_UNIX_FIXTURE_HOME/immutable")" = data
 fi
+
+bun_cache="$CCS_UNIX_FIXTURE_HOME/.bun/install/cache"
+mkdir -p -- "$bun_cache/.git" "$bun_cache/mounted"
+awk 'BEGIN { s=""; for (i=0;i<64;i++) s=s "aaaaaaaa"; for (i=0;i<16;i++) printf "%s", s }' > "$bun_cache/plain.bin"
+cp -- "$space/data" "$CCS_UNIX_FIXTURE_HOME/.bun/install/keep.txt"
+printf '[core]' > "$bun_cache/.git/config"
+cp -- "$space/data" "$bun_cache/image.iso"
+sudo -n install -d -m 0755 "$bun_cache/root-owned"
+sudo -n install -m 0644 "$space/data" "$bun_cache/root-owned/file"
+
+case $(uname -s) in
+    Linux)
+        sudo -n mount --bind "$space/bind-source" "$bun_cache/mounted"
+        if [[ ${CCS_UNIX_IMMUTABLE:-} == 1 ]]; then
+            cp -- "$space/data" "$bun_cache/immutable"
+            sudo -n chattr +i "$bun_cache/immutable"
+        fi
+        ;;
+    Darwin)
+        hdiutil create -size 16m -fs HFS+ -volname CCSBunFixture "$space/bun-fixture.dmg"
+        hdiutil attach -nobrowse -mountpoint "$bun_cache/mounted" "$space/bun-fixture.dmg"
+        trap 'hdiutil detach "$bun_cache/mounted" || true; hdiutil detach "$CCS_UNIX_FIXTURE_HOME/mounted" || true' EXIT
+        cp -- "$space/data" "$bun_cache/mounted/keep"
+        cp -- "$space/data" "$bun_cache/disk.dmg"
+        cp -- "$space/data" "$bun_cache/immutable"
+        chflags uchg "$bun_cache/immutable"
+        ;;
+esac
+
+run_fixture live::unix::tests::hosted_live_clean_enforces_mounts_permissions_immutable_and_protections
+test ! -e "$bun_cache/plain.bin"
+test "$(cat "$CCS_UNIX_FIXTURE_HOME/.bun/install/keep.txt")" = data
+test "$(cat "$bun_cache/.git/config")" = '[core]'
+test "$(cat "$bun_cache/image.iso")" = data
+test "$(cat "$bun_cache/mounted/keep")" = data
+test "$(cat "$bun_cache/root-owned/file")" = data
+if [[ $(uname -s) == Darwin ]]; then
+    test "$(cat "$bun_cache/disk.dmg")" = data
+fi
+if [[ ${CCS_UNIX_IMMUTABLE:-} == 1 ]]; then
+    test "$(cat "$bun_cache/immutable")" = data
+fi

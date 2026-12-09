@@ -788,3 +788,6 @@ fn metadata(stat: &fs::Stat, birth: Option<BirthTime>) -> Result<EntryMetadata> 
 fn directory_identity(stat: &fs::Stat) -> Result<FileIdentity> {
     Ok(metadata(stat, None)?.identity)
 }
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use sys::{set_user_flags, user_flags};

@@ -962,15 +962,240 @@ impl ItemState {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
     use super::*;
+    use crate::Platform;
     use crate::live;
     use crate::run::{
-        CleanRequest, Confirmation, ScanRequest, ScanSnapshot, Selection, complete_run,
+        CleanRequest, CleanResult, Confirmation, Event, ItemStatus, ScanRequest, ScanSnapshot,
+        Selection, complete_run,
     };
-    use crate::scan::scan_in_fixture;
+    use crate::scan::{current_platform, scan_in_fixture};
+
+    const SENTINEL: &[u8] = b"outside-sentinel";
+
+    struct Fixture {
+        _temp: TempDir,
+        home: PathBuf,
+        outside: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let home = root.join("fake-home");
+            let outside = root.join("outside");
+            fs::create_dir(&home).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("sentinel.txt"), SENTINEL).unwrap();
+            Self {
+                _temp: temp,
+                home,
+                outside,
+            }
+        }
+
+        fn path(&self, relative: &str) -> PathBuf {
+            self.home.join(relative)
+        }
+
+        fn write(&self, relative: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.path(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&path, bytes).unwrap();
+            path
+        }
+
+        fn assert_gone(&self, relative: &str) {
+            let path = self.path(relative);
+            assert!(
+                matches!(
+                    fs::symlink_metadata(&path),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound
+                ),
+                "{relative} should have been removed"
+            );
+        }
+
+        fn assert_intact(&self, relative: &str, expected: &[u8]) {
+            assert_eq!(
+                fs::read(self.path(relative)).unwrap(),
+                expected,
+                "{relative} content changed"
+            );
+        }
+
+        fn assert_sentinel(&self) {
+            assert_eq!(
+                fs::read(self.outside.join("sentinel.txt")).unwrap(),
+                SENTINEL,
+                "the sentinel outside the approved home changed"
+            );
+        }
+
+        fn scan(&self, ids: &[&str]) -> ScanSnapshot {
+            scan_in_fixture(
+                &self.home,
+                ScanRequest {
+                    run_id: "scan-1".to_owned(),
+                    item_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+                    workers: Some(1),
+                },
+                &mut |_| {},
+                &CancellationToken::default(),
+            )
+            .unwrap()
+        }
+
+        fn clean_with(
+            &self,
+            snapshot: &ScanSnapshot,
+            selection: Selection,
+            confirmation: Confirmation,
+            cancel: &CancellationToken,
+            mut on_event: impl FnMut(&Event),
+        ) -> (Result<CleanResult, RunError>, Vec<Event>) {
+            let mut events = Vec::new();
+            let request = CleanRequest {
+                run_id: "clean-1".to_owned(),
+                snapshot,
+                selection,
+                confirmation,
+                dry_run: false,
+            };
+            let out = {
+                let mut sink = |event: Event| {
+                    on_event(&event);
+                    events.push(event);
+                };
+                let result = live::run::<Unix>(
+                    &request,
+                    snapshot.sealed(),
+                    |evidence| Unix::fixture(&self.home, evidence),
+                    &mut sink,
+                    cancel,
+                );
+                complete_run(
+                    "clean-1".to_owned(),
+                    crate::run::Operation::Clean,
+                    &mut sink,
+                    result,
+                )
+            };
+            (out, events)
+        }
+
+        fn clean(
+            &self,
+            snapshot: &ScanSnapshot,
+            selection: Selection,
+        ) -> (CleanResult, Vec<Event>) {
+            let (out, events) = self.clean_with(
+                snapshot,
+                selection,
+                Confirmation::Confirmed,
+                &CancellationToken::default(),
+                |_| {},
+            );
+            (out.unwrap(), events)
+        }
+    }
+
+    struct ModeGuard {
+        path: PathBuf,
+        restore: u32,
+    }
+
+    impl ModeGuard {
+        fn set(path: &Path, mode: u32, restore: u32) -> Self {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            Self {
+                path: path.to_path_buf(),
+                restore,
+            }
+        }
+    }
+
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.restore));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    struct FlagsGuard {
+        path: PathBuf,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl FlagsGuard {
+        fn set(path: &Path, flags: u32) -> Self {
+            crate::unix_fs::set_user_flags(path, flags)
+                .unwrap_or_else(|error| panic!("chflags failed for {}: {error}", path.display()));
+            Self {
+                path: path.to_path_buf(),
+            }
+        }
+
+        fn flags(path: &Path) -> u32 {
+            crate::unix_fs::user_flags(path)
+                .unwrap_or_else(|error| panic!("lstat failed for {}: {error}", path.display()))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for FlagsGuard {
+        fn drop(&mut self) {
+            let _ = crate::unix_fs::set_user_flags(&self.path, 0);
+        }
+    }
+
+    fn allocated_of(path: &Path) -> u64 {
+        fs::symlink_metadata(path).unwrap().blocks() * 512
+    }
+
+    fn item_event(events: &[Event], id: &str) -> (CleanOutcome, Option<u64>, String) {
+        events
+            .iter()
+            .find_map(|event| match event {
+                Event::ItemCleaned {
+                    item_id,
+                    freed_bytes,
+                    outcome,
+                    detail,
+                    ..
+                } if item_id == id => {
+                    Some((*outcome, *freed_bytes, detail.clone().unwrap_or_default()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing ItemCleaned event for {id}"))
+    }
+
+    fn needs_elevation_events(events: &[Event], id: &str) -> Vec<(Vec<String>, u64, bool)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::NeedsElevation {
+                    item_id,
+                    paths,
+                    bytes,
+                    bytes_exact,
+                    ..
+                } if item_id == id => Some((paths.clone(), *bytes, *bytes_exact)),
+                _ => None,
+            })
+            .collect()
+    }
 
     #[test]
     fn debug_output_never_carries_home_path_or_uid() {
@@ -1026,18 +1251,661 @@ mod tests {
 
     #[test]
     fn fixture_scan_and_clean_removes_direct_cache_and_keeps_siblings() {
-        let temp = TempDir::new().unwrap();
-        let home = temp.path().canonicalize().unwrap().join("fake-home");
-        fs::create_dir(&home).unwrap();
+        let f = Fixture::new();
+        let cache = f.path(".bun/install/cache");
+        f.write(".bun/install/cache/blob.bin", &[1u8; 8192]);
+        f.write(".bun/install/keep.txt", b"keep");
+
+        let snapshot = f.scan(&["bun"]);
+        assert_eq!(snapshot.live_blockers(), [("bun".to_owned(), None)]);
+
+        let (result, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].outcome, CleanOutcome::Cleaned);
+        assert_eq!(
+            result.items[0].freed_bytes,
+            snapshot.items()[0].totals.allocated_bytes
+        );
+        assert!(events.iter().any(
+            |event| matches!(event, Event::CleanProgress { item_id, .. } if item_id == "bun")
+        ));
+        assert!(!cache.exists());
+        f.assert_intact(".bun/install/keep.txt", b"keep");
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn all_os_enabled_direct_items_clean_and_blockers_are_exact() {
+        let f = Fixture::new();
+        let platform = current_platform().unwrap();
+        let cache_base = if platform == Platform::Macos {
+            "Library/Caches"
+        } else {
+            ".cache"
+        };
+
+        let mut expected_freed = HashMap::new();
+        let mut stage_tree = |id: &str, roots: &[String]| {
+            let mut allocated = 0u64;
+            for root in roots {
+                let file = format!("{root}/sub/blob.bin");
+                let created = f.write(&file, &[7u8; 8192]);
+                allocated += allocated_of(&created);
+            }
+            expected_freed.insert(id.to_owned(), allocated);
+        };
+
+        stage_tree("bun", &[".bun/install/cache".to_owned()]);
+        stage_tree("npx", &[".npm/_npx".to_owned()]);
+        stage_tree("cargo", &[".cargo/registry/cache".to_owned()]);
+        stage_tree("codex_logs", &[".codex/log".to_owned()]);
+        stage_tree("copilot_logs", &[".copilot/logs".to_owned()]);
+        stage_tree("opencode_logs", &[".local/share/opencode/log".to_owned()]);
+        stage_tree(
+            "electron",
+            &[
+                format!("{cache_base}/electron"),
+                format!("{cache_base}/electron-builder"),
+            ],
+        );
+        stage_tree("nodegyp", &[format!("{cache_base}/node-gyp")]);
+        stage_tree("typescript", &[format!("{cache_base}/typescript")]);
+        stage_tree("playwright", &[format!("{cache_base}/ms-playwright")]);
+        stage_tree(
+            "puppeteer",
+            &[
+                ".cache/puppeteer/chrome".to_owned(),
+                ".cache/puppeteer/firefox".to_owned(),
+            ],
+        );
+        stage_tree("torch_hub", &[".cache/torch/hub".to_owned()]);
+        if platform == Platform::Macos {
+            stage_tree("xcode", &["Library/Developer/Xcode/DerivedData".to_owned()]);
+            stage_tree("cocoapods", &["Library/Caches/CocoaPods".to_owned()]);
+        }
+
+        // Siblings that must remain untouched.
+        f.write(".cargo/config.toml", b"[build]");
+        f.write(".codex/sessions/keep.jsonl", b"{}");
+        f.write(".copilot/config.json", b"{}");
+        f.write(".local/share/opencode/opencode.db", b"sqlite");
+        f.write(".cache/puppeteer/other-keep.txt", b"keep");
+
+        // Disabled items checked via `live_blockers`.
+        let vscode_log = if platform == Platform::Macos {
+            "Library/Application Support/Code/logs/app.log"
+        } else {
+            ".config/Code/logs/app.log"
+        };
+        let windsurf_log = if platform == Platform::Macos {
+            "Library/Application Support/Windsurf/logs/app.log"
+        } else {
+            ".config/Windsurf/logs/app.log"
+        };
+        f.write(vscode_log, b"vscode");
+        f.write(windsurf_log, b"windsurf");
+        f.write(&format!("{cache_base}/pip/http/p.bin"), b"pip");
+        f.write(".gradle/caches/modules.bin", b"gradle");
+        f.write(".npm/_cacache/index", b"npm");
+
+        let mut clean_ids: Vec<&str> = expected_freed.keys().map(String::as_str).collect();
+        clean_ids.sort_unstable();
+        let mut scan_ids = clean_ids.clone();
+        scan_ids.extend(["vscode", "windsurf", "pip", "gradle", "npm"]);
+
+        let snapshot = f.scan(&scan_ids);
+        let blockers: HashMap<String, Option<String>> =
+            snapshot.live_blockers().into_iter().collect();
+        for id in &clean_ids {
+            assert_eq!(
+                blockers.get(*id),
+                Some(&None),
+                "unexpected blocker for {id}"
+            );
+        }
+        assert_eq!(
+            blockers.get("vscode"),
+            Some(&Some("active application check pending".to_owned()))
+        );
+        assert_eq!(
+            blockers.get("windsurf"),
+            Some(&Some("active application check pending".to_owned()))
+        );
+        assert_eq!(
+            blockers.get("pip"),
+            Some(&Some(
+                "entry filter pending; whole-root deletion is not verified for this item"
+                    .to_owned()
+            ))
+        );
+        assert_eq!(
+            blockers.get("gradle"),
+            Some(&Some(
+                "entry filter pending; whole-root deletion is not verified for this item"
+                    .to_owned()
+            ))
+        );
+        assert_eq!(
+            blockers.get("npm"),
+            Some(&Some(
+                "tool-driven action; direct deletion is not allowed".to_owned()
+            ))
+        );
+
+        let selection = Selection::Ids(clean_ids.iter().map(|id| (*id).to_owned()).collect());
+        let (result, events) = f.clean(&snapshot, selection);
+        assert_eq!(result.items.len(), clean_ids.len());
+        for item in &result.items {
+            assert_eq!(item.outcome, CleanOutcome::Cleaned, "item {}", item.item_id);
+            let want = expected_freed[&item.item_id];
+            assert_eq!(item.freed_bytes, Some(want), "item {}", item.item_id);
+            assert!(events.iter().any(|event| {
+                matches!(event, Event::CleanProgress { item_id, .. } if item_id == &item.item_id)
+            }));
+        }
+
+        f.assert_intact(".cargo/config.toml", b"[build]");
+        f.assert_intact(".codex/sessions/keep.jsonl", b"{}");
+        f.assert_intact(".copilot/config.json", b"{}");
+        f.assert_intact(".local/share/opencode/opencode.db", b"sqlite");
+        f.assert_intact(".cache/puppeteer/other-keep.txt", b"keep");
+        f.assert_intact(vscode_log, b"vscode");
+        f.assert_intact(windsurf_log, b"windsurf");
+        f.assert_intact(&format!("{cache_base}/pip/http/p.bin"), b"pip");
+        f.assert_intact(".gradle/caches/modules.bin", b"gradle");
+        f.assert_intact(".npm/_cacache/index", b"npm");
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn symlinks_inside_target_are_skipped_and_outside_sentinel_survives() {
+        let f = Fixture::new();
+        let plain = f.write(".bun/install/cache/plain.bin", &[3u8; 8192]);
+        let want_freed = allocated_of(&plain);
+        let file_link = f.path(".bun/install/cache/escape-file");
+        let dir_link = f.path(".bun/install/cache/escape-dir");
+        symlink(f.outside.join("sentinel.txt"), &file_link).unwrap();
+        symlink(&f.outside, &dir_link).unwrap();
+
+        let snapshot = f.scan(&["bun"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        assert_eq!(snapshot.items()[0].totals.entries, 1);
+
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("2 protected or skipped"), "{detail}");
+        assert_eq!(freed, Some(want_freed));
+        f.assert_gone(".bun/install/cache/plain.bin");
+        assert!(fs::symlink_metadata(&file_link).is_ok());
+        assert!(fs::symlink_metadata(&dir_link).is_ok());
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn swapped_leaf_or_parent_and_symlink_root_are_refused() {
+        // Case A: leaf swapped with symlink to `outside`.
+        let f = Fixture::new();
+        f.write(".bun/install/cache/old.bin", b"old");
+        let snapshot = f.scan(&["bun"]);
+        fs::remove_dir_all(f.path(".bun/install/cache")).unwrap();
+        symlink(&f.outside, f.path(".bun/install/cache")).unwrap();
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        let (outcome, _, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        f.assert_sentinel();
+
+        // Case B: leaf swapped with fresh directory of same path.
+        let f = Fixture::new();
+        f.write(".bun/install/cache/old.bin", b"old");
+        let snapshot = f.scan(&["bun"]);
+        fs::remove_dir_all(f.path(".bun/install/cache")).unwrap();
+        f.write(".bun/install/cache/fresh.bin", b"fresh");
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("changed during cleanup"), "{detail}");
+        assert_eq!(freed, Some(0));
+        f.assert_intact(".bun/install/cache/fresh.bin", b"fresh");
+
+        // Case C: parent component `.bun/install` swapped.
+        let f = Fixture::new();
+        f.write(".bun/install/cache/old.bin", b"old");
+        let snapshot = f.scan(&["bun"]);
+        fs::remove_dir_all(f.path(".bun/install")).unwrap();
+        f.write(".bun/install/cache/fresh.bin", b"fresh-parent");
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("changed during cleanup"), "{detail}");
+        assert_eq!(freed, Some(0));
+        f.assert_intact(".bun/install/cache/fresh.bin", b"fresh-parent");
+    }
+
+    #[test]
+    fn dir_replaced_mid_clean_after_enumeration_is_refused() {
+        let f = Fixture::new();
+        f.write(".bun/install/cache/a.bin", &[1u8; 8192]);
+        f.write(".bun/install/cache/sub/b.bin", &[2u8; 8192]);
+        f.write(".bun/install/cache/c.bin", &[3u8; 8192]);
+        let snapshot = f.scan(&["bun"]);
+
+        let swapped = AtomicBool::new(false);
+        let cache = f.path(".bun/install/cache");
+        let displaced = f.path(".bun/install/cache_displaced");
+        let (_, events) = f.clean_with(
+            &snapshot,
+            Selection::Ids(vec!["bun".to_owned()]),
+            Confirmation::Confirmed,
+            &CancellationToken::default(),
+            |event| {
+                if matches!(event, Event::CleanProgress { item_id, .. } if item_id == "bun")
+                    && !swapped.swap(true, Ordering::SeqCst)
+                {
+                    fs::rename(&cache, &displaced).unwrap();
+                    fs::create_dir_all(&cache).unwrap();
+                    fs::write(cache.join("victim.bin"), b"stay-safe").unwrap();
+                }
+            },
+        );
+        assert!(swapped.load(Ordering::SeqCst));
+        let (outcome, _, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("changed during cleanup"), "{detail}");
+        f.assert_intact(".bun/install/cache/victim.bin", b"stay-safe");
+        assert!(displaced.exists());
+    }
+
+    #[test]
+    fn hard_link_removes_only_link_keeps_outside_and_counts_zero_freed() {
+        let f = Fixture::new();
+        let outside_shared = f.outside.join("shared.bin");
+        fs::write(&outside_shared, [4u8; 8192]).unwrap();
+        let cache_dir = f.path(".bun/install/cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::hard_link(&outside_shared, cache_dir.join("linked.bin")).unwrap();
+        let sole = f.write(".bun/install/cache/sole.bin", &[5u8; 8192]);
+        let want_sole = allocated_of(&sole);
+
+        let snapshot = f.scan(&["bun"]);
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Cleaned, "{detail}");
+        assert_eq!(freed, Some(want_sole));
+        assert!(!cache_dir.exists());
+        assert_eq!(fs::read(&outside_shared).unwrap(), [4u8; 8192]);
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn read_only_directory_reports_needs_elevation_with_exact_held_bytes_and_relative_paths() {
+        let f = Fixture::new();
+        let removable = f.write(".bun/install/cache/a.bin", &[6u8; 8192]);
+        let held = f.write(".bun/install/cache/locked/held.bin", &[9u8; 8192]);
+        let want_freed = allocated_of(&removable);
+        let want_held = allocated_of(&held);
+        let _guard = ModeGuard::set(&f.path(".bun/install/cache/locked"), 0o500, 0o700);
+
+        let snapshot = f.scan(&["bun"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("needs admin"), "{detail}");
+        assert_eq!(freed, Some(want_freed));
+        f.assert_gone(".bun/install/cache/a.bin");
+        assert!(held.exists());
+
+        let elevated = needs_elevation_events(&events, "bun");
+        assert_eq!(elevated.len(), 1, "{elevated:?}");
+        assert_eq!(elevated[0].1, want_held);
+        assert!(elevated[0].2, "expected exact held byte count");
+        assert_eq!(
+            elevated[0].0,
+            vec![".bun/install/cache/locked/held.bin".to_owned()]
+        );
+        let home_str = f.home.to_string_lossy();
+        for path in &elevated[0].0 {
+            assert!(!path.contains(home_str.as_ref()), "{path}");
+        }
+    }
+
+    #[test]
+    fn unreadable_directory_reports_unknown_held_bytes() {
+        let f = Fixture::new();
+        let removable = f.write(".bun/install/cache/a.bin", &[6u8; 8192]);
+        f.write(".bun/install/cache/zlocked/inner.bin", &[9u8; 8192]);
+        let want_freed = allocated_of(&removable);
+
+        let snapshot = f.scan(&["bun"]);
+        let _guard = ModeGuard::set(&f.path(".bun/install/cache/zlocked"), 0o000, 0o700);
+
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("an unknown size still held"), "{detail}");
+        assert_eq!(freed, Some(want_freed));
+        f.assert_gone(".bun/install/cache/a.bin");
+
+        let elevated = needs_elevation_events(&events, "bun");
+        assert_eq!(elevated.len(), 1, "{elevated:?}");
+        assert_eq!(elevated[0].1, 0);
+        assert!(!elevated[0].2);
+        assert_eq!(elevated[0].0, vec![".bun/install/cache/zlocked".to_owned()]);
+    }
+
+    #[test]
+    fn cancellation_during_nested_walk_between_items_and_before_start() {
+        let f = Fixture::new();
+        let bun_files = [
+            f.write(".bun/install/cache/f1.bin", &[1u8; 8192]),
+            f.write(".bun/install/cache/sub/f2.bin", &[2u8; 8192]),
+            f.write(".bun/install/cache/sub/deep/f3.bin", &[3u8; 8192]),
+            f.write(".bun/install/cache/f4.bin", &[4u8; 8192]),
+        ];
+        let allocated: Vec<(PathBuf, u64)> = bun_files
+            .iter()
+            .map(|path| (path.clone(), allocated_of(path)))
+            .collect();
+        let npx_file = f.write(".npm/_npx/tool.js", b"console.log(1);");
+
+        let snapshot = f.scan(&["bun", "npx"]);
+
+        // Pre-cancelled run touches nothing.
+        let precancel = CancellationToken::default();
+        precancel.cancel();
+        let (res, _) = f.clean_with(
+            &snapshot,
+            Selection::Ids(vec!["bun".to_owned(), "npx".to_owned()]),
+            Confirmation::Confirmed,
+            &precancel,
+            |_| {},
+        );
+        assert!(matches!(res, Err(RunError::Cancelled)));
+        for (path, _) in &allocated {
+            assert!(
+                path.exists(),
+                "{} should remain on pre-cancel",
+                path.display()
+            );
+        }
+        assert!(npx_file.exists());
+
+        // Cancel on first CleanProgress inside `bun`: exact partial freed bytes,
+        // and later item `npx` stays untouched.
+        let token = CancellationToken::default();
+        let (res, events) = f.clean_with(
+            &snapshot,
+            Selection::Ids(vec!["bun".to_owned(), "npx".to_owned()]),
+            Confirmation::Confirmed,
+            &token,
+            |event| {
+                if matches!(event, Event::CleanProgress { item_id, .. } if item_id == "bun") {
+                    token.cancel();
+                }
+            },
+        );
+        assert!(matches!(res, Err(RunError::Cancelled)));
+        let (bun_outcome, bun_freed, _) = item_event(&events, "bun");
+        assert_eq!(bun_outcome, CleanOutcome::Cancelled);
+        let removed_allocated: u64 = allocated
+            .iter()
+            .filter(|(path, _)| !path.exists())
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        assert!(removed_allocated > 0);
+        assert_eq!(bun_freed, Some(removed_allocated));
+        assert!(allocated.iter().any(|(path, _)| path.exists()));
+
+        let (npx_outcome, npx_freed, npx_detail) = item_event(&events, "npx");
+        assert_eq!(npx_outcome, CleanOutcome::Cancelled, "{npx_detail}");
+        assert_eq!(npx_freed, None);
+        f.assert_intact(".npm/_npx/tool.js", b"console.log(1);");
+    }
+
+    #[test]
+    fn concurrent_run_for_same_home_returns_busy_without_touching_files() {
+        let f = Fixture::new();
+        let blob = f.write(".bun/install/cache/blob.bin", &[1u8; 8192]);
+        let npx = f.write(".npm/_npx/keep.js", b"keep");
+        let snapshot = f.scan(&["bun", "npx"]);
+
+        let probed = AtomicBool::new(false);
+        let mut inner_result = None;
+        let (outer_result, events) = f.clean_with(
+            &snapshot,
+            Selection::Ids(vec!["bun".to_owned()]),
+            Confirmation::Confirmed,
+            &CancellationToken::default(),
+            |event| {
+                if matches!(event, Event::CleanProgress { item_id, .. } if item_id == "bun")
+                    && !probed.swap(true, Ordering::SeqCst)
+                {
+                    let (inner, _) = f.clean_with(
+                        &snapshot,
+                        Selection::Ids(vec!["npx".to_owned()]),
+                        Confirmation::Confirmed,
+                        &CancellationToken::default(),
+                        |_| {},
+                    );
+                    inner_result = Some(inner);
+                }
+            },
+        );
+        assert!(outer_result.is_ok(), "{outer_result:?}");
+        assert!(matches!(inner_result, Some(Err(RunError::Busy))));
+        assert_eq!(item_event(&events, "bun").0, CleanOutcome::Cleaned);
+        assert!(!blob.exists());
+        assert!(npx.exists());
+
+        // After outer run releases its `CleanLock`, sequential run succeeds.
+        let (after, _) = f.clean(&snapshot, Selection::Ids(vec!["npx".to_owned()]));
+        assert_eq!(after.items[0].outcome, CleanOutcome::Cleaned);
+        assert!(!npx.exists());
+    }
+
+    #[test]
+    fn git_and_disk_images_are_skipped_and_preserved() {
+        let f = Fixture::new();
+        let plain = f.write(".bun/install/cache/plain.bin", &[2u8; 8192]);
+        let want_freed = allocated_of(&plain);
+
+        f.write(".bun/install/cache/.git/config", b"[core]");
+        f.write(".bun/install/cache/.GIT/HEAD", b"ref: refs/heads/main");
+        f.write(".bun/install/cache/sub/.git", b"gitdir: ../elsewhere");
+
+        let mut images = vec![
+            ".bun/install/cache/a.vhd",
+            ".bun/install/cache/b.vhdx",
+            ".bun/install/cache/c.avhd",
+            ".bun/install/cache/d.avhdx",
+            ".bun/install/cache/e.vmdk",
+            ".bun/install/cache/f.vdi",
+            ".bun/install/cache/g.qcow2",
+            ".bun/install/cache/h.iso",
+        ];
+        if cfg!(target_os = "macos") {
+            images.extend([
+                ".bun/install/cache/i.dmg",
+                ".bun/install/cache/j.sparseimage",
+                ".bun/install/cache/k.sparsebundle/Info.plist",
+            ]);
+        }
+        for image in &images {
+            f.write(image, b"image-bytes");
+        }
+
+        let snapshot = f.scan(&["bun"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        assert_eq!(snapshot.items()[0].totals.entries, 1);
+
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("protected or skipped"), "{detail}");
+        assert_eq!(freed, Some(want_freed));
+        f.assert_gone(".bun/install/cache/plain.bin");
+
+        f.assert_intact(".bun/install/cache/.git/config", b"[core]");
+        f.assert_intact(".bun/install/cache/.GIT/HEAD", b"ref: refs/heads/main");
+        f.assert_intact(".bun/install/cache/sub/.git", b"gitdir: ../elsewhere");
+        for image in &images {
+            f.assert_intact(image, b"image-bytes");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_user_immutable_and_append_flags_are_refused() {
+        let f = Fixture::new();
+        let plain = f.write(".bun/install/cache/plain.bin", &[3u8; 8192]);
+        let want_freed = allocated_of(&plain);
+        let uchg = f.write(".bun/install/cache/uchg.bin", b"immutable");
+        let uappnd = f.write(".bun/install/cache/uappnd.bin", b"append");
+        let flagged_keep = f.write(".bun/install/cache/flagged_dir/keep.bin", b"dir-immutable");
+        let flagged_dir = f.path(".bun/install/cache/flagged_dir");
+
+        let _g1 = FlagsGuard::set(&uchg, libc::UF_IMMUTABLE);
+        let _g2 = FlagsGuard::set(&uappnd, libc::UF_APPEND);
+        let _g3 = FlagsGuard::set(&flagged_dir, libc::UF_IMMUTABLE);
+
+        let snapshot = f.scan(&["bun"]);
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("protected or skipped"), "{detail}");
+        assert!(!detail.contains("needs admin"), "{detail}");
+        assert!(needs_elevation_events(&events, "bun").is_empty());
+        assert_eq!(freed, Some(want_freed));
+
+        f.assert_gone(".bun/install/cache/plain.bin");
+        f.assert_intact(".bun/install/cache/uchg.bin", b"immutable");
+        f.assert_intact(".bun/install/cache/uappnd.bin", b"append");
+        assert!(flagged_keep.exists());
+        assert_ne!(FlagsGuard::flags(&uchg) & libc::UF_IMMUTABLE, 0);
+        assert_ne!(FlagsGuard::flags(&uappnd) & libc::UF_APPEND, 0);
+        assert_ne!(FlagsGuard::flags(&flagged_dir) & libc::UF_IMMUTABLE, 0);
+    }
+
+    #[test]
+    fn consent_stale_snapshot_wrong_home_and_presets_enforce_policy() {
+        let f = Fixture::new();
+        let platform = current_platform().unwrap();
+        let pw_base = if platform == Platform::Macos {
+            "Library/Caches"
+        } else {
+            ".cache"
+        };
+        f.write(".bun/install/cache/a.bin", b"bun");
+        f.write(&format!("{pw_base}/ms-playwright/browser.bin"), b"pw");
+        let snapshot = f.scan(&["bun", "playwright"]);
+
+        // Unconfirmed / wrong typed answer.
+        for bad in [
+            Confirmation::Unconfirmed,
+            Confirmation::Typed("no".to_owned()),
+            Confirmation::Typed("YES".to_owned()),
+        ] {
+            let (out, _) = f.clean_with(
+                &snapshot,
+                Selection::Ids(vec!["bun".to_owned()]),
+                bad,
+                &CancellationToken::default(),
+                |_| {},
+            );
+            assert!(matches!(out, Err(RunError::Refused(_))));
+        }
+
+        // Wrong home fails safely before modifying anything.
+        let other = TempDir::new().unwrap();
+        let other_home = other.path().canonicalize().unwrap();
+        let wrong_out = live::run::<Unix>(
+            &CleanRequest {
+                run_id: "wrong".to_owned(),
+                snapshot: &snapshot,
+                selection: Selection::Ids(vec!["bun".to_owned()]),
+                confirmation: Confirmation::Confirmed,
+                dry_run: false,
+            },
+            snapshot.sealed(),
+            |evidence| Unix::fixture(&other_home, evidence),
+            &mut |_| {},
+            &CancellationToken::default(),
+        );
+        assert!(matches!(wrong_out, Err(RunError::Refused(_))));
+        f.assert_intact(".bun/install/cache/a.bin", b"bun");
+
+        // Stale snapshot older than MAX_SNAPSHOT_AGE is refused.
+        let home = UnixHome::open(&f.home).unwrap();
+        let meta = home.root().inspect(OsStr::new(".bun")).unwrap();
+        let binding = RootBinding::new(
+            vec![OsString::from(".bun")],
+            vec![meta.identity],
+            vec![meta.birth],
+            meta.kind,
+            meta.logical_bytes,
+        );
+        let mut items = HashMap::new();
+        items.insert("bun".to_owned(), ItemEvidence::new(vec![binding]).unwrap());
+        let stale_evidence = Evidence::new(
+            home.uid(),
+            home.path().to_path_buf(),
+            home.root().identity(),
+            items,
+        );
+        let expired = Instant::now()
+            .checked_sub(crate::live::MAX_SNAPSHOT_AGE + Duration::from_secs(1))
+            .unwrap();
+        let stale_snapshot = ScanSnapshot::new("stale".to_owned(), snapshot.items().to_vec())
+            .with_sealed(crate::live::Sealed::created_at(stale_evidence, expired));
+        let (stale_out, _) = f.clean_with(
+            &stale_snapshot,
+            Selection::Ids(vec!["bun".to_owned()]),
+            Confirmation::Confirmed,
+            &CancellationToken::default(),
+            |_| {},
+        );
+        assert!(matches!(stale_out, Err(RunError::Refused(_))));
+        f.assert_intact(".bun/install/cache/a.bin", b"bun");
+
+        // `Selection::Safe` cleans `bun` and omits `playwright` (caution risk).
+        let (safe_res, _) = f.clean(&snapshot, Selection::Safe);
+        assert_eq!(safe_res.items.len(), 1);
+        assert_eq!(safe_res.items[0].item_id, "bun");
+        assert_eq!(safe_res.items[0].outcome, CleanOutcome::Cleaned);
+        f.assert_intact(&format!("{pw_base}/ms-playwright/browser.bin"), b"pw");
+
+        // `Selection::All` cleans `playwright` too.
+        let snapshot2 = f.scan(&["bun", "playwright"]);
+        let (all_res, _) = f.clean(&snapshot2, Selection::All);
+        assert_eq!(all_res.items.len(), 2);
+        let pw_res = all_res
+            .items
+            .iter()
+            .find(|item| item.item_id == "playwright")
+            .unwrap();
+        assert_eq!(pw_res.outcome, CleanOutcome::Cleaned);
+    }
+
+    #[test]
+    #[ignore = "requires native GitHub-hosted Unix mount, root-owned and immutable fixtures"]
+    fn hosted_live_clean_enforces_mounts_permissions_immutable_and_protections() {
+        let home = PathBuf::from(
+            std::env::var_os("CCS_UNIX_FIXTURE_HOME")
+                .expect("CCS_UNIX_FIXTURE_HOME must point to hosted live-clean fixtures"),
+        );
+        let home = home.canonicalize().unwrap();
         let cache = home.join(".bun/install/cache");
-        fs::create_dir_all(&cache).unwrap();
-        fs::write(cache.join("blob.bin"), [1u8; 8192]).unwrap();
-        fs::write(home.join(".bun/install/keep.txt"), b"keep").unwrap();
+        let plain = cache.join("plain.bin");
+        assert!(plain.exists(), "plain.bin fixture missing");
+        let want_freed = allocated_of(&plain);
+        let want_root_owned = allocated_of(&cache.join("root-owned/file"));
 
         let snapshot = scan_in_fixture(
             &home,
             ScanRequest {
-                run_id: "scan-1".to_owned(),
+                run_id: "hosted-scan".to_owned(),
                 item_ids: vec!["bun".to_owned()],
                 workers: Some(1),
             },
@@ -1049,7 +1917,7 @@ mod tests {
 
         let mut events = Vec::new();
         let request = CleanRequest {
-            run_id: "clean-1".to_owned(),
+            run_id: "hosted-clean".to_owned(),
             snapshot: &snapshot,
             selection: Selection::Ids(vec!["bun".to_owned()]),
             confirmation: Confirmation::Confirmed,
@@ -1065,23 +1933,44 @@ mod tests {
                 &CancellationToken::default(),
             );
             complete_run(
-                "clean-1".to_owned(),
+                "hosted-clean".to_owned(),
                 crate::run::Operation::Clean,
                 &mut sink,
                 out,
             )
         }
         .unwrap();
+
         assert_eq!(result.items.len(), 1);
-        assert_eq!(result.items[0].outcome, CleanOutcome::Cleaned);
-        assert_eq!(
-            result.items[0].freed_bytes,
-            snapshot.items()[0].totals.allocated_bytes
-        );
-        assert!(!cache.exists());
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert_eq!(freed, Some(want_freed));
+        assert!(detail.contains("needs admin"), "{detail}");
+        assert!(detail.contains("protected or skipped"), "{detail}");
+
+        assert!(!plain.exists(), "plain.bin should be deleted");
         assert_eq!(
             fs::read(home.join(".bun/install/keep.txt")).unwrap(),
-            b"keep"
+            b"data"
+        );
+        assert_eq!(fs::read(cache.join(".git/config")).unwrap(), b"[core]");
+        assert_eq!(fs::read(cache.join("image.iso")).unwrap(), b"data");
+        if cfg!(target_os = "macos") {
+            assert_eq!(fs::read(cache.join("disk.dmg")).unwrap(), b"data");
+        }
+        assert_eq!(fs::read(cache.join("mounted/keep")).unwrap(), b"data");
+        assert_eq!(fs::read(cache.join("root-owned/file")).unwrap(), b"data");
+        if std::env::var_os("CCS_UNIX_IMMUTABLE") == Some("1".into()) {
+            assert_eq!(fs::read(cache.join("immutable")).unwrap(), b"data");
+        }
+
+        let elevated = needs_elevation_events(&events, "bun");
+        assert_eq!(elevated.len(), 1, "{elevated:?}");
+        assert_eq!(elevated[0].1, want_root_owned);
+        assert!(elevated[0].2);
+        assert_eq!(
+            elevated[0].0,
+            vec![".bun/install/cache/root-owned/file".to_owned()]
         );
     }
 }

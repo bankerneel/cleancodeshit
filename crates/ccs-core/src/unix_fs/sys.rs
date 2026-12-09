@@ -429,3 +429,28 @@ pub(super) fn account_home(uid: u32) -> Result<PathBuf> {
         return Ok(std::ffi::OsStr::from_bytes(directory.to_bytes()).into());
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn set_user_flags(path: &std::path::Path, flags: u32) -> io::Result<()> {
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `cpath` is a valid NUL-terminated path supplied by the test fixture.
+    let rc = unsafe { libc::chflags(cpath.as_ptr(), flags) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn user_flags(path: &std::path::Path) -> io::Result<u32> {
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `cpath` is NUL-terminated and `stat` is valid storage written by `lstat`.
+    let rc = unsafe { libc::lstat(cpath.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `lstat` returned 0, so `stat` is initialized.
+    Ok(unsafe { stat.assume_init() }.st_flags)
+}
