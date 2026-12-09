@@ -554,7 +554,30 @@ Var CCSInstallerElevated
 ; or an automated silent/passive/update run whose recorded install mode is
 ; per-machine). Interactive mode-page choices are handled separately by
 ; CCS_ModePageLeave in the template.
+; The installer never downloads or runs a WebView2 bootstrapper (the bundle
+; sets webviewInstallMode to skip). Require the Evergreen runtime up front,
+; detected through its documented EdgeUpdate client registration keys
+; (per-machine WOW6432Node and per-user HKCU, pv version value), before any
+; elevation request or write.
+!macro CCS_REQUIRE_WEBVIEW2_RUNTIME
+  ReadRegStr $R0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${If} $R0 == ""
+    ReadRegStr $R0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${EndIf}
+  ${If} $R0 == ""
+    !insertmacro CCS_LOG_STAGE "stage oninit: Microsoft Edge WebView2 Runtime not found"
+    ${If} ${Silent}
+    ${OrIf} $PassiveMode = 1
+      !insertmacro WriteErrorToConsole "Clean Code Shit needs the Microsoft Edge WebView2 Runtime. Install it from Microsoft, then run this installer again. https://developer.microsoft.com/en-us/microsoft-edge/webview2/$\n"
+    ${Else}
+      MessageBox MB_ICONSTOP "Clean Code Shit needs the Microsoft Edge WebView2 Runtime. Install it from Microsoft, then run this installer again.$\r$\nhttps://developer.microsoft.com/en-us/microsoft-edge/webview2/"
+    ${EndIf}
+    Abort
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_ONINIT_EARLY
+  !insertmacro CCS_REQUIRE_WEBVIEW2_RUNTIME
   !insertmacro CCS_DETECT_ELEVATION
   ${If} $CCSInstallerElevated == "1"
     ClearErrors

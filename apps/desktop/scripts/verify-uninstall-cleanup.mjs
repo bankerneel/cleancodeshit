@@ -74,6 +74,10 @@ function verifyStatic() {
     "bundle.windows.nsis.customLanguageFiles.English is not ./windows/english.nsh",
   );
   need(nsis.template === "./windows/installer.nsi", "bundle.windows.nsis.template must be ./windows/installer.nsi");
+  need(
+    conf.bundle?.windows?.webviewInstallMode === "skip",
+    "bundle.windows.webviewInstallMode must be skip so no bootstrapper is downloaded or run",
+  );
 
   const hooksPath = join(tauriDir, "windows/hooks.nsh");
   need(existsSync(hooksPath), "windows/hooks.nsh is missing");
@@ -245,6 +249,17 @@ function verifyStatic() {
     "installer.nsi must run the elevation gate in .onInit before MULTIUSER_INIT",
   );
   need(code.includes("!macro NSIS_HOOK_ONINIT_EARLY"), "hooks.nsh lacks NSIS_HOOK_ONINIT_EARLY");
+  need(code.includes("!macro CCS_REQUIRE_WEBVIEW2_RUNTIME"), "hooks.nsh lacks the WebView2 runtime pre-check");
+  need(
+    code.includes("{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}") && code.includes("developer.microsoft.com/en-us/microsoft-edge/webview2/"),
+    "WebView2 pre-check must use the documented EdgeUpdate client keys and link Microsoft guidance",
+  );
+  const webviewCheckIdx = code.indexOf("!macro CCS_REQUIRE_WEBVIEW2_RUNTIME");
+  const earlyMacroIdx = code.indexOf("!macro NSIS_HOOK_ONINIT_EARLY");
+  need(
+    webviewCheckIdx >= 0 && webviewCheckIdx < earlyMacroIdx,
+    "WebView2 runtime check must be defined for the early .onInit gate",
+  );
   need(code.includes("!macro CCS_DETECT_ELEVATION"), "hooks.nsh lacks token elevation detection");
   need(code.includes("GetTokenInformation") && code.includes("i 20"), "elevation detection must read TokenElevation (class 20)");
   need(code.includes("Run the installer without administrator rights"), "elevated CurrentUser refusal must explain how to install per-user");

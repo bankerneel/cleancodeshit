@@ -52,6 +52,7 @@
       }
     },
     "windows": {
+      "webviewInstallMode": "skip",
       "nsis": {
         "template": "./windows/installer.nsi",
         "installerIcon": "icons/icon.ico",
