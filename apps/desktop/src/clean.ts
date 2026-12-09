@@ -88,8 +88,11 @@ export class LiveClean {
     this.refresh();
   }
 
-  /** Ask the backend what this scan can clean. Returns the cleanable item IDs. */
-  async load(scanId: string): Promise<ReadonlySet<string>> {
+  /**
+   * Ask the backend what this scan can clean. Returns the cleanable item IDs
+   * and, for the rest, the backend reason a cleanup would skip each item.
+   */
+  async load(scanId: string): Promise<{ cleanable: ReadonlySet<string>; reasons: ReadonlyMap<string, string> }> {
     this.reset();
     this.mount();
     try {
@@ -106,7 +109,15 @@ export class LiveClean {
       this.failure = failureFrom(error).message;
     }
     this.refresh();
-    return new Set(this.plan?.supported ? this.plan.items.filter(item => item.cleanable).map(item => item.id) : []);
+    const cleanable = new Set<string>();
+    const reasons = new Map<string, string>();
+    if (this.plan?.supported) {
+      for (const item of this.plan.items) {
+        if (item.cleanable) cleanable.add(item.id);
+        else if (item.reason) reasons.set(item.id, item.reason);
+      }
+    }
+    return { cleanable, reasons };
   }
 
   setSelection(candidates: CleanCandidate[]): void {

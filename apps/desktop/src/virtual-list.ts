@@ -1,7 +1,7 @@
 const rowHeight = 52;
 const overscan = 5;
 
-interface RowView<T> {
+export interface RowView<T> {
   node: HTMLElement;
   setSize?: number;
   // The row and list generation this view was last updated for. A scroll render
@@ -23,7 +23,12 @@ export class VirtualList<T> {
   private generation = 0;
   private next: HTMLElement | null = null;
 
-  constructor(readonly viewport: HTMLElement, private readonly createRow: () => RowView<T>) {
+  readonly viewport: HTMLElement;
+  private readonly createRow: () => RowView<T>;
+
+  constructor(viewport: HTMLElement, createRow: () => RowView<T>) {
+    this.viewport = viewport;
+    this.createRow = createRow;
     this.spacer.className = "spacer";
     this.spacer.setAttribute("role", "presentation");
     viewport.append(this.spacer);
