@@ -36,6 +36,15 @@ export function measured(totals: Totals): number {
   return totals.allocated_bytes ?? totals.logical_bytes;
 }
 
+// Fold one progress or done event into the item totals object it already owns.
+// A scan then allocates one totals object per item, however many events arrive,
+// instead of a fresh object per event that the old one immediately replaces.
+export function foldTotals(totals: Totals, event: Totals): void {
+  totals.logical_bytes = event.logical_bytes;
+  totals.allocated_bytes = event.allocated_bytes;
+  totals.entries = event.entries;
+}
+
 export function isStale(id: string): boolean {
   return id === "stale" || id.startsWith("stale-");
 }
@@ -46,8 +55,18 @@ export function kindOf(info: Pick<ItemInfo, "id" | "risk">): Kind {
 }
 
 // The gate fixture suffixes ids with an index, so fall back to the catalog id.
+// The suffix check is a plain scan, not a regex, because this runs once per
+// item when the scan starts.
 export function pathFor(paths: ReadonlyMap<string, string>, id: string): string | undefined {
-  return paths.get(id) ?? paths.get(id.replace(/-\d+$/, ""));
+  const direct = paths.get(id);
+  if (direct !== undefined) return direct;
+  const cut = id.lastIndexOf("-");
+  if (cut < 0) return undefined;
+  for (let index = cut + 1; index < id.length; index++) {
+    const code = id.charCodeAt(index);
+    if (code < 48 || code > 57) return undefined;
+  }
+  return id.length > cut + 1 ? paths.get(id.slice(0, cut)) : undefined;
 }
 
 export interface PileSource {

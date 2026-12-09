@@ -4,7 +4,7 @@ import type { ItemInfo } from "../src/events.ts";
 import { isPresetItem } from "../src/mock.ts";
 import { Packer, unitHash } from "../src/pack.ts";
 import {
-  byteScale, diskShares, fit, formatBytes, kindOf, padEnd, pathFor, rankPile, summarizePlan, trimMap,
+  byteScale, diskShares, fit, foldTotals, formatBytes, kindOf, padEnd, pathFor, rankPile, summarizePlan, trimMap,
 } from "../src/view.ts";
 import type { Kind, PileSource } from "../src/view.ts";
 
@@ -84,6 +84,37 @@ test("byte formatting is stable across repeats and cache trims keep the newest e
   assert.equal(cache.size, 4);
   trimMap(cache, 0);
   assert.equal(cache.size, 0);
+});
+
+test("folding scan events keeps one totals object per item and retains no event objects", () => {
+  // One totals object per item, folded 20,000 times (progress plus done for
+  // 10,000 items), is still the same object holding the last values.
+  const totals = { logical_bytes: 0, allocated_bytes: null, entries: 0 };
+  const held: typeof totals[] = [];
+  for (let index = 0; index < 10_000; index++) {
+    const own = { logical_bytes: 0, allocated_bytes: null, entries: 0 };
+    foldTotals(own, { logical_bytes: index * 2, allocated_bytes: index * 2, entries: 1 });
+    foldTotals(own, { logical_bytes: index * 2, allocated_bytes: null, entries: 2 });
+    held.push(own);
+  }
+  assert.equal(new Set(held).size, 10_000);
+  for (const own of held) foldTotals(own, totals);
+  assert.equal(held[0].entries, 0);
+  assert.equal(held[9999].logical_bytes, 0);
+  const single = { logical_bytes: 1, allocated_bytes: 2, entries: 3 };
+  foldTotals(single, { logical_bytes: 10, allocated_bytes: null, entries: 4 });
+  assert.deepEqual(single, { logical_bytes: 10, allocated_bytes: null, entries: 4 });
+});
+
+test("the path fallback strips only a trailing numeric suffix", () => {
+  const paths = new Map([["npm", "/npm"], ["a-1", "/a1"], ["", "/empty"]]);
+  assert.equal(pathFor(paths, "npm"), "/npm");
+  assert.equal(pathFor(paths, "npm-42"), "/npm");
+  assert.equal(pathFor(paths, "a-1-2"), "/a1");
+  assert.equal(pathFor(paths, "npm-x"), undefined);
+  assert.equal(pathFor(paths, "npm-"), undefined);
+  assert.equal(pathFor(paths, "-9"), "/empty");
+  assert.equal(pathFor(paths, "other-3"), undefined);
 });
 
 test("sizes, paths and text fitting stay bounded", () => {

@@ -10,7 +10,7 @@ import { Terminal } from "./terminal.ts";
 import type { LineClass } from "./terminal.ts";
 import { VirtualList } from "./virtual-list.ts";
 import {
-  diskShares, fit, formatBytes, isPileItem, kindOf, kinds, measured, padEnd, pathFor, rankPile, summarizePlan,
+  diskShares, fit, foldTotals, formatBytes, isPileItem, kindOf, kinds, measured, padEnd, pathFor, rankPile, summarizePlan,
 } from "./view.ts";
 import type { Kind } from "./view.ts";
 import "./styles.css";
@@ -389,14 +389,22 @@ export class Desktop {
     return `  ${mark} ${padEnd(fit(label, labelColumns), labelColumns)} ${tail}`;
   }
 
+  // Format an item line only when the batch budget will actually print it.
+  // Most lines in a large batch overflow, so building their strings up front
+  // was pure churn: a fit, a pad and a size format per discarded line.
+  private lineItem(mark: string, label: string, tail: () => string, cls: LineClass): void {
+    if (this.lineCredit > 0) this.line(this.format(mark, label, tail()), cls);
+    else this.lineOverflow++;
+  }
+
   private logItem(item: Item): void {
-    const size = measured(item.totals);
     if (item.status === "complete") {
-      if (size > 0) this.line(this.format("+", item.info.label, formatBytes(size)), "ok");
+      const size = measured(item.totals);
+      if (size > 0) this.lineItem("+", item.info.label, () => formatBytes(size), "ok");
     } else if (item.status === "missing") {
       this.missing++;
     } else {
-      this.line(this.format("-", item.info.label, item.detail ?? item.status), "mute");
+      this.lineItem("-", item.info.label, () => item.detail ?? item.status, "mute");
     }
   }
 
@@ -593,11 +601,7 @@ export class Desktop {
           this.account(item, -1);
           this.scanBytes += this.detailed ? event.logical_bytes - item.totals.logical_bytes
             : measured(event) - measured(item.totals);
-          item.totals = {
-            logical_bytes: event.logical_bytes,
-            allocated_bytes: event.allocated_bytes,
-            entries: event.entries,
-          };
+          foldTotals(item.totals, event);
           if (event.type === "item_done") {
             this.scanned++;
             item.status = event.status;
@@ -616,7 +620,7 @@ export class Desktop {
           const item = this.items.get(event.item_id);
           if (item) {
             item.held = event.bytes;
-            this.line(this.format("!", item.info.label, `needs admin, ${formatBytes(event.bytes)} held`), "red");
+            this.lineItem("!", item.info.label, () => `needs admin, ${formatBytes(event.bytes)} held`, "red");
           }
           break;
         }
@@ -631,8 +635,8 @@ export class Desktop {
               item.cleaned = true;
               if (this.catalog && !this.dry.checked) this.diskFree = this.cleanBaseFree + this.freed;
             }
-            if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatBytes(measured(item.totals))}`), "mute");
-            else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, `freed ${formatBytes(event.freed_bytes)}`), "ok");
+            if (event.outcome === "dry_run") this.lineItem("~", item.info.label, () => `would free ${formatBytes(measured(item.totals))}`, "mute");
+            else if (event.outcome === "cleaned") this.lineItem("+", item.info.label, () => `freed ${formatBytes(event.freed_bytes)}`, "ok");
           }
           break;
         }
@@ -870,7 +874,13 @@ export class Desktop {
     let row: Row | undefined;
     let isGroup: boolean | undefined;
     let phase: Phase | undefined;
-    let totals: Totals | undefined;
+    // Totals are folded in place, so the row snapshots their values (and the
+    // status and detail beside them) instead of comparing object identity.
+    let totalsLogical: number | undefined;
+    let totalsAllocated: number | null | undefined;
+    let totalsEntries: number | undefined;
+    let seenStatus: Item["status"] | undefined;
+    let seenDetail: string | null | undefined;
     let outcome: CleanOutcome | undefined;
     let held: number | undefined;
     let stale: boolean | undefined;
@@ -927,10 +937,18 @@ export class Desktop {
         }
         const selected = this.selected.has(updated);
         if (check.checked !== selected) check.checked = selected;
-        if (!rebound && phase === this.phase && totals === updated.totals
+        if (!rebound && phase === this.phase
+            && totalsLogical === updated.totals.logical_bytes
+            && totalsAllocated === updated.totals.allocated_bytes
+            && totalsEntries === updated.totals.entries
+            && seenStatus === updated.status && seenDetail === updated.detail
             && outcome === updated.outcome && held === updated.held && stale === this.includeStale) return;
         phase = this.phase;
-        totals = updated.totals;
+        totalsLogical = updated.totals.logical_bytes;
+        totalsAllocated = updated.totals.allocated_bytes;
+        totalsEntries = updated.totals.entries;
+        seenStatus = updated.status;
+        seenDetail = updated.detail;
         outcome = updated.outcome;
         held = updated.held;
         stale = this.includeStale;
