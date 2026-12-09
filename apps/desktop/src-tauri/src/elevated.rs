@@ -1,0 +1,549 @@
+//! Desktop retry controller for needs-admin entries on Windows.
+//!
+//! Sealed clean evidence lives solely inside this process; the renderer only
+//! receives a read-only preview (`ElevatedRetryPreview`) and triggers retry by
+//! naming `clean_run_id` plus explicit user confirmation.
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::{Arc, Mutex};
+
+use ccs_core::run::{CancellationToken, CleanResult, Confirmation};
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::clean::{Scanned, SealedScans};
+
+#[cfg(windows)]
+use ccs_core::elevated_delete::{
+    ElevatedReport, EntryStatus, HelperError, Refusal, launch_windows,
+};
+#[cfg(windows)]
+use ccs_core::windows_fs::EntryKind;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct ElevatedTargetEntry {
+    pub item_id: String,
+    pub path: String,
+    pub kind: &'static str,
+    pub logical_bytes: u64,
+    pub estimated_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct ElevatedRetryPreview {
+    pub scan_id: String,
+    pub clean_run_id: String,
+    pub total_bytes: u64,
+    pub total_entries: usize,
+    pub entries: Vec<ElevatedTargetEntry>,
+    pub too_many: bool,
+    pub expired: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetryElevatedRequest {
+    pub clean_run_id: String,
+    pub confirmed: bool,
+    pub typed_confirmation: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RetryEntryStatus {
+    Removed,
+    Refused,
+    Failed,
+    NotAttempted,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct RetryEntryOutcome {
+    pub item_id: String,
+    pub path: String,
+    pub status: RetryEntryStatus,
+    pub logical_bytes: Option<u64>,
+    pub estimated_reclaimed_bytes: Option<u64>,
+    pub refusal_reason: Option<String>,
+    pub failure_code: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RetryOutcomeKind {
+    Complete,
+    Partial,
+    Cancelled,
+    UacDeclined,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct RetryElevatedReport {
+    pub status: RetryOutcomeKind,
+    pub finished: bool,
+    pub logical_bytes_removed: u64,
+    pub estimated_reclaimed_bytes: u64,
+    pub removed_count: usize,
+    pub entry_count: usize,
+    pub entries: Vec<RetryEntryOutcome>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ElevatedError {
+    Unsupported,
+    NotAvailable,
+    AlreadyRetired,
+    Busy,
+    RunInProgress,
+    ConfirmationRequired,
+    Expired,
+    ConsentRefused { message: String },
+    Refused { message: String },
+    HelperFailed { message: String },
+    WorkerFailed,
+}
+
+pub(crate) trait ElevateRunner: Send + Sync + 'static {
+    fn preview(&self, clean_run_id: &str) -> Option<ElevatedRetryPreview>;
+    fn launch(
+        &self,
+        confirmation: &Confirmation,
+        cancel: &CancellationToken,
+    ) -> Result<RetryElevatedReport, ElevatedError>;
+}
+
+pub(crate) struct CoreElevateRunner {
+    result: CleanResult,
+}
+
+impl ElevateRunner for CoreElevateRunner {
+    #[cfg(windows)]
+    fn preview(&self, clean_run_id: &str) -> Option<ElevatedRetryPreview> {
+        let preview = self.result.elevated_preview()?;
+        let entries = preview
+            .entries
+            .into_iter()
+            .map(|entry| ElevatedTargetEntry {
+                item_id: entry.item_id,
+                path: entry.path,
+                kind: match entry.kind {
+                    EntryKind::File => "file",
+                    EntryKind::Directory => "directory",
+                },
+                logical_bytes: entry.logical_bytes,
+                estimated_bytes: entry.estimated_bytes,
+            })
+            .collect::<Vec<_>>();
+        Some(ElevatedRetryPreview {
+            scan_id: preview.scan_id,
+            clean_run_id: clean_run_id.to_owned(),
+            total_bytes: preview.total_bytes,
+            total_entries: entries.len(),
+            entries,
+            too_many: preview.too_many,
+            expired: preview.expired,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn preview(&self, _clean_run_id: &str) -> Option<ElevatedRetryPreview> {
+        let _ = &self.result;
+        None
+    }
+
+    #[cfg(windows)]
+    fn launch(
+        &self,
+        confirmation: &Confirmation,
+        cancel: &CancellationToken,
+    ) -> Result<RetryElevatedReport, ElevatedError> {
+        match launch_windows(&self.result, confirmation, cancel) {
+            Ok(report) => Ok(map_windows_report(&report)),
+            Err(error) => map_helper_error(error),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn launch(
+        &self,
+        _confirmation: &Confirmation,
+        _cancel: &CancellationToken,
+    ) -> Result<RetryElevatedReport, ElevatedError> {
+        Err(ElevatedError::Unsupported)
+    }
+}
+
+#[cfg(windows)]
+fn map_windows_report(report: &ElevatedReport) -> RetryElevatedReport {
+    let entries: Vec<_> = report
+        .entries
+        .iter()
+        .map(|entry| {
+            let path = entry.components.join("\\");
+            match &entry.status {
+                EntryStatus::Removed {
+                    logical_bytes,
+                    estimated_reclaimed_bytes,
+                } => RetryEntryOutcome {
+                    item_id: entry.item_id.clone(),
+                    path,
+                    status: RetryEntryStatus::Removed,
+                    logical_bytes: Some(*logical_bytes),
+                    estimated_reclaimed_bytes: *estimated_reclaimed_bytes,
+                    refusal_reason: None,
+                    failure_code: None,
+                },
+                EntryStatus::Refused { reason } => RetryEntryOutcome {
+                    item_id: entry.item_id.clone(),
+                    path,
+                    status: RetryEntryStatus::Refused,
+                    logical_bytes: None,
+                    estimated_reclaimed_bytes: None,
+                    refusal_reason: Some(reason.describe().to_owned()),
+                    failure_code: None,
+                },
+                EntryStatus::Failed { code } => RetryEntryOutcome {
+                    item_id: entry.item_id.clone(),
+                    path,
+                    status: RetryEntryStatus::Failed,
+                    logical_bytes: None,
+                    estimated_reclaimed_bytes: None,
+                    refusal_reason: None,
+                    failure_code: *code,
+                },
+                EntryStatus::NotAttempted => RetryEntryOutcome {
+                    item_id: entry.item_id.clone(),
+                    path,
+                    status: RetryEntryStatus::NotAttempted,
+                    logical_bytes: None,
+                    estimated_reclaimed_bytes: None,
+                    refusal_reason: None,
+                    failure_code: None,
+                },
+                EntryStatus::Unknown => RetryEntryOutcome {
+                    item_id: entry.item_id.clone(),
+                    path,
+                    status: RetryEntryStatus::Unknown,
+                    logical_bytes: None,
+                    estimated_reclaimed_bytes: None,
+                    refusal_reason: None,
+                    failure_code: None,
+                },
+            }
+        })
+        .collect();
+    let entry_count = entries.len();
+    let removed_count = entries
+        .iter()
+        .filter(|entry| entry.status == RetryEntryStatus::Removed)
+        .count();
+    let has_unknown = !report.finished
+        || entries
+            .iter()
+            .any(|entry| entry.status == RetryEntryStatus::Unknown);
+    let has_not_attempted = entries
+        .iter()
+        .any(|entry| entry.status == RetryEntryStatus::NotAttempted);
+    let status = if has_unknown {
+        RetryOutcomeKind::OutcomeUnknown
+    } else if report.all_removed() {
+        RetryOutcomeKind::Complete
+    } else if has_not_attempted {
+        RetryOutcomeKind::Cancelled
+    } else {
+        RetryOutcomeKind::Partial
+    };
+    let estimated_reclaimed_bytes = report.estimated_reclaimed_bytes();
+    let logical_bytes_removed = report.logical_bytes_removed();
+    let detail = match status {
+        RetryOutcomeKind::Complete => {
+            format!(
+                "Removed {removed_count} of {entry_count} needs-admin entries with administrator rights."
+            )
+        }
+        RetryOutcomeKind::Partial => {
+            format!(
+                "Removed {removed_count} of {entry_count} entries; remaining entries list their reason."
+            )
+        }
+        RetryOutcomeKind::Cancelled => {
+            format!("Stopped after {removed_count} of {entry_count} entries.")
+        }
+        RetryOutcomeKind::OutcomeUnknown => {
+            "Connection to the elevated helper ended early. Rescan before retrying.".to_owned()
+        }
+        RetryOutcomeKind::UacDeclined => String::new(),
+    };
+    RetryElevatedReport {
+        status,
+        finished: report.finished,
+        logical_bytes_removed,
+        estimated_reclaimed_bytes,
+        removed_count,
+        entry_count,
+        entries,
+        detail,
+    }
+}
+
+#[cfg(windows)]
+fn map_helper_error(error: HelperError) -> Result<RetryElevatedReport, ElevatedError> {
+    match error {
+        HelperError::ConsentCancelled => Ok(uac_declined_report()),
+        HelperError::Busy => Err(ElevatedError::Busy),
+        HelperError::Cancelled => Ok(RetryElevatedReport {
+            status: RetryOutcomeKind::Cancelled,
+            finished: false,
+            logical_bytes_removed: 0,
+            estimated_reclaimed_bytes: 0,
+            removed_count: 0,
+            entry_count: 0,
+            entries: Vec::new(),
+            detail: "Administrator retry was cancelled before starting.".to_owned(),
+        }),
+        HelperError::OutcomeUnknown => Ok(RetryElevatedReport {
+            status: RetryOutcomeKind::OutcomeUnknown,
+            finished: false,
+            logical_bytes_removed: 0,
+            estimated_reclaimed_bytes: 0,
+            removed_count: 0,
+            entry_count: 0,
+            entries: Vec::new(),
+            detail: "Elevated helper status is unknown. Rescan before relying on free space."
+                .to_owned(),
+        }),
+        HelperError::Consent(msg) if msg.contains("expired") || msg.contains("too old") => {
+            Err(ElevatedError::Expired)
+        }
+        HelperError::Consent(msg) => Err(ElevatedError::ConsentRefused {
+            message: msg.to_owned(),
+        }),
+        HelperError::Refused(msg) => {
+            if msg == Refusal::Busy.describe() {
+                Err(ElevatedError::Busy)
+            } else {
+                Err(ElevatedError::Refused {
+                    message: msg.to_owned(),
+                })
+            }
+        }
+        other => Err(ElevatedError::HelperFailed {
+            message: other.to_string(),
+        }),
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn uac_declined_report() -> RetryElevatedReport {
+    RetryElevatedReport {
+        status: RetryOutcomeKind::UacDeclined,
+        finished: false,
+        logical_bytes_removed: 0,
+        estimated_reclaimed_bytes: 0,
+        removed_count: 0,
+        entry_count: 0,
+        entries: Vec::new(),
+        detail: "Administrator approval was declined at the Windows prompt. Nothing changed; needs-admin items remain in place.".to_owned(),
+    }
+}
+
+struct HeldClean<R> {
+    clean_run_id: String,
+    runner: Arc<R>,
+    active_cancel: Option<CancellationToken>,
+    retired: bool,
+}
+
+/// Sealed `CleanResult` state held by the desktop window across clean -> retry.
+pub(crate) struct ElevatedStore<R>(Arc<Mutex<Option<HeldClean<R>>>>);
+
+pub(crate) type SealedElevated = ElevatedStore<CoreElevateRunner>;
+
+impl<R> Clone for ElevatedStore<R> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<R> Default for ElevatedStore<R> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl ElevatedStore<CoreElevateRunner> {
+    pub(crate) fn store_clean_result(
+        &self,
+        clean_run_id: &str,
+        result: CleanResult,
+    ) -> Option<ElevatedRetryPreview> {
+        let runner = CoreElevateRunner { result };
+        let preview = runner.preview(clean_run_id)?;
+        self.store_runner(clean_run_id, runner);
+        Some(preview)
+    }
+}
+
+impl<R: ElevateRunner> ElevatedStore<R> {
+    pub(crate) fn store_runner(&self, clean_run_id: &str, runner: R) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(previous) = guard.as_ref()
+                && let Some(cancel) = &previous.active_cancel
+            {
+                cancel.cancel();
+            }
+            *guard = Some(HeldClean {
+                clean_run_id: clean_run_id.to_owned(),
+                runner: Arc::new(runner),
+                active_cancel: None,
+                retired: false,
+            });
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(previous) = guard.as_ref()
+                && let Some(cancel) = &previous.active_cancel
+            {
+                cancel.cancel();
+            }
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn cancel(&self, clean_run_id: Option<&str>) {
+        if let Ok(guard) = self.0.lock()
+            && let Some(held) = guard.as_ref()
+            && clean_run_id.is_none_or(|id| held.clean_run_id == id)
+            && let Some(cancel) = &held.active_cancel
+        {
+            cancel.cancel();
+        }
+    }
+
+    pub(crate) fn cancel_active(&self) {
+        self.cancel(None);
+    }
+}
+
+fn prepare_retry<S: Scanned, R: ElevateRunner>(
+    scans: &crate::clean::Scans<S>,
+    store: &ElevatedStore<R>,
+    request: &RetryElevatedRequest,
+) -> Result<(Arc<R>, CancellationToken), ElevatedError> {
+    if !cfg!(windows) && !cfg!(test) {
+        return Err(ElevatedError::Unsupported);
+    }
+    if !request.confirmed {
+        return Err(ElevatedError::ConfirmationRequired);
+    }
+    let mut guard = store.0.lock().map_err(|_| ElevatedError::WorkerFailed)?;
+    let held = guard.as_mut().ok_or(ElevatedError::NotAvailable)?;
+    if held.clean_run_id != request.clean_run_id {
+        return Err(ElevatedError::NotAvailable);
+    }
+    if held.retired {
+        return Err(ElevatedError::AlreadyRetired);
+    }
+    let preview = held
+        .runner
+        .preview(&held.clean_run_id)
+        .ok_or(ElevatedError::NotAvailable)?;
+    if !scans.has_scan(&preview.scan_id) {
+        held.retired = true;
+        return Err(ElevatedError::NotAvailable);
+    }
+    if preview.expired {
+        held.retired = true;
+        return Err(ElevatedError::Expired);
+    }
+    if preview.too_many {
+        return Err(ElevatedError::Refused {
+            message: "this cleanup has more needs-admin entries than one elevated retry takes"
+                .to_owned(),
+        });
+    }
+    if held.active_cancel.is_some() {
+        return Err(ElevatedError::RunInProgress);
+    }
+    let cancel = CancellationToken::default();
+    held.active_cancel = Some(cancel.clone());
+    Ok((Arc::clone(&held.runner), cancel))
+}
+
+fn finish_retry<R: ElevateRunner>(
+    store: &ElevatedStore<R>,
+    clean_run_id: &str,
+    outcome: &Result<RetryElevatedReport, ElevatedError>,
+) {
+    if let Ok(mut guard) = store.0.lock()
+        && let Some(held) = guard.as_mut()
+        && held.clean_run_id == clean_run_id
+    {
+        held.active_cancel = None;
+        let keep_retryable = match outcome {
+            Ok(report) => report.status == RetryOutcomeKind::UacDeclined,
+            Err(
+                ElevatedError::Busy
+                | ElevatedError::ConfirmationRequired
+                | ElevatedError::RunInProgress,
+            ) => true,
+            Err(_) => false,
+        };
+        if !keep_retryable {
+            held.retired = true;
+        }
+    }
+}
+
+fn run_retry_sync<S: Scanned, R: ElevateRunner>(
+    scans: &crate::clean::Scans<S>,
+    store: &ElevatedStore<R>,
+    request: RetryElevatedRequest,
+) -> Result<RetryElevatedReport, ElevatedError> {
+    let clean_run_id = request.clean_run_id.clone();
+    let confirmation = if let Some(typed) = &request.typed_confirmation {
+        if typed == "yes" {
+            Confirmation::Typed(typed.clone())
+        } else {
+            return Err(ElevatedError::ConfirmationRequired);
+        }
+    } else if request.confirmed {
+        Confirmation::Confirmed
+    } else {
+        return Err(ElevatedError::ConfirmationRequired);
+    };
+    let (runner, cancel) = prepare_retry(scans, store, &request)?;
+    let outcome = runner.launch(&confirmation, &cancel);
+    finish_retry(store, &clean_run_id, &outcome);
+    outcome
+}
+
+#[tauri::command]
+pub(crate) async fn retry_elevated(
+    scans: State<'_, SealedScans>,
+    elevated: State<'_, SealedElevated>,
+    request: RetryElevatedRequest,
+) -> Result<RetryElevatedReport, ElevatedError> {
+    let scans = scans.inner().clone();
+    let elevated = elevated.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || run_retry_sync(&scans, &elevated, request))
+        .await
+        .map_err(|_| ElevatedError::WorkerFailed)?
+}
+
+#[tauri::command]
+pub(crate) fn cancel_elevated(elevated: State<'_, SealedElevated>, clean_run_id: String) {
+    elevated.cancel(Some(&clean_run_id));
+}

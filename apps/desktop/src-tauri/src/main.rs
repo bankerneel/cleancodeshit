@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
 mod clean;
+mod elevated;
 mod scan;
 
 #[derive(Serialize)]
@@ -285,10 +286,12 @@ fn main() -> ExitCode {
         .manage(scan::ScanRuns::default())
         .manage(clean::SealedScans::default())
         .manage(clean::CleanRuns::default())
+        .manage(elevated::SealedElevated::default())
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {
                 window.state::<scan::ScanRuns>().cancel_active();
                 window.state::<clean::CleanRuns>().cancel_active();
+                window.state::<elevated::SealedElevated>().cancel_active();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -300,6 +303,8 @@ fn main() -> ExitCode {
             clean::clean_plan,
             clean::clean,
             clean::cancel_clean,
+            elevated::retry_elevated,
+            elevated::cancel_elevated,
             mark_linux_gate_phase,
             finish_linux_gate,
             open_creator_website
