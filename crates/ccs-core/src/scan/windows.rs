@@ -6,7 +6,9 @@ use super::{Candidate, Probe};
 use crate::RootKey;
 use crate::live::windows::{Evidence, ItemEvidence, RootBinding, ToolBinding};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
-use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
+use crate::tool::{
+    TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_npx_rel, resolve_tool_target,
+};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::windows_fs::{
     Directory, DirectoryEntry, Entries, EntryKind, FileIdentity, FsError, WindowsHome,
@@ -89,10 +91,32 @@ impl Backend {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
         }
+        // `npx` is `_npx` below the npm cache the shared discovery resolves,
+        // as for the `npm` tool item, not the default `npm-cache` folder
+        // assumed before. No resolved cache leaves it unavailable.
+        if candidate.info.id == "npx" {
+            let paths = match resolve_npx_rel(crate::Platform::Windows, &self.tool_env, cancel) {
+                Ok(rel) => vec![components_to_path(&rel)],
+                Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
+                Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
+            };
+            return self.probe_paths(candidate, direct, paths, cancel, progress);
+        }
         let paths = match self.paths(candidate) {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
         };
+        self.probe_paths(candidate, direct, paths, cancel, progress)
+    }
+
+    fn probe_paths(
+        &self,
+        _candidate: &Candidate<'_>,
+        direct: bool,
+        paths: Vec<PathBuf>,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+    ) -> Probe {
         let mut report = Report::default();
         let mut found = false;
         let mut bindings = Vec::new();

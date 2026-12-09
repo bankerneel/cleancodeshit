@@ -1693,12 +1693,11 @@ mod tests {
             blockers.get("npm"),
             Some(&Some("npm is not installed".to_owned()))
         );
+        // The fixture has no `PATH`, so no npm cache resolves and `npx` stays
+        // unavailable rather than guessing the default cache folder.
         assert_eq!(
             blockers.get("npx"),
-            Some(&Some(
-                "npx cache location depends on npm config; enabled after the shared npm cache discovery lands"
-                    .to_owned()
-            ))
+            Some(&Some("npm cache location unknown".to_owned()))
         );
         let npx_item = snapshot
             .items()
@@ -1708,9 +1707,7 @@ mod tests {
         assert_eq!(npx_item.status, ItemStatus::Unavailable);
         assert_eq!(
             npx_item.detail.as_deref(),
-            Some(
-                "npx cache location depends on npm config; enabled after the shared npm cache discovery lands"
-            )
+            Some("npm cache location unknown")
         );
 
         let selection = Selection::Ids(clean_ids.iter().map(|id| (*id).to_owned()).collect());

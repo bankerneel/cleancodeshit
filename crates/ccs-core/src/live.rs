@@ -96,6 +96,8 @@ const WHOLE_ROOT_WINDOWS: &[&str] = &[
 ];
 
 /// Linux direct-deletion items whose catalog root is removed whole-root.
+/// `npx` is bound only when the scan resolved an npm cache (see
+/// [`crate::tool::resolve_npx_rel`]); unbound, its scan detail blocks it.
 const WHOLE_ROOT_LINUX: &[&str] = &[
     "bun",
     "cargo",
@@ -103,6 +105,7 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
     "copilot_logs",
     "electron",
     "nodegyp",
+    "npx",
     "opencode_logs",
     "playwright",
     "puppeteer",
@@ -111,6 +114,8 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
 ];
 
 /// macOS direct-deletion items whose catalog root is removed whole-root.
+/// `npx` is bound only when the scan resolved an npm cache (see
+/// [`crate::tool::resolve_npx_rel`]); unbound, its scan detail blocks it.
 const WHOLE_ROOT_MACOS: &[&str] = &[
     "bun",
     "cargo",
@@ -119,6 +124,7 @@ const WHOLE_ROOT_MACOS: &[&str] = &[
     "copilot_logs",
     "electron",
     "nodegyp",
+    "npx",
     "opencode_logs",
     "playwright",
     "puppeteer",
@@ -309,11 +315,6 @@ pub(crate) fn skip_reason(
         ActionId::RemoveEntries => {
             if !must_close.is_empty() {
                 return Some("active application check pending");
-            }
-            if matches!(platform, Platform::Linux | Platform::Macos) && id == "npx" {
-                return Some(
-                    "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
-                );
             }
             if !whole_root_items(platform).contains(&id) {
                 return Some(
@@ -1051,18 +1052,16 @@ mod tests {
         );
         assert!(skip_reason(Platform::Linux, "xcode", ActionId::RemoveEntries, none).is_some());
         assert!(skip_reason(Platform::Linux, "cocoapods", ActionId::RemoveEntries, none).is_some());
-        for platform in [Platform::Linux, Platform::Macos] {
+        // `npx` is a whole-root item on every platform. Whether a scan may
+        // bind it depends on resolving an npm cache, which the scan tests
+        // cover; unbound, the scan detail and binding blocker keep it out.
+        for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
             assert_eq!(
                 skip_reason(platform, "npx", ActionId::RemoveEntries, none),
-                Some(
-                    "npx cache location depends on npm config; enabled after the shared npm cache discovery lands"
-                )
+                None,
+                "{platform}: npx"
             );
         }
-        assert_eq!(
-            skip_reason(Platform::Windows, "npx", ActionId::RemoveEntries, none),
-            None
-        );
     }
 
     #[test]

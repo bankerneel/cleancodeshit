@@ -1798,6 +1798,145 @@ fn npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone() 
 }
 
 #[test]
+fn npx_rel_uses_the_npm_cache_from_discovery_and_from_the_env_override() {
+    let setup = FakeToolSetup::new();
+    let custom = setup.home.join("custom-npm");
+    fs::create_dir_all(custom.join("_npx")).unwrap();
+    // Discovery: the fake npm reports the cache the way real npm reports the
+    // `cache` setting from a user `.npmrc`, with no env override present.
+    setup.install_fake(
+        "npm",
+        &[
+            ("mode", "npm"),
+            ("npm_config_cache", &custom.to_string_lossy()),
+        ],
+    );
+    let env = setup.env();
+    let rel = resolve_npx_rel(current_platform(), &env, &CancellationToken::default()).unwrap();
+    assert_eq!(join_components(&setup.home, &rel), custom.join("_npx"));
+
+    // Env override: resolves without launching npm at all.
+    let by_env =
+        ToolEnv::for_test(setup.home.clone()).with_var("npm_config_cache", custom.as_os_str());
+    let rel = resolve_npx_rel(current_platform(), &by_env, &CancellationToken::default()).unwrap();
+    assert_eq!(join_components(&setup.home, &rel), custom.join("_npx"));
+}
+
+#[test]
+fn npx_rel_is_unknown_when_no_cache_resolves() {
+    let setup = FakeToolSetup::new();
+    // No npm on PATH: discovery cannot resolve a cache, and the default
+    // folder is not guessed.
+    let env = setup.env();
+    match resolve_npx_rel(current_platform(), &env, &CancellationToken::default()) {
+        Err(TargetError::Unavailable(reason)) => {
+            assert_eq!(reason, NPM_CACHE_UNKNOWN_REASON);
+        }
+        other => panic!("expected an unknown-cache refusal, got {other:?}"),
+    }
+    // An override outside the home does not resolve a cache either.
+    let outside = setup.dir.path().join("outside-cache");
+    let env = setup
+        .env()
+        .with_var("npm_config_cache", outside.as_os_str());
+    match resolve_npx_rel(current_platform(), &env, &CancellationToken::default()) {
+        Err(TargetError::Unavailable(reason)) => {
+            assert_eq!(reason, NPM_CACHE_UNKNOWN_REASON);
+        }
+        other => panic!("expected an unknown-cache refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn e2e_npx_cleans_only_the_discovered_cache() {
+    let setup = FakeToolSetup::new();
+    let cancel = CancellationToken::default();
+    let custom_npm = setup.home.join("custom-npm");
+    // A user `.npmrc` pointing npm at the custom cache. The fake npm reports
+    // that same cache on `config get cache`; real npm DISCOVERY reads the
+    // setting itself, and the scan must follow it, not the default folder.
+    fs::write(
+        setup.home.join(".npmrc"),
+        format!("cache={}\n", custom_npm.display()),
+    )
+    .unwrap();
+    let npx_file = populate_cache_file(&custom_npm.join("_npx"), "tool.js", 4096);
+    let cacache_file = populate_cache_file(&custom_npm.join("_cacache"), "blob.bin", 4096);
+    setup.install_fake(
+        "npm",
+        &[
+            ("mode", "npm"),
+            ("npm_config_cache", &custom_npm.to_string_lossy()),
+            ("empty_dir", &custom_npm.join("_cacache").to_string_lossy()),
+        ],
+    );
+    #[cfg(windows)]
+    let decoy = populate_cache_file(
+        &setup.home.join("AppData/Local/npm-cache/_npx"),
+        "decoy.txt",
+        4096,
+    );
+    #[cfg(not(windows))]
+    let decoy = populate_cache_file(&setup.home.join(".npm/_npx"), "decoy.txt", 4096);
+
+    let env = setup.env();
+    let (snapshot, _) = e2e_scan(&setup.home, &["npm", "npx"], &env, &cancel);
+    for id in ["npm", "npx"] {
+        let item = snapshot.items().iter().find(|i| i.info.id == id).unwrap();
+        assert_eq!(
+            item.status,
+            crate::run::ItemStatus::Complete,
+            "{id}: {item:?}"
+        );
+        assert_eq!(item.totals.logical_bytes, 4096, "{id}: {item:?}");
+    }
+
+    let (result, _) = e2e_clean(
+        &setup.home,
+        &snapshot,
+        &env,
+        crate::run::Selection::Ids(vec!["npx".to_owned()]),
+        crate::run::Confirmation::Confirmed,
+        &cancel,
+    );
+    let clean_result = result.unwrap();
+    assert_eq!(clean_result.items.len(), 1);
+    let row = &clean_result.items[0];
+    assert_eq!(row.outcome, CleanOutcome::Cleaned, "{row:?}");
+    assert!(row.freed_bytes.is_some_and(|bytes| bytes > 0), "{row:?}");
+    assert!(!npx_file.exists(), "discovered _npx file should be removed");
+    assert!(cacache_file.exists(), "npx must not touch _cacache");
+    assert_eq!(
+        fs::read(&decoy).unwrap(),
+        vec![0x5Au8; 4096],
+        "the default-folder decoy must stay: the scan followed discovery"
+    );
+
+    // With no npm to discover from, the same default folder is not guessed.
+    let bare = FakeToolSetup::new();
+    #[cfg(windows)]
+    populate_cache_file(
+        &bare.home.join("AppData/Local/npm-cache/_npx"),
+        "decoy.txt",
+        4096,
+    );
+    #[cfg(not(windows))]
+    populate_cache_file(&bare.home.join(".npm/_npx"), "decoy.txt", 4096);
+    let (snapshot, _) = e2e_scan(&bare.home, &["npx"], &bare.env(), &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some(NPM_CACHE_UNKNOWN_REASON),
+        "{item:?}"
+    );
+}
+
+#[test]
 fn uv_binary_swapped_during_the_lock_wait_is_refused_before_help_and_force() {
     let setup = FakeToolSetup::new();
     let cache = setup.home.join(".cache").join("uv");

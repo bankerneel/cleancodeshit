@@ -452,33 +452,83 @@ fn resolve_simple_target(
     })
 }
 
+/// Why `npx` stays disabled: no npm cache location could be resolved, by
+/// override or by discovery, so guessing one would name the wrong folder when
+/// a user setting (for example `cache` in `.npmrc`) moves the cache.
+pub(crate) const NPM_CACHE_UNKNOWN_REASON: &str = "npm cache location unknown";
+
+/// The npm cache root (home-relative components) resolved for this scan: the
+/// `npm_config_cache` override when set, else the cache npm itself reports.
+/// `Ok(None)` when neither resolves a cache (npm is not resolvable, or its
+/// discovery call produced nothing). An override or reported cache that fails
+/// validation is an error, as it always has been for the `npm` item.
+pub(crate) fn resolve_npm_cache_rel(
+    platform: Platform,
+    env: &ToolEnv,
+    cancel: &CancellationToken,
+) -> Result<Option<Vec<OsString>>, TargetError> {
+    if cancel.is_cancelled() {
+        return Err(TargetError::Cancelled);
+    }
+    let override_raw = env
+        .nonempty_var("npm_config_cache")
+        .or_else(|| env.nonempty_var("NPM_CONFIG_CACHE"));
+    if let Some(raw) = override_raw {
+        return validate_in_home_override(&raw, env.home()).map(Some);
+    }
+    let default_rel = npm_default_rel(platform, env)?;
+    let default_abs = join_components(env.home(), &default_rel);
+    let default_cacache = default_abs.join("_cacache");
+    // Discovery runs npm, so it gets the same single search path a launch
+    // would build, with the default cache as the forbidden root.
+    let search = SearchPath::new(env, &[default_abs.as_path(), default_cacache.as_path()]);
+    let Ok(binary) = search.resolve("npm", env) else {
+        return Ok(None);
+    };
+    match discover_npm_cache(&binary, env, &search, cancel)? {
+        Some(raw) => validate_in_home_override(&raw, env.home()).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The `npx` root: `_npx` below the npm cache resolved by
+/// [`resolve_npm_cache_rel`], the same discovery the `npm` tool item uses.
+/// Only a resolved cache enables `npx`; anything else leaves it disabled with
+/// [`NPM_CACHE_UNKNOWN_REASON`]. Cancellation is kept distinct.
+pub(crate) fn resolve_npx_rel(
+    platform: Platform,
+    env: &ToolEnv,
+    cancel: &CancellationToken,
+) -> Result<Vec<OsString>, TargetError> {
+    match resolve_npm_cache_rel(platform, env, cancel) {
+        Ok(Some(mut cache_rel)) => {
+            cache_rel.push(OsString::from("_npx"));
+            Ok(cache_rel)
+        }
+        Ok(None) => Err(TargetError::Unavailable(
+            NPM_CACHE_UNKNOWN_REASON.to_owned(),
+        )),
+        Err(TargetError::Cancelled) => Err(TargetError::Cancelled),
+        Err(TargetError::Unavailable(_)) => Err(TargetError::Unavailable(
+            NPM_CACHE_UNKNOWN_REASON.to_owned(),
+        )),
+    }
+}
+
 fn resolve_npm_target(
     platform: Platform,
     env: &ToolEnv,
     cancel: &CancellationToken,
 ) -> Result<ResolvedToolTarget, TargetError> {
     let default_rel = npm_default_rel(platform, env)?;
-    let default_abs = join_components(env.home(), &default_rel);
-    let default_cacache = default_abs.join("_cacache");
 
-    let override_raw = env
-        .nonempty_var("npm_config_cache")
-        .or_else(|| env.nonempty_var("NPM_CONFIG_CACHE"));
-
-    let arg_rel = if let Some(raw) = override_raw {
-        validate_in_home_override(&raw, env.home())?
-    } else {
-        // Discovery runs npm, so it gets the same single search path a launch
-        // would build, with the default cache as the forbidden root.
-        let search = SearchPath::new(env, &[default_abs.as_path(), default_cacache.as_path()]);
-        if let Ok(binary) = search.resolve("npm", env) {
-            match discover_npm_cache(&binary, env, &search, cancel)? {
-                Some(raw) => validate_in_home_override(&raw, env.home())?,
-                None => default_rel,
-            }
-        } else {
-            default_rel
-        }
+    // The `npm` item keeps its recorded fallback: when no cache resolves, the
+    // default cache is measured and the item is blocked only because the npm
+    // executable itself did not resolve. `npx` has no such fallback (see
+    // [`resolve_npx_rel`]).
+    let arg_rel = match resolve_npm_cache_rel(platform, env, cancel)? {
+        Some(rel) => rel,
+        None => default_rel,
     };
 
     let abs_arg_path = join_components(env.home(), &arg_rel);

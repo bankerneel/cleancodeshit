@@ -10,7 +10,9 @@ use crate::live::unix::{
 };
 use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
-use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
+use crate::tool::{
+    TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_npx_rel, resolve_tool_target,
+};
 use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
@@ -138,9 +140,27 @@ impl Backend {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
         }
-        let paths = match paths(candidate, self.platform, configured) {
-            Ok(paths) => paths,
-            Err(reason) => return Probe::unavailable(reason),
+        // `npx` has no fixed catalog path of its own: its root is `_npx` below
+        // the npm cache the shared discovery resolves (an `npm_config_cache`
+        // override, or the cache npm reports, which honours `.npmrc`). When
+        // no cache resolves, the item stays unavailable instead of guessing.
+        let paths = if candidate.info.id == "npx" {
+            match resolve_npx_rel(self.platform, &self.tool_env, cancel) {
+                Ok(rel) => {
+                    let mut path = PathBuf::new();
+                    for part in rel {
+                        path.push(part);
+                    }
+                    vec![path]
+                }
+                Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
+                Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
+            }
+        } else {
+            match paths(candidate, self.platform, configured) {
+                Ok(paths) => paths,
+                Err(reason) => return Probe::unavailable(reason),
+            }
         };
         let allow_file = !direct || crate::live::allows_file_root(&candidate.info.id);
         let mut report = Report::default();
@@ -306,9 +326,9 @@ fn paths(
         return Err("transcript filename filters pending");
     }
     if id == "npx" {
-        return Err(
-            "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
-        );
+        // Resolved in `probe_with` from the shared npm cache discovery; this
+        // path-only helper cannot resolve a cache on its own.
+        return Err(crate::tool::NPM_CACHE_UNKNOWN_REASON);
     }
     if matches!(
         id,
