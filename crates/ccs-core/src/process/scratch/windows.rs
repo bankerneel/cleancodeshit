@@ -18,17 +18,21 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileDispositionInfo, SetFileInformationByHandle,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_NAME_NORMALIZED, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+    GetFinalPathNameByHandleW, SetFileInformationByHandle,
 };
 
 use super::{BASE_NAMES, ScratchBase};
 use crate::process::trust;
 
-/// The per-run directory, held open without delete sharing so it cannot be
-/// renamed or replaced while a child may be using it.
+/// The per-run directory, held open so it cannot be renamed or replaced while
+/// a child may be using it, and the chain of folders above it, each held open
+/// without delete sharing for as long as the run directory exists. The run
+/// handle is declared first, so it closes first.
 pub(super) struct Held {
     handle: OwnedHandle,
+    _chain: Vec<OwnedHandle>,
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -132,17 +136,99 @@ fn ensure_protected(path: &Path) -> io::Result<()> {
     })
 }
 
-pub(super) fn create(base: &ScratchBase, name: &str) -> io::Result<(PathBuf, Held)> {
-    let mut path = base.home.clone();
-    for part in &base.parent_rel {
-        path.push(part);
+/// `READ_CONTROL`: read the security descriptor through the handle.
+const READ_CONTROL: u32 = 0x0002_0000;
+
+/// The path a handle really points at, lower-cased for comparison.
+fn final_path(file: &fs::File) -> io::Result<String> {
+    let mut buffer = vec![0u16; 1024];
+    loop {
+        // SAFETY: the handle is a live file handle and `buffer` is writable
+        // for the length passed.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                FILE_NAME_NORMALIZED,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < buffer.len() {
+            return Ok(String::from_utf16_lossy(&buffer[..length]).to_lowercase());
+        }
+        buffer.resize(length + 1, 0);
     }
-    // The profile folders exist on a real machine. A fixture home may not
-    // have them yet, and they are plain folders, so make them the ordinary way.
-    fs::create_dir_all(&path)?;
+}
+
+/// Opens a folder and keeps it open without delete sharing. While the handle
+/// lives, the folder and every folder above it cannot be renamed, deleted or
+/// replaced, so what was checked is still what the path names. The handle is
+/// refused when it is a link or junction, or when it is not the object the
+/// path resolves to.
+fn open_held(path: &Path) -> io::Result<OwnedHandle> {
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(
+            "a folder for temporary files is a link or not a folder",
+        ));
+    }
+    let resolved = fs::canonicalize(path)?.to_string_lossy().to_lowercase();
+    if final_path(&file)? != resolved {
+        return Err(io::Error::other(
+            "a folder for temporary files changed while it was being opened",
+        ));
+    }
+    Ok(OwnedHandle::from(file))
+}
+
+pub(super) fn create(base: &ScratchBase, name: &str) -> io::Result<(PathBuf, Held)> {
+    let mut intended = base.home.clone();
+    for part in &base.parent_rel {
+        intended.push(part);
+    }
+    // The deepest folder that exists. It is opened and held first, then the
+    // whole chain from it up to the volume root is judged, before anything is
+    // created. A link or junction anywhere, or a folder that another account
+    // can write to, delete from or re-permission, refuses the run.
+    let existing = intended
+        .ancestors()
+        .find(|level| fs::symlink_metadata(level).is_ok())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| io::Error::other("no folder above the scratch base exists"))?;
+    let mut chain = vec![open_held(&existing)?];
+    trust::check_ancestor_chain(&existing).map_err(|reason| {
+        io::Error::other(format!(
+            "a folder above the scratch base is not trusted: {reason}"
+        ))
+    })?;
+    // Profile folders that a fixture home may not have yet are plain folders
+    // made below the held, judged folder, and each is held as it is made.
+    let mut missing: Vec<&Path> = intended
+        .ancestors()
+        .take_while(|level| *level != existing.as_path())
+        .collect();
+    missing.reverse();
+    for level in missing {
+        match fs::create_dir(level) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        chain.push(open_held(level)?);
+    }
+    let mut path = intended;
     for part in BASE_NAMES {
         path.push(part);
         ensure_protected(&path)?;
+        chain.push(open_held(&path)?);
     }
     path.push(name);
     create_protected(&path)?;
@@ -152,7 +238,13 @@ pub(super) fn create(base: &ScratchBase, name: &str) -> io::Result<(PathBuf, Hel
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&path)?;
     let handle = OwnedHandle::from(file);
-    Ok((path, Held { handle }))
+    Ok((
+        path,
+        Held {
+            handle,
+            _chain: chain,
+        },
+    ))
 }
 
 /// Removes what is in the directory, then marks the held directory for

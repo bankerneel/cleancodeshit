@@ -1232,6 +1232,82 @@ fn a_windows_base_that_other_accounts_can_write_to_is_refused() {
     assert!(error.to_string().contains("not private"), "{error}");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_chain_that_other_accounts_can_modify_is_refused_before_anything_is_created() {
+    let dir = temp_dir();
+    let _ = scratch_in(&dir);
+    let home = dir.path().join("scratch-home");
+    // Users may modify the home: they could delete or replace what the run
+    // makes below it.
+    let output = std::process::Command::new("icacls")
+        .arg(&home)
+        .args(["/grant", "*S-1-5-32-545:(OI)(CI)(M)"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let base = ScratchBase::for_home(plain(&fs::canonicalize(&home).unwrap()));
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("a writable home is refused");
+    assert!(error.to_string().contains("not trusted"), "{error}");
+    assert!(
+        !home.join("AppData").exists(),
+        "a folder was made below a refused home"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_in_the_chain_is_refused_before_anything_is_created() {
+    let dir = temp_dir();
+    let target = dir.path().join("real-home");
+    fs::create_dir_all(&target).unwrap();
+    let link = dir.path().join("linked-home");
+    let output = std::process::Command::new("cmd")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let base = ScratchBase::for_home(link.clone());
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("a junction in the chain is refused");
+    assert!(error.to_string().contains("link"), "{error}");
+    assert!(
+        !target.join("AppData").exists(),
+        "a folder was made through the junction"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn the_folders_above_a_run_directory_cannot_be_renamed_while_it_exists() {
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    let home = dir.path().join("scratch-home");
+    let held = PrivateDir::create(&base).unwrap();
+    // The folders are held open without delete sharing, so a principal with
+    // delete-child on a parent cannot swap them out mid-run.
+    assert!(fs::rename(home.join("AppData"), home.join("AppData-moved")).is_err());
+    assert!(
+        fs::rename(
+            home.join("AppData").join("Local").join("cleancodeshit"),
+            home.join("AppData")
+                .join("Local")
+                .join("cleancodeshit-moved"),
+        )
+        .is_err()
+    );
+    drop(held);
+    fs::rename(home.join("AppData"), home.join("AppData-moved"))
+        .expect("the folders are free again once the run directory is gone");
+}
+
 /// Runs a tool tree that would hang forever, with the k-th reader thread
 /// failing to start after the tree is up, and returns the supervision error.
 fn run_with_failing_reader(fail_at: usize) -> ProcessError {

@@ -55,6 +55,19 @@ const CHANGE_RIGHTS: u32 = FILE_WRITE_DATA
     | GENERIC_ALL
     | GENERIC_WRITE;
 
+/// Rights that let a principal replace, remove or re-permission a folder that
+/// holds the scratch base: write (add a file), delete, delete a child, change
+/// the access list, take ownership. Adding a sub-folder alone is not one: the
+/// root of a volume lets Authenticated Users do that, and it cannot replace a
+/// folder that already exists.
+const ANCESTOR_RIGHTS: u32 = FILE_WRITE_DATA
+    | FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_ALL
+    | GENERIC_WRITE;
+
 const TRUSTED_INSTALLER_SID: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
@@ -453,6 +466,11 @@ impl Drop for Descriptor {
 /// outside the allowed set. The reasons name the principal and its SID and say
 /// whether it can be added to `CLEANCODESHIT_TRUSTED_ACCOUNTS`.
 fn check_object(path: &Path, what: &str) -> Result<(), String> {
+    check_object_rights(path, what, CHANGE_RIGHTS)
+}
+
+/// [`check_object`] with the set of rights that count as change rights.
+fn check_object_rights(path: &Path, what: &str, rights: u32) -> Result<(), String> {
     let allowed = Allowed::current()?;
     let descriptor = Descriptor::read(path).map_err(|reason| format!("the {what} {reason}"))?;
     if descriptor.owner.is_null() || !allowed.contains(descriptor.owner) {
@@ -472,7 +490,7 @@ fn check_object(path: &Path, what: &str) -> Result<(), String> {
         return Err(format!("the {what} can be changed by every account"));
     }
     descriptor.for_each_allow(what, |_, mask, sid| {
-        if mask & CHANGE_RIGHTS != 0 && !allowed.contains(sid) {
+        if mask & rights != 0 && !allowed.contains(sid) {
             return Err(format!(
                 "the {what} can be changed by {}; {}",
                 describe(sid),
@@ -508,6 +526,21 @@ pub(super) fn reject_reparse_points(path: &Path) -> Result<(), String> {
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err("the path goes through a link or junction".to_owned());
         }
+    }
+    Ok(())
+}
+
+/// Checks an existing folder that will hold the scratch base, and every
+/// folder above it up to the volume root: no link or junction at any level
+/// (judged on the path as written, before it is resolved), and no allow entry
+/// for write, delete, delete-child, change-permission or take-ownership to a
+/// principal other than the user, SYSTEM, Administrators, TrustedInstaller or a
+/// trusted account. Every level must be owned by one of those too. The caller
+/// holds a handle on the folder, so it cannot be replaced after this returns.
+pub(super) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
+    reject_reparse_points(dir).map_err(|reason| format!("a folder above the home: {reason}"))?;
+    for level in dir.ancestors() {
+        check_object_rights(level, "folder above the scratch base", ANCESTOR_RIGHTS)?;
     }
     Ok(())
 }

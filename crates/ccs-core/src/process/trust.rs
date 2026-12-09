@@ -125,6 +125,16 @@ pub(crate) fn check_private_directory(dir: &Path) -> Result<(), String> {
     imp::check_private_directory(dir)
 }
 
+/// Checks an existing folder that will hold the private scratch base and every
+/// folder above it (Windows): no reparse point, and no write, delete,
+/// delete-child, change-permission or take-ownership right for a principal
+/// other than the user, SYSTEM, Administrators or a trusted account. Run it
+/// before anything is created, with a handle held on `dir`.
+#[cfg(windows)]
+pub(crate) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
+    imp::check_ancestor_chain(dir)
+}
+
 /// Checks one executable file and the folder it lives in.
 pub(crate) fn check_executable(path: &Path) -> Result<(), String> {
     imp::check_executable(path)
