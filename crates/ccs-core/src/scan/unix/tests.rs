@@ -15,6 +15,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
         platform: Platform::Linux,
         workers: 2,
         hermetic: true,
+        elevation: std::sync::Mutex::default(),
     };
     (space, home, backend)
 }
@@ -78,6 +79,47 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
         ItemStatus::Unavailable
     );
     assert_eq!(fs::read(outside.join("sentinel")).unwrap(), [0; 31]);
+}
+
+#[test]
+fn a_completed_approved_item_is_sealed_with_what_needs_elevation_and_nothing_else() {
+    use crate::unix_fs::elevated::Candidates;
+
+    let (_space, home, backend) = fixture();
+    let cache = home.join(".bun/install/cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("a.bin"), b"data").unwrap();
+    // An item outside the approved elevation scopes, which completes too.
+    let pip = home.join(".cache/pip");
+    fs::create_dir_all(pip.join("wheels")).unwrap();
+    fs::write(pip.join("wheels/package.whl"), b"wheel").unwrap();
+
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Linux);
+    for id in ["bun", "cargo", "pip"] {
+        let item = candidates.iter().find(|item| item.info.id == id).unwrap();
+        backend.probe_with(
+            item,
+            item.direct_deletion(Platform::Linux),
+            &CancellationToken::default(),
+            &mut |_| {},
+            |_| false,
+        );
+    }
+    let sealed = backend.seal(HashMap::new()).unwrap();
+    let elevation = sealed.elevation();
+    // Everything here is the user's, so there is nothing for root to remove,
+    // and the scan says so for the item that completed.
+    assert!(matches!(
+        elevation.candidates("bun"),
+        Some(Candidates::Listed(entries)) if entries.is_empty()
+    ));
+    // A missing item and an item outside the approved scopes seal nothing.
+    assert!(elevation.candidates("cargo").is_none());
+    assert!(elevation.candidates("pip").is_none());
+    // Sealing hands the findings over once.
+    let again = backend.seal(HashMap::new()).unwrap();
+    assert!(again.elevation().candidates("bun").is_none());
 }
 
 #[test]

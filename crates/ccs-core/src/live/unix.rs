@@ -26,6 +26,7 @@ use std::path::PathBuf;
 use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::protected::is_git_bytes;
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
+use crate::unix_fs::elevated::UnixEvidence;
 use crate::unix_fs::{
     BirthTime, CleanLock, Directory, DirectoryEntry, Entries, EntryKind, EntryMetadata,
     FileIdentity, FsError, Opened, Removed, UnixHome,
@@ -50,6 +51,9 @@ pub(crate) struct Evidence {
     home_path: PathBuf,
     home_id: FileIdentity,
     items: HashMap<String, ItemEvidence>,
+    /// The entries that only root can remove, which elevation derives its
+    /// target list from. The direct path never reads them.
+    elevation: UnixEvidence,
 }
 
 /// Never print the user ID or home path through `{:?}`.
@@ -74,7 +78,30 @@ impl Evidence {
             home_path,
             home_id,
             items,
+            elevation: UnixEvidence::default(),
         }
+    }
+
+    /// Seal the entries that only root can remove along with the rest.
+    pub(crate) fn with_elevation(mut self, elevation: UnixEvidence) -> Self {
+        self.elevation = elevation;
+        self
+    }
+
+    pub(crate) fn elevation(&self) -> &UnixEvidence {
+        &self.elevation
+    }
+
+    /// Evidence that carries only elevation candidates, for tests of consent.
+    #[cfg(test)]
+    pub(crate) fn for_elevation_test(elevation: UnixEvidence) -> Self {
+        Self::new(
+            0,
+            PathBuf::from("/"),
+            FileIdentity::test_value(1),
+            HashMap::new(),
+        )
+        .with_elevation(elevation)
     }
 }
 
@@ -482,7 +509,13 @@ fn classify(error: &FsError) -> Refusal {
         FsError::Changed => Refusal::Changed,
         FsError::NeedsElevation => Refusal::Denied,
         FsError::Cancelled => Refusal::Cancelled,
-        FsError::Elevated | FsError::InvalidHome | FsError::Busy => Refusal::Other,
+        // The elevated helper's own refusals never come from the direct path.
+        FsError::Elevated
+        | FsError::InvalidHome
+        | FsError::Busy
+        | FsError::NoElevationNeeded
+        | FsError::NotRootControlled
+        | FsError::OwnedByAnotherAccount => Refusal::Other,
         FsError::Io(error) if error.kind() == io::ErrorKind::NotFound => Refusal::Gone,
         FsError::Io(error) => match error.raw_os_error() {
             Some(libc::EACCES | libc::EPERM) => Refusal::Denied,

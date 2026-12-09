@@ -2,7 +2,11 @@
 //!
 //! Callers authorize each entry against their plan. The adapter opens and
 //! deletes one component at a time and never performs recursive deletion.
+//!
+//! The ordinary adapter refuses a root process. The separate [`elevated`]
+//! module is the only code that reuses these primitives with root authority.
 
+pub(crate) mod elevated;
 #[allow(unsafe_code)]
 mod sys;
 
@@ -21,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use rustix::fs::{self, AtFlags, FileType, FlockOperation};
 use rustix::io::Errno;
 use rustix::process::{geteuid, getuid};
+use serde::{Deserialize, Serialize};
 
 use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::CancellationToken;
@@ -47,6 +52,15 @@ pub enum FsError {
     Cancelled,
     Busy,
     CannotDelete,
+    /// The entry's directory belongs to the principal, who can remove the
+    /// entry without privileges. Privileged removal is refused.
+    NoElevationNeeded,
+    /// A directory from the first root-owned one down to the entry's parent
+    /// is not owned by root. Someone other than root could change names there.
+    NotRootControlled,
+    /// Privileged removal takes only entries that root owns. This one belongs to
+    /// another account, which might be a service account or the user.
+    OwnedByAnotherAccount,
     Io(io::Error),
 }
 
@@ -71,6 +85,11 @@ impl fmt::Display for FsError {
             Self::Cancelled => "the operation was cancelled before the entry was removed",
             Self::Busy => "another cleanup is already running for this home",
             Self::CannotDelete => "refused to remove an ineligible directory",
+            Self::NoElevationNeeded => "not elevated work: your account can remove this itself",
+            Self::OwnedByAnotherAccount => "owned by another account",
+            Self::NotRootControlled => {
+                "a directory below the first root-owned one is not owned by root"
+            }
             Self::Io(error) => return error.fmt(formatter),
         })
     }
@@ -102,7 +121,8 @@ impl From<io::Error> for FsError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileIdentity {
     device: u64,
     inode: u64,
@@ -119,7 +139,8 @@ impl FileIdentity {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     File,
     Directory,
@@ -127,13 +148,15 @@ pub enum EntryKind {
 
 /// Creation timestamp recorded by the filesystem when supported (`statx` btime
 /// on Linux, `st_birthtime` on macOS).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BirthTime {
     seconds: i64,
     nanoseconds: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntryMetadata {
     pub identity: FileIdentity,
     pub kind: EntryKind,
@@ -349,6 +372,12 @@ impl PinnedDirectory {
     }
 
     fn verify_chain(&self, deleting: bool) -> Result<()> {
+        self.verify_chain_as(deleting, getuid().as_raw())
+    }
+
+    /// Re-resolve every pinned ancestor by name. When deleting, each directory
+    /// must belong to root or to `principal` and must not be shared writable.
+    fn verify_chain_as(&self, deleting: bool, principal: u32) -> Result<()> {
         let mut child = self;
         let mut within_home = true;
         let mut trusted_child_owner = false;
@@ -356,7 +385,7 @@ impl PinnedDirectory {
         loop {
             if deleting {
                 let stat = fs::fstat(&child.fd)?;
-                let trusted_owner = stat.st_uid == 0 || stat.st_uid == getuid().as_raw();
+                let trusted_owner = stat.st_uid == 0 || stat.st_uid == principal;
                 let sticky_system_ancestor = !within_home
                     && stat.st_uid == 0
                     && stat.st_mode & 0o1000 != 0
@@ -386,6 +415,73 @@ impl PinnedDirectory {
             child = &parent.directory;
         }
     }
+
+    /// For privileged removal. Look at the directories below the home from the
+    /// top down. The first one that `owner` owns is the anchor. From the anchor
+    /// to this directory, each one must belong to `owner`, be writable by no
+    /// one else and carry no ACL entry. A sticky bit never excuses write access
+    /// here, because only the owner may change a name in these directories.
+    ///
+    /// Removing a name needs write access to the directory that holds it, so a
+    /// directory that fails this check means the principal could remove the
+    /// entry without privileges, or that someone other than `owner` could
+    /// replace it between the check and `unlinkat`. Both are refused.
+    ///
+    /// A directory that the principal cannot write also cannot be moved into
+    /// another directory by the principal: that rewrites its `..` entry, which
+    /// needs write access to the directory itself. Moving a principal-owned
+    /// ancestor moves the whole subtree, including the exact verified objects,
+    /// which is the same data the user approved.
+    fn verify_root_controlled_parent(&self, principal: u32, owner: u32) -> Result<()> {
+        let mut below = Vec::new();
+        let mut directory = self;
+        while let Some(parent) = &directory.parent {
+            if !parent.within_home {
+                break;
+            }
+            below.push(directory);
+            directory = &parent.directory;
+        }
+        // `directory` is now the pinned home itself.
+        let home_device = metadata_device(&fs::fstat(&directory.fd)?);
+        if principal != owner && fs::fstat(&self.fd)?.st_uid == principal {
+            return Err(FsError::NoElevationNeeded);
+        }
+        let mut anchored = false;
+        for directory in below.iter().rev() {
+            let stat = fs::fstat(&directory.fd)?;
+            if !anchored {
+                if stat.st_uid != owner {
+                    // The chain check already admitted only root and the
+                    // principal, so this directory is the principal's.
+                    continue;
+                }
+                anchored = true;
+            }
+            if stat.st_uid != owner {
+                return Err(FsError::NotRootControlled);
+            }
+            if principal_can_write(&stat, principal) || sys::has_allow_acl(&directory.fd)? {
+                return Err(FsError::SharedWritableDirectory);
+            }
+            if metadata_device(&stat) != home_device {
+                return Err(FsError::MountBoundary);
+            }
+        }
+        if anchored {
+            Ok(())
+        } else {
+            Err(FsError::NoElevationNeeded)
+        }
+    }
+}
+
+/// Whether the principal can add, remove or rename names in this directory by
+/// mode bits. Group and other write count even when the principal is not in
+/// the group, which is conservative. On Linux the group bits also carry the
+/// effective mask of a POSIX ACL, so a named entry that grants write shows here.
+fn principal_can_write(stat: &fs::Stat, principal: u32) -> bool {
+    stat.st_mode & 0o022 != 0 || (stat.st_uid == principal && stat.st_mode & 0o200 != 0)
 }
 
 /// What one verified removal released.
@@ -401,6 +497,66 @@ pub(crate) struct Removed {
 /// A directory opened for removal.
 pub(crate) struct Opened {
     pub directory: Directory,
+}
+
+/// Who removes an entry and what the removal must prove first.
+///
+/// Every removal acts on a pinned directory descriptor, so a rename of its
+/// ancestors cannot redirect it. The leaf is the only thing a race can change,
+/// and `unlinkat` then removes only that one name from the pinned directory.
+#[derive(Clone, Copy)]
+struct Authority {
+    /// The user the removal is for. Every directory in the bound chain must
+    /// belong to this user or to root.
+    principal: u32,
+    /// The leaf must still match the approved size and creation time as well as
+    /// identity and type. Without it, a creation time is compared only when
+    /// the approved entry recorded one.
+    exact: bool,
+    /// Set for privileged removal: the owner (root) that every directory from
+    /// the first one it owns down to the entry's parent must have. Unlinking
+    /// needs write access to the parent and never to the entry, so an entry
+    /// whose parent the principal can write is not elevated work and is refused.
+    /// A parent that only the owner can write also cannot gain, lose or
+    /// replace a name behind the check, which closes the window between the
+    /// last verification and `unlinkat`.
+    parent_owner: Option<u32>,
+}
+
+/// What a successful removal took off the disk.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Removal {
+    /// The size the entry had. A directory has none.
+    pub logical_bytes: u64,
+    /// An estimate of the space freed: the allocated bytes (`st_blocks` times
+    /// 512) when this was the entry's only link. A file that other names keep
+    /// alive frees nothing, so it reports zero. Open files, clones and
+    /// snapshots can also keep the space. Unknown when the filesystem did not
+    /// report blocks.
+    pub estimated_reclaimed_bytes: Option<u64>,
+}
+
+/// Why a removal did not happen.
+#[derive(Debug)]
+pub(crate) enum RemoveError {
+    /// A check refused it before `unlinkat` ran.
+    Refused(FsError),
+    /// `unlinkat` ran and failed with this error number.
+    Failed(i32),
+}
+
+impl From<FsError> for RemoveError {
+    fn from(error: FsError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+/// An entry that passed every check, with the facts that were read from it.
+struct Verified {
+    kind: EntryKind,
+    logical_bytes: u64,
+    allocated_bytes: Option<u64>,
+    links: u64,
 }
 
 pub struct Directory {
@@ -504,6 +660,94 @@ impl Directory {
             EntryKind::File => AtFlags::empty(),
         };
         Ok(fs::unlinkat(&self.pinned.fd, &name, flags)?)
+    }
+
+    /// The account that owns one entry, without following links.
+    pub(crate) fn owner_of(&self, name: &OsStr) -> Result<u32> {
+        let name = component(name)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        let (stat, _) = sys::inspect(&self.pinned.fd, &name, false, true)?;
+        Ok(stat.st_uid)
+    }
+
+    /// Check the whole chain and the leaf. The leaf must still have the
+    /// identity, type and creation time that the caller approved, and stay on
+    /// this volume. For privileged removal the parent's control is checked
+    /// last, on the pinned descriptors, so it is the final word before unlink.
+    fn verify_delete_target(
+        &self,
+        name: &CStr,
+        expected: EntryMetadata,
+        authority: Authority,
+    ) -> Result<Verified> {
+        self.pinned.verify_chain_as(true, authority.principal)?;
+        let (stat, birth) =
+            sys::inspect(&self.pinned.fd, name, true, false).map_err(changed_if_missing)?;
+        let actual = metadata(&stat, birth)?;
+        let same_birth = if authority.exact {
+            actual.birth == expected.birth
+        } else {
+            expected
+                .birth
+                .is_none_or(|birth| actual.birth == Some(birth))
+        };
+        if actual.identity != expected.identity || actual.kind != expected.kind || !same_birth {
+            return Err(FsError::Changed);
+        }
+        let parent = fs::fstat(&self.pinned.fd)?;
+        if actual.identity.device != metadata_device(&parent) {
+            return Err(FsError::MountBoundary);
+        }
+        // A directory has no size of its own that means anything: some
+        // filesystems change it as entries come and go. Identity, kind and
+        // creation time stand for it, and `unlinkat` refuses a directory that
+        // still holds entries.
+        if authority.exact
+            && actual.kind == EntryKind::File
+            && actual.logical_bytes != expected.logical_bytes
+        {
+            return Err(FsError::Changed);
+        }
+        if let Some(owner) = authority.parent_owner {
+            self.pinned
+                .verify_root_controlled_parent(authority.principal, owner)?;
+            // Root removes what root owns. An entry that belongs to another
+            // account, such as a service account's file restored into a
+            // root-owned cache, is not the cache's own and stays.
+            if stat.st_uid != owner {
+                return Err(FsError::OwnedByAnotherAccount);
+            }
+        }
+        Ok(Verified {
+            kind: actual.kind,
+            logical_bytes: actual.logical_bytes,
+            allocated_bytes: actual.allocated_bytes,
+            links: link_count(&stat),
+        })
+    }
+
+    fn delete_with(
+        &self,
+        name: &CStr,
+        expected: EntryMetadata,
+        authority: Authority,
+    ) -> std::result::Result<Removal, RemoveError> {
+        let verified = self.verify_delete_target(name, expected, authority)?;
+        let flags = match verified.kind {
+            EntryKind::Directory => AtFlags::REMOVEDIR,
+            EntryKind::File => AtFlags::empty(),
+        };
+        fs::unlinkat(&self.pinned.fd, name, flags)
+            .map_err(|errno| RemoveError::Failed(errno.raw_os_error()))?;
+        Ok(Removal {
+            logical_bytes: verified.logical_bytes,
+            estimated_reclaimed_bytes: match verified.kind {
+                EntryKind::Directory => Some(0),
+                EntryKind::File if verified.links == 1 => verified.allocated_bytes,
+                EntryKind::File => Some(0),
+            },
+        })
     }
 
     /// Remove one verified regular file relative to this pinned directory.
