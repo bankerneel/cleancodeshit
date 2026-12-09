@@ -62,29 +62,46 @@ function New-PrivateRoot([string] $Path) {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
-function Grant-Access([string] $Path, [string] $Sid, [string] $Rights, [string] $Inherit = 'None', [string] $Propagation = 'None') {
-    # Only the access section is read and written, so no extra privilege is needed.
-    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $Sid), $Rights, $Inherit, $Propagation, 'Allow')
+function Get-AccessSecurity([string] $Path) {
+    # Only the access section is read and written, so no extra privilege is
+    # needed. This script runs under Windows PowerShell and PowerShell 7, which
+    # expose the calls differently.
     $sections = [Security.AccessControl.AccessControlSections]::Access
-    if (Test-Path -LiteralPath $Path -PathType Container) {
-        $security = [IO.Directory]::GetAccessControl($Path, $sections)
-        $security.AddAccessRule($rule)
-        [IO.Directory]::SetAccessControl($Path, $security)
+    $container = Test-Path -LiteralPath $Path -PathType Container
+    if ($null -ne [IO.Directory].GetMethod('GetAccessControl', [Type[]] @([string], [Security.AccessControl.AccessControlSections]))) {
+        if ($container) { return [IO.Directory]::GetAccessControl($Path, $sections) }
+        return [IO.File]::GetAccessControl($Path, $sections)
+    }
+    if ($container) { return [IO.FileSystemAclExtensions]::GetAccessControl((New-Object IO.DirectoryInfo $Path), $sections) }
+    return [IO.FileSystemAclExtensions]::GetAccessControl((New-Object IO.FileInfo $Path), $sections)
+}
+
+function Set-AccessSecurity([string] $Path, $Security) {
+    $container = Test-Path -LiteralPath $Path -PathType Container
+    if ($null -ne [IO.Directory].GetMethod('SetAccessControl', [Type[]] @([string], [Security.AccessControl.DirectorySecurity]))) {
+        if ($container) { [IO.Directory]::SetAccessControl($Path, $Security) } else { [IO.File]::SetAccessControl($Path, $Security) }
+        return
+    }
+    if ($container) {
+        [IO.FileSystemAclExtensions]::SetAccessControl((New-Object IO.DirectoryInfo $Path), $Security)
     } else {
-        $security = [IO.File]::GetAccessControl($Path, $sections)
-        $security.AddAccessRule($rule)
-        [IO.File]::SetAccessControl($Path, $security)
+        [IO.FileSystemAclExtensions]::SetAccessControl((New-Object IO.FileInfo $Path), $Security)
     }
 }
 
+function Grant-Access([string] $Path, [string] $Sid, [string] $Rights, [string] $Inherit = 'None', [string] $Propagation = 'None') {
+    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $Sid), $Rights, $Inherit, $Propagation, 'Allow')
+    $security = Get-AccessSecurity $Path
+    $security.AddAccessRule($rule)
+    Set-AccessSecurity $Path $security
+}
+
 function Revoke-Access([string] $Path, [string] $Sid) {
-    $sections = [Security.AccessControl.AccessControlSections]::Access
-    $container = Test-Path -LiteralPath $Path -PathType Container
-    $security = if ($container) { [IO.Directory]::GetAccessControl($Path, $sections) } else { [IO.File]::GetAccessControl($Path, $sections) }
+    $security = Get-AccessSecurity $Path
     foreach ($rule in @($security.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $Sid })) {
         [void] $security.RemoveAccessRule($rule)
     }
-    if ($container) { [IO.Directory]::SetAccessControl($Path, $security) } else { [IO.File]::SetAccessControl($Path, $security) }
+    Set-AccessSecurity $Path $security
 }
 
 function New-Junction([string] $Link, [string] $Target) {
@@ -508,17 +525,17 @@ try {
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $recDir; NoPath = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing to use the install record')) 'and by a reinstall'
     Revoke-Access (Get-RecordPath) $strangers
-    $security = [IO.File]::GetAccessControl((Get-RecordPath), [Security.AccessControl.AccessControlSections]::Access)
+    $security = Get-AccessSecurity (Get-RecordPath)
     $security.SetAccessRuleProtection($false, $true)
-    [IO.File]::SetAccessControl((Get-RecordPath), $security)
+    Set-AccessSecurity (Get-RecordPath) $security
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $recDir; NoPath = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'not protected')) 'a record whose access list is not protected is refused'
-    $security = [IO.File]::GetAccessControl((Get-RecordPath), [Security.AccessControl.AccessControlSections]::Access)
+    $security = Get-AccessSecurity (Get-RecordPath)
     $security.SetAccessRuleProtection($true, $false)
     foreach ($sid in @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')) {
         $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'None', 'None', 'Allow')))
     }
-    [IO.File]::SetAccessControl((Get-RecordPath), $security)
+    Set-AccessSecurity (Get-RecordPath) $security
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $recDir; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'the same record works again once it is protected'
 
