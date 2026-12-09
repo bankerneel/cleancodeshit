@@ -2,7 +2,7 @@
 // Every scanned item is a label sized by its bytes and coloured by risk. The pile is capped,
 // the sprites are drawn once per change, and a frame only moves and blits existing objects.
 import { Packer, unitHash } from "./pack.ts";
-import { byteScale, formatBytes } from "./view.ts";
+import { byteScale, formatBytes, trimMap } from "./view.ts";
 import type { Kind } from "./view.ts";
 
 export interface PileEntry {
@@ -43,6 +43,8 @@ interface Piece {
   fAngle: number;
   fScale: number;
   fAlpha: number;
+  // True while the piece is baked into the settled layer canvas.
+  baked: boolean;
 }
 
 const INK = "#111216";
@@ -99,12 +101,18 @@ export class Pile {
   private vortexY = 0;
   private vortexDone: (() => void) | null = null;
   private labelText = "";
+  // Background plus every settled piece, rendered once and blitted per animated frame.
+  private settledLayer: HTMLCanvasElement | null = null;
+  private settledDirty = true;
 
   constructor(readonly canvas: HTMLCanvasElement) {
     this.ctx = canvas.getContext("2d", { alpha: false }) ?? canvas.getContext("2d");
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) this.stopLoop();
-      else this.kick();
+      else {
+        this.kick();
+        this.requestDraw();
+      }
     });
   }
 
@@ -141,6 +149,7 @@ export class Pile {
       piece.flying = false;
       this.snap(piece);
     }
+    this.settledDirty = true;
     this.finishVortex();
     this.requestDraw();
   }
@@ -163,6 +172,7 @@ export class Pile {
     this.packer.configure(w, Math.max(0, h - 8), w < 640 ? 6 : 8);
     this.sprites.clear();
     this.widths.clear();
+    this.settledDirty = true;
     this.vortexT = -1;
     this.finishVortex();
     this.rebuild(false);
@@ -178,6 +188,7 @@ export class Pile {
   setMark(mark: ((id: string) => boolean) | null, dim = .28): void {
     this.mark = mark;
     this.markDim = dim;
+    this.settledDirty = true;
     this.requestDraw();
   }
 
@@ -203,6 +214,7 @@ export class Pile {
 
   // Suck the chips for these ids into the vortex, then settle the survivors. Resolves when it ends.
   flush(ids: ReadonlySet<string>, hiddenSelected: boolean): Promise<void> {
+    this.settledDirty = true;
     const gone: Piece[] = [];
     for (const piece of this.pieces) {
       if (ids.has(piece.id) || (piece.more && hiddenSelected)) gone.push(piece);
@@ -258,8 +270,8 @@ export class Pile {
     if (known !== undefined) return known;
     this.measure.font = font;
     const width = this.measure.measureText(text).width;
-    if (this.widths.size > 600) this.widths.clear();
     this.widths.set(key, width);
+    trimMap(this.widths, 600);
     return width;
   }
 
@@ -307,8 +319,8 @@ export class Pile {
       if (big && entry) this.drawBig(g, entry, text, w, h);
       else this.drawChip(g, kind, text, w, h, !entry);
     }
-    if (this.sprites.size > 120) this.sprites.clear();
     this.sprites.set(key, canvas);
+    trimMap(this.sprites, 120);
     return { sprite: canvas, w, h, key };
   }
 
@@ -444,7 +456,7 @@ export class Pile {
       id, key: made.key, label: entry ? entry.label : "", kind: entry ? entry.kind : "stale", big, more: !entry,
       w: made.w, h: made.h, sprite: made.sprite, x: 0, y: 0, angle: 0, vy: 0, va: 0, targetY: 0, targetAngle: 0,
       falling: false, placed: false, landed: false, flying: false, distance: 0, theta: 0, delay: 0, k: 0,
-      fx: 0, fy: 0, fAngle: 0, fScale: 1, fAlpha: 1,
+      fx: 0, fy: 0, fAngle: 0, fScale: 1, fAlpha: 1, baked: false,
     };
   }
 
@@ -525,6 +537,7 @@ export class Pile {
       }
     }
     this.pieces = placed;
+    this.settledDirty = true;
   }
 
   private settle(piece: Piece, x: number, base: number, animate: boolean): void {
@@ -592,7 +605,7 @@ export class Pile {
   }
 
   private requestDraw(): void {
-    if (this.drawRaf || this.running) return;
+    if (this.drawRaf || this.running || document.hidden) return;
     this.drawRaf = requestAnimationFrame(() => {
       this.drawRaf = 0;
       this.draw();
@@ -625,6 +638,7 @@ export class Pile {
       piece.fx += (piece.x - piece.fx) * Math.min(1, dt * 13);
       if (piece.y >= piece.targetY) {
         this.snap(piece);
+        this.settledDirty = true;
         if (piece.big && !piece.landed) {
           piece.landed = true;
           this.burst(piece);
@@ -678,19 +692,66 @@ export class Pile {
     }
   };
 
+  private alphaFor(piece: Piece, marked: boolean): number {
+    if (this.mark) return piece.more ? this.markDim : marked ? 1 : this.markDim;
+    return piece.big || piece.kind === "danger" ? .95 : piece.kind === "caution" ? .82 : .78;
+  }
+
+  // Render the background and settled pieces once. Falling and flying pieces stay out
+  // of the layer and are drawn live on top, so an animated frame blits one image
+  // instead of transforming every chip on software renderers.
+  private ensureSettled(): HTMLCanvasElement | null {
+    if (!this.settledLayer) this.settledLayer = document.createElement("canvas");
+    const layer = this.settledLayer;
+    if (layer.width !== this.canvas.width || layer.height !== this.canvas.height) {
+      layer.width = this.canvas.width;
+      layer.height = this.canvas.height;
+      this.settledDirty = true;
+    }
+    if (!this.settledDirty) return layer;
+    const g = layer.getContext("2d");
+    if (!g) return null;
+    g.setTransform(this.scale, 0, 0, this.scale, 0, 0);
+    g.fillStyle = INK;
+    g.fillRect(0, 0, this.width, this.height);
+    for (let i = 0; i < this.pieces.length; i++) {
+      const piece = this.pieces[i];
+      piece.baked = false;
+      if (piece.falling || piece.flying) continue;
+      const marked = this.mark !== null && !piece.more && this.mark(piece.id);
+      this.blit(g, piece, piece.x, piece.y, piece.angle, 1, this.alphaFor(piece, marked), marked);
+      piece.baked = true;
+    }
+    this.settledDirty = false;
+    return layer;
+  }
+
   private draw(): void {
     const ctx = this.ctx;
     if (!ctx || !this.width || !this.height) return;
-    ctx.fillStyle = INK;
-    ctx.fillRect(0, 0, this.width, this.height);
-    for (let i = 0; i < this.pieces.length; i++) {
-      const piece = this.pieces[i];
-      if (piece.flying && this.vortexT >= 0) continue;
-      const x = piece.falling ? piece.fx : piece.x;
-      const marked = this.mark !== null && !piece.more && this.mark(piece.id);
-      const alpha = this.mark ? (piece.more ? this.markDim : marked ? 1 : this.markDim)
-        : piece.big || piece.kind === "danger" ? .95 : piece.kind === "caution" ? .82 : .78;
-      this.blit(ctx, piece, x, piece.y, piece.angle, 1, alpha, marked);
+    const dynamic = this.vortexT >= 0 || this.dustCount > 0 || this.pieces.some(piece => piece.falling);
+    const layer = dynamic ? this.ensureSettled() : null;
+    if (layer) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(layer, 0, 0);
+      ctx.setTransform(this.scale, 0, 0, this.scale, 0, 0);
+      for (let i = 0; i < this.pieces.length; i++) {
+        const piece = this.pieces[i];
+        if (piece.baked || (piece.flying && this.vortexT >= 0)) continue;
+        const x = piece.falling ? piece.fx : piece.x;
+        const marked = this.mark !== null && !piece.more && this.mark(piece.id);
+        this.blit(ctx, piece, x, piece.y, piece.angle, 1, this.alphaFor(piece, marked), marked);
+      }
+    } else {
+      ctx.fillStyle = INK;
+      ctx.fillRect(0, 0, this.width, this.height);
+      for (let i = 0; i < this.pieces.length; i++) {
+        const piece = this.pieces[i];
+        if (piece.flying && this.vortexT >= 0) continue;
+        const x = piece.falling ? piece.fx : piece.x;
+        const marked = this.mark !== null && !piece.more && this.mark(piece.id);
+        this.blit(ctx, piece, x, piece.y, piece.angle, 1, this.alphaFor(piece, marked), marked);
+      }
     }
     if (this.dustCount) {
       ctx.fillStyle = PORCELAIN;
@@ -713,6 +774,13 @@ export class Pile {
     ctx: CanvasRenderingContext2D, piece: Piece, x: number, y: number, angle: number, scale: number, alpha: number,
     glow: boolean,
   ): void {
+    // Axis-aligned chips need no transform stack, only the alpha reset.
+    if (!glow && angle === 0 && scale === 1) {
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(piece.sprite, x, y, piece.w, piece.h);
+      ctx.globalAlpha = 1;
+      return;
+    }
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.translate(x + piece.w / 2, y + piece.h / 2);

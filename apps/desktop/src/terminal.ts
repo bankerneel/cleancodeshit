@@ -55,11 +55,13 @@ export class Terminal {
   }
 
   // Keep the newest line in view unless the reader scrolled up, and scroll once per frame.
+  // An oversized scrollTop clamps to the bottom, so following never reads scrollHeight
+  // and never forces a layout of the log in the middle of a scan batch.
   private follow(): void {
     if (this.frame) return;
     this.frame = requestAnimationFrame(() => {
       this.frame = 0;
-      if (this.pinned) this.log.scrollTop = this.log.scrollHeight;
+      if (this.pinned) this.log.scrollTop = 1e9;
     });
   }
 }

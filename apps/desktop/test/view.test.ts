@@ -4,7 +4,7 @@ import type { ItemInfo } from "../src/events.ts";
 import { isPresetItem } from "../src/mock.ts";
 import { Packer, unitHash } from "../src/pack.ts";
 import {
-  byteScale, diskShares, fit, formatBytes, kindOf, padEnd, pathFor, rankPile, scanProgressAnnouncement, summarizePlan,
+  byteScale, diskShares, fit, formatBytes, kindOf, padEnd, pathFor, rankPile, scanProgressAnnouncement, summarizePlan, trimMap,
 } from "../src/view.ts";
 import type { Kind, PileSource } from "../src/view.ts";
 
@@ -68,6 +68,22 @@ test("the disk bar puts the reclaimable share inside the used space", () => {
 test("plan summaries count danger items and measured bytes", () => {
   const plan = summarizePlan([source("a", "safe", 2), source("b", "danger", 3)]);
   assert.deepEqual(plan, { count: 2, bytes: 5 * MiB, danger: 1 });
+});
+
+test("byte formatting is stable across repeats and cache trims keep the newest entries", () => {
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(1024), "1 KiB");
+  assert.equal(formatBytes(1536), "1.5 KiB");
+  assert.equal(formatBytes(1536), formatBytes(1536));
+  assert.equal(formatBytes(0), "0 B");
+  const cache = new Map<string, number>();
+  for (let index = 0; index < 10; index++) cache.set(`k${index}`, index);
+  trimMap(cache, 4);
+  assert.deepEqual([...cache.keys()], ["k6", "k7", "k8", "k9"]);
+  trimMap(cache, 4);
+  assert.equal(cache.size, 4);
+  trimMap(cache, 0);
+  assert.equal(cache.size, 0);
 });
 
 test("sizes, paths and text fitting stay bounded", () => {
