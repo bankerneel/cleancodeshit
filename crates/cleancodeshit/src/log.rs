@@ -13,10 +13,18 @@
 //! folder cannot be shown safe, or the first lines cannot be written, the run
 //! goes on without a log and says so. A write that fails later leaves a log
 //! that is marked incomplete.
+//!
+//! When the program was installed by the Windows installer, the first line ends
+//! with `install <id>`, the random id from the install record. That is how the
+//! uninstaller knows a log is ours: with `-RemoveLogs` it deletes only the files
+//! in the verified log folder whose first line carries the record's id, and
+//! lists the rest. Without a record there is no id and the line ends at `UTC`.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::trust::Trusted;
 
 #[cfg(windows)]
 use crate::private_dir::PrivateDir as Folder;
@@ -59,18 +67,32 @@ impl RunLog {
         }
     }
 
-    /// Create a new log in `dir`, then prune old ones. The file is created
-    /// with create-new semantics through the checked folder, so an existing
-    /// file or link of that name is never opened or followed. `trust_from` is
-    /// for tests only: on Windows the access checks start there instead of at
-    /// the drive root.
+    /// Create a new log in `dir` that trusts only this account, as the tests do.
+    #[cfg(test)]
     pub fn create(
         dir: &Path,
         trust_from: Option<&Path>,
         version: &str,
         now: SystemTime,
     ) -> io::Result<Self> {
-        let folder = open_folder(dir, trust_from)?;
+        Self::create_trusting(dir, trust_from, &[], version, now)
+    }
+
+    /// Create a new log in `dir`, then prune old ones. The file is created
+    /// with create-new semantics through the checked folder, so an existing
+    /// file or link of that name is never opened or followed. `trust_from` is
+    /// for tests only: on Windows the access checks start there instead of at
+    /// the drive root. `trusted` is the local accounts the person chose to trust
+    /// (see `trust`); they count like this account in the access checks.
+    pub fn create_trusting(
+        dir: &Path,
+        trust_from: Option<&Path>,
+        trusted: &[Trusted],
+        version: &str,
+        now: SystemTime,
+    ) -> io::Result<Self> {
+        let folder = open_folder(dir, trust_from, trusted)?;
+        let install_id = folder.install_id();
         let stamp = stamp(now);
         let seed = now
             .duration_since(UNIX_EPOCH)
@@ -81,7 +103,13 @@ impl RunLog {
             let name = format!("{PREFIX}{stamp}.{}", suffix(seed.wrapping_add(attempt)));
             match folder.create_new_file(&name) {
                 Ok(file) => {
-                    let log = match Self::start(Box::new(file), dir.join(&name), version, now) {
+                    let log = match Self::start(
+                        Box::new(file),
+                        dir.join(&name),
+                        version,
+                        now,
+                        install_id.as_deref(),
+                    ) {
                         Ok(log) => log,
                         Err(error) => {
                             // A log whose first lines cannot be written is of no use.
@@ -107,14 +135,16 @@ impl RunLog {
         path: PathBuf,
         version: &str,
         now: SystemTime,
+        install_id: Option<&str>,
     ) -> io::Result<Self> {
         let mut log = Self {
             sink: Some(sink),
             path: Some(path),
             incomplete: false,
         };
+        let provenance = install_id.map_or_else(String::new, |id| format!(" install {id}"));
         log.write_line(&format!(
-            "cleancodeshit {version} run at {} UTC",
+            "cleancodeshit {version} run at {} UTC{provenance}",
             stamp_text(now)
         ))?;
         log.write_line(&format!(
@@ -160,16 +190,35 @@ impl RunLog {
     }
 }
 
-fn open_folder(dir: &Path, trust_from: Option<&Path>) -> io::Result<Folder> {
+fn open_folder(dir: &Path, trust_from: Option<&Path>, trusted: &[Trusted]) -> io::Result<Folder> {
     #[cfg(windows)]
     {
-        Folder::open_checked(dir, PRIVATE_TAIL, trust_from)
+        Folder::open_checked_trusting(dir, PRIVATE_TAIL, trust_from, trusted)
     }
     #[cfg(not(windows))]
     {
-        let _ = trust_from;
+        let _ = (trust_from, trusted);
         Folder::open(dir)
     }
+}
+
+/// The name of the install record the Windows installer keeps in the folder
+/// above the log folder.
+pub(crate) const RECORD_NAME: &str = "install-record.json";
+
+/// The most of the record that is read. A real one is a few kilobytes.
+pub(crate) const RECORD_LIMIT: u64 = 1 << 20;
+
+/// The install id in the text of an install record: 32 lowercase hex digits in
+/// the `installId` field, or `None` when the record has none or is damaged.
+pub(crate) fn install_id_from_record(bytes: &[u8]) -> Option<String> {
+    let record: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let id = record.get("installId")?.as_str()?;
+    let plain = id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    plain.then(|| id.to_owned())
 }
 
 /// Remove all but the newest [`KEEP`] of our own logs in the folder. Only plain
@@ -233,6 +282,23 @@ mod portable {
 
         pub fn remove_plain_file(&self, name: &str) -> io::Result<()> {
             fs::remove_file(self.0.join(name))
+        }
+
+        /// The install id in the record beside the log folder, if any.
+        pub fn install_id(&self) -> Option<String> {
+            use std::io::Read;
+            let record = self.0.parent()?.join(super::RECORD_NAME);
+            let metadata = fs::symlink_metadata(&record).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            fs::File::open(record)
+                .ok()?
+                .take(super::RECORD_LIMIT)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            super::install_id_from_record(&bytes)
         }
     }
 }
@@ -440,6 +506,7 @@ mod tests {
                 PathBuf::from("run.log"),
                 "2.0.0-alpha.1",
                 at(1_700_000_000),
+                None,
             );
             assert!(started.is_err(), "room {room}");
         }
@@ -452,6 +519,7 @@ mod tests {
             PathBuf::from("run.log"),
             "2.0.0-alpha.1",
             at(1_700_000_000),
+            None,
         )
         .unwrap();
         assert_eq!(log.state(), LogState::Complete);

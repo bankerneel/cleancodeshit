@@ -135,7 +135,13 @@ $Expected = @('cleancodeshit.exe', 'LICENSE', 'README.txt')
 # refused, so a forged record cannot point a delete at another file.
 $OwnedNames = @('cleancodeshit.exe', 'ccsh.exe', 'LICENSE', 'README.txt')
 $RecordName = 'install-record.json'
+# Written inside every folder this installer creates. It holds the install id
+# from the record, which is the evidence that the installer made the folder.
+$MarkerName = '.ccs-owner'
 $LogNamePattern = '^cleancodeshit-\d{8}-\d{6}\.[0-9a-z]{6}$'
+# The first line of a run log the CLI wrote under this install. The id is the
+# install id in the record.
+$LogHeaderPattern = '^cleancodeshit \S+ run at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC install ([0-9a-f]{32})$'
 $TrustedInstallerSid = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
 # Rights that let an account swap a folder or what it holds: delete child,
 # delete, change permissions, take ownership, and the generic write and all bits.
@@ -321,6 +327,54 @@ function Get-Attributes([string] $Path, [string] $Operation) {
     }
 }
 
+function Test-SameText([string] $First, [string] $Second) {
+    # Ordinal. PowerShell's -eq, -ceq and -contains compare by culture, where a
+    # soft hyphen or a zero width character counts for nothing, so two different
+    # names can compare equal. A name, a folder or a PATH segment is never
+    # compared that way.
+    return [string]::Equals($First, $Second, [StringComparison]::Ordinal)
+}
+
+function Test-SameName([string] $First, [string] $Second) {
+    # Ordinal, ignoring case: how Windows compares file and registry names.
+    return [string]::Equals($First, $Second, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-InList([string[]] $List, [string] $Value) {
+    foreach ($item in $List) {
+        if ([string]::Equals($item, $Value, [StringComparison]::Ordinal)) { return $true }
+    }
+    return $false
+}
+
+function New-RandomHex([int] $Bytes) {
+    $buffer = New-Object byte[] $Bytes
+    $generator = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $generator.GetBytes($buffer)
+    } finally {
+        $generator.Dispose()
+    }
+    return ([BitConverter]::ToString($buffer).Replace('-', '').ToLowerInvariant())
+}
+
+function Read-FileHead([string] $Path, [int] $Limit) {
+    # At most $Limit bytes from the start of a plain file as text, or $null when
+    # it cannot be read.
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $buffer = New-Object byte[] $Limit
+            $count = $stream.Read($buffer, 0, $Limit)
+            return ((New-Object System.Text.UTF8Encoding $false).GetString($buffer, 0, $count))
+        } finally {
+            $stream.Dispose()
+        }
+    } catch {
+        return $null
+    }
+}
+
 function Format-Dir([string] $Path) {
     # A full path with no trailing separator, for comparing folders.
     return ([IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Path))).TrimEnd('\')
@@ -352,7 +406,7 @@ function Get-DefaultInstallDir([string] $Local) {
 
 function Test-FolderWithin([string] $Folder, [string] $Directory) {
     # $Directory is $Folder itself or one of its parents.
-    return (($Folder -ieq $Directory) -or $Folder.StartsWith($Directory.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))
+    return ((Test-SameName $Folder $Directory) -or $Folder.StartsWith($Directory.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))
 }
 
 # ---- Trusted folders --------------------------------------------------------
@@ -560,6 +614,81 @@ function Remove-EmptyDirectory([string] $Path) {
     }
 }
 
+function Test-OwnedByUs([string] $Path) {
+    try {
+        $acl = Get-Acl -LiteralPath $Path
+    } catch {
+        return $false
+    }
+    $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    return (Test-InList (Get-Trust).Ours $owner)
+}
+
+function Write-OwnerMarker([string] $Folder, [string] $InstallId) {
+    # Created with CreateNew, so nothing that is already there is opened.
+    $path = Join-Path $Folder $MarkerName
+    $bytes = (New-Object System.Text.UTF8Encoding $false).GetBytes($InstallId + "`n")
+    try {
+        $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Flush($true)
+        } finally {
+            $stream.Dispose()
+        }
+    } catch {
+        throw ('Writing ' + $path + ' failed: ' + (Get-ErrorText $_))
+    }
+}
+
+function Test-MadeByThisInstall([string] $Folder, [string] $InstallId) {
+    # Evidence that the installer made a folder: it belongs to this account AND
+    # holds the marker file the installer wrote, with this install's random id.
+    # A folder some other account made first has neither.
+    if (-not (Test-OwnedByUs $Folder)) { return $false }
+    $path = Join-Path $Folder $MarkerName
+    try {
+        $attributes = Get-Attributes $path 'Checking'
+    } catch {
+        return $false
+    }
+    if ($null -eq $attributes) { return $false }
+    if (($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0) { return $false }
+    $text = Read-FileHead $path 128
+    if ($null -eq $text) { return $false }
+    return (Test-SameText $text.Trim() $InstallId)
+}
+
+function Remove-OwnedDirectory([string] $Path, [string] $InstallId) {
+    # 'removed', 'gone', 'changed' (a link or not a folder), 'unproven' (nothing
+    # shows the installer made it), 'notempty' (it holds files that are not the
+    # installer's) or 'failed' (try again later). Only a folder with the evidence
+    # in Test-MadeByThisInstall is touched, and only when nothing else is in it.
+    $attributes = Get-Attributes $Path 'Checking'
+    if ($null -eq $attributes) { return 'gone' }
+    if (($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne [IO.FileAttributes]::Directory) { return 'changed' }
+    if (-not (Test-MadeByThisInstall $Path $InstallId)) { return 'unproven' }
+    try {
+        $others = @([IO.Directory]::GetFileSystemEntries($Path) | Where-Object { -not (Test-SameText ([IO.Path]::GetFileName($_)) $MarkerName) })
+    } catch {
+        return 'failed'
+    }
+    $marker = Join-Path $Path $MarkerName
+    try {
+        [IO.File]::Delete($marker)
+    } catch {
+        return 'failed'
+    }
+    if ($others.Count -gt 0) { return 'notempty' }
+    try {
+        [IO.Directory]::Delete($Path)
+        return 'removed'
+    } catch {
+        try { Write-OwnerMarker $Path $InstallId } catch { }
+        return 'failed'
+    }
+}
+
 function Remove-OwnedFile([string] $Path, $Entry) {
     # 'removed', 'gone', 'changed' (not the file that was installed) or 'in use'.
     $attributes = Get-Attributes $Path 'Checking'
@@ -587,6 +716,7 @@ function Remove-OwnedFile([string] $Path, $Entry) {
 function New-Record([string] $Folder) {
     return @{
         Version = ''
+        InstallId = (New-RandomHex 16)
         Folder = $Folder
         Files = [ordered]@{}
         Dirs = (New-Object System.Collections.ArrayList)
@@ -612,8 +742,9 @@ function Convert-RecordToJson($Record) {
         $directories += [ordered]@{ path = [string] $entry.Path; state = [string] $entry.State }
     }
     $document = [ordered]@{
-        schema = 2
+        schema = 3
         version = [string] $Record.Version
+        installId = [string] $Record.InstallId
         installDir = [string] $Record.Folder
         files = $files
         directories = $directories
@@ -641,10 +772,13 @@ function ConvertFrom-RecordJson([string] $Text) {
     } catch {
         throw ('The install record is not readable. Nothing was changed.')
     }
-    if ((Get-Field $document 'schema') -ne 2) { throw $refused }
+    if ((Get-Field $document 'schema') -ne 3) { throw $refused }
     $folder = [string] (Get-Field $document 'installDir')
     if ($folder -notmatch '^[A-Za-z]:\\[^\\]') { throw $refused }
+    $installId = [string] (Get-Field $document 'installId')
+    if ($installId -cnotmatch '^[0-9a-f]{32}$') { throw $refused }
     $record = New-Record $folder
+    $record.InstallId = $installId
     $record.Version = [string] (Get-Field $document 'version')
     $states = @('pending', 'done')
     foreach ($entry in @(Get-Field $document 'files')) {
@@ -652,23 +786,23 @@ function ConvertFrom-RecordJson([string] $Text) {
         $hash = [string] (Get-Field $entry 'sha256')
         $previous = [string] (Get-Field $entry 'previousSha256')
         $state = [string] (Get-Field $entry 'state')
-        if (($OwnedNames -cnotcontains $name) -or ($hash -notmatch '^[0-9a-fA-F]{64}$') -or ($states -cnotcontains $state)) { throw $refused }
+        if ((-not (Test-InList $OwnedNames $name)) -or ($hash -notmatch '^[0-9a-fA-F]{64}$') -or (-not (Test-InList $states $state))) { throw $refused }
         if (($previous -ne '') -and ($previous -notmatch '^[0-9a-fA-F]{64}$')) { throw $refused }
         $record.Files[$name] = @{ Sha = $hash.ToLowerInvariant(); Previous = $previous.ToLowerInvariant(); State = $state }
     }
     foreach ($entry in @(Get-Field $document 'directories')) {
         $path = [string] (Get-Field $entry 'path')
         $state = [string] (Get-Field $entry 'state')
-        if (($path -notmatch '^[A-Za-z]:\\[^\\]') -or -not (Test-FolderWithin $folder $path) -or ($states -cnotcontains $state)) { throw $refused }
+        if (($path -notmatch '^[A-Za-z]:\\[^\\]') -or -not (Test-FolderWithin $folder $path) -or (-not (Test-InList $states $state))) { throw $refused }
         [void] $record.Dirs.Add(@{ Path = $path; State = $state })
     }
     $pathPart = Get-Field $document 'path'
     $pathState = [string] (Get-Field $pathPart 'state')
-    if (@('none', 'pending', 'done') -cnotcontains $pathState) { throw $refused }
+    if (-not (Test-InList @('none', 'pending', 'done') $pathState)) { throw $refused }
     if ($pathState -ne 'none') {
         $segment = [string] (Get-Field $pathPart 'segment')
         $matched = Get-SegmentFolder $segment ([Microsoft.Win32.RegistryValueKind]::String)
-        if (($null -eq $matched) -or ($matched -ine $folder)) { throw $refused }
+        if (($null -eq $matched) -or (-not (Test-SameName $matched $folder))) { throw $refused }
         $record.PathState = $pathState
         $record.PathKey = [string] (Get-Field $pathPart 'key')
         $record.PathSegment = $segment
@@ -724,15 +858,38 @@ function Save-Record($Record, [string] $StateDir) {
         }
         return
     }
-    $temporary = $final + '.tmp'
     $bytes = (New-Object System.Text.UTF8Encoding $false).GetBytes((Convert-RecordToJson $Record))
+    # A sibling with a random name, created with CreateNew: whatever already
+    # exists at any name, a link included, is never opened. It is protected before
+    # anything is written to it, then written through and flushed, then moved over
+    # the record with replace and write-through.
+    $temporary = $final + '.' + (New-RandomHex 8) + '.tmp'
     try {
-        [IO.File]::WriteAllBytes($temporary, $bytes)
+        try {
+            [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
+        } catch {
+            throw ('Creating ' + $temporary + ' failed: ' + (Get-ErrorText $_))
+        }
+        Protect-File $temporary
+        try {
+            $stream = [IO.File]::Open($temporary, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush($true)
+            } finally {
+                $stream.Dispose()
+            }
+        } catch {
+            throw ('Writing ' + $temporary + ' failed: ' + (Get-ErrorText $_))
+        }
+        Move-ReplaceFile $temporary $final
     } catch {
-        throw ('Writing ' + $temporary + ' failed: ' + (Get-ErrorText $_))
+        $failure = $_
+        try {
+            if ($null -ne (Get-Attributes $temporary 'Checking')) { [IO.File]::Delete($temporary) }
+        } catch { }
+        throw $failure
     }
-    Protect-File $temporary
-    Move-ReplaceFile $temporary $final
 }
 
 # ---- User PATH --------------------------------------------------------------
@@ -805,6 +962,23 @@ function Split-PathValue([string] $Raw) {
     return , $segments.ToArray()
 }
 
+function Test-PathQuotesBalanced([string] $Raw) {
+    # Windows toggles "in quotes" at every double quote. When the value ends
+    # inside quotes, the last segment has a quote that is never closed, and a
+    # segment appended after it would become part of that segment.
+    $quoted = $false
+    foreach ($character in $Raw.ToCharArray()) {
+        if ($character -eq [char] '"') { $quoted = -not $quoted }
+    }
+    return (-not $quoted)
+}
+
+function Show-PathHelp([string] $Folder) {
+    Write-Step 'To run the command by name, add the folder to your user PATH yourself:'
+    Write-Step '    Settings > System > About > Advanced system settings > Environment Variables,'
+    Write-Step ('    select Path under "User variables", choose Edit, close the quote that is missing, then choose New and enter ' + $Folder)
+}
+
 function Get-SegmentFolder([string] $Segment, $Kind) {
     # The folder a PATH segment names, or $null. Quotes are removed. %VARIABLES%
     # are expanded only in a REG_EXPAND_SZ value: in a REG_SZ value they are
@@ -825,7 +999,7 @@ function Get-SegmentFolder([string] $Segment, $Kind) {
 function Test-PathHasEntry([string] $Raw, $Kind, [string] $Folder) {
     foreach ($segment in (Split-PathValue $Raw)) {
         $named = Get-SegmentFolder $segment $Kind
-        if (($null -ne $named) -and ($named -ieq $Folder)) { return $true }
+        if (($null -ne $named) -and (Test-SameName $named $Folder)) { return $true }
     }
     return $false
 }
@@ -833,7 +1007,7 @@ function Test-PathHasEntry([string] $Raw, $Kind, [string] $Folder) {
 function Get-ExactCount([string] $Raw, [string] $Segment) {
     $count = 0
     foreach ($candidate in (Split-PathValue $Raw)) {
-        if ($candidate -ceq $Segment) { $count++ }
+        if ([string]::Equals($candidate, $Segment, [StringComparison]::Ordinal)) { $count++ }
     }
     return $count
 }
@@ -856,7 +1030,7 @@ function Remove-ExactSegment([string] $Raw, [string] $Segment) {
     $parts = New-Object System.Collections.Generic.List[string]
     $parts.AddRange([string[]] (Split-PathValue $Raw))
     for ($i = 0; $i -lt $parts.Count; $i++) {
-        if ($parts[$i] -ceq $Segment) { $parts.RemoveAt($i); break }
+        if ([string]::Equals($parts[$i], $Segment, [StringComparison]::Ordinal)) { $parts.RemoveAt($i); break }
     }
     return ($parts.ToArray() -join ';')
 }
@@ -865,6 +1039,7 @@ function Add-SessionPath([string] $Folder) {
     # The current window sees the folder too. The existing value is only
     # appended to, so empty and trailing segments stay.
     $current = if ($null -eq $env:Path) { '' } else { $env:Path }
+    if (-not (Test-PathQuotesBalanced $current)) { return }
     if (Test-PathHasEntry $current ([Microsoft.Win32.RegistryValueKind]::String) $Folder) { return }
     $next = Add-PathSegment $current (Get-PathSegmentText $Folder)
     if ($next.Length -le $MaxPathLength) { $env:Path = $next }
@@ -898,7 +1073,7 @@ function Get-ReleaseFile([string] $Source, [string] $Name, [string] $Destination
 function Test-Checksum([string] $SumsFile, [string] $ArchiveName, [string] $ArchivePath) {
     $matches_ = @(
         Get-Content -LiteralPath $SumsFile | ForEach-Object {
-            if ($_ -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$' -and $Matches[2] -ceq $ArchiveName) {
+            if ($_ -match '^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$' -and (Test-SameText $Matches[2] $ArchiveName)) {
                 $Matches[1]
             }
         }
@@ -920,7 +1095,7 @@ function Expand-Release([string] $Archive, [string] $Destination) {
     try {
         foreach ($entry in $zip.Entries) {
             if ($entry.FullName.EndsWith('/')) { continue }
-            if ($Expected -cnotcontains $entry.FullName) {
+            if (-not (Test-InList $Expected $entry.FullName)) {
                 throw ('The archive holds an unexpected entry, ' + $entry.FullName + '. Nothing was installed.')
             }
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $Destination $entry.FullName), $false)
@@ -993,7 +1168,7 @@ function Install-ShortName($Context, [string] $Copy, [string] $Hash) {
     $short = Join-Path $Context.Folder 'ccsh.exe'
     $foreign = @(
         Get-Command ccsh -All -ErrorAction SilentlyContinue | Where-Object {
-            -not ($_.CommandType -eq 'Application' -and ((Format-Dir $_.Source) -ieq (Format-Dir $short)))
+            -not ($_.CommandType -eq 'Application' -and (Test-SameName (Format-Dir $_.Source) (Format-Dir $short)))
         }
     )
     if ($foreign.Count -gt 0) {
@@ -1012,7 +1187,7 @@ function Install-ShortName($Context, [string] $Copy, [string] $Hash) {
 }
 
 function Remove-Staging([string] $Staging) {
-    if ($Staging -and ((Split-Path -Leaf $Staging) -like '.ccs-staging-*') -and (Test-Path -LiteralPath $Staging)) {
+    if ($Staging -and (Split-Path -Leaf $Staging).StartsWith('.ccs-staging-', [StringComparison]::Ordinal) -and (Test-Path -LiteralPath $Staging)) {
         Remove-Item -LiteralPath $Staging -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
@@ -1038,44 +1213,119 @@ function Invoke-RecordRemoval($Record, [string] $StateDir) {
     if ($Record.PathState -ne 'none') {
         if ($NoPath) {
             Write-Step 'Left your user PATH alone.'
-        } elseif ($Record.PathKey -ne $UserEnvironmentKey) {
+        } elseif (-not (Test-SameName $Record.PathKey $UserEnvironmentKey)) {
             Write-Step 'The PATH entry was added under a different registry key, so it was left alone.'
         } else {
             $state = Get-UserPathState
-            $count = if ($state.Exists -and (Test-UserPathEditable $state)) { Get-ExactCount $state.Raw $Record.PathSegment } else { 0 }
-            if ($count -eq 1) {
-                $updated = Remove-ExactSegment $state.Raw $Record.PathSegment
-                if (($updated.Length -eq 0) -and (-not $Record.PathValueExisted)) {
-                    Remove-UserPathValue
-                } else {
-                    Set-UserPathValue $updated $state.Kind
-                }
-                Write-Step 'Removed the install folder from your user PATH.'
-            } elseif ($count -eq 0) {
-                Write-Step 'The PATH entry this installer added is no longer there, so your PATH was left alone.'
+            if ($state.Exists -and (-not (Test-UserPathEditable $state))) {
+                # Cannot be read as text now. Keep the entry in the record.
+                Write-Step 'Your user PATH is not a plain text value, so it was left alone. The entry stays in the install record: run the uninstaller again after fixing it.'
             } else {
-                Write-Step ('Left your user PATH alone: the entry ' + $Record.PathSegment + ' appears ' + $count + ' times and the installer cannot tell which one it added. Remove the one you do not want yourself.')
+                $count = if ($state.Exists) { Get-ExactCount $state.Raw $Record.PathSegment } else { 0 }
+                if ($count -eq 1) {
+                    $updated = Remove-ExactSegment $state.Raw $Record.PathSegment
+                    if (($updated.Length -eq 0) -and (-not $Record.PathValueExisted)) {
+                        Remove-UserPathValue
+                    } else {
+                        Set-UserPathValue $updated $state.Kind
+                    }
+                    Write-Step 'Removed the install folder from your user PATH.'
+                    $Record.PathState = 'none'
+                } elseif ($count -eq 0) {
+                    Write-Step 'The PATH entry this installer added is no longer there, so your PATH was left alone.'
+                    $Record.PathState = 'none'
+                } else {
+                    # More than one segment matches, so the installer cannot tell
+                    # which it added. It keeps the entry in the record, so the
+                    # uninstaller can finish once the duplicate is gone.
+                    Write-Step ('Left your user PATH alone: the entry ' + $Record.PathSegment + ' appears ' + $count + ' times and the installer cannot tell which one it added. Remove the one you do not want yourself, then run the uninstaller again.')
+                }
+                Save-Record $Record $StateDir
             }
-            $Record.PathState = 'none'
-            Save-Record $Record $StateDir
         }
     }
 
     if ($Record.Files.Count -eq 0) {
+        $stuck = New-Object System.Collections.Generic.List[string]
         foreach ($entry in @($Record.Dirs | Sort-Object -Property @{ Expression = { $_.Path.Length } } -Descending)) {
             $path = $entry.Path
-            if ($null -ne (Get-Attributes $path 'Checking')) {
-                if (Remove-EmptyDirectory $path) {
-                    Write-Step ('Removed the empty folder ' + $path + '.')
-                } else {
-                    Write-Step ('Left ' + $path + ' in place: it holds other files.')
-                }
+            # A folder that still holds one the installer could not remove stays
+            # too, so a later run can reach both.
+            $below = $false
+            foreach ($other in $stuck) { if (Test-FolderWithin $other $path) { $below = $true } }
+            if ($below) {
+                $stuck.Add($path)
+                Write-Step ('Left ' + $path + ' in place until the folder inside it can be removed.')
+                continue
             }
-            $Record.Dirs.Remove($entry)
+            # Only a folder with evidence that this installer made it is removed:
+            # it is owned by this account and holds the marker file with this
+            # install's id. A folder someone else made first has neither.
+            $result = Remove-OwnedDirectory $path $Record.InstallId
+            switch ($result) {
+                'removed' { Write-Step ('Removed the empty folder ' + $path + '.') }
+                'gone' { }
+                'notempty' { Write-Step ('Left ' + $path + ' in place: it holds other files.') }
+                'failed' {
+                    Write-Step ('Left ' + $path + ' in place: Windows refused to remove it. It stays in the install record, so run the uninstaller again.')
+                    $stuck.Add($path)
+                }
+                default { Write-Step ('Left ' + $path + ' alone: nothing shows that this installer made it.') }
+            }
+            if ($result -ne 'failed') { $Record.Dirs.Remove($entry) }
             Save-Record $Record $StateDir
         }
     }
     return (Test-RecordEmpty $Record)
+}
+
+# ---- Run logs ---------------------------------------------------------------
+
+function Test-LogProvenance([string] $Path, [string] $InstallId) {
+    # A file is one of this install's logs only when it is a plain file with a
+    # log name whose first line, written by the program, ends with this install's
+    # random id from the record. A file that is merely named like a log is not.
+    if ([string]::IsNullOrEmpty($InstallId)) { return $false }
+    if (-not ([IO.Path]::GetFileName($Path) -cmatch $LogNamePattern)) { return $false }
+    try {
+        $attributes = Get-Attributes $Path 'Checking'
+    } catch {
+        return $false
+    }
+    if (($null -eq $attributes) -or (($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0)) { return $false }
+    $head = Read-FileHead $Path 512
+    if ($null -eq $head) { return $false }
+    $first = ($head -split "`r?`n")[0]
+    if ($first -cmatch $LogHeaderPattern) { return (Test-SameText $Matches[1] $InstallId) }
+    return $false
+}
+
+function Remove-OwnLogs([string] $LogsDir, [string] $InstallId) {
+    # The logs folder was checked. Only the logs this install wrote are removed,
+    # and everything else in it is listed and left where it is.
+    $removed = 0
+    $left = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in [IO.Directory]::GetFileSystemEntries($LogsDir)) {
+        $leaf = [IO.Path]::GetFileName($entry)
+        if (-not (Test-LogProvenance $entry $InstallId)) {
+            $left.Add($leaf)
+            continue
+        }
+        try {
+            [IO.File]::Delete($entry)
+            $removed++
+        } catch {
+            $left.Add($leaf)
+            Write-Step ('Left ' + $leaf + ' in place: ' + (Get-ErrorText $_))
+        }
+    }
+    Write-Step ('Removed ' + $removed + ' run log(s) this install wrote.')
+    if ($left.Count -gt 0) {
+        $shown = @($left | Select-Object -First 20)
+        Write-Step ('Left ' + $left.Count + ' file(s) in the log folder, because nothing shows this install wrote them: ' + ($shown -join ', ') + $(if ($left.Count -gt 20) { ', and ' + ($left.Count - 20) + ' more' } else { '' }))
+        Write-Step 'Delete them yourself if you no longer want them.'
+    }
+    [void] (Remove-EmptyDirectory $LogsDir)
 }
 
 # ---- Install and uninstall --------------------------------------------------
@@ -1111,7 +1361,7 @@ function Invoke-Install {
     $record = $null
     if ($stateMissing.Count -eq 0) { $record = Read-Record $stateDir }
     $hadRecord = ($null -ne $record)
-    if ($hadRecord -and ($record.Folder -ine $folder)) {
+    if ($hadRecord -and (-not (Test-SameName $record.Folder $folder))) {
         throw ('cleancodeshit is already installed in ' + $record.Folder + '. Run .\install.ps1 -Uninstall first, or install into that folder. Nothing was changed.')
     }
     if (-not $hadRecord) { $record = New-Record $folder }
@@ -1126,14 +1376,29 @@ function Invoke-Install {
         $context = @{ Folder = $folder; StateDir = $stateDir; Record = $record }
 
         # Each folder is written into the record as pending before it is made.
+        # The entry exists only for a folder this run made. A folder another
+        # account made first is never claimed: its entry is dropped, and so is the
+        # entry of a folder this run could not create.
         foreach ($prefix in $folderMissing) {
             $entry = @{ Path = $prefix; State = 'pending' }
             [void] $record.Dirs.Add($entry)
             Save-Record $record $stateDir
-            if (-not (New-OwnedFolder $prefix)) {
+            $made = $false
+            try {
+                $made = New-OwnedFolder $prefix
+                if ($made) { Write-OwnerMarker $prefix $record.InstallId }
+            } catch {
+                $failure = $_
                 $record.Dirs.Remove($entry)
-            } else {
+                try { Save-Record $record $stateDir } catch { }
+                # A folder this run made, without a marker in it, is taken back.
+                if ($made) { [void] (Remove-EmptyDirectory $prefix) }
+                throw $failure
+            }
+            if ($made) {
                 $entry.State = 'done'
+            } else {
+                $record.Dirs.Remove($entry)
             }
             Save-Record $record $stateDir
         }
@@ -1201,6 +1466,9 @@ function Invoke-Install {
                 }
                 Add-SessionPath $folder
                 Write-Step 'The install folder is already on your user PATH.'
+            } elseif (-not (Test-PathQuotesBalanced $state.Raw)) {
+                Write-Step 'Your user PATH has a double quote that is never closed, so it was left exactly as it is.'
+                Show-PathHelp $folder
             } else {
                 $kind = if ($state.Exists) { $state.Kind } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
                 $segment = Get-PathSegmentText $folder
@@ -1264,7 +1532,7 @@ function Invoke-Uninstall {
         $folder = Format-Dir $InstallDir
     }
     Assert-DrivePath $folder 'install folder'
-    if (($null -ne $record) -and ($record.Folder -ine $folder)) {
+    if (($null -ne $record) -and (-not (Test-SameName $record.Folder $folder))) {
         throw ('cleancodeshit is installed in ' + $record.Folder + ', not in ' + $folder + '. Nothing was changed.')
     }
     if ($null -ne $record) {
@@ -1285,19 +1553,8 @@ function Invoke-Uninstall {
 
     if ($RemoveLogs) {
         if ($logsPresent) {
-            foreach ($entry in [IO.Directory]::GetFileSystemEntries($logsDir)) {
-                $leaf = [IO.Path]::GetFileName($entry)
-                if ($leaf -cnotmatch $LogNamePattern) { continue }
-                $attributes = Get-Attributes $entry 'Checking'
-                if (($null -eq $attributes) -or (($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0)) { continue }
-                try {
-                    [IO.File]::Delete($entry)
-                } catch {
-                    Write-Step ('Left ' + $leaf + ' in place: ' + (Get-ErrorText $_))
-                }
-            }
-            Write-Step 'Removed the run logs.'
-            [void] (Remove-EmptyDirectory $logsDir)
+            $installId = if ($null -ne $record) { $record.InstallId } else { $null }
+            Remove-OwnLogs $logsDir $installId
         } else {
             Write-Step 'There were no run logs to remove.'
         }

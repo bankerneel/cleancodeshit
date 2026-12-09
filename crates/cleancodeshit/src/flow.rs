@@ -18,6 +18,7 @@ use crate::log::{LogState, RunLog};
 use crate::model::Listing;
 use crate::report::{self, Collector, Facts, ItemResult};
 use crate::select;
+use crate::trust::{self, Trusted};
 use crate::ui::{Ui, human};
 use crate::{refusal, view};
 
@@ -59,6 +60,9 @@ pub struct Context<'a> {
     /// For tests: where the access checks of the log folder start. Always `None`
     /// in a real run, which checks from the drive root.
     pub log_anchor: Option<PathBuf>,
+    /// Local accounts the person chose to trust in the access checks of the log
+    /// folder. Empty unless they asked, and printed whenever it is not.
+    pub trusted: Vec<Trusted>,
     pub now: SystemTime,
     /// Letters, digits and hyphens only. The clean uses `{run_id}-clean`.
     pub run_id: String,
@@ -67,6 +71,9 @@ pub struct Context<'a> {
 /// Run the whole flow and return the exit code.
 pub fn run(engine: &dyn Engine, options: &Options, cx: &mut Context<'_>) -> u8 {
     cx.ui.banner(&cx.version);
+    if !cx.trusted.is_empty() {
+        cx.ui.info(&trust::announcement(&cx.trusted));
+    }
     let scan = match scan_phase(engine, cx) {
         Ok(scan) => scan,
         Err(code) => return code,
@@ -417,6 +424,16 @@ fn clean_phase(
             .warn("Interrupted. Items already cleaned stay cleaned.");
         log.line("interrupted: items already cleaned stay cleaned");
     }
+    let code = if cancelled {
+        EXIT_INTERRUPTED
+    } else if summary.failed > 0 || summary.needs_admin > 0 || summary.skipped > 0 {
+        EXIT_FAILED
+    } else {
+        EXIT_OK
+    };
+    // The last line goes in before the report looks at the log, so a write that
+    // fails here is reported as an incomplete log and not as a complete one.
+    log.line(&format!("exit {code}"));
     report::print_report(
         &mut cx.ui,
         &Facts {
@@ -429,14 +446,6 @@ fn clean_phase(
             log_note: log_note(&log),
         },
     );
-    let code = if cancelled {
-        EXIT_INTERRUPTED
-    } else if summary.failed > 0 || summary.needs_admin > 0 || summary.skipped > 0 {
-        EXIT_FAILED
-    } else {
-        EXIT_OK
-    };
-    log.line(&format!("exit {code}"));
     code
 }
 
@@ -459,7 +468,13 @@ fn open_log(cx: &mut Context<'_>) -> RunLog {
         );
         return RunLog::disabled();
     };
-    match RunLog::create(dir, cx.log_anchor.as_deref(), &cx.version, cx.now) {
+    match RunLog::create_trusting(
+        dir,
+        cx.log_anchor.as_deref(),
+        &cx.trusted,
+        &cx.version,
+        cx.now,
+    ) {
         Ok(log) => log,
         Err(error) => {
             cx.ui.warn(&format!(

@@ -463,16 +463,36 @@ try {
     Assert-That (Test-Path (Join-Path $logDir 'cleancodeshit.exe')) 'a refused uninstall changes nothing'
     Remove-Junction $logsDir
 
-    # 17. -RemoveLogs removes only files named like this program's logs.
+    # 17. -RemoveLogs removes only logs with provenance: a plain file in the
+    # checked log folder whose first line, written by the program, carries this
+    # install's id from the record. Everything else is listed and left.
+    $installId = [string] (Get-Record).installId
+    Assert-That ($installId -match '^[0-9a-f]{32}$') 'the record holds a random install id'
+    $otherId = ('0' * 32)
     New-Item -ItemType Directory -Path $logsDir | Out-Null
-    Set-Content -LiteralPath (Join-Path $logsDir 'cleancodeshit-20230101-000000.aaaaaa') -Value 'log'
+    $header = "cleancodeshit $Version run at 2023-01-01 00:00:00 UTC install "
+    $ownLog = Join-Path $logsDir 'cleancodeshit-20230101-000000.aaaaaa'
+    $namedOnly = Join-Path $logsDir 'cleancodeshit-20230101-000002.cccccc'
+    $otherInstall = Join-Path $logsDir 'cleancodeshit-20230101-000003.dddddd'
+    $noId = Join-Path $logsDir 'cleancodeshit-20230101-000004.eeeeee'
+    $idLater = Join-Path $logsDir 'cleancodeshit-20230101-000005.ffffff'
+    Set-Content -LiteralPath $ownLog -Value ($header + $installId), 'linux x86_64'
+    Set-Content -LiteralPath $namedOnly -Value 'log'
+    Set-Content -LiteralPath $otherInstall -Value ($header + $otherId)
+    Set-Content -LiteralPath $noId -Value "cleancodeshit $Version run at 2023-01-01 00:00:00 UTC"
+    Set-Content -LiteralPath $idLater -Value 'cleancodeshit', ($header + $installId)
     Set-Content -LiteralPath (Join-Path $logsDir 'cleancodeshit-latest.log') -Value 'mine'
     New-Item -ItemType Directory -Path (Join-Path $logsDir 'cleancodeshit-20230101-000001.bbbbbb') | Out-Null
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $logDir; NoPath = $true; RemoveLogs = $true }
     Assert-That ($run.Code -eq 0) '-RemoveLogs on a real log folder succeeds'
-    Assert-That (-not (Test-Path (Join-Path $logsDir 'cleancodeshit-20230101-000000.aaaaaa'))) 'a log file is removed'
+    Assert-That (-not (Test-Path -LiteralPath $ownLog)) 'a log whose first line carries the install id is removed'
+    Assert-That (Test-Path -LiteralPath $namedOnly) 'a file that is only named like a log is kept'
+    Assert-That (Test-Path -LiteralPath $otherInstall) 'a log written under another install id is kept'
+    Assert-That (Test-Path -LiteralPath $noId) 'a log without an install id is kept'
+    Assert-That (Test-Path -LiteralPath $idLater) 'a file with the id only on a later line is kept'
     Assert-That (Test-Path (Join-Path $logsDir 'cleancodeshit-latest.log')) 'a file that does not match the log name is kept'
     Assert-That (Test-Path (Join-Path $logsDir 'cleancodeshit-20230101-000001.bbbbbb') -PathType Container) 'a folder named like a log is kept'
+    Assert-That (($run.Text -match 'Removed 1 run log') -and ($run.Text -match 'cleancodeshit-20230101-000002.cccccc') -and ($run.Text -match 'nothing shows this install wrote them')) 'the files that were left are listed'
     Remove-Item -LiteralPath $logsDir -Recurse -Force
 
     # 18. The chain rule. A folder that lets another account change it is refused,
@@ -539,6 +559,31 @@ try {
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $recDir; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'the same record works again once it is protected'
 
+    # 19b. The record is written to a fresh sibling with a random name, created
+    # new. Whatever sits at the old fixed temporary name, a link included, is
+    # never opened, followed or replaced.
+    Use-FreshLocalRoot
+    $plantDir = Join-Path $root 'bin-plant'
+    $plantVictim = Join-Path $root 'plant-victim'
+    New-Item -ItemType Directory -Path $plantVictim | Out-Null
+    Set-Content -LiteralPath (Join-Path $plantVictim 'keep.txt') -Value 'victim'
+    $plantState = Get-StateDir
+    New-Item -ItemType Directory -Path $plantState | Out-Null
+    $plantedLink = Join-Path $plantState 'install-record.json.tmp'
+    New-Junction $plantedLink $plantVictim
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $plantDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'an install succeeds with a link planted at the old temporary record name'
+    Assert-That ((@(Get-ChildItem -LiteralPath $plantVictim -Force).Count -eq 1) -and (Test-Path -LiteralPath (Join-Path $plantVictim 'keep.txt'))) 'nothing was written through the planted link'
+    Assert-That (Test-Path -LiteralPath $plantedLink) 'and the link itself was left alone'
+    Remove-Junction $plantedLink
+    Set-Content -LiteralPath $plantedLink -Value 'planted'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $plantDir; NoPath = $true }
+    Assert-That (($run.Code -eq 0) -and ((Get-Content -LiteralPath $plantedLink) -eq 'planted')) 'a file planted at the old temporary name is neither opened nor replaced'
+    Assert-That (@(Get-ChildItem -LiteralPath $plantState -Force | Where-Object { $_.Name -like 'install-record.json.*.tmp' -and $_.Name -ne 'install-record.json.tmp' }).Count -eq 0) 'no random temporary record file is left behind'
+    Remove-Item -LiteralPath $plantedLink -Force
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $plantDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'uninstall after that succeeds'
+
     # 20. An interrupted run is finished by the next one. A recorded file whose
     # state is still pending is removed, and a pending entry whose file never
     # arrived is dropped.
@@ -557,6 +602,32 @@ try {
     Assert-That ($run.Code -eq 0) 'uninstall finishes a record with pending entries'
     Assert-That (-not (Test-Path -LiteralPath $pendDir)) 'the pending files and folder are gone'
     Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'and so is the record'
+
+    # 20b. A folder is removed only with evidence that this installer made it: it
+    # belongs to this account and holds a marker file with the record's install
+    # id. A folder recorded as pending but claimed by someone else has neither.
+    Use-FreshLocalRoot
+    $outer = Join-Path $root 'outer'
+    $evidenceDir = Join-Path $outer 'bin'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $evidenceDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'install into new folders succeeds'
+    $madeDirs = @((Get-Record).directories | ForEach-Object { $_.path })
+    Assert-That (($madeDirs -contains $outer) -and ($madeDirs -contains $evidenceDir)) 'the record lists the folders it made'
+    $evidenceId = [string] (Get-Record).installId
+    $outerMarker = Join-Path $outer '.ccs-owner'
+    $innerMarker = Join-Path $evidenceDir '.ccs-owner'
+    Assert-That ((Test-Path -LiteralPath $outerMarker) -and (Test-Path -LiteralPath $innerMarker) -and ((Get-Content -LiteralPath $innerMarker -Raw).Trim() -ceq $evidenceId)) 'each folder it made holds a marker with the install id'
+    [IO.File]::WriteAllText($outerMarker, (('1' * 32) + "`n"))
+    $document = [IO.File]::ReadAllText((Get-RecordPath)) | ConvertFrom-Json
+    foreach ($entry in $document.directories) { $entry.state = 'pending' }
+    [IO.File]::WriteAllText((Get-RecordPath), ($document | ConvertTo-Json -Depth 6))
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $evidenceDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'uninstall finishes a record with pending folders'
+    Assert-That (-not (Test-Path -LiteralPath $evidenceDir)) 'a pending folder that holds the marker is removed'
+    Assert-That (Test-Path -LiteralPath $outer -PathType Container) 'a pending folder whose marker holds another id is left alone'
+    Assert-That ($run.Text -match 'nothing shows that this installer made it') 'and the uninstaller says why'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'the record does not keep a folder that is not ours'
+    Remove-Item -LiteralPath $outer -Recurse -Force
 
     # 21. Something that cannot be removed now stays in the record, and a second
     # run finishes the job.
@@ -577,6 +648,28 @@ try {
     Assert-That (Test-Path -LiteralPath $lockDir) 'the folder it made stays while a file of its own is in it'
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $lockDir; NoPath = $true }
     Assert-That (($run.Code -eq 0) -and -not (Test-Path -LiteralPath $lockDir)) 'a second uninstall removes the file and the folder'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'and the record'
+
+    # 21b. A folder that Windows refuses to remove stays in the record, and a
+    # later run removes it. The test process holds the folder as its current
+    # directory, which the installer child inherits.
+    Use-FreshLocalRoot
+    $busyOuter = Join-Path $root 'busy-outer'
+    $busyDir = Join-Path $busyOuter 'bin'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $busyDir; NoPath = $true }
+    Assert-That ($run.Code -eq 0) 'install for the busy-folder check succeeds'
+    $savedDirectory = [Environment]::CurrentDirectory
+    [Environment]::CurrentDirectory = $busyDir
+    try {
+        $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $busyDir; NoPath = $true }
+    } finally {
+        [Environment]::CurrentDirectory = $savedDirectory
+    }
+    $keptDirs = @((Get-Record).directories | ForEach-Object { $_.path })
+    Assert-That (($run.Code -eq 0) -and ($run.Text -match 'could not be removed yet')) 'a folder Windows refuses to remove is reported'
+    Assert-That (($keptDirs -contains $busyDir) -and ($keptDirs -contains $busyOuter)) 'it and the folder above it stay in the record'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $busyDir; NoPath = $true }
+    Assert-That (($run.Code -eq 0) -and -not (Test-Path -LiteralPath $busyOuter)) 'a second uninstall removes both folders'
     Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'and the record'
 
     # 22. A REG_SZ PATH stays REG_SZ, empty segments are kept, and the PATH is
@@ -668,6 +761,11 @@ try {
     Assert-That ((Get-ScratchPath).Raw -ceq $duplicated) 'with two exact matches PATH is left alone'
     Assert-That ($run.Text -match 'appears 2 times') 'and it says which entry to remove'
     Assert-That (-not (Test-Path -LiteralPath $twice)) 'the files are removed all the same'
+    Assert-That (($null -ne (Get-Record)) -and ((Get-Record).path.state -eq 'done')) 'the record keeps tracking the PATH entry while it is ambiguous'
+    Set-ScratchPath ('C:\Alpha;' + $twice + ';C:\Gamma') 'ExpandString'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $twice; UserEnvironmentKey = $scratchKey }
+    Assert-That ((Get-ScratchPath).Raw -ceq 'C:\Alpha;C:\Gamma') 'a second uninstall removes the entry once only one matches'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'and then the record goes'
 
     # 26. A PATH that did not exist is created, then removed again.
     Use-FreshLocalRoot
@@ -699,6 +797,33 @@ try {
     Assert-That ($run.Text -match '2047') 'with a warning for older programs'
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $warnDir; UserEnvironmentKey = $scratchKey }
     Assert-That ((Get-ScratchPath).Raw -ceq $medium) 'uninstall restores it'
+
+    # 28. A PATH whose last segment has a quote that is never closed is not
+    # edited: appending would change that segment.
+    Use-FreshLocalRoot
+    $unclosed = 'C:\Alpha;"C:\Unclosed'
+    Set-ScratchPath $unclosed 'ExpandString'
+    $quoteDir = Join-Path $root 'bin-quote'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $quoteDir; UserEnvironmentKey = $scratchKey }
+    Assert-That ($run.Code -eq 0) 'install succeeds beside a PATH with an unclosed quote'
+    Assert-That ([string]::Equals((Get-ScratchPath).Raw, $unclosed, [StringComparison]::Ordinal)) 'the PATH is left exactly as it was'
+    Assert-That (($run.Text -match 'never closed') -and ($run.Text.Contains($quoteDir))) 'and the output says how to add the folder by hand'
+    Assert-That ((Get-Record).path.state -eq 'none') 'the record says nothing was added'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $quoteDir; UserEnvironmentKey = $scratchKey }
+    Assert-That ([string]::Equals((Get-ScratchPath).Raw, $unclosed, [StringComparison]::Ordinal)) 'and uninstall leaves it alone'
+
+    # 29. PATH segments are compared ordinally. A segment that differs from the
+    # install folder only by a soft hyphen is a different segment.
+    Use-FreshLocalRoot
+    $soft = [string] [char] 0xAD
+    $hyphenDir = Join-Path $root 'bin-hyphen'
+    $lookalike = 'C:\Alpha;' + $hyphenDir + $soft
+    Set-ScratchPath $lookalike 'ExpandString'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $hyphenDir; UserEnvironmentKey = $scratchKey }
+    Assert-That (($run.Code -eq 0) -and [string]::Equals((Get-ScratchPath).Raw, ($lookalike + ';' + $hyphenDir), [StringComparison]::Ordinal)) 'a PATH entry that differs by a soft hyphen is not taken for the install folder'
+    Set-ScratchPath $lookalike 'ExpandString'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $hyphenDir; UserEnvironmentKey = $scratchKey }
+    Assert-That ([string]::Equals((Get-ScratchPath).Raw, $lookalike, [StringComparison]::Ordinal)) 'uninstall does not remove a segment that differs only by a soft hyphen'
 }
 finally {
     $env:Path = $savedPath

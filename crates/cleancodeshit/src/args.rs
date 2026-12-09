@@ -30,6 +30,8 @@ pub struct Options {
     pub select: Option<String>,
     pub no_color: bool,
     pub ascii: bool,
+    /// Local accounts or groups to trust, from every `--trust-account`.
+    pub trust_accounts: Vec<String>,
 }
 
 impl Default for Options {
@@ -41,6 +43,7 @@ impl Default for Options {
             select: None,
             no_color: false,
             ascii: false,
+            trust_accounts: Vec::new(),
         }
     }
 }
@@ -85,9 +88,19 @@ where
                     .ok_or_else(|| UsageError("--select needs a value".to_owned()))?;
                 options.select = Some(select_value(&value)?);
             }
+            "--trust-account" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| UsageError("--trust-account needs a value".to_owned()))?;
+                options.trust_accounts.push(trust_value(&value)?);
+            }
             _ => {
                 if let Some(value) = text.strip_prefix("--select=") {
                     options.select = Some(select_value(&OsString::from(value))?);
+                } else if let Some(value) = text.strip_prefix("--trust-account=") {
+                    options
+                        .trust_accounts
+                        .push(trust_value(&OsString::from(value))?);
                 } else {
                     return Err(unknown(text));
                 }
@@ -112,6 +125,20 @@ fn select_value(value: &OsString) -> Result<String, UsageError> {
     };
     if text.trim().is_empty() {
         return Err(UsageError("--select needs a non-empty value".to_owned()));
+    }
+    Ok(text.to_owned())
+}
+
+fn trust_value(value: &OsString) -> Result<String, UsageError> {
+    let Some(text) = value.to_str() else {
+        return Err(UsageError(
+            "--trust-account needs a plain text value".to_owned(),
+        ));
+    };
+    if text.trim().is_empty() {
+        return Err(UsageError(
+            "--trust-account needs a non-empty value".to_owned(),
+        ));
     }
     Ok(text.to_owned())
 }
@@ -172,6 +199,12 @@ Options:
       --json        scan only and stream one JSON event per line
       --no-color    plain output (also honoured: NO_COLOR=1)
       --ascii       ASCII symbols only (also CLEANCODESHIT_ASCII=1)
+      --trust-account NAME
+                    trust a local account or group (a name such as
+                    MACHINE\\Group, or a SID) like yourself when checking the
+                    folders of the run log; repeat it for more. Also
+                    CLEANCODESHIT_TRUSTED_ACCOUNTS, separated by semicolons.
+                    Broad groups and domain accounts are refused.
   -h, --help        this help
   -V, --version     print the version
 

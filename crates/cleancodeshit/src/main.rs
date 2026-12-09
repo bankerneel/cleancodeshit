@@ -7,6 +7,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod accounts;
 mod app;
 mod args;
 mod console;
@@ -24,6 +27,7 @@ mod report;
 mod scan_cmd;
 mod select;
 mod style;
+mod trust;
 mod ui;
 mod view;
 

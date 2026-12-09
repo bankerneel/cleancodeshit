@@ -12,6 +12,7 @@ use crate::engine::CoreEngine;
 use crate::flow::{self, Context, EXIT_FAILED, EXIT_OK, EXIT_USAGE};
 use crate::input::StdinLines;
 use crate::style::{self, ColorLevel, Detect, Style};
+use crate::trust::{self, Trusted};
 use crate::ui::Ui;
 use crate::{refusal, scan_cmd};
 
@@ -134,6 +135,14 @@ fn run_options(prog: &str, options: &Options, clean_supported: bool) -> u8 {
         let _ = writeln!(io::stderr(), "{}", refusal::no_ctrl_handler(prog));
         return EXIT_FAILED;
     }
+    // A bad entry in the trust list stops the run before anything is touched.
+    let trusted = match resolve_trust(options) {
+        Ok(trusted) => trusted,
+        Err(message) => {
+            let _ = writeln!(io::stderr(), "{prog}: {message}");
+            return EXIT_USAGE;
+        }
+    };
     let mut out = io::stdout();
     let mut err = io::stderr();
     let ui = Ui::new(
@@ -154,10 +163,29 @@ fn run_options(prog: &str, options: &Options, clean_supported: bool) -> u8 {
         stdin_is_terminal: io::stdin().is_terminal(),
         log_dir: console::local_app_data().map(|dir| dir.join("cleancodeshit").join("logs")),
         log_anchor: None,
+        trusted,
         now: SystemTime::now(),
         run_id,
     };
     flow::run(&CoreEngine::new(), options, &mut cx)
+}
+
+/// The local accounts the person chose to trust, from the environment variable
+/// and every `--trust-account`. Empty when they chose none.
+fn resolve_trust(options: &Options) -> Result<Vec<Trusted>, String> {
+    let entries = trust::entries(env_var(trust::ENV_VAR).as_deref(), &options.trust_accounts);
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[cfg(windows)]
+    {
+        trust::resolve(&entries, &crate::accounts::Accounts).map_err(|error| error.0)
+    }
+    #[cfg(not(windows))]
+    {
+        // Only Windows cleans, and the list matters only to a clean.
+        Ok(Vec::new())
+    }
 }
 
 /// Whether a run may go on when Windows refused the Ctrl+C handler. Without it

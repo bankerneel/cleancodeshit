@@ -339,6 +339,7 @@ fn drive(setup: Setup, options: &Options) -> Outcome {
                 .log_dir
                 .then(|| base.join("cleancodeshit").join("logs")),
             log_anchor: Some(base.clone()),
+            trusted: Vec::new(),
             now: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
             run_id: "cli-1-2".to_owned(),
         };
@@ -1051,6 +1052,7 @@ fn a_log_folder_that_cannot_be_used_safely_is_skipped_with_one_warning() {
             stdin_is_terminal: false,
             log_dir: Some(base.join("cleancodeshit").join("logs")),
             log_anchor: Some(base.clone()),
+            trusted: Vec::new(),
             now: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
             run_id: "cli-1-2".to_owned(),
         };

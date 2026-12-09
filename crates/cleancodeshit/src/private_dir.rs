@@ -23,12 +23,15 @@
 
 use std::ffi::{OsString, c_void};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::ptr::{null, null_mut};
+
+use crate::accounts::Accounts;
+use crate::trust::{self, Directory, Trusted};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -57,10 +60,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
-    FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileAttributeTagInfo, FileDispositionInfo,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
-    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, WRITE_DAC,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileAttributeTagInfo,
+    FileDispositionInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
+    GetFileInformationByHandleEx, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE,
+    SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -94,7 +98,7 @@ fn refuse(message: impl Into<String>) -> io::Error {
 }
 
 /// A copy of a SID, aligned for the Win32 calls that read it.
-struct Sid {
+pub(crate) struct Sid {
     words: Vec<u32>,
 }
 
@@ -103,7 +107,7 @@ impl Sid {
     ///
     /// # Safety
     /// `sid` must point to a SID that stays valid for the call.
-    unsafe fn copy(sid: PSID) -> io::Result<Self> {
+    pub(crate) unsafe fn copy(sid: PSID) -> io::Result<Self> {
         // SAFETY: the caller guarantees the pointer; IsValidSid checks it.
         if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
             return Err(io::Error::new(
@@ -141,7 +145,7 @@ impl Sid {
         Ok(Self { words })
     }
 
-    fn from_text(text: &str) -> io::Result<Self> {
+    pub(crate) fn from_text(text: &str) -> io::Result<Self> {
         let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
         let mut sid: PSID = null_mut();
         // SAFETY: `wide` is NUL-terminated and live; `sid` is a live out-pointer.
@@ -156,7 +160,7 @@ impl Sid {
         copied
     }
 
-    fn as_ptr(&self) -> PSID {
+    pub(crate) fn as_ptr(&self) -> PSID {
         self.words.as_ptr().cast_mut().cast()
     }
 
@@ -166,7 +170,7 @@ impl Sid {
         unsafe { EqualSid(self.as_ptr(), other) != 0 }
     }
 
-    fn text(&self) -> io::Result<String> {
+    pub(crate) fn text(&self) -> io::Result<String> {
         let mut wide: *mut u16 = null_mut();
         // SAFETY: our SID is valid and `wide` is a live out-pointer.
         if unsafe { ConvertSidToStringSidW(self.as_ptr(), &mut wide) } == 0 {
@@ -186,10 +190,12 @@ impl Sid {
 }
 
 /// The accounts the log relies on. `principals` may own and change the folders
-/// on the way: this account, SYSTEM, Administrators and TrustedInstaller. The
-/// folders the log makes and writes into (`ours`) must belong to this account,
-/// or to the owner its token gives new objects, which is Administrators when
-/// elevated.
+/// on the way: this account, SYSTEM, Administrators and TrustedInstaller, and
+/// the local accounts the person chose to trust (see `trust`), which count
+/// exactly like this account. The folders the log makes and writes into
+/// (`ours`) must belong to this account, or to the owner its token gives new
+/// objects, which is Administrators when elevated. A trusted account does not
+/// make a folder that this program creates its own.
 struct Account {
     user: Sid,
     principals: Vec<Sid>,
@@ -197,7 +203,7 @@ struct Account {
 }
 
 impl Account {
-    fn current() -> io::Result<Self> {
+    fn current(trusted: &[Trusted]) -> io::Result<Self> {
         let mut token: HANDLE = null_mut();
         // SAFETY: the process pseudo-handle is valid and `token` is writable.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -210,7 +216,10 @@ impl Account {
         let administrators = Sid::well_known(WinBuiltinAdministratorsSid)?;
         let installer = Sid::from_text(TRUSTED_INSTALLER_SID)?;
         let ours = vec![copy_of(&user)?, default_owner];
-        let principals = vec![copy_of(&user)?, system, administrators, installer];
+        let mut principals = vec![copy_of(&user)?, system, administrators, installer];
+        for account in trusted {
+            principals.push(Sid::from_text(&account.sid)?);
+        }
         Ok(Self {
             user,
             principals,
@@ -465,7 +474,7 @@ fn require_safe(
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     if owner.is_null() || !account.may_own(owner, role) {
-        return Err(refuse(format!("{name} belongs to another account")));
+        return Err(owner_refusal(name, owner, role));
     }
     if dacl.is_null() {
         // A missing access list grants everyone everything.
@@ -529,13 +538,7 @@ fn require_safe(
                 only_trusted = false;
                 let passes_down_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
                 if rights & mask != 0 && !passes_down_only {
-                    // SAFETY: the SID lies inside the live descriptor.
-                    let who = unsafe { Sid::copy(sid) }
-                        .and_then(|sid| sid.text())
-                        .unwrap_or_else(|_| "an account".to_owned());
-                    return Err(refuse(format!(
-                        "{name} lets another account ({who}) change or replace what it holds"
-                    )));
+                    return Err(access_refusal(name, sid));
                 }
             }
             // An object entry is not used on file folders. Without reading it
@@ -552,6 +555,52 @@ fn require_safe(
     Ok(Safe {
         private: only_trusted && control & SE_DACL_PROTECTED != 0,
     })
+}
+
+/// The name and SID of an account, as text, and the account name when Windows
+/// has one.
+fn who_is(sid: PSID) -> (String, Option<String>) {
+    // SAFETY: the caller passes a SID that lies inside a live descriptor.
+    let Some(text) = unsafe { Sid::copy(sid) }
+        .ok()
+        .and_then(|sid| sid.text().ok())
+    else {
+        return ("an account that could not be read".to_owned(), None);
+    };
+    let name = Accounts.name_of(&text);
+    (text, name)
+}
+
+/// The refusal for a folder that lets another account replace what is in it.
+/// It names the account and its SID, and says how to trust it.
+fn access_refusal(folder: &str, sid: PSID) -> io::Error {
+    let (text, name) = who_is(sid);
+    let machine = Accounts.machine_domain();
+    refuse(format!(
+        "{folder} lets another account ({}) change or replace what it holds. {}",
+        trust::describe(&text, name.as_deref()),
+        trust::advice(&text, name.as_deref(), machine.as_deref())
+    ))
+}
+
+/// The refusal for a folder that belongs to another account. Trusting helps
+/// only for a folder on the way: the ones this program makes must be its own.
+fn owner_refusal(folder: &str, owner: PSID, role: Role) -> io::Error {
+    if owner.is_null() {
+        return refuse(format!("{folder} belongs to another account"));
+    }
+    let (text, name) = who_is(owner);
+    let described = trust::describe(&text, name.as_deref());
+    if role == Role::Ours {
+        return refuse(format!(
+            "{folder} belongs to another account ({described}), and a folder this program makes must belong to you"
+        ));
+    }
+    let machine = Accounts.machine_domain();
+    refuse(format!(
+        "{folder} belongs to another account ({described}). {}",
+        trust::advice(&text, name.as_deref(), machine.as_deref())
+    ))
 }
 
 /// Give a folder the log owns a protected access list for this account, SYSTEM
@@ -685,6 +734,13 @@ pub struct PrivateDir {
 struct ListBuffer([u8; 16 * 1024]);
 
 impl PrivateDir {
+    /// Open `path` trusting only this account, as the tests do. See
+    /// [`PrivateDir::open_checked_trusting`].
+    #[cfg(test)]
+    pub fn open_checked(path: &Path, tail: usize, trust_from: Option<&Path>) -> io::Result<Self> {
+        Self::open_checked_trusting(path, tail, trust_from, &[])
+    }
+
     /// Open `path`, creating what is missing, after checking every folder from
     /// the drive root down. A link is refused anywhere. A folder on the way must
     /// belong to this account, SYSTEM, Administrators or TrustedInstaller, and
@@ -700,7 +756,15 @@ impl PrivateDir {
     /// it are only checked not to be links. That way what the machine's own
     /// profile and temp folders grant does not decide a test. A real run passes
     /// `None` and checks from the drive root.
-    pub fn open_checked(path: &Path, tail: usize, trust_from: Option<&Path>) -> io::Result<Self> {
+    ///
+    /// `trusted` is the local accounts the person chose to trust (see `trust`).
+    /// They count like this account in every check of a folder on the way.
+    pub fn open_checked_trusting(
+        path: &Path,
+        tail: usize,
+        trust_from: Option<&Path>,
+        trusted: &[Trusted],
+    ) -> io::Result<Self> {
         let (drive, names) = split(path)?;
         let first_checked = match trust_from {
             None => None,
@@ -721,7 +785,7 @@ impl PrivateDir {
                 Some(anchor_names.len() - 1)
             }
         };
-        let account = Account::current()?;
+        let account = Account::current(trusted)?;
         let mut current = open_root(drive)?;
         if first_checked.is_none() {
             require_safe(&current, "the drive root", &account, Role::Ancestor)?;
@@ -792,6 +856,37 @@ impl PrivateDir {
             class = FileFullDirectoryInfo;
             parse_records(&buffer.0, &mut found)?;
         }
+    }
+
+    /// The install id in the install record that sits in the folder above this
+    /// one, or `None` when there is no record, it is not a plain file or it has
+    /// no id. The record is opened through the verified folder above, never by
+    /// path, and a link is not followed. The id is only a label for the log: the
+    /// uninstaller trusts it only after checking the record itself, so a wrong
+    /// one can at worst make a log be left behind.
+    pub fn install_id(&self) -> Option<String> {
+        let parent = self._ancestors.last()?;
+        let wide = component(std::ffi::OsStr::new(crate::log::RECORD_NAME)).ok()?;
+        let handle = nt_open(
+            parent.as_raw_handle(),
+            &wide,
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+            null(),
+        )
+        .ok()?;
+        let found = attributes(&handle).ok()?;
+        if found & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        File::from(handle)
+            .take(crate::log::RECORD_LIMIT)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        crate::log::install_id_from_record(&bytes)
     }
 
     /// Remove one file by name, only if it is a plain file: not a folder, not a

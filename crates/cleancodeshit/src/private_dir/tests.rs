@@ -134,7 +134,7 @@ fn missing_tail_folders_are_created_with_a_private_protected_access_list() {
     let logs = logs_in(&base);
     let dir = open_in(&base, &logs).unwrap();
     assert!(logs.is_dir());
-    let account = Account::current().unwrap();
+    let account = Account::current(&[]).unwrap();
     let mut expected = vec![
         "S-1-5-18".to_owned(),
         "S-1-5-32-544".to_owned(),
