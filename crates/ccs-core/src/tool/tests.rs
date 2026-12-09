@@ -2832,7 +2832,11 @@ fn node_com_is_accepted_only_when_pathext_lists_it_before_exe() {
         .unwrap()
         .resolved_tool
     };
-    assert!(resolve(".COM;.EXE;.CMD").is_ok(), "{:?}", resolve(".COM;.EXE;.CMD"));
+    assert!(
+        resolve(".COM;.EXE;.CMD").is_ok(),
+        "{:?}",
+        resolve(".COM;.EXE;.CMD")
+    );
     let reason = resolve(".EXE;.COM;.CMD").unwrap_err();
     assert!(
         reason.contains("node must be a native executable"),
