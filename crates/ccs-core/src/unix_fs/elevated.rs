@@ -438,7 +438,7 @@ fn status_of(result: Result<super::Removal, RemoveError>) -> EntryStatus {
     match result {
         Ok(removal) => EntryStatus::Removed {
             logical_bytes: removal.logical_bytes,
-            reclaimed_bytes: removal.reclaimed_bytes,
+            estimated_reclaimed_bytes: removal.estimated_reclaimed_bytes,
         },
         Err(RemoveError::Failed(errno)) => EntryStatus::Failed { errno: Some(errno) },
         Err(RemoveError::Refused(FsError::Io(error))) => EntryStatus::Failed {

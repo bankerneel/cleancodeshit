@@ -26,8 +26,9 @@ use crate::run::{Confirmation, ItemStatus, ScanSnapshot};
 const MAX_SCAN_ID_BYTES: usize = 128;
 const MAX_ITEMS: usize = 512;
 const MAX_ITEM_ID_BYTES: usize = 64;
-/// How far the launcher's clock may run ahead of the helper's.
-const CLOCK_SKEW_SECONDS: u64 = 60;
+/// How far the launcher's clock may run ahead of the helper's. Both run on the
+/// same machine, so only a small step in the clock is allowed for.
+const CLOCK_SKEW_SECONDS: u64 = 5;
 
 /// How the user confirmed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]

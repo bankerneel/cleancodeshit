@@ -447,10 +447,12 @@ struct Authority {
 pub(crate) struct Removal {
     /// The size the entry had. A directory has none.
     pub logical_bytes: u64,
-    /// Allocated bytes when this was the entry's only link. A file that other
-    /// names keep alive frees nothing, so it reports zero. Unknown when the
-    /// filesystem did not report blocks.
-    pub reclaimed_bytes: Option<u64>,
+    /// An estimate of the space freed: the allocated bytes (`st_blocks` times
+    /// 512) when this was the entry's only link. A file that other names keep
+    /// alive frees nothing, so it reports zero. Open files, clones and
+    /// snapshots can also keep the space. Unknown when the filesystem did not
+    /// report blocks.
+    pub estimated_reclaimed_bytes: Option<u64>,
 }
 
 /// Why a removal did not happen.
@@ -563,7 +565,14 @@ impl Directory {
         if actual.identity.device != metadata_device(&parent) {
             return Err(FsError::MountBoundary);
         }
-        if authority.exact && actual.logical_bytes != expected.logical_bytes {
+        // A directory has no size of its own that means anything: some
+        // filesystems change it as entries come and go. Identity, kind and
+        // creation time stand for it, and `unlinkat` refuses a directory that
+        // still holds entries.
+        if authority.exact
+            && actual.kind == EntryKind::File
+            && actual.logical_bytes != expected.logical_bytes
+        {
             return Err(FsError::Changed);
         }
         if let Some(owner) = authority.parent_owner {
@@ -593,7 +602,7 @@ impl Directory {
             .map_err(|errno| RemoveError::Failed(errno.raw_os_error()))?;
         Ok(Removal {
             logical_bytes: verified.logical_bytes,
-            reclaimed_bytes: match verified.kind {
+            estimated_reclaimed_bytes: match verified.kind {
                 EntryKind::Directory => Some(0),
                 EntryKind::File if verified.links == 1 => verified.allocated_bytes,
                 EntryKind::File => Some(0),

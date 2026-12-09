@@ -481,10 +481,10 @@ pub(super) fn run_all(home: &UnixHome, manifest: &Manifest) -> Execution {
     execute(home, manifest, engine_authority(), &mut Script::default())
 }
 
-pub(super) fn removed(logical_bytes: u64, reclaimed_bytes: Option<u64>) -> EntryStatus {
+pub(super) fn removed(logical_bytes: u64, estimated_reclaimed_bytes: Option<u64>) -> EntryStatus {
     EntryStatus::Removed {
         logical_bytes,
-        reclaimed_bytes,
+        estimated_reclaimed_bytes,
     }
 }
 
@@ -1049,7 +1049,7 @@ fn delete_root_owned(hosted: &Hosted) {
     assert!(report.entries.iter().all(|entry| !matches!(
         entry.status,
         EntryStatus::Removed {
-            reclaimed_bytes: None,
+            estimated_reclaimed_bytes: None,
             ..
         }
     )));
@@ -1301,7 +1301,7 @@ fn hard_link(hosted: &Hosted) {
     assert!(report.all_removed(), "{report:?}");
     // The other two names keep the blocks, so none are reclaimed.
     assert_eq!(report.logical_bytes_removed(), PAYLOAD.len() as u64);
-    assert_eq!(report.reclaimed_bytes(), 0);
+    assert_eq!(report.estimated_reclaimed_bytes(), 0);
     assert!(!cache.join("linked.bin").exists());
     assert_eq!(read(&cache.join("linked-other.bin")), PAYLOAD);
     assert_eq!(read(&outside), PAYLOAD);

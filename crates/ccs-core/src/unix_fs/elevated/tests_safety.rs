@@ -171,6 +171,47 @@ fn a_directory_the_user_cannot_write_cannot_gain_a_name_behind_the_check() {
 }
 
 #[test]
+fn a_directory_is_matched_by_identity_and_kind_while_a_file_is_matched_by_size_too() {
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    fs::create_dir(cache.join("pkg")).unwrap();
+    fs::write(cache.join("pkg/data.tgz"), b"data").unwrap();
+    let mut manifest = manifest_of(
+        &home_path,
+        vec![
+            bun_entry(&home, &["pkg", "data.tgz"]),
+            bun_entry(&home, &["pkg"]),
+        ],
+    );
+    // Some filesystems change a directory's size as its entries come and go,
+    // so the size recorded for a directory means nothing.
+    manifest.targets[1].entry.logical_bytes = 4096;
+    preflight(&home, &manifest, engine_authority()).unwrap();
+    let execution = run_all(&home, &manifest);
+    assert_eq!(execution.stopped, None);
+    assert!(matches!(
+        execution.statuses[..],
+        [
+            EntryStatus::Removed {
+                logical_bytes: 4,
+                ..
+            },
+            EntryStatus::Removed { .. }
+        ]
+    ));
+    assert!(!cache.join("pkg").exists());
+
+    // A file that grew or shrank is not the file that was approved.
+    fs::write(cache.join("a.bin"), b"data").unwrap();
+    let mut file = manifest_of(&home_path, vec![bun_entry(&home, &["a.bin"])]);
+    file.targets[0].entry.logical_bytes = 5;
+    assert!(matches!(
+        preflight(&home, &file, engine_authority()),
+        Err(HelperError::Filesystem(FsError::Changed))
+    ));
+}
+
+#[test]
 fn a_changed_creation_time_refuses_the_entry() {
     let (_space, home_path, home) = cache_fixture();
     let cache = home_path.join(".bun/install/cache");
@@ -226,6 +267,10 @@ fn consent_must_be_current_and_cover_every_entry() {
     // The bounds are inclusive at the cap and refuse one second past it.
     let edge = Consent::for_test(&["bun"], now - HALF_HOUR, now - HALF_HOUR + 5);
     edge.check(now, &[bun_target()]).unwrap();
+    // The clock may run a few seconds ahead and no more.
+    Consent::for_test(&["bun"], now, now + 4)
+        .check(now, &[bun_target()])
+        .unwrap();
 
     let long_id = "b".repeat(65);
     let refusals = [
@@ -235,7 +280,8 @@ fn consent_must_be_current_and_cover_every_entry() {
         Consent::for_test(&["bun"], now - HALF_HOUR - 10, now - HALF_HOUR - 1),
         // A confirmation too long after its scan.
         Consent::for_test(&["bun"], now - 2 * HALF_HOUR, now),
-        // Dated in the future, beyond the clock skew allowance.
+        // Dated in the future, beyond the five second clock skew allowance.
+        Consent::for_test(&["bun"], now, now + 6),
         Consent::for_test(&["bun"], now + 3600, now + 3600),
         Consent::for_test(&["bun"], now, now + 3600),
         // Confirmed before the scan it names ran.
@@ -574,7 +620,7 @@ fn statuses_of(report: &ElevatedReport) -> Vec<EntryStatus> {
 }
 
 #[test]
-fn a_complete_run_reports_every_entry_and_separates_logical_from_reclaimed_bytes() {
+fn a_complete_run_reports_every_entry_and_separates_logical_from_estimated_reclaimed_bytes() {
     let refused = EntryStatus::Refused {
         reason: Refusal::Changed,
     };
@@ -607,7 +653,7 @@ fn a_complete_run_reports_every_entry_and_separates_logical_from_reclaimed_bytes
     // 157 bytes of files went away, but only the 4096 allocated bytes of the
     // one file with a single link are known to be reclaimed.
     assert_eq!(report.logical_bytes_removed(), 157);
-    assert_eq!(report.reclaimed_bytes(), 4096);
+    assert_eq!(report.estimated_reclaimed_bytes(), 4096);
     assert!(!report.all_removed());
 }
 
@@ -788,7 +834,8 @@ fn a_helper_message_round_trips_and_rejects_unknown_fields() {
         let bytes = serde_json::to_vec(&message).unwrap();
         assert_eq!(serde_json::from_slice::<Message>(&bytes).unwrap(), message);
     }
-    let extra = r#"{"status":"removed","logical_bytes":1,"reclaimed_bytes":null,"extra":1}"#;
+    let extra =
+        r#"{"status":"removed","logical_bytes":1,"estimated_reclaimed_bytes":null,"extra":1}"#;
     assert!(serde_json::from_str::<EntryStatus>(extra).is_err());
 }
 

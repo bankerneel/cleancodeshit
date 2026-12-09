@@ -56,12 +56,15 @@ impl Refusal {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EntryStatus {
-    /// The name is gone. `logical_bytes` is the file size. `reclaimed_bytes`
-    /// is the allocated size, counted only when this was the file's last
-    /// link, and is `None` when the filesystem did not report it.
+    /// The name is gone. `logical_bytes` is the file size.
+    /// `estimated_reclaimed_bytes` is an estimate of the space this frees: the
+    /// allocated size (`st_blocks` times 512), counted only when this was the
+    /// file's last link. Open files, clones and snapshots can keep the space,
+    /// so it is not free disk space and must never be shown as exact. It is
+    /// `None` when the filesystem did not report an allocation.
     Removed {
         logical_bytes: u64,
-        reclaimed_bytes: Option<u64>,
+        estimated_reclaimed_bytes: Option<u64>,
     },
     /// A check refused the entry, so nothing was removed.
     Refused { reason: Refusal },
@@ -113,9 +116,11 @@ impl ElevatedReport {
             .fold(0, |total, (logical, _)| total.saturating_add(logical))
     }
 
-    /// Allocated bytes of removed files whose last link went away. A file with
-    /// another link, and a file whose allocation was not reported, add nothing.
-    pub fn reclaimed_bytes(&self) -> u64 {
+    /// An estimate of the space freed: the allocated bytes of removed files
+    /// whose last link went away. A file with another link, and a file whose
+    /// allocation was not reported, add nothing. Open files, clones and
+    /// snapshots can keep the space, so present it as an estimate.
+    pub fn estimated_reclaimed_bytes(&self) -> u64 {
         self.removed().fold(0, |total, (_, reclaimed)| {
             total.saturating_add(reclaimed.unwrap_or(0))
         })
@@ -134,8 +139,8 @@ impl ElevatedReport {
         self.entries.iter().filter_map(|entry| match entry.status {
             EntryStatus::Removed {
                 logical_bytes,
-                reclaimed_bytes,
-            } => Some((logical_bytes, reclaimed_bytes)),
+                estimated_reclaimed_bytes,
+            } => Some((logical_bytes, estimated_reclaimed_bytes)),
             _ => None,
         })
     }
