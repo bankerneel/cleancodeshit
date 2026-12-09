@@ -262,7 +262,9 @@ jobs:
         run: |
           set -euo pipefail
           brew install --build-bottle bankerneel/tap/cleancodeshit
-          brew bottle --skip-relocation --json --root-url="$ROOT_URL" bankerneel/tap/cleancodeshit
+          # --no-rebuild keeps the plain filename the release asset and the
+          # bottle block expect, with no rebuild suffix or rebuild line.
+          brew bottle --skip-relocation --no-rebuild --json --root-url="$ROOT_URL" bankerneel/tap/cleancodeshit
           ls -l cleancodeshit--*.bottle.tar.gz cleancodeshit--*.bottle.json
       - name: Retag the bottle as all and write the bottle block
         id: bottle
