@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::io;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::{Candidate, Probe};
@@ -113,6 +114,19 @@ impl Backend {
         for path in paths {
             if cancel.is_cancelled() {
                 break;
+            }
+            // The `npx` root must be a real directory. A symlink or junction
+            // there is unavailable (not merely incomplete) and binds
+            // nothing, as is a regular file. The attribute test is
+            // FILE_ATTRIBUTE_REPARSE_POINT, which also catches junctions
+            // whose file type reports as a directory.
+            if candidate.info.id == "npx"
+                && let Ok(meta) = std::fs::symlink_metadata(self.home.profile().join(&path))
+                && (meta.file_type().is_symlink()
+                    || meta.file_attributes() & 0x400 != 0
+                    || !meta.file_type().is_dir())
+            {
+                return Probe::unavailable("npx cache location is not a directory");
             }
             match resolve(self.home.root(), &path) {
                 Ok((target, binding)) => {

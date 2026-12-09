@@ -58,8 +58,7 @@ const hiddenReasons = new Set([
 // platform wording is built at call time.
 const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["active application check pending", () => "Close the app using this item, then scan again"],
-  ["npm cache location unknown", () => "Could not find the npm cache"],
-  ["npm uses a custom config file", () => "npm uses a custom config file, so this is skipped"],
+  ["npx cleanup is not supported yet", () => NOT_SUPPORTED_TEXT],
   ["npx cache location is not a directory", () => "The npx cache is not a folder"],
   ["entry filter pending; whole-root deletion is not verified for this item", () => NOT_SUPPORTED_TEXT],
   ["homebrew is unavailable on windows", opts => platformGenericText(opts.platform)],

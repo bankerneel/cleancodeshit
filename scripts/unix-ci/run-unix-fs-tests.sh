@@ -368,20 +368,21 @@ fx_hard_link() {
 
 fx_mount() {
     fx_reset
-    fx_user_dir .npm 0755
-    fx_root_dir .npm/_npx 0755
-    fx_root_file .npm/_npx/plain.txt
-    fx_root_dir .npm/_npx/mnt 0755
-    mount_active="$fx_home/.npm/_npx/mnt"
+    fx_user_dir .bun 0755
+    fx_user_dir .bun/install 0755
+    fx_root_dir .bun/install/cache 0755
+    fx_root_file .bun/install/cache/plain.txt
+    fx_root_dir .bun/install/cache/mnt 0755
+    mount_active="$fx_home/.bun/install/cache/mnt"
     if [[ $os_name == Linux ]]; then
         rm -rf "${space:?}/mount-src"
         mkdir -m 0755 "$space/mount-src"
         install -m 0644 "$payload" "$space/mount-src/inside.txt"
         sudo -n mount --bind "$space/mount-src" "$mount_active"
     else
-        rm -f "${space:?}/npx.dmg"
-        hdiutil create -size 8m -fs HFS+ -volname CCSNpx "$space/npx.dmg"
-        sudo -n hdiutil attach -nobrowse -mountpoint "$mount_active" "$space/npx.dmg"
+        rm -f "${space:?}/mount.dmg"
+        hdiutil create -size 8m -fs HFS+ -volname CCSMount "$space/mount.dmg"
+        sudo -n hdiutil attach -nobrowse -mountpoint "$mount_active" "$space/mount.dmg"
         sudo -n chmod 0755 "$mount_active"
         sudo -n install -m 0644 "$payload" "$mount_active/inside.txt"
     fi
@@ -487,8 +488,8 @@ assert_payload "$home/.bun/install/cache.moved/top.bin"
 # A mount point and a file inside a mount are refused.
 fx_mount
 run_scenario mount-point "$disposable_user" "$disposable_uid" "$disposable_home"
-assert_payload "$home/.npm/_npx/plain.txt"
-assert_payload "$home/.npm/_npx/mnt/inside.txt"
+assert_payload "$home/.bun/install/cache/plain.txt"
+assert_payload "$home/.bun/install/cache/mnt/inside.txt"
 unmount_fixture
 
 # Entries outside the approved scope, outside the home or beyond a link.
