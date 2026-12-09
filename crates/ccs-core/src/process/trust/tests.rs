@@ -492,24 +492,95 @@ mod windows_trusted_accounts {
     /// the unnamed account of a removed sandbox user.
     const SANDBOX: &str = "S-1-5-21-111-222-333-4242";
     const OTHER: &str = "S-1-5-21-111-222-333-9999";
+    /// FILE_WRITE_DATA, FILE_APPEND_DATA and DELETE.
+    const MODIFY: u32 = 0x0000_0002 | 0x0000_0004 | 0x0001_0000;
+    /// FILE_WRITE_DATA and FILE_APPEND_DATA.
+    const WRITE: u32 = 0x0000_0002 | 0x0000_0004;
 
-    /// Adds an allow entry for a raw SID through .NET, because `icacls`
-    /// refuses a SID that maps to no account and that is exactly the case
-    /// under test (the unnamed account of a removed sandbox user).
-    fn grant_raw_sid(path: &Path, sid: &str, rights: &str) {
-        let script = format!(
-            "$p = '{path}'; $acl = Get-Acl -LiteralPath $p;              $sid = New-Object System.Security.Principal.SecurityIdentifier('{sid}');              $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(             $sid, '{rights}', 'ContainerInherit,ObjectInherit', 'None', 'Allow');              $acl.AddAccessRule($rule); Set-Acl -LiteralPath $p -AclObject $acl",
-            path = path.display()
-        );
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-            .expect("run powershell");
-        assert!(
-            output.status.success(),
-            "granting {sid} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    /// Adds an allow entry for a raw SID with the Win32 security calls,
+    /// because `icacls` refuses a SID that maps to no account and that is
+    /// exactly the case under test (the unnamed account of a removed sandbox
+    /// user). The existing entries, inherited ones included, are kept.
+    #[allow(unsafe_code)]
+    fn grant_raw_sid(path: &Path, sid: &str, mask: u32) {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+
+        use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+        use windows_sys::Win32::Security::ACL;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+            SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+            TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+        };
+        use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+
+        let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let wide_sid: Vec<u16> = std::ffi::OsStr::new(sid).encode_wide().chain([0]).collect();
+        let mut sid_ptr: *mut c_void = null_mut();
+        // SAFETY: `wide_sid` is NUL-terminated and `sid_ptr` is a writable
+        // output that receives a LocalAlloc block on success.
+        assert!(unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut sid_ptr) } != 0);
+
+        let mut old_dacl: *mut ACL = null_mut();
+        let mut descriptor: *mut c_void = null_mut();
+        // SAFETY: the DACL and descriptor outputs are writable; the DACL
+        // points into the descriptor, which is freed below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                wide_path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: mask,
+            grfAccessMode: GRANT_ACCESS,
+            // Container and object inherit, so the entry covers files created below.
+            grfInheritance: 3,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: sid_ptr.cast(),
+            },
+        };
+        let mut new_dacl: *mut ACL = null_mut();
+        // SAFETY: `entry` names a valid SID and `old_dacl` is the live DACL
+        // read above; the new list is a LocalAlloc block freed below.
+        let status = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
+        assert_eq!(status, ERROR_SUCCESS);
+        // SAFETY: `wide_path` is NUL-terminated and `new_dacl` is the list
+        // just built. The protection flags are left alone, so inheritance
+        // stays as it was.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                wide_path.as_ptr().cast_mut(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                new_dacl,
+                null_mut(),
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+        // SAFETY: each block was allocated by the call that returned it and
+        // is freed exactly once.
+        unsafe {
+            LocalFree(new_dacl.cast());
+            LocalFree(descriptor);
+            LocalFree(sid_ptr);
+        }
     }
 
     fn grant(path: &Path, sid: &str, rights: &str, inherit: &str) {
@@ -540,7 +611,7 @@ mod windows_trusted_accounts {
         let dir = temp_dir();
         let exe = dir.path().join("tool.exe");
         fs::write(&exe, b"MZ").unwrap();
-        grant_raw_sid(dir.path(), SANDBOX, "Modify");
+        grant_raw_sid(dir.path(), SANDBOX, MODIFY);
 
         // Strict by default. The reason names the account and the SID and says
         // how to trust it.
@@ -566,7 +637,7 @@ mod windows_trusted_accounts {
     #[test]
     fn a_foreign_entry_is_still_refused_when_a_different_account_is_trusted() {
         let dir = temp_dir();
-        grant_raw_sid(dir.path(), OTHER, "Write");
+        grant_raw_sid(dir.path(), OTHER, WRITE);
         trusting(SANDBOX);
         let reason = check_directory(dir.path()).unwrap_err();
         assert!(reason.contains(OTHER), "{reason}");

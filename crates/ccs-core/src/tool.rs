@@ -1466,15 +1466,16 @@ fn check_script_chain(
     if !interpreter.is_absolute() {
         return Err(format!("{program} starts a relative interpreter"));
     }
+    let is_env = interpreter.file_name().is_some_and(|name| name == "env");
+    if is_env && interpreter != Path::new("/usr/bin/env") && interpreter != Path::new("/bin/env") {
+        return Err(format!(
+            "{program} uses an env interpreter at a path other than /usr/bin/env or /bin/env"
+        ));
+    }
     let refused = |reason: String| format!("the interpreter of {program} was refused: {reason}");
     trust::check_executable(interpreter).map_err(refused)?;
     let mut executed = interpreter.to_path_buf();
-    if interpreter.file_name().is_some_and(|name| name == "env") {
-        if interpreter != Path::new("/usr/bin/env") && interpreter != Path::new("/bin/env") {
-            return Err(format!(
-                "{program} uses an env interpreter at a path other than /usr/bin/env or /bin/env"
-            ));
-        }
+    if is_env {
         let name = env_shebang_name(rest).map_err(|why| {
             format!("{program} uses an env shebang that is not supported ({why})")
         })?;
