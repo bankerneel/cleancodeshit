@@ -63,9 +63,15 @@ function setWidth(node: HTMLElement, percent: number): void {
   node.style.width = width;
 }
 
+const elementCache = new Map<string, HTMLElement>();
+
+// The interface markup is static, so a looked-up element never moves to a new node.
 export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
+  const known = elementCache.get(id);
+  if (known) return known as T;
   const element = document.getElementById(id);
   if (!element) throw new Error(`Missing interface element ${id}`);
+  elementCache.set(id, element);
   return element as T;
 }
 
@@ -126,6 +132,7 @@ export class Desktop {
   private lastCap = 0;
   private measuredTotal = 0;
   private largest: Item | undefined;
+  private largestSize = 0;
   private diskTotal: number | null = null;
   private diskFree: number | null = null;
   private cleanBaseFree = sampleDiskFree;
@@ -259,7 +266,11 @@ export class Desktop {
 
   private previews(id: string, preset: "safe" | "all"): boolean {
     const item = this.items.get(id);
-    return item !== undefined && item.status === "complete" && !item.cleaned && this.presetItem(item.info, preset);
+    if (item === undefined || item.status !== "complete" || item.cleaned) return false;
+    // The same test as presetItem, read from the cached kind: the pile mark
+    // callback runs for every chip on every animated frame.
+    if (item.kind !== "safe" && !(preset === "all" && item.kind === "caution")) return false;
+    return !this.interactive || item.info.selectable;
   }
 
   // The pile shows the plan: a hovered preset first, otherwise the current selection.
@@ -282,7 +293,7 @@ export class Desktop {
   private syncViewport(): void {
     const hide = this.phase === "clean" || !this.detailsOpen;
     this.list.viewport.hidden = hide;
-    if (!hide) this.list.invalidate();
+    if (!hide) this.list.invalidate(true);
   }
 
   private setDetails(open: boolean): void {
@@ -407,9 +418,8 @@ export class Desktop {
   }
 
   private measuredCount(): number {
-    let count = 0;
-    for (const tally of Object.values(this.kindTally)) count += tally.count;
-    return count;
+    const tally = this.kindTally;
+    return tally.safe.count + tally.caution.count + tally.stale.count + tally.danger.count;
   }
 
   /* ---------- derived totals, pile and disk bar ---------- */
@@ -430,15 +440,20 @@ export class Desktop {
     this.safePlan.count = this.safePlan.bytes = this.allPlan.count = this.allPlan.bytes = 0;
     this.measuredTotal = 0;
     this.largest = undefined;
+    this.largestSize = 0;
+    const planOnly = !this.interactive;
     for (const item of this.items.values()) {
       if (item.cleaned) continue;
       const size = measured(item.totals);
-      if (item.status === "complete") {
-        if (this.presetItem(item.info, "safe")) {
+      if (item.status === "complete" && (planOnly || item.info.selectable)) {
+        // The presetItem test for both plans, read from the cached kind. Stale
+        // and danger kinds belong to neither plan, exactly as the id test did.
+        if (item.kind === "safe") {
           this.safePlan.count++;
           this.safePlan.bytes += size;
-        }
-        if (this.presetItem(item.info, "all")) {
+          this.allPlan.count++;
+          this.allPlan.bytes += size;
+        } else if (item.kind === "caution") {
           this.allPlan.count++;
           this.allPlan.bytes += size;
         }
@@ -448,7 +463,10 @@ export class Desktop {
       tally.count++;
       tally.bytes += size;
       this.measuredTotal += size;
-      if (!this.largest || size > measured(this.largest.totals)) this.largest = item;
+      if (!this.largest || size > this.largestSize) {
+        this.largest = item;
+        this.largestSize = size;
+      }
     }
     this.renderSummary();
     this.renderDisk();
@@ -640,7 +658,8 @@ export class Desktop {
     if (this.phase === "scan") {
       if (this.detailed) this.setLiveMetric();
       else this.setMetric(this.scanBytes, `${this.scanned}/${this.items.size} sample items checked`);
-      this.list.invalidate();
+      // Totals behind the same row objects changed, and the batch only repaints rows once.
+      this.list.invalidate(true);
     } else {
       if (lastCleanProgress) {
         const { item_id, entries_done, entries_total } = lastCleanProgress;
@@ -764,7 +783,7 @@ export class Desktop {
       id: item.info.id, label: item.info.label, group: item.info.group,
       risk: item.info.risk, bytes: measured(item.totals),
     })));
-    this.list.invalidate();
+    this.list.invalidate(true);
   }
 
   private updateConfirmation(): void {
