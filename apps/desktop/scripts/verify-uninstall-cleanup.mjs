@@ -776,10 +776,10 @@ function verifyFixture(installer) {
     // or Program Files. The sentinel-string comparison in the elevation
     // gate is what decides this; numeric comparison would treat the
     // sentinel as 0 and relaunch.
-    const hklmUninstallKey = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
+    const registeredMachineKey = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
     run(
       "reg.exe",
-      ["add", hklmUninstallKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `${perMachineDir}\\uninstall.exe`, "/f"],
+      ["add", registeredMachineKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `${perMachineDir}\\uninstall.exe`, "/f"],
       "registered-machine: seed machine uninstall command",
     );
     run(
@@ -893,7 +893,6 @@ function verifyFixture(installer) {
     runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh reinstall after untrusted refusal");
     verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
 
-    const registeredMachineKey = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
     const originalUninst = spawnSync("reg.exe", ["query", registeredMachineKey, "/v", "UninstallString"], {
       encoding: "utf8",
       windowsHide: true,
@@ -902,7 +901,7 @@ function verifyFixture(installer) {
     const decoyMarker = join(base, "spoofed-uninstaller-ran.txt");
     run(
       "reg.exe",
-      ["add", hklmUninstallKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `cmd.exe /c echo pwned>"${decoyMarker}"`, "/f"],
+      ["add", registeredMachineKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `cmd.exe /c echo pwned>"${decoyMarker}"`, "/f"],
       "per-machine: poison UninstallString for maintenance refusal test",
     );
     const { result: refusedSpoofedPassive } = execInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: passive maintenance with spoofed UninstallString");
@@ -912,7 +911,7 @@ function verifyFixture(installer) {
     );
     run(
       "reg.exe",
-      ["add", hklmUninstallKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `"${pmUninstallExe}"`, "/f"],
+      ["add", registeredMachineKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `"${pmUninstallExe}"`, "/f"],
       "per-machine: restore genuine UninstallString",
     );
 
