@@ -359,6 +359,15 @@ try {
     if ($elevateSource) {
         Set-Acl -LiteralPath $elevateStaged -AclObject $fileAcl
     }
+    # fake_tool.exe was materialized by the elevated process test above,
+    # before stamping, so it inherited the stage root DACL (which can carry
+    # an Authenticated Users append ACE from C:\). Stamp it like the other
+    # staged binaries before the standard-user process tests trust it.
+    $fakeExeStamped = $false
+    if ([System.IO.File]::Exists($fakeExe)) {
+        Set-Acl -LiteralPath $fakeExe -AclObject $fileAcl
+        $fakeExeStamped = $true
+    }
 
     # Owner assignment must be a standalone checked icacls invocation.
     & icacls.exe $stage /setowner '*S-1-5-32-544'
@@ -375,6 +384,12 @@ try {
             throw 'Could not set owner on staged ccs-elevate.exe.'
         }
     }
+    if ($fakeExeStamped) {
+        & icacls.exe $fakeExe /setowner '*S-1-5-32-544'
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Could not set owner on staged fake_tool.exe.'
+        }
+    }
 
     $denyWriteMask = [int64](
         0x40000000L -bor
@@ -385,7 +400,7 @@ try {
         [int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
         [int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership
     )
-    foreach ($aclTarget in @($stage, $executable) + $(if ($elevateSource) { @($elevateStaged) } else { @() })) {
+    foreach ($aclTarget in @($stage, $executable) + $(if ($elevateSource) { @($elevateStaged) } else { @() }) + $(if ($fakeExeStamped) { @($fakeExe) } else { @() })) {
         $acl = Get-Acl -LiteralPath $aclTarget
         $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
         if ($ownerSid -ne 'S-1-5-32-544') {
