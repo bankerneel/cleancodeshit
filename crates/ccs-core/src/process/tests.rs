@@ -1421,3 +1421,23 @@ fn an_extended_acl_on_a_scratch_folder_or_an_ancestor_is_refused() {
     assert!(error.to_string().contains("access control"), "{error}");
     let _ = home;
 }
+
+#[cfg(windows)]
+#[test]
+fn a_windows_base_that_inherits_its_access_list_is_refused() {
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    drop(PrivateDir::create(&base).unwrap());
+    // Turning inheritance back on adds whatever the parent grants, and the
+    // access list is no longer the protected one the runner made.
+    let output = std::process::Command::new("icacls")
+        .arg(base.path())
+        .arg("/inheritance:e")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("an inheriting base is refused");
+    assert!(error.to_string().contains("not private"), "{error}");
+}

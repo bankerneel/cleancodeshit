@@ -1885,15 +1885,25 @@ pub(crate) fn run_tool_cleanup(
     };
     let execution = match run.execute(&current_tool, before) {
         Ok(execution) => execution,
-        Err(ToolExecError::Cancelled) => {
+        Err(ToolExecError::Cancelled(partial)) => {
+            let mut detail = format!("cancelled while running {}", spec.action.binary_name());
+            let (freed_bytes, extra) = partial_text(partial.as_deref());
+            detail.push_str(&extra);
             return ItemReport {
                 outcome: CleanOutcome::Cancelled,
-                freed_bytes: None,
-                detail: Some(format!(
-                    "cancelled while running {}",
-                    spec.action.binary_name()
-                )),
-                freed_estimated: false,
+                freed_bytes,
+                detail: Some(detail),
+                freed_estimated: freed_bytes.is_some(),
+                elevation: None,
+            };
+        }
+        Err(ToolExecError::Interrupted(reason, partial)) => {
+            let (freed_bytes, extra) = partial_text(partial.as_deref());
+            return ItemReport {
+                outcome: CleanOutcome::Failed,
+                freed_bytes,
+                detail: Some(format!("{reason}{extra}")),
+                freed_estimated: freed_bytes.is_some(),
                 elevation: None,
             };
         }
@@ -2011,6 +2021,23 @@ pub(crate) fn run_tool_cleanup(
     }
 }
 
+/// The freed estimate and the detail text of what an earlier attempt did, for
+/// a run that ended early.
+fn partial_text(partial: Option<&Partial>) -> (Option<u64>, String) {
+    let Some(partial) = partial else {
+        return (None, String::new());
+    };
+    let mut text = String::new();
+    if let Some(bytes) = partial.freed {
+        text.push_str(&format!("; {}", estimate_text(bytes)));
+    }
+    if let Some(remaining) = remaining_text(partial.post.totals.map_or(0, |totals| totals.entries))
+    {
+        text.push_str(&format!("; {remaining}"));
+    }
+    (partial.freed, text)
+}
+
 fn describe_timeout(timeout: Duration) -> String {
     if timeout.as_secs() >= 1 {
         format!("{}s", timeout.as_secs())
@@ -2098,10 +2125,37 @@ impl ToolExecution {
     }
 }
 
+/// What an earlier attempt of the same run already did, kept when a later
+/// launch fails so its estimate and the remaining entries are not lost.
+#[derive(Clone)]
+struct Partial {
+    freed: Option<u64>,
+    post: CacheMeasurement,
+}
+
 enum ToolExecError {
-    Cancelled,
+    /// Cancelled. With a partial result when an earlier attempt already ran.
+    Cancelled(Option<Box<Partial>>),
+    /// Nothing was launched: the check before the launch said no. The item is
+    /// skipped.
     Refused(String),
+    /// A failure after a tool was started: supervision failed, or a later
+    /// launch was refused once an earlier attempt had already run. The item
+    /// failed, and the earlier attempt's estimate is kept.
+    Interrupted(String, Option<Box<Partial>>),
     UvConfig(String),
+}
+
+impl ToolExecError {
+    /// Marks an error that came after an attempt had already run.
+    fn after_start(self, partial: Partial) -> Self {
+        match self {
+            Self::Refused(reason) => Self::Interrupted(reason, Some(Box::new(partial))),
+            Self::Cancelled(_) => Self::Cancelled(Some(Box::new(partial))),
+            Self::Interrupted(reason, None) => Self::Interrupted(reason, Some(Box::new(partial))),
+            other => other,
+        }
+    }
 }
 
 /// One mutating attempt: how it ended, the estimated bytes it freed, and the
@@ -2176,7 +2230,7 @@ impl ToolRun<'_> {
                 freed_bytes: attempt.freed,
                 post: attempt.after,
             },
-            ProcessExit::Cancelled => return Err(ToolExecError::Cancelled),
+            ProcessExit::Cancelled => return Err(ToolExecError::Cancelled(None)),
         })
     }
 
@@ -2194,7 +2248,7 @@ impl ToolRun<'_> {
     ) -> Result<Attempt, ToolExecError> {
         let exit = self.launch(binary, args, binding, false, timeout)?;
         if matches!(exit, ProcessExit::Cancelled) {
-            return Err(ToolExecError::Cancelled);
+            return Err(ToolExecError::Cancelled(None));
         }
         // A fresh token: a cancel that arrives now must not blank the walk
         // that says what the tool left behind.
@@ -2280,7 +2334,7 @@ impl ToolRun<'_> {
             let args = build_clean_args(ToolAction::UvCachePrune, &spec.abs_arg_path, false);
             let first = self.attempt(binary, args, binding, lock_timeout, &first_before)?;
             match first.exit {
-                ProcessExit::Cancelled => return Err(ToolExecError::Cancelled),
+                ProcessExit::Cancelled => return Err(ToolExecError::Cancelled(None)),
                 ProcessExit::Exited { code, signal, .. } => {
                     return Ok(ToolExecution {
                         exit_code: code,
@@ -2300,6 +2354,34 @@ impl ToolRun<'_> {
             }
         }
 
+        // What the first attempt did stays in the report if a later launch is
+        // refused or cancelled, because it did run.
+        let partial = (!start_force).then(|| Partial {
+            freed,
+            post: latest.clone(),
+        });
+        match (
+            self.uv_second_phase(binary, lock_timeout, start_force, freed, latest),
+            partial,
+        ) {
+            (Err(error), Some(partial)) => Err(error.after_start(partial)),
+            (result, _) => result,
+        }
+    }
+
+    /// The `--help` check and the forced retry, after the first attempt (or
+    /// from the start when the forced policy is set).
+    fn uv_second_phase(
+        &self,
+        binary: &ResolvedBinary,
+        lock_timeout: Duration,
+        start_force: bool,
+        freed: Option<u64>,
+        latest: CacheMeasurement,
+    ) -> Result<ToolExecution, ToolExecError> {
+        let spec = self.spec;
+        let env = self.env;
+        let binding = Some((ToolAction::UvCachePrune, spec.abs_arg_path.as_path()));
         // Check `uv cache prune --help` with the lock timeout before forcing.
         // It does not touch the cache, so it is not measured.
         let help_args = vec![
@@ -2308,7 +2390,7 @@ impl ToolRun<'_> {
             OsString::from("--help"),
         ];
         let force_supported = match self.launch(binary, help_args, None, true, lock_timeout)? {
-            ProcessExit::Cancelled => return Err(ToolExecError::Cancelled),
+            ProcessExit::Cancelled => return Err(ToolExecError::Cancelled(None)),
             ProcessExit::Exited {
                 code: Some(0),
                 stdout,
@@ -2354,7 +2436,7 @@ impl ToolRun<'_> {
         self.recheck_cache()?;
         let force_before = (self.measure)(self.cancel);
         if self.cancel.is_cancelled() {
-            return Err(ToolExecError::Cancelled);
+            return Err(ToolExecError::Cancelled(None));
         }
         let force_args = build_clean_args(ToolAction::UvCachePrune, &spec.abs_arg_path, true);
         let forced = self.attempt(
@@ -2366,7 +2448,7 @@ impl ToolRun<'_> {
         )?;
         let total = add_freed(freed, forced.freed);
         match forced.exit {
-            ProcessExit::Cancelled => Err(ToolExecError::Cancelled),
+            ProcessExit::Cancelled => Err(ToolExecError::Cancelled(None)),
             ProcessExit::Exited { code, signal, .. } => Ok(ToolExecution {
                 exit_code: code,
                 signal,
@@ -2396,8 +2478,15 @@ fn map_process_error(error: ProcessError) -> ToolExecError {
         | ProcessError::Elevated
         | ProcessError::UntrustedExecutable(_)
         | ProcessError::InvalidExecutable(_) => ToolExecError::Refused(error.to_string()),
-        ProcessError::Spawn(_) | ProcessError::Supervision(_) => {
+        ProcessError::Spawn(_) => {
             ToolExecError::Refused(format!("could not run tool: {}", error_kind_text(&error)))
+        }
+        ProcessError::Supervision(_) => {
+            // The tool may have started, so this is a failure, not a refusal.
+            ToolExecError::Interrupted(
+                format!("could not run tool: {}", error_kind_text(&error)),
+                None,
+            )
         }
     }
 }

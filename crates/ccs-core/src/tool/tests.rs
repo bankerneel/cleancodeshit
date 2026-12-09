@@ -1832,10 +1832,23 @@ fn uv_binary_swapped_during_the_lock_wait_is_refused_before_help_and_force() {
         measurements(vec![measured(8192, 1), measured(8192, 1)]),
     );
     swapper.join().unwrap();
-    assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
+    // The first attempt did run, so this is a failure after start, not a
+    // refusal before launch, and what that attempt did is kept.
+    assert_eq!(report.outcome, CleanOutcome::Failed, "{report:?}");
+    assert_eq!(report.freed_bytes, Some(0));
+    assert!(report.freed_estimated);
+    let detail = report.detail.unwrap();
     assert!(
-        report.detail.unwrap().contains("changed since the scan"),
-        "the swapped binary was not refused"
+        detail.contains("changed since the scan"),
+        "the swapped binary was not refused: {detail}"
+    );
+    assert!(
+        detail.contains("about 0 bytes freed (estimate)"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("1 entry remains under the cache"),
+        "{detail}"
     );
     let logged = fs::read_to_string(&setup.log).unwrap();
     let launches = logged.lines().filter(|l| l.starts_with("ARGS=")).count();
@@ -1887,7 +1900,13 @@ fn uv_force_retry_rechecks_the_sealed_cache_after_the_lock_wait() {
         measurements(vec![measured(8192, 1), measured(8192, 1)]),
     );
     assert_eq!(calls.get(), 2);
-    assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
+    assert_eq!(report.outcome, CleanOutcome::Failed, "{report:?}");
+    let detail = report.detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains("cache folder changed since the scan"),
+        "{detail}"
+    );
+    assert!(detail.contains("(estimate)"), "{detail}");
     let logged = fs::read_to_string(&setup.log).unwrap();
     assert!(!logged.contains("--force"), "{logged}");
 }

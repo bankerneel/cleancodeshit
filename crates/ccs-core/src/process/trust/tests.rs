@@ -300,9 +300,9 @@ mod windows_policy {
             fs::write(&exe, b"MZ").unwrap();
             grant(dir.path(), sid, "(W)", "(OI)(CI)");
             let reason = check_directory(dir.path()).unwrap_err();
-            assert!(reason.contains("other accounts"), "{sid}: {reason}");
+            assert!(reason.contains("can be changed by"), "{sid}: {reason}");
             let reason = check_executable(&exe).unwrap_err();
-            assert!(reason.contains("other accounts"), "{sid}: {reason}");
+            assert!(reason.contains("can be changed by"), "{sid}: {reason}");
         }
     }
 
@@ -474,5 +474,139 @@ mod windows_junctions {
         // A junction two levels above the program counts as well.
         let reason = check_executable(&link.join("inner").join("tool.exe")).unwrap_err();
         assert!(reason.contains("link or junction"), "{reason}");
+    }
+}
+
+#[cfg(windows)]
+mod windows_trusted_accounts {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use crate::process::tests::temp_dir;
+
+    use super::super::windows::TRUSTED_ACCOUNTS_OVERRIDE;
+    use super::super::{check_directory, check_executable};
+
+    /// A local-looking account SID that exists on no machine: the stand-in for
+    /// the unnamed account of a removed sandbox user.
+    const SANDBOX: &str = "S-1-5-21-111-222-333-4242";
+    const OTHER: &str = "S-1-5-21-111-222-333-9999";
+
+    /// Adds an allow entry for a raw SID through .NET, because `icacls`
+    /// refuses a SID that maps to no account and that is exactly the case
+    /// under test (the unnamed account of a removed sandbox user).
+    fn grant_raw_sid(path: &Path, sid: &str, rights: &str) {
+        let script = format!(
+            "$p = '{path}'; $acl = Get-Acl -LiteralPath $p;              $sid = New-Object System.Security.Principal.SecurityIdentifier('{sid}');              $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(             $sid, '{rights}', 'ContainerInherit,ObjectInherit', 'None', 'Allow');              $acl.AddAccessRule($rule); Set-Acl -LiteralPath $p -AclObject $acl",
+            path = path.display()
+        );
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .expect("run powershell");
+        assert!(
+            output.status.success(),
+            "granting {sid} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn grant(path: &Path, sid: &str, rights: &str, inherit: &str) {
+        let output = Command::new("icacls")
+            .arg(path)
+            .arg("/grant")
+            .arg(format!("*{sid}:{inherit}{rights}"))
+            .output()
+            .expect("run icacls");
+        assert!(
+            output.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn trusting(list: &str) {
+        TRUSTED_ACCOUNTS_OVERRIDE.with(|value| *value.borrow_mut() = Some(list.to_owned()));
+    }
+
+    fn not_trusting() {
+        TRUSTED_ACCOUNTS_OVERRIDE.with(|value| *value.borrow_mut() = Some(String::new()));
+    }
+
+    #[test]
+    fn a_listed_local_sid_is_treated_like_the_user_and_an_unlisted_one_is_refused() {
+        not_trusting();
+        let dir = temp_dir();
+        let exe = dir.path().join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        grant_raw_sid(dir.path(), SANDBOX, "Modify");
+
+        // Strict by default. The reason names the account and the SID and says
+        // how to trust it.
+        let reason = check_directory(dir.path()).unwrap_err();
+        assert!(reason.contains(SANDBOX), "{reason}");
+        assert!(reason.contains("unnamed account"), "{reason}");
+        assert!(
+            reason.contains("CLEANCODESHIT_TRUSTED_ACCOUNTS"),
+            "{reason}"
+        );
+        assert!(check_executable(&exe).is_err());
+
+        trusting(SANDBOX);
+        check_directory(dir.path()).unwrap();
+        check_executable(&exe).unwrap();
+
+        // The list is read on every check, so removing the entry restores the
+        // refusal at once.
+        not_trusting();
+        assert!(check_directory(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_foreign_entry_is_still_refused_when_a_different_account_is_trusted() {
+        let dir = temp_dir();
+        grant_raw_sid(dir.path(), OTHER, "Write");
+        trusting(SANDBOX);
+        let reason = check_directory(dir.path()).unwrap_err();
+        assert!(reason.contains(OTHER), "{reason}");
+        trusting(&format!("{SANDBOX};{OTHER}"));
+        check_directory(dir.path()).unwrap();
+        not_trusting();
+    }
+
+    #[test]
+    fn broad_and_well_known_principals_cannot_be_trusted() {
+        for (sid, name) in [
+            ("S-1-1-0", "Everyone"),
+            ("S-1-5-32-545", "Users"),
+            ("S-1-5-11", "Authenticated Users"),
+        ] {
+            let dir = temp_dir();
+            let exe = dir.path().join("tool.exe");
+            fs::write(&exe, b"MZ").unwrap();
+            grant(dir.path(), sid, "(W)", "(OI)(CI)");
+            // Listed by SID, by plain name and by BUILTIN name: all ignored.
+            trusting(&format!("{sid};{name};BUILTIN\\{name}"));
+            let reason = check_directory(dir.path()).unwrap_err();
+            assert!(reason.contains(sid), "{name}: {reason}");
+            assert!(reason.contains("cannot be added"), "{name}: {reason}");
+            assert!(check_executable(&exe).is_err(), "{name}");
+        }
+        not_trusting();
+    }
+
+    #[test]
+    fn a_trusted_account_may_also_own_the_file_like_the_user() {
+        // The owner check uses the same set. Trusting the current user's own
+        // SID changes nothing, which proves the list does not break the
+        // baseline.
+        trusting("not-a-local-account-name-1234");
+        let dir = temp_dir();
+        let exe = dir.path().join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        check_directory(dir.path()).unwrap();
+        check_executable(&exe).unwrap();
+        not_trusting();
     }
 }

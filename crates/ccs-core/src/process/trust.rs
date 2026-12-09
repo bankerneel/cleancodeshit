@@ -115,6 +115,14 @@ pub(crate) fn fd_acl_problem(fd: std::os::fd::BorrowedFd<'_>) -> Option<&'static
     }
 }
 
+/// The strict check for a private scratch folder the runner made for itself
+/// (Windows): a real folder with a protected access list that names only the
+/// user, SYSTEM and Administrators.
+#[cfg(windows)]
+pub(crate) fn check_private_directory(dir: &Path) -> Result<(), String> {
+    imp::check_private_directory(dir)
+}
+
 /// Checks one executable file and the folder it lives in.
 pub(crate) fn check_executable(path: &Path) -> Result<(), String> {
     imp::check_executable(path)

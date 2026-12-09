@@ -122,7 +122,10 @@ fn ensure_protected(path: &Path) -> io::Result<()> {
             "a folder for temporary files is a link or not a folder",
         ));
     }
-    trust::check_directory(path).map_err(|reason| {
+    // A base that already exists must be exactly what this function would
+    // have made: protected, and open to the user, SYSTEM and Administrators
+    // only.
+    trust::check_private_directory(path).map_err(|reason| {
         io::Error::other(format!(
             "a folder for temporary files is not private: {reason}"
         ))

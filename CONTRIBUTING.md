@@ -42,6 +42,10 @@ bash tests/run-tests.sh
 
 `--list` is read only. Never run a cleaning command to verify a change unless you are pointed at a disposable fixture home.
 
+### Rust toolchain
+
+The workspace MSRV is Rust 1.88, checked on Linux. **Windows builds need Rust 1.100 or newer**: the supervised tool runner resumes a suspended process through `ChildExt::main_thread_handle`, which is stable from 1.100. The release toolchain and every CI lane are pinned to 1.100.0. Building the Windows target with an older compiler fails to compile.
+
 ## Website
 
 `site/` is plain static HTML, CSS, JavaScript, fonts, and images. After the site checks pass, GitHub Actions uploads this directory to the `cleancodeshit` Cloudflare Pages project. Changes to `site/` on `main` deploy to production. Pull requests from this repository with site changes deploy a preview for their branch.

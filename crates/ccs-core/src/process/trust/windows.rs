@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::ptr::null_mut;
@@ -11,15 +11,19 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid, IsValidSid,
-    IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid,
+    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorControl, IsValidSid, IsWellKnownSid, LookupAccountNameW,
+    LookupAccountSidW, OWNER_SECURITY_INFORMATION, SID_NAME_USE, WinBuiltinAdministratorsSid,
     WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::System::WindowsProgramming::GetComputerNameW;
+
+use crate::trusted_accounts::{self, Entry, VARIABLE};
 
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_ALLOWED_COMPOUND_ACE_TYPE: u8 = 4;
@@ -27,6 +31,8 @@ const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 5;
 const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
 const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 11;
 const INHERIT_ONLY_ACE: u8 = 0x08;
+/// `SE_DACL_PROTECTED`: the access list does not inherit from the parent.
+const SE_DACL_PROTECTED: u16 = 0x1000;
 
 const FILE_WRITE_DATA: u32 = 0x0000_0002;
 const FILE_APPEND_DATA: u32 = 0x0000_0004;
@@ -52,28 +58,66 @@ const CHANGE_RIGHTS: u32 = FILE_WRITE_DATA
 const TRUSTED_INSTALLER_SID: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
+// Test hook: a value standing in for the environment variable, per thread, so
+// tests can set it without touching the process environment.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TRUSTED_ACCOUNTS_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn trusted_accounts_setting() -> Option<String> {
+    #[cfg(test)]
+    if let Some(value) = TRUSTED_ACCOUNTS_OVERRIDE.with(|value| value.borrow().clone()) {
+        return Some(value);
+    }
+    std::env::var(VARIABLE).ok()
+}
+
 /// The SIDs that may own and change tools: the invoking user, TrustedInstaller
-/// and the two well-known administrative SIDs. `OWNER RIGHTS` and
-/// `CREATOR OWNER` stand for the owner of the object, and the owner is vetted
-/// separately, so they add nobody.
+/// and the two well-known administrative SIDs, plus the local accounts the
+/// user listed in `CLEANCODESHIT_TRUSTED_ACCOUNTS`, which are treated like the
+/// invoking user. `OWNER RIGHTS` and `CREATOR OWNER` stand for the owner of
+/// the object, and the owner is vetted separately, so they add nobody.
 struct Allowed {
     user: Box<[u8]>,
     trusted_installer: Box<[u8]>,
+    extra: Vec<Box<[u8]>>,
+}
+
+/// The invoking user's SID and TrustedInstaller's, which never change while
+/// the process runs.
+type FixedSids = (Box<[u8]>, Box<[u8]>);
+
+fn fixed_sids() -> Result<&'static FixedSids, String> {
+    static FIXED: OnceLock<Result<FixedSids, String>> = OnceLock::new();
+    FIXED
+        .get_or_init(|| {
+            let user = crate::windows_fs::current_principal()
+                .map_err(|_| "the account running cleanup cannot be identified".to_owned())?
+                .sid_bytes()
+                .into();
+            Ok((user, sid_from_string(TRUSTED_INSTALLER_SID)?))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 impl Allowed {
-    fn load() -> Result<Self, String> {
-        let user = crate::windows_fs::current_principal()
-            .map_err(|_| "the account running cleanup cannot be identified".to_owned())?
-            .sid_bytes()
-            .into();
+    /// Reads the list fresh on every check, so a change to the variable
+    /// between two runs is never hidden behind a cache.
+    fn current() -> Result<Self, String> {
+        let (user, trusted_installer) = fixed_sids()?;
         Ok(Self {
-            user,
-            trusted_installer: sid_from_string(TRUSTED_INSTALLER_SID)?,
+            user: user.clone(),
+            trusted_installer: trusted_installer.clone(),
+            extra: trusted_extras(),
         })
     }
 
-    fn contains(&self, sid: *mut c_void) -> bool {
+    /// The accounts a SID may belong to with no listing: the user, the
+    /// system and administrative accounts, and the owner stand-ins.
+    fn is_baseline(&self, sid: *mut c_void) -> bool {
         // SAFETY: `sid` points into a live security descriptor read by the
         // caller, and the stored SIDs are complete copies of valid SIDs.
         unsafe {
@@ -86,26 +130,45 @@ impl Allowed {
                     || EqualSid(sid, self.trusted_installer.as_ptr().cast_mut().cast()) != 0)
         }
     }
+
+    fn contains(&self, sid: *mut c_void) -> bool {
+        self.is_baseline(sid)
+            || self.extra.iter().any(|extra| {
+                // SAFETY: both pointers are complete, valid SIDs.
+                unsafe { EqualSid(sid, extra.as_ptr().cast_mut().cast()) != 0 }
+            })
+    }
+
+    /// For the private scratch folders: only the user, SYSTEM,
+    /// Administrators and the owner stand-ins. The listed accounts and
+    /// TrustedInstaller are not part of a folder made for the runner itself.
+    fn is_exactly_ours(&self, sid: *mut c_void) -> bool {
+        // SAFETY: as in `is_baseline`.
+        unsafe {
+            IsValidSid(sid) != 0
+                && (IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                    || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                    || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0
+                    || IsWellKnownSid(sid, WinCreatorOwnerSid) != 0
+                    || EqualSid(sid, self.user.as_ptr().cast_mut().cast()) != 0)
+        }
+    }
 }
 
-fn allowed() -> Result<&'static Allowed, String> {
-    static ALLOWED: OnceLock<Result<Allowed, String>> = OnceLock::new();
-    ALLOWED
-        .get_or_init(Allowed::load)
-        .as_ref()
-        .map_err(Clone::clone)
+fn wide(text: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(text)
+        .encode_wide()
+        .chain([0])
+        .collect()
 }
 
 fn sid_from_string(text: &str) -> Result<Box<[u8]>, String> {
-    let wide: Vec<u16> = std::ffi::OsStr::new(text)
-        .encode_wide()
-        .chain([0])
-        .collect();
+    let wide = wide(text);
     let mut sid: *mut c_void = null_mut();
     // SAFETY: `wide` is a NUL-terminated UTF-16 string and `sid` is a writable
     // output that receives a LocalAlloc block on success.
     if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) } == 0 || sid.is_null() {
-        return Err("a well-known account identifier could not be built".to_owned());
+        return Err("an account identifier could not be built".to_owned());
     }
     // SAFETY: ConvertStringSidToSidW returned a valid SID, so its length is
     // readable and the whole SID lies in the block copied before it is freed.
@@ -116,6 +179,155 @@ fn sid_from_string(text: &str) -> Result<Box<[u8]>, String> {
         copy
     };
     Ok(bytes)
+}
+
+/// The text form of a SID.
+fn sid_text(sid: *mut c_void) -> String {
+    let mut text: *mut u16 = null_mut();
+    // SAFETY: `sid` is a valid SID and `text` is a writable output that
+    // receives a LocalAlloc block on success.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+        return "an unreadable SID".to_owned();
+    }
+    // SAFETY: on success `text` is a NUL-terminated UTF-16 string that stays
+    // valid until the LocalFree below.
+    unsafe {
+        let mut length = 0;
+        while *text.add(length) != 0 {
+            length += 1;
+        }
+        let converted = std::ffi::OsString::from_wide(std::slice::from_raw_parts(text, length))
+            .to_string_lossy()
+            .into_owned();
+        LocalFree(text.cast());
+        converted
+    }
+}
+
+fn utf16_prefix(buffer: &[u16], length: u32) -> String {
+    let length = (length as usize).min(buffer.len());
+    std::ffi::OsString::from_wide(&buffer[..length])
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `(domain, name)` of the account a SID belongs to, or `None` when the system
+/// cannot resolve it (the account was removed, or its domain is unreachable).
+fn account_of_sid(sid: *mut c_void) -> Option<(String, String)> {
+    let mut name = [0u16; 256];
+    let mut domain = [0u16; 256];
+    let mut name_len = name.len() as u32;
+    let mut domain_len = domain.len() as u32;
+    let mut kind: SID_NAME_USE = 0;
+    // SAFETY: `sid` is a valid SID and every buffer is writable for the length
+    // passed with it.
+    let ok = unsafe {
+        LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    (ok != 0).then(|| {
+        (
+            utf16_prefix(&domain, domain_len),
+            utf16_prefix(&name, name_len),
+        )
+    })
+}
+
+/// The local computer's name.
+fn computer_name() -> Option<String> {
+    let mut buffer = [0u16; 64];
+    let mut length = buffer.len() as u32;
+    // SAFETY: the buffer is writable for the length passed with it.
+    (unsafe { GetComputerNameW(buffer.as_mut_ptr(), &mut length) } != 0)
+        .then(|| utf16_prefix(&buffer, length))
+}
+
+fn is_local_domain(domain: &str) -> bool {
+    computer_name().is_some_and(|computer| computer.eq_ignore_ascii_case(domain))
+}
+
+/// Resolves a name to a SID with `LookupAccountNameW`, together with the
+/// domain it belongs to.
+fn sid_of_name(name: &str) -> Option<(Box<[u8]>, String)> {
+    let wide = wide(name);
+    let mut sid = [0u8; 68];
+    let mut sid_len = sid.len() as u32;
+    let mut domain = [0u16; 256];
+    let mut domain_len = domain.len() as u32;
+    let mut kind: SID_NAME_USE = 0;
+    // SAFETY: `wide` is NUL-terminated and every buffer is writable for the
+    // length passed with it.
+    let ok = unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            wide.as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &mut sid_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    (ok != 0).then(|| {
+        (
+            sid[..sid_len as usize].into(),
+            utf16_prefix(&domain, domain_len),
+        )
+    })
+}
+
+/// The SIDs the user listed that rules 3 and 4 of [`trusted_accounts`] accept.
+/// An entry that is refused, or does not resolve to a local account or group,
+/// is left out, so it trusts nobody.
+fn trusted_extras() -> Vec<Box<[u8]>> {
+    let Some(raw) = trusted_accounts_setting() else {
+        return Vec::new();
+    };
+    trusted_accounts::parse_entries(&raw)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Sid(text) => trusted_accounts::refusal(&text)
+                .map_or_else(|| sid_from_string(&text).ok(), |_| None),
+            Entry::Name(name) => sid_of_name(&name).and_then(|(sid, domain)| {
+                let text = sid_text(sid.as_ptr().cast_mut().cast());
+                (trusted_accounts::refusal(&text).is_none() && is_local_domain(&domain))
+                    .then_some(sid)
+            }),
+        })
+        // A listed SID that resolves must be a local account or group. One
+        // that does not resolve names no one who can sign in, so the user's
+        // say-so is enough.
+        .filter(|sid| {
+            account_of_sid(sid.as_ptr().cast_mut().cast())
+                .is_none_or(|(domain, _)| is_local_domain(&domain))
+        })
+        .collect()
+}
+
+/// `NAME (SID)` for a refusal reason.
+fn describe(sid: *mut c_void) -> String {
+    let text = sid_text(sid);
+    match account_of_sid(sid) {
+        Some((domain, name)) if domain.is_empty() => format!("{name} ({text})"),
+        Some((domain, name)) => format!("{domain}\\{name} ({text})"),
+        None => format!("an unnamed account ({text})"),
+    }
+}
+
+/// What to do about a principal the policy refused: add it to the list, or
+/// why it cannot be added.
+fn advice(sid: *mut c_void) -> String {
+    match trusted_accounts::refusal(&sid_text(sid)) {
+        None => format!("add it to {VARIABLE} to trust it"),
+        Some(why) => format!("it cannot be added to {VARIABLE}: {why}"),
+    }
 }
 
 /// A security descriptor read from a file, freed on drop.
@@ -151,6 +363,80 @@ impl Descriptor {
         }
         Ok(Self { block, owner, dacl })
     }
+
+    /// Whether the access list is protected from inheritance.
+    fn dacl_is_protected(&self) -> bool {
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        // SAFETY: `block` is the live descriptor and both outputs are
+        // writable.
+        let ok = unsafe { GetSecurityDescriptorControl(self.block, &mut control, &mut revision) };
+        ok != 0 && control & SE_DACL_PROTECTED != 0
+    }
+
+    /// Calls `visit` with the mask, flags and trustee of every allow entry,
+    /// or fails when the list cannot be read.
+    fn for_each_allow(
+        &self,
+        what: &str,
+        mut visit: impl FnMut(u8, u32, *mut c_void) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut info = ACL_SIZE_INFORMATION::default();
+        // SAFETY: `dacl` is a valid ACL inside the live descriptor and `info`
+        // is a writable ACL_SIZE_INFORMATION of the size passed.
+        let ok = unsafe {
+            GetAclInformation(
+                self.dacl,
+                (&raw mut info).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("the {what} access list cannot be read"));
+        }
+        for index in 0..info.AceCount {
+            let mut ace: *mut c_void = null_mut();
+            // SAFETY: `index` is below the ACL's entry count and `ace` is a
+            // writable output that receives a pointer into the ACL.
+            if unsafe { GetAce(self.dacl, index, &mut ace) } == 0 || ace.is_null() {
+                return Err(format!("the {what} access list cannot be read"));
+            }
+            // SAFETY: GetAce returned a pointer to a complete entry, which
+            // starts with its header.
+            let (ace_type, flags) = unsafe {
+                let header = &*ace.cast::<ACE_HEADER>();
+                (header.AceType, header.AceFlags)
+            };
+            match ace_type {
+                ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
+                    if flags & INHERIT_ONLY_ACE != 0 {
+                        continue;
+                    }
+                    let entry = ace.cast::<ACCESS_ALLOWED_ACE>();
+                    // SAFETY: both types share this layout: header, access
+                    // mask, then the trustee SID, which lies inside the entry.
+                    let (mask, sid) = unsafe {
+                        (
+                            (*entry).Mask,
+                            (&raw const (*entry).SidStart).cast_mut().cast::<c_void>(),
+                        )
+                    };
+                    visit(flags, mask, sid)?;
+                }
+                ACCESS_ALLOWED_COMPOUND_ACE_TYPE
+                | ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
+                    // Files never carry these. Refuse rather than guess.
+                    return Err(format!(
+                        "the {what} has an access list entry of a kind that cannot be checked"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Descriptor {
@@ -164,73 +450,37 @@ impl Drop for Descriptor {
 }
 
 /// Fails when `path` is owned by, or grants change rights to, a principal
-/// outside the allowed set.
+/// outside the allowed set. The reasons name the principal and its SID and say
+/// whether it can be added to `CLEANCODESHIT_TRUSTED_ACCOUNTS`.
 fn check_object(path: &Path, what: &str) -> Result<(), String> {
-    let allowed = allowed()?;
+    let allowed = Allowed::current()?;
     let descriptor = Descriptor::read(path).map_err(|reason| format!("the {what} {reason}"))?;
     if descriptor.owner.is_null() || !allowed.contains(descriptor.owner) {
-        return Err(format!("the {what} is owned by another account"));
+        let who = if descriptor.owner.is_null() {
+            "no one".to_owned()
+        } else {
+            describe(descriptor.owner)
+        };
+        let advice = if descriptor.owner.is_null() {
+            String::new()
+        } else {
+            format!("; {}", advice(descriptor.owner))
+        };
+        return Err(format!("the {what} is owned by {who}{advice}"));
     }
     if descriptor.dacl.is_null() {
         return Err(format!("the {what} can be changed by every account"));
     }
-    let changeable = || format!("the {what} can be changed by other accounts");
-
-    let mut info = ACL_SIZE_INFORMATION::default();
-    // SAFETY: `dacl` is a valid ACL inside the live descriptor and `info` is a
-    // writable ACL_SIZE_INFORMATION of the size passed.
-    let ok = unsafe {
-        GetAclInformation(
-            descriptor.dacl,
-            (&raw mut info).cast(),
-            size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        )
-    };
-    if ok == 0 {
-        return Err(format!("the {what} access list cannot be read"));
-    }
-    for index in 0..info.AceCount {
-        let mut ace: *mut c_void = null_mut();
-        // SAFETY: `index` is below the ACL's entry count and `ace` is a
-        // writable output that receives a pointer into the ACL.
-        if unsafe { GetAce(descriptor.dacl, index, &mut ace) } == 0 || ace.is_null() {
-            return Err(format!("the {what} access list cannot be read"));
+    descriptor.for_each_allow(what, |_, mask, sid| {
+        if mask & CHANGE_RIGHTS != 0 && !allowed.contains(sid) {
+            return Err(format!(
+                "the {what} can be changed by {}; {}",
+                describe(sid),
+                advice(sid)
+            ));
         }
-        // SAFETY: GetAce returned a pointer to a complete entry, which starts
-        // with its header.
-        let (ace_type, flags) = unsafe {
-            let header = &*ace.cast::<ACE_HEADER>();
-            (header.AceType, header.AceFlags)
-        };
-        match ace_type {
-            ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
-                if flags & INHERIT_ONLY_ACE != 0 {
-                    continue;
-                }
-                let entry = ace.cast::<ACCESS_ALLOWED_ACE>();
-                // SAFETY: both types share this layout: header, access mask,
-                // then the trustee SID, which lies inside the entry.
-                let (mask, sid) = unsafe {
-                    (
-                        (*entry).Mask,
-                        (&raw const (*entry).SidStart).cast_mut().cast::<c_void>(),
-                    )
-                };
-                if mask & CHANGE_RIGHTS != 0 && !allowed.contains(sid) {
-                    return Err(changeable());
-                }
-            }
-            ACCESS_ALLOWED_COMPOUND_ACE_TYPE
-            | ACCESS_ALLOWED_OBJECT_ACE_TYPE
-            | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
-                // Files never carry these. Refuse rather than guess.
-                return Err(changeable());
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Refuses a path with a reparse point (a junction, a symbolic link, a mount
@@ -242,7 +492,7 @@ fn check_object(path: &Path, what: &str) -> Result<(), String> {
 /// resolved before it is judged: resolving through a junction first would
 /// check the target's access list and miss that whoever owns the junction can
 /// repoint it.
-fn reject_reparse_points(path: &Path) -> Result<(), String> {
+pub(super) fn reject_reparse_points(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("the path is not absolute".to_owned());
     }
@@ -276,4 +526,37 @@ pub(super) fn check_executable(path: &Path) -> Result<(), String> {
         check_object(parent, "folder holding the program")?;
     }
     Ok(())
+}
+
+/// The strict check for the private scratch folders the runner makes for
+/// itself: a real folder, owned by the user or Administrators, with a
+/// protected access list whose allow entries name only the user, SYSTEM and
+/// Administrators. The accounts listed in `CLEANCODESHIT_TRUSTED_ACCOUNTS`
+/// do not count here, however trusted they are elsewhere.
+pub(super) fn check_private_directory(dir: &Path) -> Result<(), String> {
+    reject_reparse_points(dir).map_err(|reason| format!("the folder: {reason}"))?;
+    let allowed = Allowed::current()?;
+    let descriptor = Descriptor::read(dir).map_err(|reason| format!("the folder {reason}"))?;
+    let owner_ok = !descriptor.owner.is_null()
+        && (allowed.is_exactly_ours(descriptor.owner)
+            // SAFETY: both SIDs are valid.
+            || unsafe {
+                IsWellKnownSid(descriptor.owner, WinBuiltinAdministratorsSid) != 0
+            });
+    if !owner_ok {
+        return Err("the folder is not owned by the user or Administrators".to_owned());
+    }
+    if descriptor.dacl.is_null() || !descriptor.dacl_is_protected() {
+        return Err("the folder does not have a protected access list of its own".to_owned());
+    }
+    descriptor.for_each_allow("folder", |_, _, sid| {
+        if allowed.is_exactly_ours(sid) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the folder grants access to {}, not only the user, SYSTEM and Administrators",
+                describe(sid)
+            ))
+        }
+    })
 }

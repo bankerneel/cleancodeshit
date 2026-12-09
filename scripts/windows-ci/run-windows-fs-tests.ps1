@@ -171,6 +171,7 @@ $processStandardTests = @(
     'process::tests::the_private_base_is_made_closed_and_reused'
     'process::tests::the_private_base_has_a_protected_acl_for_the_user_system_and_administrators'
     'process::tests::a_windows_base_that_other_accounts_can_write_to_is_refused'
+    'process::tests::a_windows_base_that_inherits_its_access_list_is_refused'
     'process::tests::wrapper_that_spawns_a_grandchild_and_exits_leaves_nothing_running'
     'process::tests::drain_stops_at_its_deadline_and_keeps_what_it_read'
     'process::tests::drain_returns_as_soon_as_the_pipe_reaches_end_of_file'
@@ -182,6 +183,10 @@ $trustStandardTests = @(
     'process::trust::tests::windows_policy::read_and_execute_for_everyone_is_allowed'
     'process::trust::tests::windows_policy::delete_child_and_change_permission_rights_are_refused'
     'process::trust::tests::windows_junctions::a_junction_is_refused_before_it_is_resolved'
+    'process::trust::tests::windows_trusted_accounts::a_listed_local_sid_is_treated_like_the_user_and_an_unlisted_one_is_refused'
+    'process::trust::tests::windows_trusted_accounts::a_foreign_entry_is_still_refused_when_a_different_account_is_trusted'
+    'process::trust::tests::windows_trusted_accounts::broad_and_well_known_principals_cannot_be_trusted'
+    'process::trust::tests::windows_trusted_accounts::a_trusted_account_may_also_own_the_file_like_the_user'
 )
 $toolStandardTests = @(
     'tool::tests::resolves_tool_from_path_ignoring_relative_and_cache_entries'

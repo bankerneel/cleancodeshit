@@ -14,10 +14,19 @@
 //!   again.
 //! - **Windows.** `%LOCALAPPDATA%\cleancodeshit\tmp`. The folders are created
 //!   with a protected DACL that names only the user, SYSTEM and
-//!   Administrators, and checked with the trust policy before use. The
-//!   per-run directory is held open without delete sharing for as long as the
-//!   child may use it, so it cannot be replaced, and it is removed through
-//!   that handle.
+//!   Administrators. A folder that already exists is accepted only when it is a
+//!   real folder, not a link, owned by the user or Administrators, with a
+//!   protected DACL whose allow entries name only those three principals.
+//!   The per-run directory is held open without delete sharing for as long as
+//!   the child may use it, so it cannot be renamed or replaced, and it is
+//!   deleted through that handle. Its children are removed by path with the
+//!   standard library, which on Windows opens every entry by handle and never
+//!   follows a reparse point. That is a weaker guarantee than the Unix
+//!   descriptor-relative removal: the pinned parent keeps the per-run
+//!   directory itself from being swapped, but a child process of the same
+//!   user could swap an entry inside it between listing and removal. That
+//!   residue is accepted under the parity bar, because the same user can
+//!   already delete the same files.
 
 use std::ffi::OsString;
 use std::hash::BuildHasher;
