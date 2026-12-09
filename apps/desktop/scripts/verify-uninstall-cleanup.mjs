@@ -487,15 +487,11 @@ function verifyFixture(installer) {
   function perUserRegKey() {
     return `HKU\\${perUserSid}\\Software\\cleancodeshit\\Clean Code Shit`;
   }
-  function regExistsPerUser() {
-    const result = spawnSync("reg.exe", ["query", perUserRegKey()], { encoding: "utf8", windowsHide: true });
-    return result.status === 0;
-  }
-  function runAsPerUser(program, args, label, timeout = 180000) {
+  function perUserLaunchScript(program, args, timeout = 180000) {
     // .NET ProcessStartInfo with LoadUserProfile mirrors the Rust CI
     // fixture: plain Start-Process -Credential does not load the profile
     // hive, so per-user HKCU writes would land in the default hive.
-    const script = [
+    return [
       `$pw = ConvertTo-SecureString '${perUserPassword}' -AsPlainText -Force`,
       `$si = [System.Diagnostics.ProcessStartInfo]::new('${program}')`,
       `$si.Arguments = '${args.join(" ")}'`,
@@ -509,7 +505,24 @@ function verifyFixture(installer) {
       `$p.WaitForExit(${timeout})`,
       `exit $p.ExitCode`,
     ].join("; ");
+  }
+  function runAsPerUser(program, args, label, timeout = 180000) {
+    const script = perUserLaunchScript(program, args, timeout);
     run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], label, timeout + 60000);
+  }
+  function regExistsPerUser() {
+    // The disposable hive is loaded only while a credentialed process runs,
+    // so the existence check itself must run inside one.
+    const script = perUserLaunchScript(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", "if (Test-Path 'HKCU:\\Software\\cleancodeshit\\Clean Code Shit') { exit 0 } else { exit 1 }"],
+    );
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+      timeout: 120000,
+      windowsHide: true,
+    });
+    return result.status === 0;
   }
   function setupPerUser() {
     const createScript = `$pw = ConvertTo-SecureString '${perUserPassword}' -AsPlainText -Force; $u = New-LocalUser -Name '${perUserName}' -Password $pw -PasswordNeverExpires -AccountNeverExpires; $u.SID.Value`;
