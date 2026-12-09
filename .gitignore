@@ -4,3 +4,4 @@
 /apps/desktop/dist/
 /apps/desktop/node_modules/
 /apps/desktop/src-tauri/gen/
+/apps/desktop/src-tauri/binaries/*.exe

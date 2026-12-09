@@ -546,7 +546,7 @@ fn hosted_server() {
             server_error = Some(err);
             return Err(HelperError::Refused("changed manifest"));
         }
-        let claim_nonce = operation == "delete" || operation == "replay";
+        let claim_nonce = operation == "delete";
         let accepted = match admit(principal, bytes, consent::unix_now()?, claim_nonce) {
             Ok(accepted) => accepted,
             Err(error) => {
@@ -576,13 +576,19 @@ fn hosted_server() {
                 "expected refusal for {operation}, got {err:?}"
             );
         }
-        "not-elevated-work" | "reparse-point" => {
+        "reparse-point" => {
+            assert!(
+                matches!(err, Some(HelperError::Filesystem(FsError::UnsafeEntry))),
+                "expected UnsafeEntry for reparse-point, got {err:?}"
+            );
+        }
+        "not-elevated-work" => {
             assert!(
                 matches!(err, Some(HelperError::Incomplete)),
                 "expected per-entry refusal (Incomplete) for {operation}, got {err:?}"
             );
         }
-        _ => panic!("unknown fixture operation"),
+        _ => panic!("unknown fixture operation: {operation}"),
     }
 }
 
@@ -590,40 +596,203 @@ fn hosted_server() {
 #[ignore = "requires the disposable GitHub-hosted Windows profile"]
 fn hosted_client() {
     let (endpoint, operation) = hosted_context();
+    let principal = transport::current_principal().unwrap();
+    let home = WindowsHome::open_current().unwrap();
+
+    if operation == "prepare-reparse" {
+        let staged = Path::new(&principal.profile).join("ccs-reparse.req");
+        let root = home.root();
+        let bun = root.open_dir(OsStr::new(".bun")).unwrap();
+        let install = bun.open_dir(OsStr::new("install")).unwrap();
+        let cache = install.open_dir(OsStr::new("cache")).unwrap();
+        let file = OsStr::new("reparse-swap.txt");
+        let expected = cache.inspect(file).unwrap();
+        let targets = vec![SelectedEntry {
+            item_id: "bun".into(),
+            components: [".bun", "install", "cache", "reparse-swap.txt"]
+                .map(str::to_owned)
+                .to_vec(),
+            parents: vec![
+                root.identity(),
+                bun.identity(),
+                install.identity(),
+                cache.identity(),
+            ],
+            entry: expected,
+            logical_bytes: 11,
+            allocated_bytes: Some(0),
+        }];
+        let now = unix_now().unwrap();
+        let request = Manifest {
+            version: MANIFEST_VERSION,
+            sid: principal.sid,
+            profile: principal.profile.encode_wide().collect(),
+            consent: Consent::for_test(&["bun"], &targets, now, now),
+            targets,
+        };
+        std::fs::write(&staged, serde_json::to_vec(&request).unwrap()).unwrap();
+        return;
+    }
+
+    if operation == "prepare-e2e" {
+        let mut sink = |_event: crate::run::Event| {};
+        let scan = crate::run::scan(
+            crate::run::ScanRequest {
+                run_id: "ci-e2e-scan".into(),
+                item_ids: vec!["bun".into()],
+                workers: None,
+            },
+            &mut sink,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let clean = crate::run::clean(
+            crate::run::CleanRequest {
+                run_id: "ci-e2e-clean".into(),
+                snapshot: &scan,
+                selection: crate::run::Selection::Ids(vec!["bun".into()]),
+                confirmation: Confirmation::Confirmed,
+                dry_run: false,
+            },
+            &mut sink,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let preview = clean
+            .elevated_preview()
+            .expect("e2e clean found blocked item");
+        assert!(
+            preview
+                .entries
+                .iter()
+                .any(|entry| entry.path == r".bun\install\cache\e2e-blocked.txt"),
+            "missing e2e-blocked.txt in {preview:?}"
+        );
+        let (consent, targets) =
+            Consent::grant(clean.elevated_evidence().unwrap(), &Confirmation::Confirmed).unwrap();
+        let built = build_request(targets, consent).unwrap();
+        let digest = transport::manifest_digest(&built.bytes).unwrap();
+        let dir = Path::new(&principal.profile).join("ccs-e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.bin"), &built.bytes).unwrap();
+        std::fs::write(dir.join("manifest.sha256"), digest).unwrap();
+        return;
+    }
+
     let process_id = std::env::var("CCS_WINDOWS_HELPER_PROCESS_ID")
         .unwrap()
         .parse()
         .unwrap();
-    let principal = transport::current_principal().unwrap();
-    let home = WindowsHome::open_current().unwrap();
+
+    if operation == "send-reparse" || operation == "send-e2e" || operation == "send-replay" {
+        let path = if operation == "send-reparse" {
+            Path::new(&principal.profile).join("ccs-reparse.req")
+        } else {
+            Path::new(&principal.profile)
+                .join("ccs-e2e")
+                .join("manifest.bin")
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let count = if operation == "send-reparse" {
+            1
+        } else {
+            serde_json::from_slice::<Manifest>(&bytes)
+                .unwrap()
+                .targets
+                .len()
+        };
+        drop(home);
+        let session = transport::client_session(
+            &endpoint,
+            None,
+            process_id,
+            &bytes,
+            count,
+            std::time::Duration::from_secs(15),
+            &CancellationToken::default(),
+        );
+        match operation.as_str() {
+            "send-reparse" => {
+                assert!(
+                    matches!(
+                        session,
+                        Err(HelperError::Refused(msg)) if msg == Refusal::Unsafe.describe()
+                    ),
+                    "expected Unsafe refusal, got {session:?}"
+                );
+            }
+            "send-e2e" => {
+                let (statuses, finished) = session.unwrap();
+                assert!(finished);
+                assert!(
+                    statuses
+                        .iter()
+                        .all(|status| matches!(status, EntryStatus::Removed { .. })),
+                    "expected all Removed, got {statuses:?}"
+                );
+            }
+            "send-replay" => {
+                assert!(
+                    matches!(session, Err(HelperError::Consent(msg)) if msg == REPLAYED),
+                    "expected replay refusal, got {session:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
+
     let root = home.root();
     let bun = root.open_dir(OsStr::new(".bun")).unwrap();
     let install = bun.open_dir(OsStr::new("install")).unwrap();
     let cache = install.open_dir(OsStr::new("cache")).unwrap();
-    let target_name = match operation.as_str() {
-        "not-elevated-work" => "ordinary.txt",
-        _ => "blocked.txt",
+    let (components, expected) = if operation == "not-elevated-work" {
+        let user_dir = cache.open_dir(OsStr::new("user-dir")).unwrap();
+        let meta = user_dir.inspect(OsStr::new("ordinary.txt")).unwrap();
+        (
+            [".bun", "install", "cache", "user-dir", "ordinary.txt"]
+                .map(str::to_owned)
+                .to_vec(),
+            (
+                vec![
+                    root.identity(),
+                    bun.identity(),
+                    install.identity(),
+                    cache.identity(),
+                    user_dir.identity(),
+                ],
+                meta,
+            ),
+        )
+    } else {
+        let file = OsStr::new("blocked.txt");
+        let meta = cache.inspect(file).unwrap();
+        if operation == "delete" {
+            assert!(
+                matches!(cache.delete_verified(file, meta.identity), Err(FsError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+            );
+        }
+        (
+            [".bun", "install", "cache", "blocked.txt"]
+                .map(str::to_owned)
+                .to_vec(),
+            (
+                vec![
+                    root.identity(),
+                    bun.identity(),
+                    install.identity(),
+                    cache.identity(),
+                ],
+                meta,
+            ),
+        )
     };
-    let file = OsStr::new(target_name);
-    let expected = cache.inspect(file).unwrap();
-    if operation == "delete" {
-        assert!(
-            matches!(cache.delete_verified(file, expected.identity), Err(FsError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
-        );
-    }
 
     let targets = vec![SelectedEntry {
         item_id: "bun".into(),
-        components: [".bun", "install", "cache", target_name]
-            .map(str::to_owned)
-            .to_vec(),
-        parents: vec![
-            root.identity(),
-            bun.identity(),
-            install.identity(),
-            cache.identity(),
-        ],
-        entry: expected,
+        components,
+        parents: expected.0,
+        entry: expected.1,
         logical_bytes: 16,
         allocated_bytes: Some(0),
     }];
@@ -643,7 +812,7 @@ fn hosted_client() {
             request.targets[0].item_id = "npm".into();
             request.consent = Consent::for_test(&["npm"], &request.targets, now, now);
         }
-        _ => panic!("unknown fixture operation"),
+        _ => panic!("unknown fixture operation: {operation}"),
     }
     let lad = local_app_data_components(&home, None).unwrap();
     let _ = validate_manifest(&request, &lad);

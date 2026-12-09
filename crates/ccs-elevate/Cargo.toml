@@ -1,0 +1,11 @@
+[package]
+name = "ccs-elevate"
+description = "Scoped UAC elevation helper for Clean Code Shit on Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ccs-core = { path = "../ccs-core" }

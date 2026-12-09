@@ -133,6 +133,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "cargo test --no-run failed with exit code $LASTEXITCODE"
           }
+          $elevateJson = Join-Path $env:RUNNER_TEMP 'ccs-elevate-bin.json'
+          & cargo $toolchain build -p ccs-elevate --locked --message-format=json-render-diagnostics 1> $elevateJson
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build -p ccs-elevate failed with exit code $LASTEXITCODE"
+          }
           $found = @(
             Get-Content -LiteralPath $json | ForEach-Object {
               if ([string]::IsNullOrWhiteSpace($_)) { return }
@@ -151,7 +156,25 @@ jobs:
           if (-not (Test-Path -LiteralPath $found[0] -PathType Leaf)) {
             throw "Cargo-reported test executable does not exist: $($found[0])"
           }
+          $elevateFound = @(
+            Get-Content -LiteralPath $elevateJson | ForEach-Object {
+              if ([string]::IsNullOrWhiteSpace($_)) { return }
+              try { $message = $_ | ConvertFrom-Json } catch { return }
+              if ($message.reason -ne 'compiler-artifact') { return }
+              if ($message.target.name -ne 'ccs-elevate') { return }
+              if ($message.target.kind -notcontains 'bin') { return }
+              if ([string]::IsNullOrEmpty($message.executable)) { return }
+              $message.executable
+            } | Select-Object -Unique
+          )
+          if ($elevateFound.Count -ne 1) {
+            throw "Expected exactly one ccs-elevate executable in cargo JSON; found $($elevateFound.Count)."
+          }
+          if (-not (Test-Path -LiteralPath $elevateFound[0] -PathType Leaf)) {
+            throw "Cargo-reported elevate executable does not exist: $($elevateFound[0])"
+          }
           "path=$($found[0])" >> $env:GITHUB_OUTPUT
+          "elevate=$($elevateFound[0])" >> $env:GITHUB_OUTPUT
       - name: Build and locate the CLI end-to-end test and the CLI
         if: runner.os == 'Windows'
         id: cli-exe
@@ -185,12 +208,13 @@ jobs:
         shell: pwsh
         env:
           TEST_EXE: ${{ steps.test-exe.outputs.path }}
+          ELEVATE_EXE: ${{ steps.test-exe.outputs.elevate }}
           CLI_TEST_EXE: ${{ steps.cli-exe.outputs.test }}
           CLI_EXE: ${{ steps.cli-exe.outputs.cli }}
         run: |
           $ErrorActionPreference = 'Stop'
           try {
-            & ./scripts/windows-ci/run-windows-fs-tests.ps1 -TestExecutable $env:TEST_EXE -CliTestExecutable $env:CLI_TEST_EXE -CliExecutable $env:CLI_EXE
+            & ./scripts/windows-ci/run-windows-fs-tests.ps1 -TestExecutable $env:TEST_EXE -ElevateExecutable $env:ELEVATE_EXE -CliTestExecutable $env:CLI_TEST_EXE -CliExecutable $env:CLI_EXE
           } catch {
             Write-Error $_
             exit 1

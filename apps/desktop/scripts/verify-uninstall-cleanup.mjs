@@ -240,7 +240,8 @@ function verifyFixture(installer) {
     removeTree(installDir);
     run(installer, ["/S", "/NS", `/D=${installDir}`], `${name}: install`);
     const exe = join(installDir, "cleancodeshit-desktop.exe");
-    need(existsSync(exe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install`);
+    const elevateExe = join(installDir, "ccs-elevate.exe");
+    need(existsSync(exe) && existsSync(elevateExe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install all binaries`);
     need(regExists(REG_KEY), `${name}: installer did not write ${REG_KEY}`);
     const absent = Boolean(seedOptions?.absent);
     const targetIsJunction = Boolean(seedOptions?.targetIsJunction);
@@ -248,7 +249,7 @@ function verifyFixture(installer) {
     const optionalLinks = absent || targetIsJunction ? [] : ["symlink-dir", "symlink-file"]
       .filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
     run(join(installDir, "uninstall.exe"), [...flags, `_?=${installDir}`], `${name}: uninstall`);
-    need(!existsSync(exe), `${name}: the uninstaller did not run to its end`);
+    need(!existsSync(exe) && !existsSync(elevateExe), `${name}: the uninstaller did not run to its end`);
     need(
       regExists(REG_KEY) === expectRegistryKept,
       `${name}: expected ${REG_KEY} to be ${expectRegistryKept ? "kept" : "removed"}`,
