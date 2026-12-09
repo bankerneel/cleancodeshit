@@ -76,6 +76,7 @@ pub(crate) fn admin_retry_trust() -> AdminRetryStatus {
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn quote_powershell_literal(path: &str) -> Option<String> {
     if path.is_empty() || path.chars().any(char::is_control) {
         return None;
@@ -84,6 +85,7 @@ pub(crate) fn quote_powershell_literal(path: &str) -> Option<String> {
     Some(format!("Remove-Item -LiteralPath '{escaped}'"))
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn format_powershell_remove_commands<'a>(
     paths: impl IntoIterator<Item = &'a str>,
 ) -> String {
