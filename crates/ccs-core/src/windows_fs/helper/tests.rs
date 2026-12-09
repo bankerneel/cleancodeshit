@@ -140,6 +140,19 @@ fn helper_accepts_only_selected_default_catalog_actions() {
         Some(vec!["AppData".to_owned(), "Local".to_owned()])
     );
     assert_eq!(
+        unexpanded_profile_components(OsStr::new(r"%USERPROFILE%\AppData\Local\ümlaut")),
+        Some(vec![
+            "AppData".to_owned(),
+            "Local".to_owned(),
+            "ümlaut".to_owned()
+        ])
+    );
+    // Multi-byte UTF-8 within the first 13 bytes must never panic on char boundaries.
+    assert_eq!(
+        unexpanded_profile_components(OsStr::new(r"ümlaut\äöü\folder")),
+        None
+    );
+    assert_eq!(
         unexpanded_profile_components(OsStr::new(r"%USERPROFILE%\..\Escape")),
         None
     );
@@ -545,6 +558,52 @@ fn unprivileged_process_cannot_start_elevated_helper() {
         error,
         HelperError::NotElevated | HelperError::Refused(_)
     ));
+}
+
+#[test]
+fn elevated_helper_semaphore_grants_synchronize_only_to_client_sid() {
+    let fixture = tempfile::tempdir().unwrap();
+    // S-1-5-21-77 (revision 1, 2 subauthorities: 21 and 77).
+    let test_sid = [1u8, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 77, 0, 0, 0];
+    let sem_name = format!("Local\\ccs-test-sem-{}", transport::random_hex(8).unwrap());
+    let held = super::super::sys::try_lock_for_sid(
+        &sem_name,
+        super::super::sys::SemaphoreRole::ElevatedHelper(&test_sid),
+    )
+    .unwrap()
+    .expect("first lock succeeds");
+    let mask = super::super::sys::semaphore_client_mask(&held, &test_sid).unwrap();
+    // SYNCHRONIZE (0x0010_0000) only; SEMAPHORE_MODIFY_STATE (0x0002) must be absent.
+    assert_eq!(mask, 0x0010_0000);
+    assert_eq!(mask & 0x0002, 0);
+    assert!(
+        super::super::sys::try_lock_for_sid(
+            &sem_name,
+            super::super::sys::SemaphoreRole::ElevatedHelper(&test_sid),
+        )
+        .unwrap()
+        .is_none()
+    );
+    drop(held);
+
+    // Admin-only lock file inside locks_root enforces mutual exclusion independently of semaphore.
+    let home_dir = fixture.path().join("home");
+    let locks_dir = fixture.path().join("locks");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&locks_dir).unwrap();
+    let home = WindowsHome::open_fixture(&home_dir).unwrap();
+    let principal = transport::current_principal().unwrap();
+    let first = home
+        .lock_cleanup_elevated(&principal.sid, Some(&locks_dir))
+        .unwrap();
+    assert!(matches!(
+        home.lock_cleanup_elevated(&principal.sid, Some(&locks_dir)),
+        Err(FsError::Busy)
+    ));
+    drop(first);
+    let _second = home
+        .lock_cleanup_elevated(&principal.sid, Some(&locks_dir))
+        .unwrap();
 }
 
 fn hosted_context() -> (String, String) {

@@ -351,22 +351,25 @@ impl WindowsHome {
     pub(crate) fn lock_cleanup(&self) -> Result<CleanLock> {
         let sid = sys::user_sid()?;
         let name = self.cleanup_lock_name();
-        sys::try_lock_for_sid(&name, Some(&sid))?
+        sys::try_lock_for_sid(&name, sys::SemaphoreRole::StandardUser(&sid))?
             .map(CleanLock)
             .ok_or(FsError::Busy)
     }
 
-    /// Take both the cross-elevation per-home semaphore and the admin-only
-    /// lock file for `client_sid`.
+    /// Take the authoritative admin-only lock in `ProgramData` (DACL restricted
+    /// to `SYSTEM` and `Administrators`) plus best-effort semaphore coordination
+    /// with an unprivileged clean.
+    ///
+    /// The shared semaphore is strictly for correctness/UX coordination and
+    /// grants the user side `SYNCHRONIZE` only (never `SEMAPHORE_MODIFY_STATE`).
+    /// Safety against a concurrent ordinary clean comes exclusively from per-entry
+    /// parent-chain pinning, identity verification, and handle-based deletion,
+    /// never from the user-accessible semaphore.
     pub(crate) fn lock_cleanup_elevated(
         &self,
         client_sid: &[u8],
         locks_root: Option<&Path>,
     ) -> Result<ElevatedCleanLock> {
-        let name = self.cleanup_lock_name();
-        let semaphore = sys::try_lock_for_sid(&name, Some(client_sid))?
-            .map(CleanLock)
-            .ok_or(FsError::Busy)?;
         let locks_handle = match locks_root {
             Some(path) => {
                 let pinned = Self::pin_elevated(path.to_path_buf())?;
@@ -403,6 +406,11 @@ impl WindowsHome {
             }
             Err(error) => return Err(error),
         };
+        let name = self.cleanup_lock_name();
+        let semaphore =
+            sys::try_lock_for_sid(&name, sys::SemaphoreRole::ElevatedHelper(client_sid))?
+                .map(CleanLock)
+                .ok_or(FsError::Busy)?;
         Ok(ElevatedCleanLock {
             _semaphore: semaphore,
             _file: file,
@@ -425,7 +433,7 @@ impl WindowsHome {
 }
 
 /// The per-home cleanup lock. Dropping it lets the next run start.
-pub(crate) struct CleanLock(OwnedHandle);
+pub(crate) struct CleanLock(sys::SemaphoreHandle);
 
 impl Drop for CleanLock {
     fn drop(&mut self) {

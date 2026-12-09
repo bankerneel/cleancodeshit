@@ -46,7 +46,7 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{
     CreateSemaphoreW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenSemaphoreW,
-    OpenThreadToken, ReleaseSemaphore, SEMAPHORE_MODIFY_STATE, WaitForSingleObject,
+    OpenThreadToken, ReleaseSemaphore, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 use windows_sys::Win32::UI::Shell::{
@@ -694,49 +694,67 @@ fn unicode_string(name: &[u16]) -> UNICODE_STRING {
     }
 }
 
+pub(super) enum SemaphoreRole<'a> {
+    StandardUser(&'a [u8]),
+    ElevatedHelper(&'a [u8]),
+}
+
+pub(super) struct SemaphoreHandle {
+    pub(super) handle: OwnedHandle,
+    pub(super) can_release: bool,
+}
+
 /// Take a named, process-independent lock without waiting. `Ok(None)` means
-/// another run holds it. The lock is a one-count semaphore, so it carries no
-/// thread affinity and a crashed holder cannot leave it taken: the kernel
-/// object goes away with its last handle.
+/// another run holds it.
+///
+/// This semaphore is strictly non-authoritative best-effort coordination across
+/// cleanups: when created by the elevated helper, the standard-user SID receives
+/// `SYNCHRONIZE` (`0x00100000`) only and never `SEMAPHORE_MODIFY_STATE`; fallback
+/// opens on an existing semaphore request `SYNCHRONIZE` only. Authoritative
+/// elevated mutual exclusion comes from the admin-only lock file in ProgramData,
+/// and safety against a concurrent ordinary clean comes from per-entry identity
+/// verification and handle-based deletion.
 pub(super) fn try_lock_for_sid(
     name: &str,
-    client_sid: Option<&[u8]>,
-) -> Result<Option<OwnedHandle>> {
+    role: SemaphoreRole<'_>,
+) -> Result<Option<SemaphoreHandle>> {
     let wide_name = wide_nul(OsStr::new(name));
-    let descriptor = match client_sid {
-        Some(sid) => {
-            let sid_str = sddl_sid(sid)?;
-            Some(parse_sddl(&format!(
-                "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;{sid_str})"
-            ))?)
-        }
-        None => None,
+    let (sid, rights) = match role {
+        // The unprivileged cleaner creates its own semaphore with SYNCHRONIZE |
+        // SEMAPHORE_MODIFY_STATE so it can release on drop.
+        SemaphoreRole::StandardUser(sid) => (sid, "0x00100002"),
+        // The elevated helper grants the standard user SYNCHRONIZE only so the
+        // user side cannot release or modify the helper-owned semaphore.
+        SemaphoreRole::ElevatedHelper(sid) => (sid, "0x00100000"),
     };
-    let attributes = descriptor.as_ref().map(|sd| SECURITY_ATTRIBUTES {
+    let sid_str = sddl_sid(sid)?;
+    let descriptor = parse_sddl(&format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{rights};;;{sid_str})"
+    ))?;
+    let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd.ptr,
+        lpSecurityDescriptor: descriptor.ptr,
         bInheritHandle: 0,
-    });
-    let attr_ptr = attributes.as_ref().map_or(null(), std::ptr::from_ref);
-    let handle = {
-        // SAFETY: wide_name is NUL-terminated and live; attr_ptr either is null
-        // or points to a live SECURITY_ATTRIBUTES referencing sd.ptr.
-        let created = unsafe { CreateSemaphoreW(attr_ptr, 1, 1, wide_name.as_ptr()) };
+    };
+    let (handle, can_release) = {
+        // SAFETY: wide_name is NUL-terminated and live; attributes points to live descriptor.ptr.
+        let created = unsafe { CreateSemaphoreW(&attributes, 1, 1, wide_name.as_ptr()) };
         if !created.is_null() && created != INVALID_HANDLE_VALUE {
-            owned(created)?
+            // `CreateSemaphoreW` returns an existing handle (`ERROR_ALREADY_EXISTS`)
+            // when the caller is allowed to open it; only release when we can
+            // hold release rights cleanly (and release check is best-effort).
+            (owned(created)?, true)
         } else {
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
                 return Err(err.into());
             }
-            // SAFETY: wide_name is NUL-terminated. Open with minimal wait/release
-            // rights in case the existing semaphore was created under the other
-            // elevation boundary with only SYNCHRONIZE | SEMAPHORE_MODIFY_STATE.
-            let opened = unsafe {
-                OpenSemaphoreW(SYNCHRONIZE | SEMAPHORE_MODIFY_STATE, 0, wide_name.as_ptr())
-            };
+            // SAFETY: wide_name is NUL-terminated. Open with SYNCHRONIZE only;
+            // never request SEMAPHORE_MODIFY_STATE on an existing semaphore across
+            // the elevation boundary.
+            let opened = unsafe { OpenSemaphoreW(SYNCHRONIZE, 0, wide_name.as_ptr()) };
             if !opened.is_null() && opened != INVALID_HANDLE_VALUE {
-                owned(opened)?
+                (owned(opened)?, false)
             } else {
                 let open_err = io::Error::last_os_error();
                 if open_err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
@@ -748,17 +766,87 @@ pub(super) fn try_lock_for_sid(
     };
     // SAFETY: handle is a live semaphore handle. A zero timeout never blocks.
     match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
-        WAIT_OBJECT_0 => Ok(Some(handle)),
+        WAIT_OBJECT_0 => Ok(Some(SemaphoreHandle {
+            handle,
+            can_release,
+        })),
         WAIT_TIMEOUT => Ok(None),
         _ => Err(io::Error::last_os_error().into()),
     }
 }
 
 /// Give a lock taken with [`try_lock_for_sid`] back.
-pub(super) fn unlock(handle: &OwnedHandle) {
-    // SAFETY: handle is a live semaphore handle that this process took. A
-    // failed release only means the count was already restored.
-    unsafe { ReleaseSemaphore(handle.as_raw_handle(), 1, null_mut()) };
+pub(super) fn unlock(lock: &SemaphoreHandle) {
+    if lock.can_release {
+        // SAFETY: handle is a live semaphore handle created with release access.
+        // A failed release only means the object was already signaled or opened.
+        unsafe { ReleaseSemaphore(lock.handle.as_raw_handle(), 1, null_mut()) };
+    }
+}
+
+#[cfg(test)]
+pub(super) fn semaphore_client_mask(lock: &SemaphoreHandle, client_sid: &[u8]) -> Result<u32> {
+    use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
+    let mut dacl: *mut ACL = null_mut();
+    let mut sd = null_mut();
+    // SAFETY: lock.handle is a live semaphore handle; dacl and sd receive DACL info freed by LocalFreeGuard.
+    let status = unsafe {
+        GetSecurityInfo(
+            lock.handle.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        )
+    };
+    let _guard = LocalFreeGuard(sd);
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32).into());
+    }
+    if dacl.is_null() {
+        return Err(permission_denied("semaphore has null DACL"));
+    }
+    let mut size_info = ACL_SIZE_INFORMATION::default();
+    // SAFETY: dacl points inside live sd and size_info matches AclSizeInformation.
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut size_info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of_val(&size_info) as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    for index in 0..size_info.AceCount {
+        let mut ace_ptr = null_mut();
+        // SAFETY: index < size_info.AceCount inside valid dacl.
+        if unsafe { GetAce(dacl, index, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            continue;
+        }
+        // SAFETY: GetAce returned a valid aligned pointer to ACE_HEADER.
+        let header = unsafe { *ace_ptr.cast::<ACE_HEADER>() };
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+            continue;
+        }
+        // SAFETY: header confirmed ACCESS_ALLOWED_ACE_TYPE inside dacl.
+        let ace = unsafe { &*ace_ptr.cast::<ACCESS_ALLOWED_ACE>() };
+        // SAFETY: SidStart lives inside the ACE buffer returned by GetAce.
+        let sid: PSID = unsafe {
+            ace_ptr
+                .cast::<u8>()
+                .add(offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                .cast()
+        };
+        if sid_in_list(sid, &[client_sid.into()]) {
+            return Ok(ace.Mask);
+        }
+    }
+    Ok(0)
 }
 
 pub(super) fn owned(handle: HANDLE) -> Result<OwnedHandle> {

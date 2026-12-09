@@ -440,11 +440,13 @@ fn validate_manifest(manifest: &Manifest, local_app_data: Option<&[String]>) -> 
 
 fn unexpanded_profile_components(raw: &OsStr) -> Option<Vec<String>> {
     let text = raw.to_str()?;
-    let prefix = "%USERPROFILE%";
-    if text.len() <= prefix.len() || !text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    let prefix = b"%USERPROFILE%";
+    let head = text.as_bytes().get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
         return None;
     }
-    let rest = &text[prefix.len()..];
+    // `prefix` is pure ASCII and matched `head`, so `prefix.len()` sits on a UTF-8 boundary.
+    let rest = text.get(prefix.len()..)?;
     let suffix = rest.strip_prefix('\\').or_else(|| rest.strip_prefix('/'))?;
     normal_path_components(Path::new(suffix))
 }
