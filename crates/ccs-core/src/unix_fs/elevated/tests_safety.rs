@@ -547,10 +547,7 @@ fn npx_is_excluded_from_elevated_collection_and_authorization() {
             EntryKind::Directory,
         )],
     );
-    assert!(matches!(
-        validate(&manifest),
-        Err(HelperError::Refused(_))
-    ));
+    assert!(matches!(validate(&manifest), Err(HelperError::Refused(_))));
     // A sealed scan therefore offers no elevated work for `npx` to consent to.
     assert!(matches!(
         Consent::grant(&sealed_snapshot(), &Confirmation::Confirmed, &["npx"]),

@@ -1797,6 +1797,7 @@ fn npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone() 
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn npx_rel_uses_the_npm_cache_from_discovery_and_from_the_env_override() {
     let setup = FakeToolSetup::new();
@@ -1822,6 +1823,7 @@ fn npx_rel_uses_the_npm_cache_from_discovery_and_from_the_env_override() {
     assert_eq!(join_components(&setup.home, &rel), custom.join("_npx"));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn npx_rel_is_unknown_when_no_cache_resolves() {
     let setup = FakeToolSetup::new();
@@ -1847,6 +1849,7 @@ fn npx_rel_is_unknown_when_no_cache_resolves() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn e2e_npx_cleans_only_the_discovered_cache() {
     let setup = FakeToolSetup::new();
@@ -1870,13 +1873,6 @@ fn e2e_npx_cleans_only_the_discovered_cache() {
             ("empty_dir", &custom_npm.join("_cacache").to_string_lossy()),
         ],
     );
-    #[cfg(windows)]
-    let decoy = populate_cache_file(
-        &setup.home.join("AppData/Local/npm-cache/_npx"),
-        "decoy.txt",
-        4096,
-    );
-    #[cfg(not(windows))]
     let decoy = populate_cache_file(&setup.home.join(".npm/_npx"), "decoy.txt", 4096);
 
     let env = setup.env();
@@ -1890,6 +1886,13 @@ fn e2e_npx_cleans_only_the_discovered_cache() {
         );
         assert_eq!(item.totals.logical_bytes, 4096, "{id}: {item:?}");
     }
+    // A custom-cache `npx` scan seals no elevated candidates: elevation
+    // approves only default roots, and `npx` has no scope there at all.
+    let sealed = snapshot.sealed().expect("the scan seals its evidence");
+    assert!(
+        sealed.evidence().elevation().candidates("npx").is_none(),
+        "custom-cache npx scan must seal no elevated candidates"
+    );
 
     let (result, _) = e2e_clean(
         &setup.home,
@@ -1914,13 +1917,6 @@ fn e2e_npx_cleans_only_the_discovered_cache() {
 
     // With no npm to discover from, the same default folder is not guessed.
     let bare = FakeToolSetup::new();
-    #[cfg(windows)]
-    populate_cache_file(
-        &bare.home.join("AppData/Local/npm-cache/_npx"),
-        "decoy.txt",
-        4096,
-    );
-    #[cfg(not(windows))]
     populate_cache_file(&bare.home.join(".npm/_npx"), "decoy.txt", 4096);
     let (snapshot, _) = e2e_scan(&bare.home, &["npx"], &bare.env(), &cancel);
     let item = snapshot
@@ -1934,6 +1930,241 @@ fn e2e_npx_cleans_only_the_discovered_cache() {
         Some(NPM_CACHE_UNKNOWN_REASON),
         "{item:?}"
     );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn npx_rel_refuses_a_custom_npm_config_file() {
+    let setup = FakeToolSetup::new();
+    let custom = setup.home.join("custom-npm");
+    fs::create_dir_all(custom.join("_npx")).unwrap();
+    for name in [
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_userconfig",
+        "NPM_CONFIG_GLOBALCONFIG",
+        "npm_config_globalconfig",
+    ] {
+        // Even with a valid cache override present, a custom config file the
+        // cleaner does not honour fails closed, with this exact reason.
+        let env = ToolEnv::for_test(setup.home.clone())
+            .with_var("npm_config_cache", custom.as_os_str())
+            .with_var(name, setup.home.join("custom.npmrc").as_os_str());
+        match resolve_npx_rel(current_platform(), &env, &CancellationToken::default()) {
+            Err(TargetError::Unavailable(reason)) => {
+                assert_eq!(reason, "npm uses a custom config file", "{name}");
+            }
+            other => panic!("{name}: expected the custom-config refusal, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn npx_rel_refuses_a_project_npmrc_above_the_scratch_dir() {
+    let setup = FakeToolSetup::new();
+    let custom = setup.home.join("custom-npm");
+    fs::create_dir_all(custom.join("_npx")).unwrap();
+    setup.install_fake(
+        "npm",
+        &[
+            ("mode", "npm"),
+            ("npm_config_cache", &custom.to_string_lossy()),
+        ],
+    );
+    // Discovery runs under `~/.cache/cleancodeshit/tmp`. A `.npmrc` in
+    // `~/.cache` sits on that chain as a project config npm would read, so
+    // the resolved cache could differ from a terminal run: fail closed.
+    fs::create_dir_all(setup.home.join(".cache")).unwrap();
+    fs::write(setup.home.join(".cache/.npmrc"), b"cache=/elsewhere\n").unwrap();
+    let env = setup.env();
+    match resolve_npx_rel(current_platform(), &env, &CancellationToken::default()) {
+        Err(TargetError::Unavailable(reason)) => {
+            assert_eq!(reason, NPM_CACHE_UNKNOWN_REASON);
+        }
+        other => panic!("expected an unknown-cache refusal, got {other:?}"),
+    }
+    // The home's own `.npmrc` is the user config every terminal npm reads,
+    // so with the project file gone the same discovery resolves again.
+    fs::remove_file(setup.home.join(".cache/.npmrc")).unwrap();
+    fs::write(setup.home.join(".npmrc"), b"cache=/elsewhere\n").unwrap();
+    let rel = resolve_npx_rel(current_platform(), &env, &CancellationToken::default()).unwrap();
+    assert_eq!(join_components(&setup.home, &rel), custom.join("_npx"));
+}
+
+#[test]
+fn strict_discovery_parse_requires_exactly_one_complete_path() {
+    let some = |bytes: &[u8]| {
+        parse_discovery_cache_strict(bytes).map(|value| value.to_string_lossy().into_owned())
+    };
+    assert_eq!(some(b"/home/x/.npm\n").as_deref(), Some("/home/x/.npm"));
+    assert_eq!(some(b"/home/x/.npm").as_deref(), Some("/home/x/.npm"));
+    assert_eq!(some(b"/home/x/.npm\r\n").as_deref(), Some("/home/x/.npm"));
+    for bytes in [
+        &b""[..],
+        b"\n",
+        b" /home/x/.npm\n",
+        b"/home/x/.npm \n",
+        b"/home/x/.npm\t\n",
+        b"/home/x/.npm\n/home/y/.npm\n",
+        b"/home/x/.npm\n\n",
+        b"/home/x/.npm\r/home/y\n",
+        b"/home/x/\xff.npm\n",
+    ] {
+        assert_eq!(
+            parse_discovery_cache_strict(bytes),
+            None,
+            "bytes {bytes:?} must not resolve a cache"
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn npx_discovery_with_ambiguous_output_resolves_no_cache() {
+    for (key, value) in [
+        ("discovery_lines", "2"),
+        ("discovery_nonutf8", "1"),
+        ("discovery_suffix", " "),
+    ] {
+        let setup = FakeToolSetup::new();
+        let custom = setup.home.join("custom-npm");
+        fs::create_dir_all(custom.join("_npx")).unwrap();
+        let custom_text = custom.to_string_lossy();
+        setup.install_fake(
+            "npm",
+            &[
+                ("mode", "npm"),
+                ("npm_config_cache", &custom_text),
+                (key, value),
+            ],
+        );
+        let env = setup.env();
+        match resolve_npx_rel(current_platform(), &env, &CancellationToken::default()) {
+            Err(TargetError::Unavailable(reason)) => {
+                assert_eq!(reason, NPM_CACHE_UNKNOWN_REASON, "{key}");
+            }
+            other => panic!("{key}: expected an unknown-cache refusal, got {other:?}"),
+        }
+    }
+    // Positive control: one path with no trailing newline still resolves.
+    let setup = FakeToolSetup::new();
+    let custom = setup.home.join("custom-npm");
+    fs::create_dir_all(custom.join("_npx")).unwrap();
+    setup.install_fake(
+        "npm",
+        &[
+            ("mode", "npm"),
+            ("npm_config_cache", &custom.to_string_lossy()),
+            ("discovery_no_newline", "1"),
+        ],
+    );
+    let env = setup.env();
+    let rel = resolve_npx_rel(current_platform(), &env, &CancellationToken::default()).unwrap();
+    assert_eq!(join_components(&setup.home, &rel), custom.join("_npx"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn e2e_unix_npx_root_must_be_a_directory() {
+    use std::os::unix::fs::symlink;
+
+    let cancel = CancellationToken::default();
+    // A regular file at the resolved `_npx` path: unavailable, nothing bound.
+    let setup = FakeToolSetup::new();
+    let custom = setup.home.join("custom-npm");
+    fs::create_dir_all(&custom).unwrap();
+    fs::write(custom.join("_npx"), b"keep me").unwrap();
+    let env = setup.env().with_var("npm_config_cache", custom.as_os_str());
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &env, &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some("npx cache location is not a directory"),
+        "{item:?}"
+    );
+    assert_eq!(fs::read(custom.join("_npx")).unwrap(), b"keep me");
+
+    // A link to a real directory is not a directory root either.
+    let setup = FakeToolSetup::new();
+    let custom = setup.home.join("custom-npm");
+    let real = setup.home.join("real-tools");
+    fs::create_dir_all(&custom).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("tool.js"), b"tool").unwrap();
+    symlink(&real, custom.join("_npx")).unwrap();
+    let env = setup.env().with_var("npm_config_cache", custom.as_os_str());
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &env, &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some("npx cache location is not a directory"),
+        "{item:?}"
+    );
+    assert_eq!(fs::read(real.join("tool.js")).unwrap(), b"tool");
+}
+
+#[cfg(windows)]
+#[test]
+fn e2e_windows_npx_uses_the_default_cache_and_requires_a_directory() {
+    let cancel = CancellationToken::default();
+    // The reviewed Windows behaviour: the fixed default root, no discovery.
+    let setup = FakeToolSetup::new();
+    let npx_file = populate_cache_file(
+        &setup.home.join("AppData/Local/npm-cache/_npx"),
+        "tool.js",
+        4096,
+    );
+    let decoy = populate_cache_file(&setup.home.join("custom-npm/_npx"), "decoy.txt", 4096);
+    let env = setup.env();
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &env, &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Complete, "{item:?}");
+    assert_eq!(item.totals.logical_bytes, 4096, "{item:?}");
+    let (result, _) = e2e_clean(
+        &setup.home,
+        &snapshot,
+        &env,
+        crate::run::Selection::Ids(vec!["npx".to_owned()]),
+        crate::run::Confirmation::Confirmed,
+        &cancel,
+    );
+    let row = &result.unwrap().items[0];
+    assert_eq!(row.outcome, CleanOutcome::Cleaned, "{row:?}");
+    assert!(!npx_file.exists(), "default _npx file should be removed");
+    assert_eq!(fs::read(&decoy).unwrap(), vec![0x5Au8; 4096]);
+
+    // A regular file at the default root binds nothing on Windows either.
+    let setup = FakeToolSetup::new();
+    let root = setup.home.join("AppData/Local/npm-cache");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("_npx"), b"keep me").unwrap();
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &setup.env(), &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some("npx cache location is not a directory"),
+        "{item:?}"
+    );
+    assert_eq!(fs::read(root.join("_npx")).unwrap(), b"keep me");
 }
 
 #[test]
