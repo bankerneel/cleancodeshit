@@ -206,6 +206,19 @@ impl Consent {
         Ok(())
     }
 
+    pub(super) fn remaining_secs(&self, now: u64) -> Option<u64> {
+        let cap = MAX_SNAPSHOT_AGE.as_secs();
+        let since_scan = now.saturating_sub(self.scanned_at);
+        let since_confirm = now.saturating_sub(self.confirmed_at);
+        if since_scan > cap
+            || since_confirm > cap
+            || self.confirmed_at.saturating_sub(self.scanned_at) > cap
+        {
+            return None;
+        }
+        Some(cap.saturating_sub(since_scan.max(since_confirm)))
+    }
+
     pub(super) fn check(&self, now: u64, targets: &[SelectedEntry]) -> HelperResult<()> {
         self.check_shape()?;
         let cap = MAX_SNAPSHOT_AGE.as_secs();

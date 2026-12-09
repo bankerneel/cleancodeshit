@@ -203,27 +203,25 @@ pub(super) fn random_hex(bytes_len: usize) -> HelperResult<String> {
     Ok(hex(&bytes))
 }
 
+pub(super) fn current_process_user_sid() -> HelperResult<Vec<u8>> {
+    user_sid(&process_token()?)
+}
+
+pub(super) fn account_display_name(sid: &[u8]) -> String {
+    sys::account_display_name(sid).unwrap_or_else(|_| "Authenticated Windows User".to_owned())
+}
+
 pub(super) fn resolve_launcher_helper() -> HelperResult<PathBuf> {
     let executable = std::env::current_exe()?;
     let folder = executable
         .parent()
         .ok_or(HelperError::Refused("missing executable directory"))?;
-    let name = if executable
-        .file_name()
-        .is_some_and(|file| file.eq_ignore_ascii_case("cleancodeshit.exe"))
-    {
-        "cleancodeshit.exe"
-    } else {
-        "ccs-elevate.exe"
-    };
-    Ok(folder.join(name))
+    Ok(folder.join("ccs-elevate.exe"))
 }
 
 fn is_trusted_helper_name(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    name.eq_ignore_ascii_case("ccs-elevate.exe") || name.eq_ignore_ascii_case("cleancodeshit.exe")
+    name.to_str()
+        .is_some_and(|text| text.eq_ignore_ascii_case("ccs-elevate.exe"))
 }
 
 fn install_dir_drive_letter(install_dir: &Path) -> HelperResult<u8> {
@@ -259,7 +257,7 @@ pub(super) fn verify_helper_in_dir(
         .file_name()
         .filter(|name| is_trusted_helper_name(name))
         .ok_or(HelperError::Refused(
-            "UAC can only launch ccs-elevate.exe or cleancodeshit.exe",
+            "Windows administrator retry only trusts the dedicated ccs-elevate.exe binary",
         ))?;
     if helper
         .components()
@@ -308,8 +306,48 @@ pub(super) fn verify_helper_in_dir(
     if pinned_install.root.pinned.lookup(&binary_name, false)? != expected {
         return Err(FsError::Changed.into());
     }
-    let global = sys::global_path(&binary_handle)?;
-    Ok((binary_handle, global))
+    let normalized_dos = sys::dos_path(&binary_handle)?;
+    Ok((binary_handle, normalized_dos))
+}
+
+fn equals_windows_path(left: &OsStr, right: &OsStr) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+pub(super) fn verify_helper_in_expected_install(
+    install_dir: &Path,
+    helper: &Path,
+    expected_root: &Path,
+    app_dir_name: &str,
+) -> HelperResult<(OwnedHandle, OsString)> {
+    let (binary_handle, normalized_dos) = verify_helper_in_dir(install_dir, helper)?;
+    let pinned_root = WindowsHome::pin_elevated(expected_root.to_path_buf())?;
+    let expected_install =
+        PathBuf::from(sys::dos_path(&pinned_root.root.pinned.handle)?).join(app_dir_name);
+    let pinned_expected = WindowsHome::pin_elevated(expected_install)?;
+    let pinned_actual = WindowsHome::pin_elevated(install_dir.to_path_buf())?;
+    if pinned_actual.root().identity() != pinned_expected.root().identity() {
+        return Err(HelperError::Refused(
+            "administrator retry requires installing Clean Code Shit for all users inside Program Files",
+        ));
+    }
+    let expected_helper =
+        PathBuf::from(sys::dos_path(&pinned_expected.root.pinned.handle)?).join("ccs-elevate.exe");
+    if !equals_windows_path(&normalized_dos, expected_helper.as_os_str()) {
+        return Err(HelperError::Refused(
+            "helper executable path does not match the normalized Program Files installation",
+        ));
+    }
+    Ok((binary_handle, normalized_dos))
+}
+
+pub(super) fn verify_production_helper(
+    install_dir: &Path,
+    helper: &Path,
+) -> HelperResult<(OwnedHandle, OsString)> {
+    let program_files = PathBuf::from(sys::program_files()?);
+    verify_helper_in_expected_install(install_dir, helper, &program_files, "Clean Code Shit")
 }
 
 pub(super) fn verify_running_helper() -> HelperResult<()> {
@@ -317,7 +355,11 @@ pub(super) fn verify_running_helper() -> HelperResult<()> {
     let folder = executable
         .parent()
         .ok_or(HelperError::Refused("missing helper executable directory"))?;
-    let _ = verify_helper_in_dir(folder, &executable)?;
+    #[cfg(all(feature = "ci-autoconfirm", debug_assertions))]
+    let (_, normalized) = verify_helper_in_dir(folder, &executable)?;
+    #[cfg(not(all(feature = "ci-autoconfirm", debug_assertions)))]
+    let (_, normalized) = verify_production_helper(folder, &executable)?;
+    let _ = normalized;
     Ok(())
 }
 
@@ -335,11 +377,11 @@ pub(super) fn launch(
     let install_dir = helper_path
         .parent()
         .ok_or(HelperError::Refused("missing executable directory"))?;
-    let (_binary_handle, global_binary) = verify_helper_in_dir(install_dir, &helper_path)?;
+    let (_binary_handle, normalized_binary) = verify_production_helper(install_dir, &helper_path)?;
     let system32 = wide(&sys::system32_directory()?);
     let endpoint = new_endpoint(&sid)?;
     let digest = manifest_digest(request_bytes)?;
-    let binary = wide(&global_binary);
+    let binary = wide(&normalized_binary);
     let arguments = wide(OsStr::new(&format!(
         "elevated-delete --manifest {endpoint} --sha256 {digest}"
     )));

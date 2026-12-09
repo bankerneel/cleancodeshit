@@ -476,7 +476,7 @@ fn elevated_deletion_refuses_user_deletable_entry_as_not_elevated_work() {
     let name = filename(OsStr::new("ordinary.bin")).unwrap();
 
     let err = dir
-        .delete_component_elevated(&name, meta.identity, meta.kind, &token)
+        .delete_component_elevated(&name, meta.identity, meta.kind, &token, &|| false)
         .unwrap_err();
     assert!(matches!(err, FsError::NoElevationNeeded), "{err:?}");
     assert!(cache.join("ordinary.bin").exists());
@@ -570,26 +570,160 @@ fn unprivileged_process_cannot_start_elevated_helper() {
 }
 
 #[test]
-fn dialog_summary_formats_count_total_size_and_caps_paths_at_ten() {
-    let preview_paths: Vec<String> = (0..dialog::MAX_DIALOG_PREVIEW_PATHS)
+fn dialog_summary_formats_requester_verified_bytes_and_all_paths() {
+    let all_paths: Vec<String> = (0..15)
         .map(|i| format!(r"C:\Users\alice\.bun\install\cache\entry-{i}.bin"))
         .collect();
     let summary = ConfirmationSummary {
-        entry_count: 12,
+        requester: r"TESTPC\alice (S-1-5-21-1)".to_owned(),
+        entry_count: 15,
         total_bytes: 3 * 1024 * 1024,
-        preview_paths,
+        all_paths,
+        remaining_secs: 900,
     };
-    let message = dialog::format_confirmation_message(&summary);
-    assert!(message.contains("12 entries"), "{message}");
-    assert!(message.contains("3.0 MiB"), "{message}");
-    assert!(message.contains("entry-0.bin"), "{message}");
-    assert!(message.contains("entry-9.bin"), "{message}");
-    assert!(!message.contains("entry-10.bin"), "{message}");
-    assert!(message.contains("and 2 more entries."), "{message}");
+    let header = dialog::format_confirmation_header(&summary);
+    assert!(header.contains(r"TESTPC\alice (S-1-5-21-1)"), "{header}");
+    assert!(header.contains("15 entries"), "{header}");
     assert!(
-        message.contains("Select Delete to continue, or Cancel"),
+        header.contains("3.0 MiB total from open handles"),
+        "{header}"
+    );
+
+    let message = dialog::format_confirmation_message(&summary);
+    for i in 0..15 {
+        assert!(
+            message.contains(&format!("entry-{i}.bin")),
+            "missing entry-{i}.bin in {message}"
+        );
+    }
+    assert!(
+        message.contains("Click Delete to confirm, or Cancel"),
         "{message}"
     );
+
+    let template = dialog::DialogTemplateBuilder::build_confirmation_template();
+    assert!(!template.is_empty());
+    // Must contain at least the 5-item header and dialog title UTF-16 string.
+    assert_eq!(template[4], 5);
+}
+
+#[test]
+fn production_helper_trust_requires_program_files_and_cross_account_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp_helper = dir.path().join("ccs-elevate.exe");
+    std::fs::write(&temp_helper, b"MZ-fixture").unwrap();
+    assert!(matches!(
+        transport::verify_production_helper(dir.path(), &temp_helper),
+        Err(HelperError::Refused(_))
+    ));
+    let sys32_fake = Path::new(r"C:\Windows\System32\ccs-elevate.exe");
+    assert!(matches!(
+        transport::verify_production_helper(Path::new(r"C:\Windows\System32"), sys32_fake),
+        Err(HelperError::Refused(_) | HelperError::Filesystem(FsError::Io(_)))
+    ));
+    let sys32_cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+    assert!(matches!(
+        transport::verify_production_helper(Path::new(r"C:\Windows\System32"), sys32_cmd),
+        Err(HelperError::Refused(_))
+    ));
+    if let Ok(program_files) = super::super::sys::program_files() {
+        let install_dir = PathBuf::from(&program_files).join("Clean Code Shit");
+        let wrong_exe = install_dir.join("cleancodeshit.exe");
+        assert!(matches!(
+            transport::verify_production_helper(&install_dir, &wrong_exe),
+            Err(HelperError::Refused(_))
+        ));
+    }
+
+    // Cross-account alternate credentials must fail closed in production.
+    let sid_a = [1u8, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 100, 0, 0, 0];
+    let sid_b = [1u8, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 200, 0, 0, 0];
+    assert!(check_approver_matches_requester(&sid_a, &sid_a, false).is_ok());
+    let cross = check_approver_matches_requester(&sid_a, &sid_b, false).unwrap_err();
+    assert!(
+        matches!(cross, HelperError::Refused(msg) if msg == Refusal::CrossAccount.describe()),
+        "{cross:?}"
+    );
+
+    // Pending delete disposition is reported distinctly from Protected refusal.
+    assert!(matches!(
+        classify_entry_error(&FsError::DeletePending),
+        EntryStatus::Refused {
+            reason: Refusal::DeletePending
+        }
+    ));
+    assert!(matches!(
+        classify_entry_error(&FsError::ReadOnly),
+        EntryStatus::Refused {
+            reason: Refusal::Protected
+        }
+    ));
+}
+
+#[test]
+fn deadline_expiry_during_confirmation_refuses_before_deletion() {
+    let target = selected(
+        "bun",
+        &[".bun", "install", "cache", "sample.bin"],
+        EntryKind::File,
+    );
+    let start = unix_now().unwrap();
+    let targets = vec![target];
+    let consent = Consent::for_test(&["bun"], &targets, start, start);
+    let principal = transport::current_principal().unwrap();
+    let clock = std::sync::atomic::AtomicU64::new(start);
+    let clock_ref = &clock;
+    let endpoint = transport::new_endpoint(&principal.sid).unwrap();
+    let ep_server = endpoint.clone();
+    let summary = ConfirmationSummary {
+        requester: "TEST\\user".to_owned(),
+        entry_count: 1,
+        total_bytes: 7,
+        all_paths: vec![r"C:\Users\alice\.bun\install\cache\sample.bin".to_owned()],
+        remaining_secs: MAX_SNAPSHOT_AGE.as_secs(),
+    };
+    let targets_server = targets;
+    let summary_server = summary;
+    let consent_server = consent;
+
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let channel = transport::accept_test_channel(&ep_server, &principal.sid);
+            request_confirmation(
+                &consent_server,
+                &targets_server,
+                &summary_server,
+                &channel,
+                &|| Ok(clock_ref.load(std::sync::atomic::Ordering::SeqCst)),
+                |_summary| {
+                    clock_ref.store(
+                        start + MAX_SNAPSHOT_AGE.as_secs() + 10,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                    Ok(true)
+                },
+            )
+        });
+        let client_err = transport::client_session(
+            &endpoint,
+            None,
+            std::process::id(),
+            b"{}",
+            1,
+            std::time::Duration::from_secs(5),
+            &CancellationToken::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(client_err, HelperError::Consent(_)),
+            "{client_err:?}"
+        );
+        let server_err = server.join().unwrap().unwrap_err();
+        assert!(
+            matches!(server_err, HelperError::Consent(_)),
+            "{server_err:?}"
+        );
+    });
 }
 
 #[test]
@@ -680,6 +814,7 @@ fn elevated_helper_semaphore_grants_synchronize_only_to_client_sid() {
     // SYNCHRONIZE (0x0010_0000) only; SEMAPHORE_MODIFY_STATE (0x0002) must be absent.
     assert_eq!(mask, 0x0010_0000);
     assert_eq!(mask & 0x0002, 0);
+    let my_sid = transport::current_principal().unwrap().sid;
     assert!(
         super::super::sys::try_lock_for_sid(
             &sem_name,
@@ -688,6 +823,30 @@ fn elevated_helper_semaphore_grants_synchronize_only_to_client_sid() {
         .unwrap()
         .is_none()
     );
+    // StandardUser probing the elevated semaphore must fail busy WITHOUT consuming
+    // any count and release cleanly as soon as the elevated handle drops.
+    let helper_for_me = super::super::sys::try_lock_for_sid(
+        &format!("{sem_name}-self"),
+        super::super::sys::SemaphoreRole::ElevatedHelper(&my_sid),
+    )
+    .unwrap()
+    .expect("helper lock for my_sid");
+    assert!(
+        super::super::sys::try_lock_for_sid(
+            &format!("{sem_name}-self"),
+            super::super::sys::SemaphoreRole::StandardUser(&my_sid),
+        )
+        .unwrap()
+        .is_none()
+    );
+    drop(helper_for_me);
+    let acquired_after = super::super::sys::try_lock_for_sid(
+        &format!("{sem_name}-self"),
+        super::super::sys::SemaphoreRole::StandardUser(&my_sid),
+    )
+    .unwrap()
+    .expect("StandardUser probing was non-consuming so lock succeeds after drop");
+    drop(acquired_after);
     drop(held);
 
     // Admin-only lock file inside locks_root enforces mutual exclusion independently of semaphore.
@@ -749,7 +908,14 @@ fn hosted_server() {
             return Err(HelperError::Refused("changed manifest"));
         }
         let claim_nonce = operation == "delete";
-        let accepted = match admit(principal, bytes, consent::unix_now()?, claim_nonce) {
+        let allow_cross_account = operation != "cross-account-refused";
+        let accepted = match admit(
+            principal,
+            bytes,
+            consent::unix_now()?,
+            claim_nonce,
+            allow_cross_account,
+        ) {
             Ok(accepted) => accepted,
             Err(error) => {
                 let _ = channel.send(&Message::Refused {
@@ -778,7 +944,12 @@ fn hosted_server() {
     let err = server_error.or_else(|| res.err());
     match operation.as_str() {
         "delete" => assert!(err.is_none(), "delete failed: {err:?}"),
-        "forged-sid" | "forged-profile" | "unapproved-item" | "changed-manifest" | "replay" => {
+        "forged-sid"
+        | "forged-profile"
+        | "unapproved-item"
+        | "changed-manifest"
+        | "replay"
+        | "cross-account-refused" => {
             assert!(
                 matches!(err, Some(HelperError::Refused(_) | HelperError::Consent(_))),
                 "expected refusal for {operation}, got {err:?}"
@@ -1013,7 +1184,7 @@ fn hosted_client() {
         targets,
     };
     match operation.as_str() {
-        "delete" | "changed-manifest" | "not-elevated-work" => (),
+        "delete" | "changed-manifest" | "not-elevated-work" | "cross-account-refused" => (),
         "forged-sid" => request.sid[0] ^= 1,
         "forged-profile" => request.profile.push(b'x'.into()),
         "unapproved-item" => {
@@ -1055,7 +1226,11 @@ fn hosted_client() {
                 }]
             ));
         }
-        "forged-sid" | "forged-profile" | "unapproved-item" | "changed-manifest" => {
+        "forged-sid"
+        | "forged-profile"
+        | "unapproved-item"
+        | "changed-manifest"
+        | "cross-account-refused" => {
             assert!(session.is_err());
         }
         _ => panic!("unknown fixture operation"),

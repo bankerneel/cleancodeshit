@@ -669,14 +669,16 @@ impl Directory {
     }
 
     /// Verify that `name` still resolves to `expected` of `kind`, is not
-    /// protected, and cannot be removed by `client_token` without elevation.
+    /// protected or already pending deletion, cannot be removed by
+    /// `client_token` without elevation, and return its handle-measured
+    /// `(logical_bytes, estimated_reclaimed_bytes)`.
     pub(crate) fn verify_component_elevated(
         &self,
         name: &[u16],
         expected: FileIdentity,
         kind: EntryKind,
         client_token: &OwnedHandle,
-    ) -> Result<()> {
+    ) -> Result<(u64, u64)> {
         self.pinned.verify_chain()?;
         let preflight = self.pinned.lookup(name, true)?;
         if preflight.identity != expected || preflight.kind != kind {
@@ -688,6 +690,10 @@ impl Directory {
             .map_err(|error| self.explain_refusal(name, preflight, true, error))?;
         if sys::identity(&sec_handle)? != expected {
             return Err(FsError::Changed);
+        }
+        let standard = sys::standard_info(&sec_handle)?;
+        if standard.delete_pending {
+            return Err(FsError::DeletePending);
         }
         let attributes = checked_attributes(&sec_handle)?;
         refuse_protected(attributes)?;
@@ -702,21 +708,32 @@ impl Directory {
         )? {
             return Err(FsError::NoElevationNeeded);
         }
-        Ok(())
+        let estimated = match preflight.kind {
+            EntryKind::Directory => 0,
+            EntryKind::File if standard.links > 1 => 0,
+            EntryKind::File => standard.allocated_bytes.unwrap_or(standard.logical_bytes),
+        };
+        let logical = match preflight.kind {
+            EntryKind::Directory => 0,
+            EntryKind::File => standard.logical_bytes,
+        };
+        Ok((logical, estimated))
     }
 
     /// Delete one entry through a handle opened here, verifying it is not
-    /// protected, still matches its sealed identity and kind, and cannot be
-    /// removed by `client_token` without elevation.
+    /// protected or already pending deletion, still matches its sealed identity
+    /// and kind, cannot be removed by `client_token` without elevation, and
+    /// honors `stop` immediately before setting the delete disposition.
     pub(crate) fn delete_component_elevated(
         &self,
         name: &[u16],
         expected: FileIdentity,
         kind: EntryKind,
         client_token: &OwnedHandle,
+        stop: &dyn Fn() -> bool,
     ) -> Result<ElevatedRemoved> {
-        self.verify_component_elevated(name, expected, kind, client_token)?;
-        self.dispose_entry_with_sizes(name, expected, Some(kind), true, true, &|| false)
+        let _ = self.verify_component_elevated(name, expected, kind, client_token)?;
+        self.dispose_entry_with_sizes(name, expected, Some(kind), true, true, stop)
     }
 
     /// Delete one entry through a handle opened here, for tests.
@@ -906,6 +923,9 @@ impl Directory {
         // Size the entry on the verified handle. Another hard link keeps the
         // data alive, so deleting one name then releases nothing.
         let standard = sys::standard_info(&handle)?;
+        if standard.delete_pending {
+            return Err(FsError::DeletePending);
+        }
         let logical_bytes = match preflight.kind {
             EntryKind::Directory => 0,
             EntryKind::File => standard.logical_bytes,

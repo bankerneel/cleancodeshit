@@ -5,8 +5,8 @@
 //! identities, parent chains, kinds and sizes are sealed inside [`CleanResult`].
 //! Calling [`launch_windows`] derives a canonical SHA-256 target digest and
 //! single-use consent nonce from that sealed evidence, verifies the bundled
-//! `ccs-elevate.exe` (or `cleancodeshit.exe`) binary in the application's
-//! install directory, and prompts UAC via `ShellExecuteExW` (`"runas"`).
+//! `ccs-elevate.exe` binary inside the resolved per-machine Program Files
+//! installation, and prompts UAC via `ShellExecuteExW` (`"runas"`).
 
 mod consent;
 #[allow(unsafe_code)]
@@ -36,7 +36,7 @@ use crate::run::{CancellationToken, CleanResult, Confirmation};
 use crate::{Catalog, RootKey, WindowsStatus};
 
 use self::consent::Consent;
-use self::dialog::{ConfirmationSummary, MAX_DIALOG_PREVIEW_PATHS};
+use self::dialog::ConfirmationSummary;
 use self::report::Message;
 use self::transport::{MAX_MANIFEST_BYTES, PollStop};
 use super::{
@@ -223,11 +223,22 @@ pub(crate) fn verify_launcher_trust() -> HelperResult<()> {
     let install_dir = helper
         .parent()
         .ok_or(HelperError::Refused("missing executable directory"))?;
-    let _ = transport::verify_helper_in_dir(install_dir, &helper)?;
+    let _ = transport::verify_production_helper(install_dir, &helper)?;
     Ok(())
 }
 
-/// Entry point for elevated `ccs-elevate.exe` / `cleancodeshit.exe elevated-delete`.
+pub(super) fn check_approver_matches_requester(
+    approver_sid: &[u8],
+    requester_sid: &[u8],
+    allow_cross_account: bool,
+) -> HelperResult<()> {
+    if !allow_cross_account && approver_sid != requester_sid {
+        return Err(HelperError::Refused(Refusal::CrossAccount.describe()));
+    }
+    Ok(())
+}
+
+/// Entry point for elevated `ccs-elevate.exe`.
 pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
     if !matches!(super::sys::standard_user(), Err(FsError::Elevated)) {
         return Err(HelperError::NotElevated);
@@ -235,7 +246,14 @@ pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
     let (_, _expected_sid) = transport::parse_endpoint(path)?;
     transport::verify_running_helper()?;
     transport::serve(path, Some(digest), |principal, bytes, channel| {
-        let accepted = match admit(principal, bytes, consent::unix_now()?, true) {
+        let allow_cross_account = cfg!(all(feature = "ci-autoconfirm", debug_assertions));
+        let accepted = match admit(
+            principal,
+            bytes,
+            consent::unix_now()?,
+            true,
+            allow_cross_account,
+        ) {
             Ok(accepted) => accepted,
             Err(error) => {
                 let _ = channel.send(&Message::Refused {
@@ -244,11 +262,12 @@ pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
                 return Err(error);
             }
         };
-        execute_with_confirmer(
+        execute_with_confirmer_at_clock(
             &accepted.home,
             &accepted.manifest,
             &principal.token,
             channel,
+            &consent::unix_now,
             dialog::default_confirmer,
         )
     })
@@ -259,7 +278,10 @@ fn admit(
     bytes: &[u8],
     now: u64,
     claim_nonce: bool,
+    allow_cross_account: bool,
 ) -> HelperResult<Accepted> {
+    let approver_sid = transport::current_process_user_sid()?;
+    check_approver_matches_requester(&approver_sid, &principal.sid, allow_cross_account)?;
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(HelperError::Manifest)?;
     let claimed_home = OsString::from_wide(&manifest.profile);
     if manifest.sid != principal.sid || claimed_home != principal.profile {
@@ -291,66 +313,95 @@ fn admit(
     })
 }
 
+#[cfg(test)]
 fn execute_with_confirmer<F>(
     home: &WindowsHome,
     manifest: &Manifest,
     client_token: &OwnedHandle,
     channel: &transport::PipeChannel,
-    mut confirmer: F,
+    confirmer: F,
 ) -> HelperResult<()>
 where
     F: FnMut(&ConfirmationSummary) -> HelperResult<bool>,
 {
+    execute_with_confirmer_at_clock(
+        home,
+        manifest,
+        client_token,
+        channel,
+        &consent::unix_now,
+        confirmer,
+    )
+}
+
+fn execute_with_confirmer_at_clock<F>(
+    home: &WindowsHome,
+    manifest: &Manifest,
+    client_token: &OwnedHandle,
+    channel: &transport::PipeChannel,
+    now_fn: &dyn Fn() -> HelperResult<u64>,
+    confirmer: F,
+) -> HelperResult<()>
+where
+    F: FnMut(&ConfirmationSummary) -> HelperResult<bool>,
+{
+    let requester = transport::account_display_name(&manifest.sid);
     let mut pre_refused: Vec<Option<EntryStatus>> = vec![None; manifest.targets.len()];
     let mut validated_count = 0usize;
     let mut validated_total_bytes = 0u64;
-    let mut preview_paths = Vec::new();
+    let mut all_paths = Vec::new();
 
     for (index, target) in manifest.targets.iter().enumerate() {
         match channel.poll_stop() {
             PollStop::Continue => {}
             PollStop::Cancelled | PollStop::ChannelLost => return Err(HelperError::Cancelled),
         }
-        if let Err(error) = validate_one(home, target, client_token) {
-            pre_refused[index] = Some(classify_entry_error(&error));
-        } else {
-            validated_count += 1;
-            let bytes = target.allocated_bytes.unwrap_or(target.logical_bytes);
-            validated_total_bytes = validated_total_bytes.saturating_add(bytes);
-            if preview_paths.len() < MAX_DIALOG_PREVIEW_PATHS {
-                preview_paths.push(format!(
+        match validate_one(home, target, client_token) {
+            Ok((_logical_bytes, estimated_reclaimed)) => {
+                validated_count += 1;
+                validated_total_bytes = validated_total_bytes.saturating_add(estimated_reclaimed);
+                all_paths.push(format!(
                     "{}\\{}",
                     home.profile().display(),
                     target.components.join("\\")
                 ));
             }
+            Err(error) => {
+                pre_refused[index] = Some(classify_entry_error(&error));
+            }
         }
     }
 
     if validated_count > 0 {
-        if !channel.send(&Message::Confirming) {
-            return Err(HelperError::Cancelled);
+        let now_before = now_fn()?;
+        if let Err(error) = manifest.consent.check(now_before, &manifest.targets) {
+            let _ = channel.send(&Message::Refused {
+                reason: classify_admission_refusal(&error),
+            });
+            return Err(error);
         }
+        let Some(remaining_secs) = manifest.consent.remaining_secs(now_before) else {
+            let err = HelperError::Consent("the consent record has expired; scan again");
+            let _ = channel.send(&Message::Refused {
+                reason: Refusal::Consent,
+            });
+            return Err(err);
+        };
         let summary = ConfirmationSummary {
+            requester,
             entry_count: validated_count,
             total_bytes: validated_total_bytes,
-            preview_paths,
+            all_paths,
+            remaining_secs,
         };
-        let confirmed = match confirmer(&summary) {
-            Ok(confirmed) => confirmed,
-            Err(error) => {
-                let _ = channel.send(&Message::Refused {
-                    reason: classify_admission_refusal(&error),
-                });
-                return Err(error);
-            }
-        };
-        if !confirmed {
-            let _ = channel.send(&Message::Refused {
-                reason: Refusal::Cancelled,
-            });
-            return Err(HelperError::ConsentCancelled);
-        }
+        request_confirmation(
+            &manifest.consent,
+            &manifest.targets,
+            &summary,
+            channel,
+            now_fn,
+            confirmer,
+        )?;
     }
 
     if !channel.send(&Message::Accepted) {
@@ -359,6 +410,8 @@ where
 
     let mut all_removed = true;
     let mut cancelled = false;
+    let mut expired = false;
+    let stop_check = || !matches!(channel.poll_stop(), PollStop::Continue);
     for (index, target) in manifest.targets.iter().enumerate() {
         let outcome = if let Some(refused) = pre_refused[index].take() {
             all_removed = false;
@@ -372,11 +425,23 @@ where
                 }
                 PollStop::ChannelLost => return Err(HelperError::Cancelled),
             }
-            match delete_one(home, target, client_token) {
+            if manifest
+                .consent
+                .check(now_fn()?, &manifest.targets)
+                .is_err()
+            {
+                expired = true;
+                break;
+            }
+            match delete_one(home, target, client_token, &stop_check) {
                 Ok(removed) => EntryStatus::Removed {
                     logical_bytes: removed.logical_bytes,
                     estimated_reclaimed_bytes: removed.freed_bytes,
                 },
+                Err(FsError::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
                 Err(error) => {
                     all_removed = false;
                     classify_entry_error(&error)
@@ -392,7 +457,11 @@ where
         }
     }
     let _ = channel.send(&Message::Finished);
-    if cancelled {
+    if expired {
+        Err(HelperError::Consent(
+            "the consent record has expired; scan again",
+        ))
+    } else if cancelled {
         Err(HelperError::Cancelled)
     } else if all_removed {
         Ok(())
@@ -401,11 +470,51 @@ where
     }
 }
 
+fn request_confirmation<F>(
+    consent: &Consent,
+    targets: &[SelectedEntry],
+    summary: &ConfirmationSummary,
+    channel: &transport::PipeChannel,
+    now_fn: &dyn Fn() -> HelperResult<u64>,
+    mut confirmer: F,
+) -> HelperResult<()>
+where
+    F: FnMut(&ConfirmationSummary) -> HelperResult<bool>,
+{
+    if !channel.send(&Message::Confirming) {
+        return Err(HelperError::Cancelled);
+    }
+    let confirmed = match confirmer(summary) {
+        Ok(confirmed) => confirmed,
+        Err(error) => {
+            let _ = channel.send(&Message::Refused {
+                reason: classify_admission_refusal(&error),
+            });
+            return Err(error);
+        }
+    };
+    if !confirmed {
+        let _ = channel.send(&Message::Refused {
+            reason: Refusal::Cancelled,
+        });
+        return Err(HelperError::ConsentCancelled);
+    }
+    // Re-check the 30-minute snapshot/consent deadline after the native
+    // dialog closes so an expired dialog confirmation never deletes entries.
+    if let Err(error) = consent.check(now_fn()?, targets) {
+        let _ = channel.send(&Message::Refused {
+            reason: classify_admission_refusal(&error),
+        });
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn validate_one(
     home: &WindowsHome,
     target: &SelectedEntry,
     client_token: &OwnedHandle,
-) -> super::Result<()> {
+) -> super::Result<(u64, u64)> {
     let (parent, name) = verified_parent(home, target, true)?;
     parent.verify_component_elevated(
         &name,
@@ -419,6 +528,7 @@ fn delete_one(
     home: &WindowsHome,
     target: &SelectedEntry,
     client_token: &OwnedHandle,
+    stop: &dyn Fn() -> bool,
 ) -> super::Result<super::ElevatedRemoved> {
     let (parent, name) = verified_parent(home, target, true)?;
     parent.delete_component_elevated(
@@ -426,6 +536,7 @@ fn delete_one(
         target.entry.identity,
         target.entry.kind,
         client_token,
+        stop,
     )
 }
 
@@ -648,11 +759,15 @@ fn classify_admission_refusal(error: &HelperError) -> Refusal {
         HelperError::Busy => Refusal::Busy,
         HelperError::Consent(msg) if *msg == consent::REPLAYED => Refusal::Replayed,
         HelperError::Consent(_) => Refusal::Consent,
+        HelperError::Refused(msg) if *msg == Refusal::CrossAccount.describe() => {
+            Refusal::CrossAccount
+        }
         HelperError::Filesystem(FsError::Changed | FsError::InvalidDirectoryRecord) => {
             Refusal::Changed
         }
         HelperError::Filesystem(FsError::UnsupportedFilesystem) => Refusal::MountBoundary,
         HelperError::Filesystem(FsError::UnsafeEntry) => Refusal::Unsafe,
+        HelperError::Filesystem(FsError::DeletePending) => Refusal::DeletePending,
         HelperError::Filesystem(FsError::NoElevationNeeded) => Refusal::NotElevatedWork,
         _ => Refusal::Request,
     }
@@ -663,6 +778,9 @@ fn classify_entry_error(error: &FsError) -> EntryStatus {
         FsError::NoElevationNeeded => EntryStatus::Refused {
             reason: Refusal::NotElevatedWork,
         },
+        FsError::DeletePending => EntryStatus::Refused {
+            reason: Refusal::DeletePending,
+        },
         FsError::Changed | FsError::InvalidDirectoryRecord => EntryStatus::Refused {
             reason: Refusal::Changed,
         },
@@ -672,13 +790,11 @@ fn classify_entry_error(error: &FsError) -> EntryStatus {
         FsError::UnsafeEntry => EntryStatus::Refused {
             reason: Refusal::Unsafe,
         },
-        FsError::ReadOnly
-        | FsError::SystemEntry
-        | FsError::InvalidName
-        | FsError::CannotDelete
-        | FsError::DeletePending => EntryStatus::Refused {
-            reason: Refusal::Protected,
-        },
+        FsError::ReadOnly | FsError::SystemEntry | FsError::InvalidName | FsError::CannotDelete => {
+            EntryStatus::Refused {
+                reason: Refusal::Protected,
+            }
+        }
         FsError::Io(io_err) => EntryStatus::Failed {
             code: io_err.raw_os_error(),
         },

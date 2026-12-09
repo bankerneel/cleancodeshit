@@ -20,6 +20,10 @@ pub enum Refusal {
     Replayed,
     /// The administrator declined deletion in the helper confirmation dialog.
     Cancelled,
+    /// The entry already has a delete disposition applied/pending while open.
+    DeletePending,
+    /// Cross-account alternate credentials require manual or future OS-backed approval.
+    CrossAccount,
     /// The standard account can already delete this entry without elevation.
     NotElevatedWork,
     /// The entry is read-only, system, protected or still held in use.
@@ -42,6 +46,10 @@ impl Refusal {
             Self::Consent => "the consent record is missing, expired or does not cover the request",
             Self::Replayed => "this consent was already used",
             Self::Cancelled => "the administrator cancelled deletion in the confirmation dialog",
+            Self::DeletePending => "a delete disposition is already applied or pending while open",
+            Self::CrossAccount => {
+                "cross-account alternate credentials cannot auto-approve here; use an Administrator PowerShell window"
+            }
             Self::NotElevatedWork => "not elevated work: your account can remove this itself",
             Self::Protected => "the entry is protected, read-only, system or in use",
             Self::Changed => "the entry no longer matches its recorded identity or type",

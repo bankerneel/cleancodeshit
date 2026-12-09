@@ -127,7 +127,9 @@ $standardTests = @(
     'windows_fs::helper::tests::clean_result_elevated_preview_is_none_for_clean_without_denials'
     'windows_fs::helper::tests::helper_preflight_and_disposition_require_stored_names'
     'windows_fs::helper::tests::unprivileged_process_cannot_start_elevated_helper'
-    'windows_fs::helper::tests::dialog_summary_formats_count_total_size_and_caps_paths_at_ten'
+    'windows_fs::helper::tests::dialog_summary_formats_requester_verified_bytes_and_all_paths'
+    'windows_fs::helper::tests::production_helper_trust_requires_program_files_and_cross_account_fails_closed'
+    'windows_fs::helper::tests::deadline_expiry_during_confirmation_refuses_before_deletion'
     'windows_fs::helper::tests::execute_with_confirmer_skips_dialog_when_only_not_elevated_work_remains'
     'windows_fs::helper::transport::tests::dialog_confirming_cancel_returns_consent_cancelled_and_accept_proceeds_beyond_handshake'
     'windows_fs::helper::transport::tests::timeout_after_request_delivery_is_indeterminate'
@@ -496,7 +498,7 @@ try {
     [System.IO.File]::Delete($reparseBlocked)
     New-Item -ItemType SymbolicLink -Path $reparseBlocked -Target $reparseTarget | Out-Null
 
-    foreach ($operation in @('forged-sid', 'forged-profile', 'unapproved-item', 'changed-manifest', 'not-elevated-work', 'reparse-point', 'delete')) {
+    foreach ($operation in @('forged-sid', 'forged-profile', 'unapproved-item', 'changed-manifest', 'cross-account-refused', 'not-elevated-work', 'reparse-point', 'delete')) {
         $pipeName = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
         $serverEnv = @{
             CCS_WINDOWS_HELPER_PIPE = $pipeName

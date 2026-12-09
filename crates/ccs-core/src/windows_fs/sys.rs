@@ -16,11 +16,12 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile, NtQueryDirectoryFileEx, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_NO_TOKEN, ERROR_OPERATION_NOT_SUPPORTED_IN_TRANSACTION,
-    ERROR_SHARING_VIOLATION, GENERIC_ALL, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    LocalFree, RtlNtStatusToDosError, STATUS_CANNOT_DELETE, STATUS_DELETE_PENDING,
-    STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_COLLISION,
-    STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_NO_TOKEN, ERROR_OPERATION_NOT_SUPPORTED_IN_TRANSACTION, ERROR_SHARING_VIOLATION,
+    GENERIC_ALL, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    RtlNtStatusToDosError, STATUS_CANNOT_DELETE, STATUS_DELETE_PENDING, STATUS_NO_MORE_FILES,
+    STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_COLLISION, STATUS_REPARSE_POINT_ENCOUNTERED,
+    UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -35,9 +36,9 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AccessCheck, AclSizeInformation,
     CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GENERIC_MAPPING,
     GROUP_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid, GetTokenInformation,
-    INHERIT_ONLY_ACE, ImpersonateLoggedOnUser, IsValidSid, IsWellKnownSid,
+    INHERIT_ONLY_ACE, ImpersonateLoggedOnUser, IsValidSid, IsWellKnownSid, LookupAccountSidW,
     OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSID, RevertToSelf, SECURITY_ATTRIBUTES,
-    SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+    SECURITY_MAX_SID_SIZE, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation,
     TokenElevationType, TokenElevationTypeFull, TokenUser, WELL_KNOWN_SID_TYPE,
     WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
@@ -51,8 +52,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_RoamingAppData,
-    KF_FLAG_DONT_UNEXPAND, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+    FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles,
+    FOLDERID_RoamingAppData, KF_FLAG_DONT_UNEXPAND, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
 };
 use windows_sys::core::GUID;
 
@@ -285,6 +286,65 @@ pub(super) fn app_data_unexpanded(token: Option<&OwnedHandle>, roaming: bool) ->
 
 pub(super) fn program_data() -> Result<OsString> {
     known_folder(&FOLDERID_ProgramData)
+}
+
+pub(super) fn program_files() -> Result<OsString> {
+    known_folder(&FOLDERID_ProgramFiles)
+}
+
+pub(super) fn account_display_name(sid_bytes: &[u8]) -> Result<String> {
+    let sid_str = sddl_sid(sid_bytes)?;
+    let sid = sid_bytes.as_ptr().cast_mut().cast::<c_void>();
+    let mut name_len = 0u32;
+    let mut domain_len = 0u32;
+    let mut use_kind: SID_NAME_USE = 0;
+    // SAFETY: probing required buffer lengths with valid SID and writable lengths.
+    let first = unsafe {
+        LookupAccountSidW(
+            null(),
+            sid,
+            null_mut(),
+            &mut name_len,
+            null_mut(),
+            &mut domain_len,
+            &mut use_kind,
+        )
+    };
+    if first != 0
+        || io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+        || name_len == 0
+        || domain_len == 0
+    {
+        return Ok(sid_str);
+    }
+    let mut name = vec![0u16; name_len as usize];
+    let mut domain = vec![0u16; domain_len as usize];
+    // SAFETY: buffers have sizes returned by LookupAccountSidW.
+    let ok = unsafe {
+        LookupAccountSidW(
+            null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut use_kind,
+        )
+    };
+    if ok == 0 {
+        return Ok(sid_str);
+    }
+    let domain_str = OsString::from_wide(&domain[..domain_len as usize])
+        .to_string_lossy()
+        .into_owned();
+    let user_str = OsString::from_wide(&name[..name_len as usize])
+        .to_string_lossy()
+        .into_owned();
+    if domain_str.is_empty() {
+        Ok(format!("{user_str} ({sid_str})"))
+    } else {
+        Ok(format!("{domain_str}\\{user_str} ({sid_str})"))
+    }
 }
 
 pub(super) fn system32_directory() -> Result<OsString> {
@@ -591,7 +651,7 @@ pub(super) fn file_sizes(handle: &OwnedHandle) -> Result<(u64, Option<u64>)> {
     Ok((standard.logical_bytes, standard.allocated_bytes))
 }
 
-pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
+pub(super) fn dos_path(handle: &OwnedHandle) -> Result<OsString> {
     let mut buffer = vec![0u16; 32768];
     // SAFETY: The live handle and writable buffer remain valid for this query.
     let length = unsafe {
@@ -599,7 +659,7 @@ pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
             handle.as_raw_handle(),
             buffer.as_mut_ptr(),
             buffer.len() as u32,
-            VOLUME_NAME_GUID | FILE_NAME_NORMALIZED,
+            VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
         )
     } as usize;
     if length == 0 {
@@ -608,7 +668,15 @@ pub(super) fn global_path(handle: &OwnedHandle) -> Result<OsString> {
     if length >= buffer.len() {
         return Err(FsError::InvalidProfile);
     }
-    Ok(OsString::from_wide(&buffer[..length]))
+    let units = &buffer[..length];
+    if units.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+        && units.len() >= 7
+        && units[5] == b':' as u16
+        && units[6] == b'\\' as u16
+    {
+        return Ok(OsString::from_wide(&units[4..]));
+    }
+    Ok(OsString::from_wide(units))
 }
 
 /// Set the delete disposition on a handle the caller has already verified.
@@ -763,43 +831,63 @@ pub(super) fn try_lock_for_sid(
         lpSecurityDescriptor: descriptor.ptr,
         bInheritHandle: 0,
     };
-    let (handle, can_release) = {
+    let is_standard_user = matches!(role, SemaphoreRole::StandardUser(_));
+    for attempt in 0..2 {
         // SAFETY: wide_name is NUL-terminated and live; attributes points to live descriptor.ptr.
-        let created = unsafe { CreateSemaphoreW(&attributes, 1, 1, wide_name.as_ptr()) };
+        let created = unsafe {
+            CreateSemaphoreW(
+                &attributes,
+                if is_standard_user { 1 } else { 0 },
+                1,
+                wide_name.as_ptr(),
+            )
+        };
         if !created.is_null() && created != INVALID_HANDLE_VALUE {
-            // `CreateSemaphoreW` returns an existing handle (`ERROR_ALREADY_EXISTS`)
-            // when the caller is allowed to open it; only release when we can
-            // hold release rights cleanly (and release check is best-effort).
-            (owned(created)?, true)
-        } else {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
-                return Err(err.into());
+            let already_exists =
+                io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32);
+            let handle = owned(created)?;
+            if !is_standard_user && !already_exists {
+                // Fresh elevated helper semaphore starts at count 0 and never
+                // exposes an unconsumed count on the helper handle.
+                return Ok(Some(SemaphoreHandle {
+                    handle,
+                    can_release: false,
+                }));
             }
-            // SAFETY: wide_name is NUL-terminated. Open with SYNCHRONIZE only;
-            // never request SEMAPHORE_MODIFY_STATE on an existing semaphore across
-            // the elevation boundary.
-            let opened = unsafe { OpenSemaphoreW(SYNCHRONIZE, 0, wide_name.as_ptr()) };
-            if !opened.is_null() && opened != INVALID_HANDLE_VALUE {
-                (owned(opened)?, false)
-            } else {
-                let open_err = io::Error::last_os_error();
-                if open_err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                    return Ok(None);
-                }
-                return Err(open_err.into());
-            }
+            // SAFETY: handle is a live semaphore handle created with SEMAPHORE_MODIFY_STATE.
+            // Zero timeout never blocks.
+            return match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
+                WAIT_OBJECT_0 => Ok(Some(SemaphoreHandle {
+                    handle,
+                    can_release: true,
+                })),
+                WAIT_TIMEOUT => Ok(None),
+                _ => Err(io::Error::last_os_error().into()),
+            };
         }
-    };
-    // SAFETY: handle is a live semaphore handle. A zero timeout never blocks.
-    match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
-        WAIT_OBJECT_0 => Ok(Some(SemaphoreHandle {
-            handle,
-            can_release,
-        })),
-        WAIT_TIMEOUT => Ok(None),
-        _ => Err(io::Error::last_os_error().into()),
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+            return Err(err.into());
+        }
+        // StandardUser hit an elevated-owned semaphore granting SYNCHRONIZE only.
+        // Never wait on a SYNCHRONIZE-only handle: probing without
+        // WaitForSingleObject keeps the standard-user role non-consuming.
+        // SAFETY: wide_name is NUL-terminated.
+        let opened = unsafe { OpenSemaphoreW(SYNCHRONIZE, 0, wide_name.as_ptr()) };
+        if !opened.is_null() && opened != INVALID_HANDLE_VALUE {
+            drop(owned(opened)?);
+            return Ok(None);
+        }
+        let open_err = io::Error::last_os_error();
+        if open_err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) && attempt == 0 {
+            continue;
+        }
+        if open_err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            return Ok(None);
+        }
+        return Err(open_err.into());
     }
+    Ok(None)
 }
 
 /// Give a lock taken with [`try_lock_for_sid`] back.
