@@ -103,7 +103,6 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
     "copilot_logs",
     "electron",
     "nodegyp",
-    "npx",
     "opencode_logs",
     "playwright",
     "puppeteer",
@@ -120,7 +119,6 @@ const WHOLE_ROOT_MACOS: &[&str] = &[
     "copilot_logs",
     "electron",
     "nodegyp",
-    "npx",
     "opencode_logs",
     "playwright",
     "puppeteer",
@@ -308,10 +306,22 @@ pub(crate) fn skip_reason(
     if !must_close.is_empty() {
         return Some("active application check pending");
     }
+    if matches!(platform, Platform::Linux | Platform::Macos) && id == "npx" {
+        return Some(
+            "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
+        );
+    }
     if !whole_root_items(platform).contains(&id) {
         return Some("entry filter pending; whole-root deletion is not verified for this item");
     }
     None
+}
+
+/// Only catalog rules that explicitly authorize a regular-file root allow a
+/// file at the bound leaf (none on Unix today).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn allows_file_root(_id: &str) -> bool {
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -953,6 +963,18 @@ mod tests {
         );
         assert!(skip_reason(Platform::Linux, "xcode", ActionId::RemoveEntries, none).is_some());
         assert!(skip_reason(Platform::Linux, "cocoapods", ActionId::RemoveEntries, none).is_some());
+        for platform in [Platform::Linux, Platform::Macos] {
+            assert_eq!(
+                skip_reason(platform, "npx", ActionId::RemoveEntries, none),
+                Some(
+                    "npx cache location depends on npm config; enabled after the shared npm cache discovery lands"
+                )
+            );
+        }
+        assert_eq!(
+            skip_reason(Platform::Windows, "npx", ActionId::RemoveEntries, none),
+            None
+        );
     }
 
     #[test]

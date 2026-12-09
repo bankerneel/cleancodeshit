@@ -113,8 +113,10 @@ impl RootBinding {
         births: Vec<Option<BirthTime>>,
         kind: EntryKind,
         leaf_size: u64,
+        allow_file: bool,
     ) -> Option<Self> {
-        if names.is_empty()
+        if (kind == EntryKind::File && !allow_file)
+            || names.is_empty()
             || names.len() > MAX_ROOT_DEPTH
             || names.len() != identities.len()
             || names.len() != births.len()
@@ -242,7 +244,7 @@ impl LiveBackend for Unix {
             if state.cancelled {
                 break;
             }
-            self.clean_root(root, control, &mut state);
+            self.clean_root(item_id, root, control, &mut state);
         }
         state.report()
     }
@@ -262,7 +264,17 @@ enum Measured {
 }
 
 impl Unix {
-    fn clean_root(&self, root: &RootBinding, control: &mut Control<'_>, state: &mut ItemState) {
+    fn clean_root(
+        &self,
+        item_id: &str,
+        root: &RootBinding,
+        control: &mut Control<'_>,
+        state: &mut ItemState,
+    ) {
+        if root.kind == EntryKind::File && !crate::live::allows_file_root(item_id) {
+            state.skip("expected a folder".to_owned());
+            return;
+        }
         let chain = match self.open_parent(root) {
             Ok(chain) => chain,
             Err(Stop::Gone) => {
@@ -462,6 +474,7 @@ fn classify(error: &FsError) -> Refusal {
         | FsError::MountBoundary
         | FsError::UnsupportedFilesystem
         | FsError::Openat2Unsupported
+        | FsError::ExpectedDirectory
         | FsError::SharedWritableDirectory
         | FsError::CannotDelete
         | FsError::DepthLimit => Refusal::Protected,
@@ -1235,11 +1248,23 @@ mod tests {
                 vec![None; parts.len()],
                 EntryKind::Directory,
                 0,
+                false,
             )
         };
         assert!(make(&[".bun", "install", "cache"]).is_some());
         assert!(make(&[]).is_none());
         assert!(make(&["proj", ".GIT", "cache"]).is_none());
+        assert!(
+            RootBinding::new(
+                names(&[".cargo", "registry", "cache"]),
+                vec![id(1), id(2), id(3)],
+                vec![None, None, None],
+                EntryKind::File,
+                4,
+                false
+            )
+            .is_none()
+        );
         let deep = vec!["d"; MAX_ROOT_DEPTH + 1];
         assert!(make(&deep).is_none());
         assert!(
@@ -1248,7 +1273,8 @@ mod tests {
                 vec![id(1)],
                 vec![None, None],
                 EntryKind::Directory,
-                0
+                0,
+                false
             )
             .is_none()
         );
@@ -1306,7 +1332,6 @@ mod tests {
         };
 
         stage_tree("bun", &[".bun/install/cache".to_owned()]);
-        stage_tree("npx", &[".npm/_npx".to_owned()]);
         stage_tree("cargo", &[".cargo/registry/cache".to_owned()]);
         stage_tree("codex_logs", &[".codex/log".to_owned()]);
         stage_tree("copilot_logs", &[".copilot/logs".to_owned()]);
@@ -1357,11 +1382,12 @@ mod tests {
         f.write(&format!("{cache_base}/pip/http/p.bin"), b"pip");
         f.write(".gradle/caches/modules.bin", b"gradle");
         f.write(".npm/_cacache/index", b"npm");
+        f.write(".npm/_npx/tool.js", b"npx");
 
         let mut clean_ids: Vec<&str> = expected_freed.keys().map(String::as_str).collect();
         clean_ids.sort_unstable();
         let mut scan_ids = clean_ids.clone();
-        scan_ids.extend(["vscode", "windsurf", "pip", "gradle", "npm"]);
+        scan_ids.extend(["vscode", "windsurf", "pip", "gradle", "npm", "npx"]);
 
         let snapshot = f.scan(&scan_ids);
         let blockers: HashMap<String, Option<String>> =
@@ -1401,6 +1427,25 @@ mod tests {
                 "tool-driven action; direct deletion is not allowed".to_owned()
             ))
         );
+        assert_eq!(
+            blockers.get("npx"),
+            Some(&Some(
+                "npx cache location depends on npm config; enabled after the shared npm cache discovery lands"
+                    .to_owned()
+            ))
+        );
+        let npx_item = snapshot
+            .items()
+            .iter()
+            .find(|item| item.info.id == "npx")
+            .unwrap();
+        assert_eq!(npx_item.status, ItemStatus::Unavailable);
+        assert_eq!(
+            npx_item.detail.as_deref(),
+            Some(
+                "npx cache location depends on npm config; enabled after the shared npm cache discovery lands"
+            )
+        );
 
         let selection = Selection::Ids(clean_ids.iter().map(|id| (*id).to_owned()).collect());
         let (result, events) = f.clean(&snapshot, selection);
@@ -1424,7 +1469,54 @@ mod tests {
         f.assert_intact(&format!("{cache_base}/pip/http/p.bin"), b"pip");
         f.assert_intact(".gradle/caches/modules.bin", b"gradle");
         f.assert_intact(".npm/_cacache/index", b"npm");
+        f.assert_intact(".npm/_npx/tool.js", b"npx");
         f.assert_sentinel();
+    }
+
+    #[test]
+    fn file_at_enabled_directory_root_is_refused_with_expected_folder_and_untouched() {
+        let f = Fixture::new();
+        f.write(".cargo/registry/cache", b"keep-cargo-file");
+        f.write(".bun/install/cache", b"keep-bun-file");
+
+        let snapshot = f.scan(&["cargo", "bun"]);
+        for item in snapshot.items() {
+            assert_eq!(item.status, ItemStatus::Incomplete, "{}", item.info.id);
+            assert_eq!(
+                item.detail.as_deref(),
+                Some("expected a folder"),
+                "{}",
+                item.info.id
+            );
+            assert_eq!(item.totals.entries, 0);
+        }
+        assert_eq!(
+            snapshot.live_blockers(),
+            [
+                (
+                    "bun".to_owned(),
+                    Some("the scan was incomplete: expected a folder".to_owned())
+                ),
+                (
+                    "cargo".to_owned(),
+                    Some("the scan was incomplete: expected a folder".to_owned())
+                ),
+            ]
+        );
+
+        let (result, events) = f.clean(
+            &snapshot,
+            Selection::Ids(vec!["cargo".to_owned(), "bun".to_owned()]),
+        );
+        assert_eq!(result.items.len(), 2);
+        for id in ["bun", "cargo"] {
+            let (outcome, freed, detail) = item_event(&events, id);
+            assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+            assert_eq!(freed, None);
+            assert!(detail.contains("expected a folder"), "{detail}");
+        }
+        f.assert_intact(".cargo/registry/cache", b"keep-cargo-file");
+        f.assert_intact(".bun/install/cache", b"keep-bun-file");
     }
 
     #[test]
@@ -1686,8 +1778,8 @@ mod tests {
     fn concurrent_run_for_same_home_returns_busy_without_touching_files() {
         let f = Fixture::new();
         let blob = f.write(".bun/install/cache/blob.bin", &[1u8; 8192]);
-        let npx = f.write(".npm/_npx/keep.js", b"keep");
-        let snapshot = f.scan(&["bun", "npx"]);
+        let cargo = f.write(".cargo/registry/cache/keep.crate", b"keep");
+        let snapshot = f.scan(&["bun", "cargo"]);
 
         let probed = AtomicBool::new(false);
         let mut inner_result = None;
@@ -1702,7 +1794,7 @@ mod tests {
                 {
                     let (inner, _) = f.clean_with(
                         &snapshot,
-                        Selection::Ids(vec!["npx".to_owned()]),
+                        Selection::Ids(vec!["cargo".to_owned()]),
                         Confirmation::Confirmed,
                         &CancellationToken::default(),
                         |_| {},
@@ -1715,12 +1807,12 @@ mod tests {
         assert!(matches!(inner_result, Some(Err(RunError::Busy))));
         assert_eq!(item_event(&events, "bun").0, CleanOutcome::Cleaned);
         assert!(!blob.exists());
-        assert!(npx.exists());
+        assert!(cargo.exists());
 
         // After outer run releases its `CleanLock`, sequential run succeeds.
-        let (after, _) = f.clean(&snapshot, Selection::Ids(vec!["npx".to_owned()]));
+        let (after, _) = f.clean(&snapshot, Selection::Ids(vec!["cargo".to_owned()]));
         assert_eq!(after.items[0].outcome, CleanOutcome::Cleaned);
-        assert!(!npx.exists());
+        assert!(!cargo.exists());
     }
 
     #[test]
@@ -1861,6 +1953,7 @@ mod tests {
             vec![meta.birth],
             meta.kind,
             meta.logical_bytes,
+            false,
         );
         let mut items = HashMap::new();
         items.insert("bun".to_owned(), ItemEvidence::new(vec![binding]).unwrap());
@@ -2081,6 +2174,7 @@ mod tests {
                 vec![bun_meta.birth, install_meta.birth, None],
                 EntryKind::Directory,
                 0,
+                false,
             );
             let mut items = HashMap::new();
             items.insert(

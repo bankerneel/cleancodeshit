@@ -91,6 +91,7 @@ impl Backend {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
         };
+        let allow_file = !direct || crate::live::allows_file_root(&candidate.info.id);
         let mut report = Report::default();
         let mut found = false;
         let mut bindings = Vec::new();
@@ -98,7 +99,7 @@ impl Backend {
             if cancel.is_cancelled() {
                 break;
             }
-            match resolve(self.home.root(), &path) {
+            match resolve(self.home.root(), &path, allow_file) {
                 Ok((target, binding)) => {
                     found = true;
                     bindings.push(binding);
@@ -164,6 +165,11 @@ fn paths(
     if matches!(id, "claude_history" | "codex_history" | "gemini_history") {
         return Err("transcript filename filters pending");
     }
+    if id == "npx" {
+        return Err(
+            "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
+        );
+    }
     if matches!(
         id,
         "claude_debug" | "hf_hub" | "lm_studio" | "precommit" | "yarn"
@@ -187,7 +193,7 @@ fn paths(
             RootKey::CacheHome => cache_default,
             RootKey::ConfigHome => (".config", Some("XDG_CONFIG_HOME")),
             RootKey::DataHome => (".local/share", Some("XDG_DATA_HOME")),
-            RootKey::NpmCache if matches!(id, "npm" | "npx") => (".npm", None),
+            RootKey::NpmCache if id == "npm" => (".npm", None),
             RootKey::GoCache if id == "go" && target.path.is_empty() => (
                 if platform == Platform::Macos {
                     "Library/Caches/go-build"
@@ -239,7 +245,11 @@ enum Target {
 
 /// Open every component below home without following symlinks and record each
 /// component's identity and birth time (where supported).
-fn resolve(root: &Directory, path: &Path) -> Result<(Target, Option<RootBinding>), FsError> {
+fn resolve(
+    root: &Directory,
+    path: &Path,
+    allow_file: bool,
+) -> Result<(Target, Option<RootBinding>), FsError> {
     let mut components = path.components();
     let Some(Component::Normal(leaf)) = components.next_back() else {
         return Err(FsError::InvalidName);
@@ -269,11 +279,16 @@ fn resolve(root: &Directory, path: &Path) -> Result<(Target, Option<RootBinding>
     let current_parent = parent.as_ref().unwrap_or(root);
     let entry = current_parent.describe(leaf)?;
     let target = match entry.kind {
-        EntryKind::File => Target::File(Totals {
-            logical_bytes: entry.logical_bytes,
-            allocated_bytes: entry.allocated_bytes,
-            entries: 1,
-        }),
+        EntryKind::File => {
+            if !allow_file {
+                return Err(FsError::ExpectedDirectory);
+            }
+            Target::File(Totals {
+                logical_bytes: entry.logical_bytes,
+                allocated_bytes: entry.allocated_bytes,
+                entries: 1,
+            })
+        }
         EntryKind::Directory => {
             let directory = current_parent.open_dir(leaf)?;
             if directory.identity() != entry.identity {
@@ -287,7 +302,14 @@ fn resolve(root: &Directory, path: &Path) -> Result<(Target, Option<RootBinding>
     births.push(entry.birth);
     Ok((
         target,
-        RootBinding::new(names, identities, births, entry.kind, entry.logical_bytes),
+        RootBinding::new(
+            names,
+            identities,
+            births,
+            entry.kind,
+            entry.logical_bytes,
+            allow_file,
+        ),
     ))
 }
 

@@ -40,6 +40,7 @@ pub enum FsError {
     MountBoundary,
     UnsupportedFilesystem,
     Openat2Unsupported,
+    ExpectedDirectory,
     Changed,
     Protected,
     NeedsElevation,
@@ -63,6 +64,7 @@ impl fmt::Display for FsError {
             Self::Openat2Unsupported => {
                 "this kernel lacks openat2; live cleanup needs Linux 5.6 or newer"
             }
+            Self::ExpectedDirectory => "expected a folder",
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::Protected => "the entry carries immutable or append-only protection flags",
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
