@@ -138,7 +138,7 @@ jobs:
           $prevRustflags = $env:RUSTFLAGS
           try {
             $env:RUSTFLAGS = if ([string]::IsNullOrWhiteSpace($prevRustflags)) { '-C target-feature=+crt-static' } else { "$prevRustflags -C target-feature=+crt-static" }
-            & cargo $toolchain build -p ccs-elevate --locked --target-dir $elevateTargetDir --message-format=json-render-diagnostics 1> $elevateJson
+            & cargo $toolchain build -p ccs-elevate --locked --features ci-autoconfirm --target-dir $elevateTargetDir --message-format=json-render-diagnostics 1> $elevateJson
           } finally {
             $env:RUSTFLAGS = $prevRustflags
           }

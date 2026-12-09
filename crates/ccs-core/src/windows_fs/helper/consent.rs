@@ -1,8 +1,15 @@
-//! Consent records tying a Windows elevated retry to sealed scan evidence.
+//! Consent records tying a Windows elevated IPC manifest to sealed scan evidence.
 //!
 //! Every target list is derived from the sealed scan and live Windows clean
 //! evidence. `Consent::grant` hashes the canonical encoding of that exact
 //! ordered entry list with SHA-256 and mints a single-use random nonce.
+//!
+//! Because both the manifest and its digest arrive over IPC from the
+//! unprivileged caller, `Consent` provides **integrity, freshness, and
+//! single-use replay prevention** for the IPC request only. Authorization for
+//! deletion comes strictly from UAC elevation plus the elevated helper's own
+//! native administrator confirmation dialog after full handle and
+//! `NotElevatedWork` validation.
 
 use std::collections::HashSet;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};

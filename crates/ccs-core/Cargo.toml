@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+ci-autoconfirm = []
+
 [dependencies]
 crossbeam-channel = "0.5.15"
 serde = { version = "1.0.229", features = ["derive"] }

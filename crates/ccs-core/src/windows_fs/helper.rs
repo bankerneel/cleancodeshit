@@ -9,6 +9,8 @@
 //! install directory, and prompts UAC via `ShellExecuteExW` (`"runas"`).
 
 mod consent;
+#[allow(unsafe_code)]
+mod dialog;
 mod nonce;
 mod report;
 #[allow(unsafe_code)]
@@ -34,6 +36,7 @@ use crate::run::{CancellationToken, CleanResult, Confirmation};
 use crate::{Catalog, RootKey, WindowsStatus};
 
 use self::consent::Consent;
+use self::dialog::{ConfirmationSummary, MAX_DIALOG_PREVIEW_PATHS};
 use self::report::Message;
 use self::transport::{MAX_MANIFEST_BYTES, PollStop};
 use super::{
@@ -218,17 +221,13 @@ pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
                 return Err(error);
             }
         };
-        if !channel.send(&Message::Accepted) {
-            return Err(HelperError::Cancelled);
-        }
-        let result = execute(
+        execute_with_confirmer(
             &accepted.home,
             &accepted.manifest,
             &principal.token,
             channel,
-        );
-        let _ = channel.send(&Message::Finished);
-        result
+            dialog::default_confirmer,
+        )
     })
 }
 
@@ -248,6 +247,9 @@ fn admit(
     let home = WindowsHome::pin_elevated(principal.profile.as_os_str().into())?;
     let local_app_data = local_app_data_components(&home, Some(&principal.token));
     validate_manifest(&manifest, local_app_data.as_deref())?;
+    // Digest, timestamps, and single-use nonce enforce IPC manifest integrity,
+    // freshness, and replay resistance; deletion authorization happens only
+    // after full validation via the administrator confirmation dialog below.
     manifest.consent.check(now, &manifest.targets)?;
     let lock = home
         .lock_cleanup_elevated(&principal.sid, None)
@@ -266,31 +268,96 @@ fn admit(
     })
 }
 
-fn execute(
+fn execute_with_confirmer<F>(
     home: &WindowsHome,
     manifest: &Manifest,
     client_token: &OwnedHandle,
     channel: &transport::PipeChannel,
-) -> HelperResult<()> {
-    let mut all_removed = true;
-    let mut cancelled = false;
+    mut confirmer: F,
+) -> HelperResult<()>
+where
+    F: FnMut(&ConfirmationSummary) -> HelperResult<bool>,
+{
+    let mut pre_refused: Vec<Option<EntryStatus>> = vec![None; manifest.targets.len()];
+    let mut validated_count = 0usize;
+    let mut validated_total_bytes = 0u64;
+    let mut preview_paths = Vec::new();
+
     for (index, target) in manifest.targets.iter().enumerate() {
         match channel.poll_stop() {
             PollStop::Continue => {}
-            PollStop::Cancelled => {
-                cancelled = true;
-                break;
-            }
-            PollStop::ChannelLost => return Err(HelperError::Cancelled),
+            PollStop::Cancelled | PollStop::ChannelLost => return Err(HelperError::Cancelled),
         }
-        let outcome = match delete_one(home, target, client_token) {
-            Ok(removed) => EntryStatus::Removed {
-                logical_bytes: removed.logical_bytes,
-                estimated_reclaimed_bytes: removed.freed_bytes,
-            },
+        if let Err(error) = validate_one(home, target, client_token) {
+            pre_refused[index] = Some(classify_entry_error(&error));
+        } else {
+            validated_count += 1;
+            let bytes = target.allocated_bytes.unwrap_or(target.logical_bytes);
+            validated_total_bytes = validated_total_bytes.saturating_add(bytes);
+            if preview_paths.len() < MAX_DIALOG_PREVIEW_PATHS {
+                preview_paths.push(format!(
+                    "{}\\{}",
+                    home.profile().display(),
+                    target.components.join("\\")
+                ));
+            }
+        }
+    }
+
+    if validated_count > 0 {
+        if !channel.send(&Message::Confirming) {
+            return Err(HelperError::Cancelled);
+        }
+        let summary = ConfirmationSummary {
+            entry_count: validated_count,
+            total_bytes: validated_total_bytes,
+            preview_paths,
+        };
+        let confirmed = match confirmer(&summary) {
+            Ok(confirmed) => confirmed,
             Err(error) => {
-                all_removed = false;
-                classify_entry_error(&error)
+                let _ = channel.send(&Message::Refused {
+                    reason: classify_admission_refusal(&error),
+                });
+                return Err(error);
+            }
+        };
+        if !confirmed {
+            let _ = channel.send(&Message::Refused {
+                reason: Refusal::Cancelled,
+            });
+            return Err(HelperError::ConsentCancelled);
+        }
+    }
+
+    if !channel.send(&Message::Accepted) {
+        return Err(HelperError::Cancelled);
+    }
+
+    let mut all_removed = true;
+    let mut cancelled = false;
+    for (index, target) in manifest.targets.iter().enumerate() {
+        let outcome = if let Some(refused) = pre_refused[index].take() {
+            all_removed = false;
+            refused
+        } else {
+            match channel.poll_stop() {
+                PollStop::Continue => {}
+                PollStop::Cancelled => {
+                    cancelled = true;
+                    break;
+                }
+                PollStop::ChannelLost => return Err(HelperError::Cancelled),
+            }
+            match delete_one(home, target, client_token) {
+                Ok(removed) => EntryStatus::Removed {
+                    logical_bytes: removed.logical_bytes,
+                    estimated_reclaimed_bytes: removed.freed_bytes,
+                },
+                Err(error) => {
+                    all_removed = false;
+                    classify_entry_error(&error)
+                }
             }
         };
         let index_u32 = u32::try_from(index).unwrap_or(u32::MAX);
@@ -301,6 +368,7 @@ fn execute(
             return Err(HelperError::Cancelled);
         }
     }
+    let _ = channel.send(&Message::Finished);
     if cancelled {
         Err(HelperError::Cancelled)
     } else if all_removed {
@@ -308,6 +376,20 @@ fn execute(
     } else {
         Err(HelperError::Incomplete)
     }
+}
+
+fn validate_one(
+    home: &WindowsHome,
+    target: &SelectedEntry,
+    client_token: &OwnedHandle,
+) -> super::Result<()> {
+    let (parent, name) = verified_parent(home, target, true)?;
+    parent.verify_component_elevated(
+        &name,
+        target.entry.identity,
+        target.entry.kind,
+        client_token,
+    )
 }
 
 fn delete_one(

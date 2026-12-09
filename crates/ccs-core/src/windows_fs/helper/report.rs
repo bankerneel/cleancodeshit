@@ -18,6 +18,8 @@ pub enum Refusal {
     Consent,
     /// The consent record was already used for an earlier helper run.
     Replayed,
+    /// The administrator declined deletion in the helper confirmation dialog.
+    Cancelled,
     /// The standard account can already delete this entry without elevation.
     NotElevatedWork,
     /// The entry is read-only, system, protected or still held in use.
@@ -39,6 +41,7 @@ impl Refusal {
             Self::Busy => "another cleanup is already running for this home",
             Self::Consent => "the consent record is missing, expired or does not cover the request",
             Self::Replayed => "this consent was already used",
+            Self::Cancelled => "the administrator cancelled deletion in the confirmation dialog",
             Self::NotElevatedWork => "not elevated work: your account can remove this itself",
             Self::Protected => "the entry is protected, read-only, system or in use",
             Self::Changed => "the entry no longer matches its recorded identity or type",
@@ -73,7 +76,9 @@ pub enum EntryStatus {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub(super) enum Message {
-    /// Admission passed. Removal starts now.
+    /// Admission passed and the helper is asking the administrator to confirm.
+    Confirming,
+    /// Confirmation passed. Removal starts now.
     Accepted,
     /// Admission failed. Nothing was removed.
     Refused { reason: Refusal },

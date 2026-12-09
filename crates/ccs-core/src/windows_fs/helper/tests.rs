@@ -562,6 +562,101 @@ fn unprivileged_process_cannot_start_elevated_helper() {
 }
 
 #[test]
+fn dialog_summary_formats_count_total_size_and_caps_paths_at_ten() {
+    let preview_paths: Vec<String> = (0..dialog::MAX_DIALOG_PREVIEW_PATHS)
+        .map(|i| format!(r"C:\Users\alice\.bun\install\cache\entry-{i}.bin"))
+        .collect();
+    let summary = ConfirmationSummary {
+        entry_count: 12,
+        total_bytes: 3 * 1024 * 1024,
+        preview_paths,
+    };
+    let message = dialog::format_confirmation_message(&summary);
+    assert!(message.contains("12 entries"), "{message}");
+    assert!(message.contains("3.0 MiB"), "{message}");
+    assert!(message.contains("entry-0.bin"), "{message}");
+    assert!(message.contains("entry-9.bin"), "{message}");
+    assert!(!message.contains("entry-10.bin"), "{message}");
+    assert!(message.contains("and 2 more entries."), "{message}");
+    assert!(
+        message.contains("Select Delete to continue, or Cancel"),
+        "{message}"
+    );
+}
+
+#[test]
+fn execute_with_confirmer_skips_dialog_when_only_not_elevated_work_remains() {
+    let fixture = tempfile::tempdir().unwrap();
+    let cache_path = fixture.path().join(".bun/install/cache");
+    std::fs::create_dir_all(&cache_path).unwrap();
+    let target_file = cache_path.join("ordinary.txt");
+    std::fs::write(&target_file, b"standard user owns this").unwrap();
+
+    let home = WindowsHome::open_fixture(fixture.path()).unwrap();
+    let bun = home.root().open_dir(OsStr::new(".bun")).unwrap();
+    let install = bun.open_dir(OsStr::new("install")).unwrap();
+    let cache = install.open_dir(OsStr::new("cache")).unwrap();
+    let meta = cache.inspect(OsStr::new("ordinary.txt")).unwrap();
+    let principal = transport::current_principal().unwrap();
+    let entry = SelectedEntry {
+        item_id: "bun".into(),
+        components: [".bun", "install", "cache", "ordinary.txt"]
+            .map(str::to_owned)
+            .to_vec(),
+        parents: vec![
+            home.root().identity(),
+            bun.identity(),
+            install.identity(),
+            cache.identity(),
+        ],
+        entry: meta,
+        logical_bytes: 23,
+        allocated_bytes: Some(0),
+    };
+    let now = unix_now().unwrap();
+    let req = Manifest {
+        version: MANIFEST_VERSION,
+        sid: principal.sid.clone(),
+        profile: principal.profile.encode_wide().collect(),
+        consent: Consent::for_test(&["bun"], std::slice::from_ref(&entry), now, now),
+        targets: vec![entry],
+    };
+    let req_bytes = serde_json::to_vec(&req).unwrap();
+    let endpoint = transport::new_endpoint(&principal.sid).unwrap();
+    let ep_server = endpoint.clone();
+    let token = test_impersonation_token();
+
+    std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let channel = transport::accept_test_channel(&ep_server, &principal.sid);
+            execute_with_confirmer(&home, &req, &token, &channel, |summary| {
+                panic!("confirmer must not run when only NotElevatedWork exists: {summary:?}");
+            })
+        });
+        let (statuses, finished) = transport::client_session(
+            &endpoint,
+            None,
+            std::process::id(),
+            &req_bytes,
+            1,
+            std::time::Duration::from_secs(10),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let err = server.join().unwrap().unwrap_err();
+        assert!(matches!(err, HelperError::Incomplete));
+        assert!(finished);
+        assert!(matches!(
+            statuses.as_slice(),
+            [EntryStatus::Refused {
+                reason: Refusal::NotElevatedWork
+            }]
+        ));
+    });
+    assert!(target_file.exists());
+}
+
+#[test]
 fn elevated_helper_semaphore_grants_synchronize_only_to_client_sid() {
     let fixture = tempfile::tempdir().unwrap();
     // S-1-5-21-77 (revision 1, 2 subauthorities: 21 and 77).
@@ -656,15 +751,21 @@ fn hosted_server() {
                 return Err(HelperError::Refused("admission refused"));
             }
         };
-        assert!(channel.send(&Message::Accepted));
-        let exec = execute(
+        execute_with_confirmer(
             &accepted.home,
             &accepted.manifest,
             &principal.token,
             channel,
-        );
-        assert!(channel.send(&Message::Finished));
-        exec
+            |summary| {
+                if operation == "not-elevated-work" {
+                    panic!(
+                        "confirmer must not run when only NotElevatedWork entries exist: {summary:?}"
+                    );
+                }
+                assert_eq!(summary.entry_count, accepted.manifest.targets.len());
+                Ok(true)
+            },
+        )
     });
     let err = server_error.or_else(|| res.err());
     match operation.as_str() {

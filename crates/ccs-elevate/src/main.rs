@@ -7,6 +7,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
+#[cfg(all(feature = "ci-autoconfirm", not(debug_assertions)))]
+compile_error!("`ci-autoconfirm` feature must never be compiled into release builds");
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -67,6 +67,7 @@ pub(super) const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const DIALOG_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(300);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const CANCEL_SIGNAL: u8 = b'C';
@@ -518,6 +519,9 @@ pub(super) fn client_session(
     };
     match initial {
         Message::Accepted => {}
+        Message::Confirming => {
+            wait_for_dialog_acceptance(&connection, child_process, &mut reader, cancel)?;
+        }
         Message::Refused { reason } => return Err(refusal_error(reason)),
         Message::Entry { .. } | Message::Finished => return Err(HelperError::OutcomeUnknown),
     }
@@ -527,6 +531,76 @@ pub(super) fn client_session(
         entry_count,
         cancel,
     ))
+}
+
+fn wait_for_dialog_acceptance(
+    connection: &impl AsRawHandle,
+    child_process: Option<&OwnedHandle>,
+    reader: &mut FrameReader,
+    cancel: &CancellationToken,
+) -> HelperResult<()> {
+    let confirm_deadline = Instant::now() + DIALOG_CONFIRMATION_TIMEOUT;
+    let mut stop_requested = false;
+    loop {
+        if cancel.is_cancelled() && !stop_requested {
+            stop_requested = true;
+            let _ = try_write_cancel_signal(connection);
+        }
+        if Instant::now() >= confirm_deadline {
+            return Err(HelperError::ConsentTimedOut);
+        }
+        let step_deadline = (Instant::now() + POLL_INTERVAL).min(confirm_deadline);
+        match reader.read_frame(connection, MAX_FRAME_BYTES, step_deadline) {
+            Ok(Some(bytes)) => {
+                let message = serde_json::from_slice::<Message>(&bytes).map_err(|_| {
+                    HelperError::Refused("invalid message from elevated helper confirmation")
+                })?;
+                match message {
+                    Message::Accepted => return Ok(()),
+                    Message::Refused { reason } => return Err(refusal_error(reason)),
+                    Message::Confirming => {}
+                    Message::Entry { .. } | Message::Finished => {
+                        return Err(HelperError::Refused(
+                            "unexpected protocol sequence during elevated confirmation",
+                        ));
+                    }
+                }
+            }
+            Ok(None) => {
+                // Before Message::Accepted arrives, no entries have been deleted.
+                if let Some(process) = child_process {
+                    let mut code = 0u32;
+                    // SAFETY: process is a live child process handle.
+                    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 1000) };
+                    if waited == WAIT_OBJECT_0 {
+                        // SAFETY: process has exited and code is writable u32 storage.
+                        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0
+                            && code != 0
+                        {
+                            return Err(HelperError::HelperExited(code));
+                        }
+                    }
+                }
+                return Err(HelperError::ConsentCancelled);
+            }
+            Err(HelperError::HandshakeTimedOut) => {
+                if let Some(process) = child_process {
+                    // SAFETY: timeout 0 polls whether child exited without blocking.
+                    if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+                        let mut code = 0u32;
+                        // SAFETY: process is live and code is writable u32 storage.
+                        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0
+                            && code != 0
+                        {
+                            return Err(HelperError::HelperExited(code));
+                        }
+                        return Err(HelperError::ConsentCancelled);
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn collect_statuses(
@@ -565,7 +639,9 @@ fn collect_statuses(
                         last_message = Instant::now();
                     }
                     Message::Finished => return (statuses, true),
-                    Message::Accepted | Message::Refused { .. } => return (statuses, false),
+                    Message::Confirming | Message::Accepted | Message::Refused { .. } => {
+                        return (statuses, false);
+                    }
                 }
             }
             Ok(None) => return (statuses, false),
@@ -992,6 +1068,7 @@ pub(super) fn parse_endpoint(path: &Path) -> HelperResult<(&str, Vec<u8>)> {
 pub(super) fn refusal_error(reason: Refusal) -> HelperError {
     match reason {
         Refusal::Busy => HelperError::Busy,
+        Refusal::Cancelled => HelperError::ConsentCancelled,
         Refusal::Consent | Refusal::Replayed => HelperError::Consent(reason.describe()),
         other => HelperError::Refused(other.describe()),
     }
@@ -1075,10 +1152,104 @@ pub(super) fn sddl_sid_for_test(sid: &[u8]) -> String {
 }
 
 #[cfg(test)]
+pub(super) fn accept_test_channel(endpoint: &str, sid: &[u8]) -> PipeChannel {
+    let pipe = create_pipe(endpoint, sid).unwrap();
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    accept_pipe_client(&pipe, deadline).unwrap();
+    let mut reader = FrameReader::default();
+    let _ = reader
+        .read_frame(&pipe, MAX_MANIFEST_BYTES, deadline)
+        .unwrap();
+    PipeChannel { pipe }
+}
+
+#[cfg(test)]
+pub(super) fn open_test_channel(sid: &[u8]) -> (String, OwnedHandle) {
+    let endpoint = new_endpoint(sid).unwrap();
+    let pipe = create_pipe(&endpoint, sid).unwrap();
+    (endpoint, pipe)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
+
+    #[test]
+    fn dialog_confirming_cancel_returns_consent_cancelled_and_accept_proceeds_beyond_handshake() {
+        const REQUEST: &[u8] = b"{\"ok\":true}";
+        let sid = user_sid(&process_token().unwrap()).unwrap();
+        let (endpoint, pipe) = open_test_channel(&sid);
+        let cancel_ep = endpoint.clone();
+
+        // Cancel path: Confirming -> Refused(Cancelled) yields ConsentCancelled.
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+                accept_pipe_client(&pipe, deadline).unwrap();
+                let mut reader = FrameReader::default();
+                let _ = reader
+                    .read_frame(&pipe, MAX_MANIFEST_BYTES, deadline)
+                    .unwrap();
+                let channel = PipeChannel { pipe };
+                assert!(channel.send(&Message::Confirming));
+                assert!(channel.send(&Message::Refused {
+                    reason: Refusal::Cancelled,
+                }));
+            });
+            let result = client_session(
+                &cancel_ep,
+                None,
+                std::process::id(),
+                REQUEST,
+                1,
+                Duration::from_secs(1),
+                &CancellationToken::default(),
+            );
+            server.join().unwrap();
+            assert!(matches!(result, Err(HelperError::ConsentCancelled)));
+        });
+
+        // Confirm wait past short handshake timeout: Confirming -> sleep 1.2s -> Accepted -> Removed.
+        let (endpoint2, pipe2) = open_test_channel(&sid);
+        let ok_ep = endpoint2.clone();
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+                accept_pipe_client(&pipe2, deadline).unwrap();
+                let mut reader = FrameReader::default();
+                let _ = reader
+                    .read_frame(&pipe2, MAX_MANIFEST_BYTES, deadline)
+                    .unwrap();
+                let channel = PipeChannel { pipe: pipe2 };
+                assert!(channel.send(&Message::Confirming));
+                thread::sleep(Duration::from_millis(1200));
+                assert!(channel.send(&Message::Accepted));
+                assert!(channel.send(&Message::Entry {
+                    index: 0,
+                    outcome: EntryStatus::Removed {
+                        logical_bytes: 512,
+                        estimated_reclaimed_bytes: Some(4096),
+                    },
+                }));
+                assert!(channel.send(&Message::Finished));
+            });
+            let (statuses, finished) = client_session(
+                &ok_ep,
+                None,
+                std::process::id(),
+                REQUEST,
+                1,
+                Duration::from_millis(500),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+            server.join().unwrap();
+            assert!(finished);
+            assert!(matches!(statuses.as_slice(), [EntryStatus::Removed { .. }]));
+        });
+    }
 
     #[test]
     fn timeout_after_request_delivery_is_indeterminate() {

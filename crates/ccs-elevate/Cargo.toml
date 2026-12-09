@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+ci-autoconfirm = ["ccs-core/ci-autoconfirm"]
+
 [dependencies]
 ccs-core = { path = "../ccs-core" }
 

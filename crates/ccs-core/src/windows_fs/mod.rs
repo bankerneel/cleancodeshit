@@ -668,16 +668,15 @@ impl Directory {
         )
     }
 
-    /// Delete one entry through a handle opened here, verifying it is not
-    /// protected, still matches its sealed identity and kind, and cannot be
-    /// removed by `client_token` without elevation.
-    pub(crate) fn delete_component_elevated(
+    /// Verify that `name` still resolves to `expected` of `kind`, is not
+    /// protected, and cannot be removed by `client_token` without elevation.
+    pub(crate) fn verify_component_elevated(
         &self,
         name: &[u16],
         expected: FileIdentity,
         kind: EntryKind,
         client_token: &OwnedHandle,
-    ) -> Result<ElevatedRemoved> {
+    ) -> Result<()> {
         self.pinned.verify_chain()?;
         let preflight = self.pinned.lookup(name, true)?;
         if preflight.identity != expected || preflight.kind != kind {
@@ -703,8 +702,20 @@ impl Directory {
         )? {
             return Err(FsError::NoElevationNeeded);
         }
-        drop(parent_sec);
-        drop(sec_handle);
+        Ok(())
+    }
+
+    /// Delete one entry through a handle opened here, verifying it is not
+    /// protected, still matches its sealed identity and kind, and cannot be
+    /// removed by `client_token` without elevation.
+    pub(crate) fn delete_component_elevated(
+        &self,
+        name: &[u16],
+        expected: FileIdentity,
+        kind: EntryKind,
+        client_token: &OwnedHandle,
+    ) -> Result<ElevatedRemoved> {
+        self.verify_component_elevated(name, expected, kind, client_token)?;
         self.dispose_entry_with_sizes(name, expected, Some(kind), true, true, &|| false)
     }
 
