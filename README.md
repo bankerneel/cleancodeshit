@@ -282,6 +282,10 @@ The Windows CLI follows the Bash cleaner flow (scan, review table, selection, co
 
 The preview refuses to run in an elevated (administrator) terminal and never requests elevation. Entries Windows denies access to are reported as `needs admin` with `at least` or `an unknown size` wording and left in place. Ctrl+C cancels cleanly and prints the exact partial result. Private run logs are written under `%LOCALAPPDATA%\cleancodeshit\logs` with item IDs, outcomes, and byte counts only.
 
+### Desktop app (preview)
+
+Unsigned preview builds of the desktop app for Windows, macOS, and Linux are published on the [GitHub releases page](https://github.com/bankerneel/cleancodeshit/releases). The desktop app scans and cleans on all three systems: the direct items live per system in the core, plus npm, pnpm, uv, and go through their own commands on all three, brew on macOS and Linux, and NuGet on Windows. `npx` follows the npm cache the scan resolves and stays disabled when none resolves. Docker, editor caches, agent histories, stale folders, and model-weight items without a verified action stay disabled, with the reason shown in the app. See the [desktop preview notes](apps/desktop/README.md) for build and first-open details. The Rust CLI above still cleans on Windows only in this preview.
+
 ## Links
 
 - [Item paths and sources](docs/items.md)
