@@ -225,13 +225,34 @@ fn is_trusted_helper_name(name: &OsStr) -> bool {
     name.eq_ignore_ascii_case("ccs-elevate.exe") || name.eq_ignore_ascii_case("cleancodeshit.exe")
 }
 
+fn install_dir_drive_letter(install_dir: &Path) -> HelperResult<u8> {
+    let wide: Vec<u16> = install_dir.as_os_str().encode_wide().collect();
+    let [drive, colon, backslash, ..] = wide.as_slice() else {
+        return Err(HelperError::Refused(
+            "install directory must use a local drive path",
+        ));
+    };
+    if *colon != u16::from(b':') || *backslash != u16::from(b'\\') {
+        return Err(HelperError::Refused(
+            "install directory must use a local drive path",
+        ));
+    }
+    u8::try_from(*drive)
+        .ok()
+        .filter(u8::is_ascii_alphabetic)
+        .ok_or(HelperError::Refused(
+            "install directory must use a local drive path",
+        ))
+}
+
 /// Verify that `helper` sits directly inside `install_dir`, has an approved
-/// helper filename, traverses no reparse points, and neither `install_dir` nor
-/// `helper` is writable by other principals.
+/// helper filename, traverses no reparse points from the volume root down, and
+/// `helper`, `install_dir`, and every ancestor directory are owned by
+/// TrustedInstaller, SYSTEM, or Administrators with zero non-admin write,
+/// delete, write-DAC, or write-owner permissions.
 pub(super) fn verify_helper_in_dir(
     install_dir: &Path,
     helper: &Path,
-    trusted_user_sid: Option<&[u8]>,
 ) -> HelperResult<(OwnedHandle, OsString)> {
     let file_name = helper
         .file_name()
@@ -251,6 +272,7 @@ pub(super) fn verify_helper_in_dir(
     let helper_parent = helper
         .parent()
         .ok_or(HelperError::Refused("missing helper parent directory"))?;
+    let drive = install_dir_drive_letter(install_dir)?;
     let pinned_install = WindowsHome::pin_elevated(install_dir.to_path_buf())?;
     let pinned_parent = WindowsHome::pin_elevated(helper_parent.to_path_buf())?;
     if pinned_install.root().identity() != pinned_parent.root().identity() {
@@ -271,14 +293,13 @@ pub(super) fn verify_helper_in_dir(
         expected,
         false,
     )?;
-    pinned_install.root.pinned.verify_chain()?;
     pinned_install
         .root
-        .verify_dir_and_child_no_external_write(&binary_handle, trusted_user_sid)
+        .verify_dir_and_child_per_machine(drive, &binary_handle)
         .map_err(|err| match err {
             FsError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied => {
                 HelperError::Refused(
-                    "the helper executable or install directory is writable by another principal",
+                    "administrator retry requires a per-machine install in an administrator-owned directory",
                 )
             }
             other => HelperError::from(other),
@@ -290,12 +311,12 @@ pub(super) fn verify_helper_in_dir(
     Ok((binary_handle, global))
 }
 
-pub(super) fn verify_running_helper(trusted_user_sid: Option<&[u8]>) -> HelperResult<()> {
+pub(super) fn verify_running_helper() -> HelperResult<()> {
     let executable = std::env::current_exe()?;
     let folder = executable
         .parent()
         .ok_or(HelperError::Refused("missing helper executable directory"))?;
-    let _ = verify_helper_in_dir(folder, &executable, trusted_user_sid)?;
+    let _ = verify_helper_in_dir(folder, &executable)?;
     Ok(())
 }
 
@@ -313,8 +334,8 @@ pub(super) fn launch(
     let install_dir = helper_path
         .parent()
         .ok_or(HelperError::Refused("missing executable directory"))?;
-    let (_binary_handle, global_binary) =
-        verify_helper_in_dir(install_dir, &helper_path, Some(&sid))?;
+    let (_binary_handle, global_binary) = verify_helper_in_dir(install_dir, &helper_path)?;
+    let system32 = wide(&sys::system32_directory()?);
     let endpoint = new_endpoint(&sid)?;
     let digest = manifest_digest(request_bytes)?;
     let binary = wide(&global_binary);
@@ -329,6 +350,7 @@ pub(super) fn launch(
         lpVerb: verb.as_ptr(),
         lpFile: binary.as_ptr(),
         lpParameters: arguments.as_ptr(),
+        lpDirectory: system32.as_ptr(),
         nShow: SW_HIDE,
         ..Default::default()
     };

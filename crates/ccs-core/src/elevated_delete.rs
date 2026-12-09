@@ -200,6 +200,15 @@ pub fn run_helper(manifest: &Path, digest: &str) -> Result<(), HelperError> {
     }
 }
 
+/// Verify whether the running process sits inside a per-machine install whose
+/// helper executable, install directory, and every ancestor up to the volume
+/// root are owned by TrustedInstaller, SYSTEM, or Administrators with zero
+/// non-administrator write/delete/control permissions.
+#[cfg(windows)]
+pub fn windows_helper_trust() -> Result<(), HelperError> {
+    crate::windows_fs::helper::verify_launcher_trust()
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn unelevated_helper_leaves_untrusted_manifest_and_fixture_untouched() {

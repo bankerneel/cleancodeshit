@@ -318,6 +318,7 @@ name = "ccs-elevate"
 version = "2.0.0-alpha.1"
 dependencies = [
  "ccs-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

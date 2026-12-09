@@ -5,7 +5,7 @@
 //! against sealed scan consent.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -47,6 +47,19 @@ where
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+        };
+        // SAFETY: LOAD_LIBRARY_SEARCH_SYSTEM32 is a constant bitmask; restricting
+        // DLL search before any runtime work blocks side-loading outside System32.
+        #[allow(unsafe_code)]
+        let ok = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if ok == 0 {
+            return ExitCode::from(2);
+        }
+    }
     let parsed = match parse_args(std::env::args_os()) {
         Ok(args) => args,
         Err(reason) => {

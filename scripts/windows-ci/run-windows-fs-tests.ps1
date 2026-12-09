@@ -121,7 +121,8 @@ $standardTests = @(
     'windows_fs::helper::tests::canonical_targets_digest_is_stable_and_sensitive_to_every_field'
     'windows_fs::helper::tests::consent_enforces_confirmation_expiry_future_skew_and_exact_list'
     'windows_fs::helper::tests::nonce_store_refuses_replays_enforces_quota_and_purges_expired_entries'
-    'windows_fs::helper::tests::helper_binary_trust_checks_name_install_dir_reparse_and_external_write'
+    'windows_fs::helper::tests::helper_binary_trust_requires_per_machine_ancestors_and_refuses_user_writable_trees'
+    'windows_fs::helper::tests::elevated_helper_semaphore_grants_synchronize_only_to_client_sid'
     'windows_fs::helper::tests::elevated_deletion_refuses_user_deletable_entry_as_not_elevated_work'
     'windows_fs::helper::tests::clean_result_elevated_preview_is_none_for_clean_without_denials'
     'windows_fs::helper::tests::helper_preflight_and_disposition_require_stored_names'
@@ -269,7 +270,7 @@ $helperServer = 'windows_fs::helper::tests::hosted_server'
 $helperClient = 'windows_fs::helper::tests::hosted_client'
 $source = (Resolve-Path -LiteralPath $TestExecutable).Path
 $elevateSource = if ([string]::IsNullOrWhiteSpace($ElevateExecutable)) { $null } else { (Resolve-Path -LiteralPath $ElevateExecutable).Path }
-$stage = Join-Path $env:ProgramData ('ccs-windows-fs-' + [guid]::NewGuid().ToString('N'))
+$stage = Join-Path "$env:SystemDrive\" ('ccs-windows-fs-' + [guid]::NewGuid().ToString('N'))
 $executable = Join-Path $stage 'ccs-core-tests.exe'
 $fakeExe = Join-Path $stage 'fake_tool.exe'
 $elevateStaged = Join-Path $stage 'ccs-elevate.exe'
@@ -330,9 +331,15 @@ try {
 
     # The test account can read the staged harness and link fixture. Its own
     # loaded profile provides writable temporary directories for all mutations.
-    & icacls.exe $stage /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' "*$($account.SID):(OI)(CI)(RX)"
+    & icacls.exe $stage /inheritance:r /setowner '*S-1-5-32-544' /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' "*$($account.SID):(OI)(CI)(RX)"
     if ($LASTEXITCODE -ne 0) {
         throw 'Could not set the ACL on the disposable test staging directory.'
+    }
+    if ($elevateSource) {
+        & icacls.exe $elevateStaged /setowner '*S-1-5-32-544'
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Could not set owner on staged ccs-elevate.exe.'
+        }
     }
     # The account may modify the fake home, so a cleanup that wrongly followed
     # or removed a link would have the permission to do it.

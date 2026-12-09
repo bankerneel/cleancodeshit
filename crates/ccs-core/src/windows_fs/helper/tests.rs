@@ -55,38 +55,6 @@ fn test_impersonation_token() -> OwnedHandle {
     transport::impersonation_token_for_test()
 }
 
-struct AclGuard(Vec<(std::path::PathBuf, &'static str)>);
-
-impl AclGuard {
-    fn grant(&mut self, path: std::path::PathBuf, spec: &'static str) {
-        let out = Command::new("icacls.exe")
-            .arg(&path)
-            .arg("/grant")
-            .arg(spec)
-            .output()
-            .expect("spawn icacls");
-        assert!(
-            out.status.success(),
-            "icacls /grant {spec} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        self.0.push((path, spec));
-    }
-}
-
-impl Drop for AclGuard {
-    fn drop(&mut self) {
-        for (path, spec) in self.0.drain(..).rev() {
-            let principal = spec.split(':').next().unwrap_or(spec);
-            let _ = Command::new("icacls.exe")
-                .arg(&path)
-                .arg("/remove:g")
-                .arg(principal)
-                .output();
-        }
-    }
-}
-
 #[test]
 fn helper_accepts_only_selected_default_catalog_actions() {
     let lad = local_app_data_strings();
@@ -380,7 +348,7 @@ fn nonce_store_refuses_replays_enforces_quota_and_purges_expired_entries() {
 }
 
 #[test]
-fn helper_binary_trust_checks_name_install_dir_reparse_and_external_write() {
+fn helper_binary_trust_requires_per_machine_ancestors_and_refuses_user_writable_trees() {
     let dir = tempfile::tempdir().unwrap();
     let install = dir.path().join("install");
     let other = dir.path().join("other");
@@ -411,39 +379,72 @@ fn helper_binary_trust_checks_name_install_dir_reparse_and_external_write() {
     std::fs::write(&wrong_name, b"MZ-fixture").unwrap();
     std::fs::write(&outside_helper, b"MZ-fixture").unwrap();
 
-    let ok = transport::verify_helper_in_dir(&install, &good_helper, Some(&sid));
-    assert!(ok.is_ok(), "{ok:?}");
+    // Per-user TempDir ancestors and invoking SID ownership must ALWAYS be refused
+    // for UAC helper execution (even when the child folder removes inheritance).
     assert!(matches!(
-        transport::verify_helper_in_dir(&install, &wrong_name, Some(&sid)),
+        transport::verify_helper_in_dir(&install, &good_helper),
         Err(HelperError::Refused(_))
     ));
     assert!(matches!(
-        transport::verify_helper_in_dir(&install, &outside_helper, Some(&sid)),
+        transport::verify_helper_in_dir(&install, &wrong_name),
+        Err(HelperError::Refused(_))
+    ));
+    assert!(matches!(
+        transport::verify_helper_in_dir(&install, &outside_helper),
         Err(HelperError::Refused(_))
     ));
     let traversed = install.join("..").join("other").join("ccs-elevate.exe");
     assert!(matches!(
-        transport::verify_helper_in_dir(&install, &traversed, Some(&sid)),
+        transport::verify_helper_in_dir(&install, &traversed),
         Err(HelperError::Refused(_))
     ));
 
-    // A helper file writable by Everyone must be refused.
-    let mut guard = AclGuard(Vec::new());
-    guard.grant(good_helper.clone(), "*S-1-1-0:(W)");
-    assert!(matches!(
-        transport::verify_helper_in_dir(&install, &good_helper, Some(&sid)),
-        Err(HelperError::Refused(_))
-    ));
-    drop(guard);
-    assert!(transport::verify_helper_in_dir(&install, &good_helper, Some(&sid)).is_ok());
+    // A helper or install dir writable by Everyone also fails strict PerMachineTree check.
+    let pinned_install = WindowsHome::pin_elevated(install.clone()).unwrap();
+    let binary_name = filename(OsStr::new("ccs-elevate.exe")).unwrap();
+    let expected = pinned_install
+        .root
+        .pinned
+        .lookup(&binary_name, false)
+        .unwrap();
+    let child_handle = pinned_install
+        .root
+        .pinned
+        .open_verified(
+            &binary_name,
+            super::super::sys::Open::Launch,
+            expected,
+            false,
+        )
+        .unwrap();
+    assert!(
+        pinned_install
+            .root
+            .verify_dir_and_child_per_machine(b'C', &child_handle)
+            .is_err()
+    );
 
-    // An install directory writable by Everyone must be refused too.
-    let mut dir_guard = AclGuard(Vec::new());
-    dir_guard.grant(install.clone(), "*S-1-1-0:(W)");
-    assert!(matches!(
-        transport::verify_helper_in_dir(&install, &good_helper, Some(&sid)),
-        Err(HelperError::Refused(_))
-    ));
+    // An authentic system tree (C:\ -> Windows -> System32 -> cmd.exe) is owned by
+    // TrustedInstaller/SYSTEM/Administrators with non-admin read/execute only, so it
+    // passes strict ancestor and child verification.
+    let system32 = Path::new(r"C:\Windows\System32");
+    let pinned_sys = WindowsHome::pin_elevated(system32.to_path_buf()).unwrap();
+    let cmd_name = filename(OsStr::new("cmd.exe")).unwrap();
+    let cmd_meta = pinned_sys.root.pinned.lookup(&cmd_name, false).unwrap();
+    let cmd_handle = pinned_sys
+        .root
+        .pinned
+        .open_verified(&cmd_name, super::super::sys::Open::Launch, cmd_meta, false)
+        .unwrap();
+    pinned_sys
+        .root
+        .verify_dir_and_child_per_machine(b'C', &cmd_handle)
+        .unwrap();
+
+    // `system32_directory()` resolves cleanly and ends with System32.
+    let sys_dir = super::super::sys::system32_directory().unwrap();
+    let sys_text = sys_dir.to_string_lossy().to_ascii_lowercase();
+    assert!(sys_text.ends_with(r"\system32"), "{sys_text}");
 }
 
 #[test]

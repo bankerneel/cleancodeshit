@@ -192,13 +192,22 @@ struct Accepted {
     _lock: ElevatedCleanLock,
 }
 
+pub(crate) fn verify_launcher_trust() -> HelperResult<()> {
+    let helper = transport::resolve_launcher_helper()?;
+    let install_dir = helper
+        .parent()
+        .ok_or(HelperError::Refused("missing executable directory"))?;
+    let _ = transport::verify_helper_in_dir(install_dir, &helper)?;
+    Ok(())
+}
+
 /// Entry point for elevated `ccs-elevate.exe` / `cleancodeshit.exe elevated-delete`.
 pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
     if !matches!(super::sys::standard_user(), Err(FsError::Elevated)) {
         return Err(HelperError::NotElevated);
     }
-    let (_, expected_sid) = transport::parse_endpoint(path)?;
-    transport::verify_running_helper(Some(&expected_sid))?;
+    let (_, _expected_sid) = transport::parse_endpoint(path)?;
+    transport::verify_running_helper()?;
     transport::serve(path, Some(digest), |principal, bytes, channel| {
         let accepted = match admit(principal, bytes, consent::unix_now()?, true) {
             Ok(accepted) => accepted,

@@ -44,6 +44,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CreateSemaphoreW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenSemaphoreW,
     OpenThreadToken, ReleaseSemaphore, WaitForSingleObject,
@@ -286,6 +287,21 @@ pub(super) fn program_data() -> Result<OsString> {
     known_folder(&FOLDERID_ProgramData)
 }
 
+pub(super) fn system32_directory() -> Result<OsString> {
+    // SAFETY: passing null/0 queries the required buffer size in UTF-16 units.
+    let needed = unsafe { GetSystemDirectoryW(null_mut(), 0) };
+    if needed == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    // SAFETY: `buffer` holds `needed` UTF-16 code units.
+    let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(OsString::from_wide(&buffer[..written as usize]))
+}
+
 fn known_folder(id: &GUID) -> Result<OsString> {
     known_folder_for(id, null_mut())
 }
@@ -331,6 +347,17 @@ pub(super) fn volume_space(letter: u8) -> Result<(u64, u64)> {
 }
 
 pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
+    open_verified_volume_root(
+        letter,
+        FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    )
+}
+
+pub(super) fn volume_root_security(letter: u8) -> Result<OwnedHandle> {
+    open_verified_volume_root(letter, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+}
+
+fn open_verified_volume_root(letter: u8, access: u32) -> Result<OwnedHandle> {
     let drive = wide_nul(OsStr::new(&format!("{}:\\", char::from(letter))));
     // SAFETY: drive is a NUL-terminated drive root.
     let drive_type = unsafe { GetDriveTypeW(drive.as_ptr()) };
@@ -343,7 +370,7 @@ pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
     let handle = owned(unsafe {
         CreateFileW(
             root.as_ptr(),
-            FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             null(),
             OPEN_EXISTING,
@@ -1003,8 +1030,15 @@ fn string_sid_bytes(sid_str: &str) -> Result<Box<[u8]>> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum AclPolicy<'a> {
-    NoExternalWrite { trusted_user_sid: Option<&'a [u8]> },
+pub(super) enum AclPolicy {
+    /// Requires SYSTEM, Builtin Administrators, or TrustedInstaller as owner
+    /// and forbids write, delete, write-DAC, or write-owner for every other
+    /// principal (never trusting the invoking standard user). When
+    /// `allow_root_add_subdir` is true on a drive root `X:\`, Windows' built-in
+    /// `FILE_ADD_SUBDIRECTORY` (`0x0004`) ACE is allowed because it cannot
+    /// overwrite, rename, delete, or add files inside `X:\`.
+    PerMachineTree { allow_root_add_subdir: bool },
+    /// Strictly SYSTEM and Builtin Administrators only.
     AdminOnly,
 }
 
@@ -1021,28 +1055,22 @@ fn sid_in_list(sid: PSID, allowed: &[Box<[u8]>]) -> bool {
     })
 }
 
-pub(super) fn verify_handle_acl(handle: &OwnedHandle, policy: AclPolicy<'_>) -> Result<()> {
+pub(super) fn verify_handle_acl(handle: &OwnedHandle, policy: AclPolicy) -> Result<()> {
     let mut allowed = vec![
         well_known_sid_bytes(WinLocalSystemSid)?,
         well_known_sid_bytes(WinBuiltinAdministratorsSid)?,
     ];
-    let admin_only = match policy {
-        AclPolicy::AdminOnly => true,
-        AclPolicy::NoExternalWrite { trusted_user_sid } => {
+    let writable_mask = match policy {
+        AclPolicy::AdminOnly => None,
+        AclPolicy::PerMachineTree {
+            allow_root_add_subdir,
+        } => {
             allowed.push(string_sid_bytes(TRUSTED_INSTALLER_SID)?);
-            if let Some(user_sid) = trusted_user_sid {
-                let valid = if user_sid.len() >= 8 {
-                    // SAFETY: user_sid has at least the 8-byte SID header.
-                    unsafe { IsValidSid(user_sid.as_ptr().cast_mut().cast()) != 0 }
-                } else {
-                    false
-                };
-                if !valid {
-                    return Err(permission_denied("trusted user SID is invalid"));
-                }
-                allowed.push(user_sid.into());
-            }
-            false
+            Some(if allow_root_add_subdir {
+                WRITABLE_OR_CONTROL_MASK & !FILE_APPEND_DATA
+            } else {
+                WRITABLE_OR_CONTROL_MASK
+            })
         }
     };
 
@@ -1133,16 +1161,15 @@ pub(super) fn verify_handle_acl(handle: &OwnedHandle, policy: AclPolicy<'_>) -> 
         if sid_offset + sid_len > ace_size {
             return Err(permission_denied("object DACL ACE SID exceeds ACE length"));
         }
-        let grants_access = if admin_only {
-            true
-        } else {
-            ace.Mask & WRITABLE_OR_CONTROL_MASK != 0
+        let grants_access = match writable_mask {
+            None => true,
+            Some(mask) => ace.Mask & mask != 0,
         };
         if grants_access && !sid_in_list(sid, &allowed) {
-            return Err(permission_denied(if admin_only {
+            return Err(permission_denied(if writable_mask.is_none() {
                 "protected directory grants access to an untrusted principal"
             } else {
-                "path is writable by another principal"
+                "path is writable or modifiable by a non-administrator principal"
             }));
         }
     }

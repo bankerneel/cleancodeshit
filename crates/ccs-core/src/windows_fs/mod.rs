@@ -625,22 +625,46 @@ impl Directory {
         self.delete_component(&name, expected, None)
     }
 
-    /// Verify that neither this directory nor `child_handle` inside it can be
-    /// overwritten by any principal other than `trusted_user_sid`, SYSTEM,
-    /// Administrators or TrustedInstaller.
-    pub(crate) fn verify_dir_and_child_no_external_write(
+    /// Verify that `child_handle` (the helper exe), its containing install
+    /// directory, and every ancestor up to the NTFS volume root are owned by
+    /// SYSTEM, Administrators, or TrustedInstaller and grant no write, delete,
+    /// write-DAC, or write-owner permissions to any other principal.
+    pub(crate) fn verify_dir_and_child_per_machine(
         &self,
+        drive_letter: u8,
         child_handle: &OwnedHandle,
-        trusted_user_sid: Option<&[u8]>,
     ) -> Result<()> {
-        let dir_sec = self.pinned.open_self_security()?;
-        sys::verify_handle_acl(
-            &dir_sec,
-            sys::AclPolicy::NoExternalWrite { trusted_user_sid },
-        )?;
+        self.pinned.verify_chain()?;
+        let mut current = &self.pinned;
+        loop {
+            if let Some(parent) = &current.parent {
+                let dir_sec = current.open_self_security()?;
+                sys::verify_handle_acl(
+                    &dir_sec,
+                    sys::AclPolicy::PerMachineTree {
+                        allow_root_add_subdir: false,
+                    },
+                )?;
+                current = &parent.directory;
+            } else {
+                let root_sec = sys::volume_root_security(drive_letter)?;
+                if read_metadata(&root_sec)?.identity != current.identity {
+                    return Err(FsError::Changed);
+                }
+                sys::verify_handle_acl(
+                    &root_sec,
+                    sys::AclPolicy::PerMachineTree {
+                        allow_root_add_subdir: true,
+                    },
+                )?;
+                break;
+            }
+        }
         sys::verify_handle_acl(
             child_handle,
-            sys::AclPolicy::NoExternalWrite { trusted_user_sid },
+            sys::AclPolicy::PerMachineTree {
+                allow_root_add_subdir: false,
+            },
         )
     }
 

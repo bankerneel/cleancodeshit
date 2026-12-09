@@ -134,7 +134,14 @@ jobs:
             throw "cargo test --no-run failed with exit code $LASTEXITCODE"
           }
           $elevateJson = Join-Path $env:RUNNER_TEMP 'ccs-elevate-bin.json'
-          & cargo $toolchain build -p ccs-elevate --locked --message-format=json-render-diagnostics 1> $elevateJson
+          $elevateTargetDir = Join-Path $env:RUNNER_TEMP 'ccs-elevate-target'
+          $prevRustflags = $env:RUSTFLAGS
+          try {
+            $env:RUSTFLAGS = if ([string]::IsNullOrWhiteSpace($prevRustflags)) { '-C target-feature=+crt-static' } else { "$prevRustflags -C target-feature=+crt-static" }
+            & cargo $toolchain build -p ccs-elevate --locked --target-dir $elevateTargetDir --message-format=json-render-diagnostics 1> $elevateJson
+          } finally {
+            $env:RUSTFLAGS = $prevRustflags
+          }
           if ($LASTEXITCODE -ne 0) {
             throw "cargo build -p ccs-elevate failed with exit code $LASTEXITCODE"
           }
@@ -175,6 +182,14 @@ jobs:
           }
           "path=$($found[0])" >> $env:GITHUB_OUTPUT
           "elevate=$($elevateFound[0])" >> $env:GITHUB_OUTPUT
+      - name: Verify ccs-elevate PE imports and DLL load flags
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ELEVATE_EXE: ${{ steps.test-exe.outputs.elevate }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/windows-ci/verify-elevate-pe.ps1 -ExecutablePath $env:ELEVATE_EXE
       - name: Build and locate the CLI end-to-end test and the CLI
         if: runner.os == 'Windows'
         id: cli-exe

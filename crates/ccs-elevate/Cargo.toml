@@ -9,3 +9,6 @@ publish.workspace = true
 
 [dependencies]
 ccs-core = { path = "../ccs-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader"] }
