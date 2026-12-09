@@ -1429,12 +1429,13 @@ mod tests {
 
         let snapshot = f.scan(&["bun"]);
         assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
-        assert_eq!(snapshot.items()[0].totals.entries, 1);
+        assert_eq!(snapshot.items()[0].totals.entries, 2);
+        assert_eq!(snapshot.items()[0].totals.allocated_bytes, Some(want_freed));
 
         let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
         let (outcome, freed, detail) = item_event(&events, "bun");
         assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
-        assert!(detail.contains("2 protected or skipped"), "{detail}");
+        assert!(detail.contains("3 protected or skipped"), "{detail}");
         assert_eq!(freed, Some(want_freed));
         f.assert_gone(".bun/install/cache/plain.bin");
         assert!(fs::symlink_metadata(&file_link).is_ok());
@@ -1451,8 +1452,13 @@ mod tests {
         fs::remove_dir_all(f.path(".bun/install/cache")).unwrap();
         symlink(&f.outside, f.path(".bun/install/cache")).unwrap();
         let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
-        let (outcome, _, detail) = item_event(&events, "bun");
-        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert!(
+            detail.contains("could not be verified before cleanup"),
+            "{detail}"
+        );
+        assert_eq!(freed, None);
         f.assert_sentinel();
 
         // Case B: leaf swapped with fresh directory of same path.
@@ -1463,9 +1469,9 @@ mod tests {
         f.write(".bun/install/cache/fresh.bin", b"fresh");
         let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
         let (outcome, freed, detail) = item_event(&events, "bun");
-        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
-        assert!(detail.contains("changed during cleanup"), "{detail}");
-        assert_eq!(freed, Some(0));
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert!(detail.contains("changed since the scan"), "{detail}");
+        assert_eq!(freed, None);
         f.assert_intact(".bun/install/cache/fresh.bin", b"fresh");
 
         // Case C: parent component `.bun/install` swapped.
@@ -1476,9 +1482,9 @@ mod tests {
         f.write(".bun/install/cache/fresh.bin", b"fresh-parent");
         let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
         let (outcome, freed, detail) = item_event(&events, "bun");
-        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
-        assert!(detail.contains("changed during cleanup"), "{detail}");
-        assert_eq!(freed, Some(0));
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert!(detail.contains("changed since the scan"), "{detail}");
+        assert_eq!(freed, None);
         f.assert_intact(".bun/install/cache/fresh.bin", b"fresh-parent");
     }
 
@@ -1551,7 +1557,7 @@ mod tests {
 
         let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
         let (outcome, freed, detail) = item_event(&events, "bun");
-        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert_eq!(outcome, CleanOutcome::NeedsElevation, "{detail}");
         assert!(detail.contains("needs admin"), "{detail}");
         assert_eq!(freed, Some(want_freed));
         f.assert_gone(".bun/install/cache/a.bin");
@@ -1583,7 +1589,7 @@ mod tests {
 
         let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
         let (outcome, freed, detail) = item_event(&events, "bun");
-        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert_eq!(outcome, CleanOutcome::NeedsElevation, "{detail}");
         assert!(detail.contains("an unknown size still held"), "{detail}");
         assert_eq!(freed, Some(want_freed));
         f.assert_gone(".bun/install/cache/a.bin");
@@ -1608,16 +1614,18 @@ mod tests {
             .iter()
             .map(|path| (path.clone(), allocated_of(path)))
             .collect();
-        let npx_file = f.write(".npm/_npx/tool.js", b"console.log(1);");
+        let cargo_file = f.write(".cargo/registry/cache/crate.crate", b"crate-bytes");
 
-        let snapshot = f.scan(&["bun", "npx"]);
+        let snapshot = f.scan(&["bun", "cargo"]);
+        assert_eq!(snapshot.items()[0].info.id, "bun");
+        assert_eq!(snapshot.items()[1].info.id, "cargo");
 
         // Pre-cancelled run touches nothing.
         let precancel = CancellationToken::default();
         precancel.cancel();
         let (res, _) = f.clean_with(
             &snapshot,
-            Selection::Ids(vec!["bun".to_owned(), "npx".to_owned()]),
+            Selection::Ids(vec!["bun".to_owned(), "cargo".to_owned()]),
             Confirmation::Confirmed,
             &precancel,
             |_| {},
@@ -1630,14 +1638,14 @@ mod tests {
                 path.display()
             );
         }
-        assert!(npx_file.exists());
+        assert!(cargo_file.exists());
 
         // Cancel on first CleanProgress inside `bun`: exact partial freed bytes,
-        // and later item `npx` stays untouched.
+        // and later item `cargo` stays untouched.
         let token = CancellationToken::default();
         let (res, events) = f.clean_with(
             &snapshot,
-            Selection::Ids(vec!["bun".to_owned(), "npx".to_owned()]),
+            Selection::Ids(vec!["bun".to_owned(), "cargo".to_owned()]),
             Confirmation::Confirmed,
             &token,
             |event| {
@@ -1658,10 +1666,10 @@ mod tests {
         assert_eq!(bun_freed, Some(removed_allocated));
         assert!(allocated.iter().any(|(path, _)| path.exists()));
 
-        let (npx_outcome, npx_freed, npx_detail) = item_event(&events, "npx");
-        assert_eq!(npx_outcome, CleanOutcome::Cancelled, "{npx_detail}");
-        assert_eq!(npx_freed, None);
-        f.assert_intact(".npm/_npx/tool.js", b"console.log(1);");
+        let (cargo_outcome, cargo_freed, cargo_detail) = item_event(&events, "cargo");
+        assert_eq!(cargo_outcome, CleanOutcome::Cancelled, "{cargo_detail}");
+        assert_eq!(cargo_freed, None);
+        f.assert_intact(".cargo/registry/cache/crate.crate", b"crate-bytes");
     }
 
     #[test]
@@ -1738,7 +1746,8 @@ mod tests {
 
         let snapshot = f.scan(&["bun"]);
         assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
-        assert_eq!(snapshot.items()[0].totals.entries, 1);
+        assert_eq!(snapshot.items()[0].totals.entries, 2);
+        assert_eq!(snapshot.items()[0].totals.allocated_bytes, Some(want_freed));
 
         let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
         let (outcome, freed, detail) = item_event(&events, "bun");
@@ -1943,7 +1952,7 @@ mod tests {
 
         assert_eq!(result.items.len(), 1);
         let (outcome, freed, detail) = item_event(&events, "bun");
-        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert_eq!(outcome, CleanOutcome::NeedsElevation, "{detail}");
         assert_eq!(freed, Some(want_freed));
         assert!(detail.contains("needs admin"), "{detail}");
         assert!(detail.contains("protected or skipped"), "{detail}");
