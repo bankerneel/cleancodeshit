@@ -933,7 +933,7 @@ Var CCSChainRoot
   StrCpy $CCSChainPrefix ""
   StrCpy $CCSChainRoot "1"
   StrLen $CCSChainLen $CCSChainPath
-  IntOp $CCSChainIndex 0
+  StrCpy $CCSChainIndex "0"
   ${While} $CCSChainIndex <= $CCSChainLen
     StrCpy $CCSChainChar $CCSChainPath 1 $CCSChainIndex
     ${If} $CCSChainChar == "\\"
