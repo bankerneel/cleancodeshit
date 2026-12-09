@@ -3,6 +3,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::*;
+use crate::log::private_base;
+
+/// The account that every Windows install has and that is never trusted here:
+/// BUILTIN\Users.
+const USERS: &str = "S-1-5-32-545";
 
 /// A junction needs no administrator rights, unlike a symbolic link.
 fn junction(link: &Path, target: &Path) {
@@ -15,8 +20,27 @@ fn junction(link: &Path, target: &Path) {
     assert!(made.status.success(), "{made:?}");
 }
 
-fn logs_in(root: &Path) -> PathBuf {
-    root.join("cleancodeshit").join("logs")
+fn icacls(path: &Path, args: &[&str]) {
+    let done = Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+fn grant_users(path: &Path, rights: &str) {
+    icacls(path, &["/grant", &format!("*{USERS}:{rights}")]);
+}
+
+/// Open below `base`, which is a clean folder this test made: the checks start
+/// there, so what the machine's own temp folders grant does not matter.
+fn open_in(base: &Path, path: &Path) -> io::Result<PrivateDir> {
+    PrivateDir::open_checked(path, 2, Some(base))
+}
+
+fn logs_in(base: &Path) -> PathBuf {
+    base.join("cleancodeshit").join("logs")
 }
 
 /// The accounts that an allow entry names, and whether the entry was inherited.
@@ -76,11 +100,41 @@ fn allowed(handle: &OwnedHandle) -> Vec<(String, bool)> {
     found
 }
 
+/// Whether a folder's access list is protected from its parent's.
+fn is_protected(handle: &OwnedHandle) -> bool {
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: the handle is a live folder handle opened with READ_CONTROL; the
+    // descriptor is freed by the guard.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _guard = Descriptor(descriptor);
+    assert_eq!(status, ERROR_SUCCESS);
+    let mut control = 0_u16;
+    let mut revision = 0_u32;
+    // SAFETY: the descriptor is live and both outputs are live integers.
+    assert_ne!(
+        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) },
+        0
+    );
+    control & SE_DACL_PROTECTED != 0
+}
+
 #[test]
 fn missing_tail_folders_are_created_with_a_private_protected_access_list() {
     let root = tempfile::tempdir().unwrap();
-    let logs = logs_in(root.path());
-    let dir = PrivateDir::open(&logs, 2).unwrap();
+    let base = private_base(root.path());
+    let logs = logs_in(&base);
+    let dir = open_in(&base, &logs).unwrap();
     assert!(logs.is_dir());
     let account = Account::current().unwrap();
     let mut expected = vec![
@@ -95,13 +149,14 @@ fn missing_tail_folders_are_created_with_a_private_protected_access_list() {
             entries.iter().all(|(_, inherited)| !inherited),
             "nothing is inherited: {entries:?}"
         );
+        assert!(is_protected(handle));
         let mut sids: Vec<String> = entries.into_iter().map(|(sid, _)| sid).collect();
         sids.sort();
         sids.dedup();
         assert_eq!(sids, expected);
     }
     // A folder this module made passes its own checks the next time.
-    PrivateDir::open(&logs, 2).unwrap();
+    open_in(&base, &logs).unwrap();
 }
 
 #[test]
@@ -116,15 +171,33 @@ fn paths_that_are_not_absolute_local_drive_paths_are_refused() {
         r"C:\a\..\logs",
         r"C:\",
     ] {
-        let error = PrivateDir::open(Path::new(path), 2).err().unwrap();
+        let error = PrivateDir::open_checked(Path::new(path), 2, None)
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path}");
     }
 }
 
 #[test]
+fn the_trusted_folder_must_be_the_log_folder_or_above_it() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let other = root.path().join("other");
+    fs::create_dir(&other).unwrap();
+    for anchor in [other.as_path(), &logs_in(&base).join("deeper")] {
+        let error = PrivateDir::open_checked(&logs_in(&base), 2, Some(anchor))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{anchor:?}");
+    }
+    assert!(!logs_in(&base).exists(), "nothing was created");
+}
+
+#[test]
 fn file_names_must_be_one_plain_component() {
     let root = tempfile::tempdir().unwrap();
-    let dir = PrivateDir::open(&logs_in(root.path()), 2).unwrap();
+    let base = private_base(root.path());
+    let dir = open_in(&base, &logs_in(&base)).unwrap();
     for name in [
         "", ".", "..", "a\\b", "a/b", "a:b", "a*", "x.", "x ", "a\nb",
     ] {
@@ -137,9 +210,10 @@ fn file_names_must_be_one_plain_component() {
 #[test]
 fn creating_a_file_never_opens_or_follows_what_already_has_that_name() {
     let root = tempfile::tempdir().unwrap();
-    let logs = logs_in(root.path());
-    let dir = PrivateDir::open(&logs, 2).unwrap();
-    let target = root.path().join("target");
+    let base = private_base(root.path());
+    let logs = logs_in(&base);
+    let dir = open_in(&base, &logs).unwrap();
+    let target = base.join("target");
     fs::create_dir(&target).unwrap();
     junction(&logs.join("taken"), &target);
     fs::write(logs.join("file"), "first").unwrap();
@@ -156,9 +230,10 @@ fn creating_a_file_never_opens_or_follows_what_already_has_that_name() {
 #[test]
 fn the_listing_marks_only_plain_files_as_removable() {
     let root = tempfile::tempdir().unwrap();
-    let logs = logs_in(root.path());
-    let dir = PrivateDir::open(&logs, 2).unwrap();
-    let target = root.path().join("target");
+    let base = private_base(root.path());
+    let logs = logs_in(&base);
+    let dir = open_in(&base, &logs).unwrap();
+    let target = base.join("target");
     fs::create_dir(&target).unwrap();
     junction(&logs.join("link"), &target);
     fs::create_dir(logs.join("folder")).unwrap();
@@ -179,9 +254,10 @@ fn the_listing_marks_only_plain_files_as_removable() {
 #[test]
 fn only_plain_files_are_removed_and_never_a_link_or_a_folder() {
     let root = tempfile::tempdir().unwrap();
-    let logs = logs_in(root.path());
-    let dir = PrivateDir::open(&logs, 2).unwrap();
-    let target = root.path().join("target");
+    let base = private_base(root.path());
+    let logs = logs_in(&base);
+    let dir = open_in(&base, &logs).unwrap();
+    let target = base.join("target");
     fs::create_dir(&target).unwrap();
     fs::write(target.join("inside"), "keep").unwrap();
     junction(&logs.join("link"), &target);
@@ -201,13 +277,85 @@ fn only_plain_files_are_removed_and_never_a_link_or_a_folder() {
 #[test]
 fn a_held_folder_cannot_be_renamed_while_the_log_is_open() {
     let root = tempfile::tempdir().unwrap();
-    let logs = logs_in(root.path());
-    let dir = PrivateDir::open(&logs, 2).unwrap();
-    assert!(fs::rename(&logs, root.path().join("moved")).is_err());
-    assert!(fs::rename(root.path().join("cleancodeshit"), root.path().join("moved")).is_err());
+    let base = private_base(root.path());
+    let logs = logs_in(&base);
+    let dir = open_in(&base, &logs).unwrap();
+    assert!(fs::rename(&logs, base.join("moved")).is_err());
+    assert!(fs::rename(base.join("cleancodeshit"), base.join("moved")).is_err());
     assert!(logs.is_dir());
     drop(dir);
-    fs::rename(&logs, root.path().join("moved")).unwrap();
+    fs::rename(&logs, base.join("moved")).unwrap();
+}
+
+#[test]
+fn an_ancestor_that_another_account_can_replace_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let mid = base.join("mid");
+    fs::create_dir(&mid).unwrap();
+    grant_users(&mid, "(OI)(CI)M");
+    let logs = logs_in(&mid);
+    let error = open_in(&base, &logs).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    let text = error.to_string();
+    assert!(text.contains("another account"), "{text}");
+    assert!(text.contains(USERS), "{text}");
+    assert!(!mid.join("cleancodeshit").exists(), "nothing was created");
+}
+
+#[test]
+fn an_ancestor_that_others_can_only_add_names_to_is_allowed() {
+    // A drive root lets every signed-in account add a folder. That cannot
+    // replace anything, so it must not refuse every install.
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let mid = base.join("mid");
+    fs::create_dir(&mid).unwrap();
+    grant_users(&mid, "(AD)");
+    open_in(&base, &logs_in(&mid)).unwrap();
+}
+
+#[test]
+fn an_entry_that_only_passes_down_is_ignored_and_new_folders_do_not_inherit_it() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let mid = base.join("mid");
+    fs::create_dir(&mid).unwrap();
+    grant_users(&mid, "(OI)(CI)(IO)M");
+    let dir = open_in(&base, &logs_in(&mid)).unwrap();
+    for handle in [&dir.handle, dir._ancestors.last().unwrap()] {
+        let sids: Vec<String> = allowed(handle).into_iter().map(|(sid, _)| sid).collect();
+        assert!(!sids.iter().any(|sid| sid == USERS), "{sids:?}");
+    }
+}
+
+#[test]
+fn an_existing_folder_the_log_owns_is_given_a_protected_access_list() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let logs = logs_in(&base);
+    fs::create_dir_all(&logs).unwrap();
+    // Read access for Users is inherited-looking and explicit here: it is not
+    // one of the accounts the log trusts, and it does not let anyone change
+    // anything, so the folder is accepted and then given a protected list.
+    grant_users(&base.join("cleancodeshit"), "(OI)(CI)R");
+    let dir = open_in(&base, &logs).unwrap();
+    for handle in [&dir.handle, dir._ancestors.last().unwrap()] {
+        assert!(is_protected(handle));
+        let sids: Vec<String> = allowed(handle).into_iter().map(|(sid, _)| sid).collect();
+        assert!(!sids.iter().any(|sid| sid == USERS), "{sids:?}");
+    }
+}
+
+#[test]
+fn a_log_folder_that_others_can_add_to_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let logs = logs_in(&base);
+    drop(open_in(&base, &logs).unwrap());
+    grant_users(&logs, "(AD)");
+    let error = open_in(&base, &logs).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
 }
 
 /// One listing record: next offset, attributes and a name.

@@ -42,6 +42,8 @@ pub struct Deleting(());
 impl Deleting {
     pub fn begin() -> Self {
         DELETING.store(true, Ordering::SeqCst);
+        #[cfg(test)]
+        DEPTH.with(|depth| depth.set(depth.get() + 1));
         Self(())
     }
 }
@@ -49,7 +51,22 @@ impl Deleting {
 impl Drop for Deleting {
     fn drop(&mut self) {
         DELETING.store(false, Ordering::SeqCst);
+        #[cfg(test)]
+        DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many removal guards this test thread holds. The flag above is shared
+    /// by every test, so tests read this instead.
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many removal guards the current test thread holds.
+#[cfg(test)]
+pub fn deleting_depth() -> u32 {
+    DEPTH.with(std::cell::Cell::get)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

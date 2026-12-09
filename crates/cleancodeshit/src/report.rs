@@ -241,6 +241,8 @@ pub struct Facts<'a> {
     pub space_before: Option<VolumeSpace>,
     pub space_after: Option<VolumeSpace>,
     pub log_path: Option<&'a std::path::Path>,
+    /// What to say about the log when there is none, or it is incomplete.
+    pub log_note: Option<&'a str>,
 }
 
 /// The result table, the totals and what to do about anything left over.
@@ -375,6 +377,9 @@ pub fn print_report(ui: &mut Ui<'_>, facts: &Facts<'_>) {
         ui.note(
             "This version never asks for administrator rights. The desktop app or an elevated retry will come in a later preview.",
         );
+    }
+    if let Some(note) = facts.log_note {
+        ui.warn(note);
     }
     if let Some(path) = facts.log_path {
         ui.note(&format!("Log: {}", sanitize(&path.to_string_lossy())));

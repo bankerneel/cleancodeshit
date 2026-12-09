@@ -6,12 +6,14 @@
 //! holds a path, a file name, a user name or the text of an error, because
 //! those can name things the person did not ask to record.
 //!
-//! On Windows the log folder is never reached by name. It is opened through
-//! verified handles with links refused and its owner and access list checked,
-//! and the log file is created, and old logs are pruned, through that handle.
-//! If the folder cannot be shown safe the run goes on without a log.
+//! On Windows every folder from the drive root down to the log folder is
+//! checked before anything is written: links are refused, and no other account
+//! may replace a folder on the way or add to the folders the log owns. The log
+//! file is created, and old logs are pruned, through the opened folder. If the
+//! folder cannot be shown safe, or the first lines cannot be written, the run
+//! goes on without a log and says so. A write that fails later leaves a log
+//! that is marked incomplete.
 
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,9 +31,21 @@ const SUFFIX_LEN: usize = 6;
 #[cfg(windows)]
 const PRIVATE_TAIL: usize = 2;
 
+/// How the log of a run stands.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogState {
+    /// Every line was written.
+    Complete,
+    /// A write failed, so the file does not hold the whole run.
+    Incomplete,
+    /// There is no log for this run.
+    Missing,
+}
+
 pub struct RunLog {
-    file: Option<File>,
+    sink: Option<Box<dyn Write>>,
     path: Option<PathBuf>,
+    incomplete: bool,
 }
 
 impl RunLog {
@@ -39,19 +53,24 @@ impl RunLog {
     /// used safely.
     pub fn disabled() -> Self {
         Self {
-            file: None,
+            sink: None,
             path: None,
+            incomplete: false,
         }
     }
 
     /// Create a new log in `dir`, then prune old ones. The file is created
-    /// with create-new semantics through the verified folder, so an existing
-    /// file or link of that name is never opened or followed.
-    pub fn create(dir: &Path, version: &str, now: SystemTime) -> io::Result<Self> {
-        #[cfg(windows)]
-        let folder = Folder::open(dir, PRIVATE_TAIL)?;
-        #[cfg(not(windows))]
-        let folder = Folder::open(dir)?;
+    /// with create-new semantics through the checked folder, so an existing
+    /// file or link of that name is never opened or followed. `trust_from` is
+    /// for tests only: on Windows the access checks start there instead of at
+    /// the drive root.
+    pub fn create(
+        dir: &Path,
+        trust_from: Option<&Path>,
+        version: &str,
+        now: SystemTime,
+    ) -> io::Result<Self> {
+        let folder = open_folder(dir, trust_from)?;
         let stamp = stamp(now);
         let seed = now
             .duration_since(UNIX_EPOCH)
@@ -62,19 +81,14 @@ impl RunLog {
             let name = format!("{PREFIX}{stamp}.{}", suffix(seed.wrapping_add(attempt)));
             match folder.create_new_file(&name) {
                 Ok(file) => {
-                    let mut log = Self {
-                        file: Some(file),
-                        path: Some(dir.join(&name)),
+                    let log = match Self::start(Box::new(file), dir.join(&name), version, now) {
+                        Ok(log) => log,
+                        Err(error) => {
+                            // A log whose first lines cannot be written is of no use.
+                            let _ = folder.remove_plain_file(&name);
+                            return Err(error);
+                        }
                     };
-                    log.line(&format!(
-                        "cleancodeshit {version} run at {} UTC",
-                        stamp_text(now)
-                    ));
-                    log.line(&format!(
-                        "{} {}",
-                        std::env::consts::OS,
-                        std::env::consts::ARCH
-                    ));
                     // Pruning is best effort and never touches this file.
                     prune(&folder, &name);
                     return Ok(log);
@@ -86,17 +100,75 @@ impl RunLog {
         Err(last_error)
     }
 
+    /// Wrap an open sink and write the header. A header that cannot be written
+    /// is an error, so a run starts without a log rather than with an empty one.
+    fn start(
+        sink: Box<dyn Write>,
+        path: PathBuf,
+        version: &str,
+        now: SystemTime,
+    ) -> io::Result<Self> {
+        let mut log = Self {
+            sink: Some(sink),
+            path: Some(path),
+            incomplete: false,
+        };
+        log.write_line(&format!(
+            "cleancodeshit {version} run at {} UTC",
+            stamp_text(now)
+        ))?;
+        log.write_line(&format!(
+            "{} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))?;
+        Ok(log)
+    }
+
+    fn write_line(&mut self, text: &str) -> io::Result<()> {
+        match &mut self.sink {
+            Some(sink) => {
+                writeln!(sink, "{text}")?;
+                sink.flush()
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Where the log is, or `None` when this run has no log.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
-    /// Append one line. A failed write is ignored: the log must never stop a
-    /// cleanup that is already running.
-    pub fn line(&mut self, text: &str) {
-        if let Some(file) = &mut self.file {
-            let _ = writeln!(file, "{text}").and_then(|()| file.flush());
+    pub fn state(&self) -> LogState {
+        if self.path.is_none() {
+            LogState::Missing
+        } else if self.incomplete {
+            LogState::Incomplete
+        } else {
+            LogState::Complete
         }
+    }
+
+    /// Append one line. A failed write never stops a cleanup that is already
+    /// running. It marks the log incomplete, and the report says so.
+    pub fn line(&mut self, text: &str) {
+        if self.sink.is_some() && self.write_line(text).is_err() {
+            self.incomplete = true;
+            self.sink = None;
+        }
+    }
+}
+
+fn open_folder(dir: &Path, trust_from: Option<&Path>) -> io::Result<Folder> {
+    #[cfg(windows)]
+    {
+        Folder::open_checked(dir, PRIVATE_TAIL, trust_from)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = trust_from;
+        Folder::open(dir)
     }
 }
 
@@ -237,6 +309,23 @@ fn stamp_text(now: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
+/// A clean folder for a test to work in. On Windows it is made private, and
+/// the access checks of the log folder start there, so what the machine's own
+/// temp folders grant does not decide a test.
+#[cfg(test)]
+pub(crate) fn private_base(root: &Path) -> PathBuf {
+    let base = root.join("base");
+    #[cfg(windows)]
+    {
+        assert!(crate::private_dir::PrivateDir::open_checked(&base, 1, Some(&base)).is_ok());
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::create_dir(&base).unwrap();
+    }
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -248,9 +337,9 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
-    /// `<root>/cleancodeshit/logs`, the shape of the real log folder.
-    fn logs_in(root: &Path) -> PathBuf {
-        root.join("cleancodeshit").join("logs")
+    /// `<base>/cleancodeshit/logs`, the shape of the real log folder.
+    fn logs_in(base: &Path) -> PathBuf {
+        base.join("cleancodeshit").join("logs")
     }
 
     #[test]
@@ -283,10 +372,17 @@ mod tests {
     #[test]
     fn a_log_holds_ids_and_numbers_and_names_no_path_or_user() {
         let root = tempfile::tempdir().unwrap();
-        let mut log =
-            RunLog::create(&logs_in(root.path()), "2.0.0-alpha.1", at(1_700_000_000)).unwrap();
+        let base = private_base(root.path());
+        let mut log = RunLog::create(
+            &logs_in(&base),
+            Some(&base),
+            "2.0.0-alpha.1",
+            at(1_700_000_000),
+        )
+        .unwrap();
         log.line("===== Bun install cache (bun) =====");
         log.line("cleaned: freed 12288 bytes");
+        assert_eq!(log.state(), LogState::Complete);
         let path = log.path().unwrap().to_path_buf();
         drop(log);
         let text = fs::read_to_string(&path).unwrap();
@@ -302,9 +398,10 @@ mod tests {
     #[test]
     fn two_logs_in_the_same_second_get_different_files() {
         let root = tempfile::tempdir().unwrap();
-        let logs = logs_in(root.path());
-        let first = RunLog::create(&logs, "1", at(1_700_000_000)).unwrap();
-        let second = RunLog::create(&logs, "1", at(1_700_000_000)).unwrap();
+        let base = private_base(root.path());
+        let logs = logs_in(&base);
+        let first = RunLog::create(&logs, Some(&base), "1", at(1_700_000_000)).unwrap();
+        let second = RunLog::create(&logs, Some(&base), "1", at(1_700_000_000)).unwrap();
         assert_ne!(first.path(), second.path());
     }
 
@@ -313,14 +410,66 @@ mod tests {
         let mut log = RunLog::disabled();
         log.line("nothing is written anywhere");
         assert!(log.path().is_none());
+        assert_eq!(log.state(), LogState::Missing);
+    }
+
+    /// A sink that accepts some bytes and then fails, like a full disk.
+    struct Failing {
+        room: usize,
+    }
+
+    impl Write for Failing {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if self.room < buffer.len() {
+                return Err(io::Error::other("the disk is full"));
+            }
+            self.room -= buffer.len();
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_header_that_cannot_be_written_means_no_log() {
+        for room in [0, 10] {
+            let started = RunLog::start(
+                Box::new(Failing { room }),
+                PathBuf::from("run.log"),
+                "2.0.0-alpha.1",
+                at(1_700_000_000),
+            );
+            assert!(started.is_err(), "room {room}");
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_later_marks_the_log_incomplete() {
+        let mut log = RunLog::start(
+            Box::new(Failing { room: 4096 }),
+            PathBuf::from("run.log"),
+            "2.0.0-alpha.1",
+            at(1_700_000_000),
+        )
+        .unwrap();
+        assert_eq!(log.state(), LogState::Complete);
+        log.line(&"x".repeat(8192));
+        assert_eq!(log.state(), LogState::Incomplete);
+        // Further lines are dropped quietly and the cleanup is not stopped.
+        log.line("more");
+        assert_eq!(log.state(), LogState::Incomplete);
+        assert!(log.path().is_some());
     }
 
     #[test]
     fn only_the_newest_twenty_of_our_own_logs_are_kept() {
         let root = tempfile::tempdir().unwrap();
-        let logs = logs_in(root.path());
+        let base = private_base(root.path());
+        let logs = logs_in(&base);
         // The first log makes the folder, which is private on Windows.
-        drop(RunLog::create(&logs, "1", at(0)).unwrap());
+        drop(RunLog::create(&logs, Some(&base), "1", at(0)).unwrap());
         for index in 0..25 {
             let name = format!("cleancodeshit-20230101-0000{index:02}.aaaaa{}", index % 10);
             fs::write(logs.join(name), "old").unwrap();
@@ -329,7 +478,7 @@ mod tests {
         fs::write(logs.join("notes.txt"), "mine").unwrap();
         fs::write(logs.join("cleancodeshit-latest.log"), "mine").unwrap();
         fs::create_dir(logs.join("cleancodeshit-20230101-000000.dirdir")).unwrap();
-        let log = RunLog::create(&logs, "1", at(1_700_000_000)).unwrap();
+        let log = RunLog::create(&logs, Some(&base), "1", at(1_700_000_000)).unwrap();
         let mut ours: Vec<String> = fs::read_dir(&logs)
             .unwrap()
             .flatten()
@@ -377,8 +526,8 @@ mod windows_tests {
         assert!(made.status.success(), "{made:?}");
     }
 
-    fn victim(root: &Path, name: &str) -> (PathBuf, PathBuf) {
-        let dir = root.join(name);
+    fn victim(base: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let dir = base.join(name);
         fs::create_dir(&dir).unwrap();
         let file = dir.join("cleancodeshit-20230101-000000.aaaaaa");
         fs::write(&file, "victim").unwrap();
@@ -388,26 +537,28 @@ mod windows_tests {
     #[test]
     fn a_junction_in_place_of_the_logs_folder_is_refused_and_nothing_goes_through_it() {
         let root = tempfile::tempdir().unwrap();
-        let (victim_dir, victim_file) = victim(root.path(), "victim");
-        let base = root.path().join("cleancodeshit");
+        let base = private_base(root.path());
+        let (victim_dir, victim_file) = victim(&base, "victim");
+        let folder = base.join("cleancodeshit");
         // The first run makes a real folder, then the log folder is swapped.
-        drop(RunLog::create(&base.join("logs"), "1", at(1_700_000_000)).unwrap());
-        fs::remove_dir_all(base.join("logs")).unwrap();
-        junction(&base.join("logs"), &victim_dir);
-        let refused = RunLog::create(&base.join("logs"), "1", at(1_700_000_001));
+        drop(RunLog::create(&folder.join("logs"), Some(&base), "1", at(1_700_000_000)).unwrap());
+        fs::remove_dir_all(folder.join("logs")).unwrap();
+        junction(&folder.join("logs"), &victim_dir);
+        let refused = RunLog::create(&folder.join("logs"), Some(&base), "1", at(1_700_000_001));
         assert!(refused.is_err());
         assert_eq!(fs::read_to_string(&victim_file).unwrap(), "victim");
         assert_eq!(fs::read_dir(&victim_dir).unwrap().count(), 1);
-        fs::remove_dir(base.join("logs")).unwrap();
+        fs::remove_dir(folder.join("logs")).unwrap();
     }
 
     #[test]
     fn a_junction_in_place_of_the_cleancodeshit_folder_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let (victim_dir, victim_file) = victim(root.path(), "victim");
-        let base = root.path().join("cleancodeshit");
-        junction(&base, &victim_dir);
-        let refused = RunLog::create(&base.join("logs"), "1", at(1_700_000_000));
+        let base = private_base(root.path());
+        let (victim_dir, victim_file) = victim(&base, "victim");
+        let folder = base.join("cleancodeshit");
+        junction(&folder, &victim_dir);
+        let refused = RunLog::create(&folder.join("logs"), Some(&base), "1", at(1_700_000_000));
         assert!(refused.is_err());
         assert!(
             !victim_dir.join("logs").exists(),
@@ -415,17 +566,19 @@ mod windows_tests {
         );
         assert_eq!(fs::read_dir(&victim_dir).unwrap().count(), 1);
         assert_eq!(fs::read_to_string(&victim_file).unwrap(), "victim");
-        fs::remove_dir(&base).unwrap();
+        fs::remove_dir(&folder).unwrap();
     }
 
     #[test]
     fn a_junction_above_the_log_folder_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let (victim_dir, victim_file) = victim(root.path(), "victim");
-        let above = root.path().join("above");
+        let base = private_base(root.path());
+        let (victim_dir, victim_file) = victim(&base, "victim");
+        let above = base.join("above");
         junction(&above, &victim_dir);
         let refused = RunLog::create(
             &above.join("cleancodeshit").join("logs"),
+            Some(&base),
             "1",
             at(1_700_000_000),
         );
@@ -438,9 +591,10 @@ mod windows_tests {
     #[test]
     fn pruning_never_follows_or_removes_links_folders_or_other_files() {
         let root = tempfile::tempdir().unwrap();
-        let (victim_dir, victim_file) = victim(root.path(), "victim");
-        let logs = root.path().join("cleancodeshit").join("logs");
-        drop(RunLog::create(&logs, "1", at(0)).unwrap());
+        let base = private_base(root.path());
+        let (victim_dir, victim_file) = victim(&base, "victim");
+        let logs = base.join("cleancodeshit").join("logs");
+        drop(RunLog::create(&logs, Some(&base), "1", at(0)).unwrap());
         // A junction and a folder named like logs, older than all the others, and
         // enough real logs to force pruning.
         junction(
@@ -453,7 +607,7 @@ mod windows_tests {
             let name = format!("cleancodeshit-20230101-0000{index:02}.aaaaa{}", index % 10);
             fs::write(logs.join(name), "old").unwrap();
         }
-        let log = RunLog::create(&logs, "1", at(1_700_000_000)).unwrap();
+        let log = RunLog::create(&logs, Some(&base), "1", at(1_700_000_000)).unwrap();
         assert!(log.path().is_some_and(Path::exists));
         let link = logs.join("cleancodeshit-20000101-000000.bbbbbb");
         assert!(fs::symlink_metadata(&link).is_ok(), "the link was kept");
@@ -474,15 +628,16 @@ mod windows_tests {
     #[test]
     fn a_log_folder_that_other_accounts_can_write_to_is_refused() {
         let root = tempfile::tempdir().unwrap();
-        let logs = root.path().join("cleancodeshit").join("logs");
-        drop(RunLog::create(&logs, "1", at(1_700_000_000)).unwrap());
+        let base = private_base(root.path());
+        let logs = base.join("cleancodeshit").join("logs");
+        drop(RunLog::create(&logs, Some(&base), "1", at(1_700_000_000)).unwrap());
         let granted = Command::new("icacls")
             .arg(&logs)
             .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
             .output()
             .unwrap();
         assert!(granted.status.success(), "{granted:?}");
-        let refused = RunLog::create(&logs, "1", at(1_700_000_001));
+        let refused = RunLog::create(&logs, Some(&base), "1", at(1_700_000_001));
         let Err(error) = refused else {
             panic!("a folder that Users can modify must be refused");
         };
@@ -490,5 +645,26 @@ mod windows_tests {
         assert!(error.to_string().contains("another account"), "{error}");
         // Nothing new was written.
         assert_eq!(fs::read_dir(&logs).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_folder_above_that_another_account_can_replace_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let base = private_base(root.path());
+        let mid = base.join("mid");
+        fs::create_dir(&mid).unwrap();
+        let granted = Command::new("icacls")
+            .arg(&mid)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let logs = mid.join("cleancodeshit").join("logs");
+        let refused = RunLog::create(&logs, Some(&base), "1", at(1_700_000_000));
+        let Err(error) = refused else {
+            panic!("a folder above that Users can modify must be refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(!mid.join("cleancodeshit").exists());
     }
 }

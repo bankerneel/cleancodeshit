@@ -24,6 +24,8 @@ struct Calls {
     scans: usize,
     /// Each clean request: its run id, ids and the confirmation, as text.
     cleans: Vec<(String, Vec<String>, String)>,
+    /// How many removal guards were held at each disk space query.
+    disk_depths: Vec<u32>,
 }
 
 struct Fake {
@@ -75,6 +77,10 @@ impl Engine for Fake {
     }
 
     fn disk_space(&self) -> Option<VolumeSpace> {
+        self.calls
+            .borrow_mut()
+            .disk_depths
+            .push(crate::console::deleting_depth());
         self.space
     }
 
@@ -272,7 +278,12 @@ impl Outcome {
 
     /// The text of the only log file, or `None` when no log was written.
     fn log(&self) -> Option<String> {
-        let dir = self.logs.path().join("cleancodeshit").join("logs");
+        let dir = self
+            .logs
+            .path()
+            .join("base")
+            .join("cleancodeshit")
+            .join("logs");
         if !dir.exists() {
             return None;
         }
@@ -301,6 +312,7 @@ fn drive(setup: Setup, options: &Options) -> Outcome {
         }),
     };
     let logs = tempfile::tempdir().unwrap();
+    let base = crate::log::private_base(logs.path());
     let mut out = Vec::new();
     let mut err = Vec::new();
     let mut input = Lines(setup.input.into());
@@ -325,7 +337,8 @@ fn drive(setup: Setup, options: &Options) -> Outcome {
             stdin_is_terminal: setup.terminal,
             log_dir: setup
                 .log_dir
-                .then(|| logs.path().join("cleancodeshit").join("logs")),
+                .then(|| base.join("cleancodeshit").join("logs")),
+            log_anchor: Some(base.clone()),
             now: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
             run_id: "cli-1-2".to_owned(),
         };
@@ -986,8 +999,17 @@ fn a_cleanup_without_a_log_folder_says_so_once_and_still_runs() {
     );
     assert_eq!(run.code, EXIT_OK, "{}{}", run.out, run.err);
     assert_eq!(run.cleans().len(), 1);
-    assert_eq!(run.out.matches("No run log").count(), 1, "{}", run.out);
+    // One warning before anything is removed, and the summary says it again.
+    assert_eq!(run.out.matches("No run log:").count(), 1, "{}", run.out);
     assert!(run.out.contains("Cleaning continues without one."));
+    let warning = run.out.find("No run log:").unwrap();
+    let cleaning = run.out.find("Cleaning").unwrap();
+    assert!(warning < cleaning, "the warning comes first: {}", run.out);
+    assert!(
+        run.out.find("No run log was written.").unwrap() > cleaning,
+        "{}",
+        run.out
+    );
     assert!(!run.out.contains("Log: "), "{}", run.out);
     assert!(run.log().is_none());
 }
@@ -996,7 +1018,8 @@ fn a_cleanup_without_a_log_folder_says_so_once_and_still_runs() {
 fn a_log_folder_that_cannot_be_used_safely_is_skipped_with_one_warning() {
     // A file stands where the log folder must be, so it can never be opened.
     let logs = tempfile::tempdir().unwrap();
-    std::fs::write(logs.path().join("cleancodeshit"), "in the way").unwrap();
+    let base = crate::log::private_base(logs.path());
+    std::fs::write(base.join("cleancodeshit"), "in the way").unwrap();
     let calls = Rc::new(RefCell::new(Calls::default()));
     let engine = Fake {
         items: default_items(),
@@ -1026,7 +1049,8 @@ fn a_log_folder_that_cannot_be_used_safely_is_skipped_with_one_warning() {
             prog: "ccsh".to_owned(),
             version: "2.0.0-alpha.1".to_owned(),
             stdin_is_terminal: false,
-            log_dir: Some(logs.path().join("cleancodeshit").join("logs")),
+            log_dir: Some(base.join("cleancodeshit").join("logs")),
+            log_anchor: Some(base.clone()),
             now: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
             run_id: "cli-1-2".to_owned(),
         };
@@ -1035,8 +1059,35 @@ fn a_log_folder_that_cannot_be_used_safely_is_skipped_with_one_warning() {
     let out = String::from_utf8(out).unwrap();
     assert_eq!(code, EXIT_OK, "{out}");
     assert_eq!(calls.borrow().cleans.len(), 1);
-    assert_eq!(out.matches("No run log").count(), 1, "{out}");
+    assert_eq!(out.matches("No run log:").count(), 1, "{out}");
+    assert!(out.contains("No run log was written."), "{out}");
     assert!(!out.contains("Log: "), "{out}");
+}
+
+#[test]
+fn a_log_that_is_written_says_nothing_about_a_missing_log() {
+    let run = drive(Setup::default(), &options(&["--select", "bun", "--yes"]));
+    assert_eq!(run.code, EXIT_OK, "{}{}", run.out, run.err);
+    assert!(!run.out.contains("No run log"), "{}", run.out);
+    assert!(run.out.contains("Log: "), "{}", run.out);
+}
+
+#[test]
+fn ctrl_c_stays_cooperative_through_the_disk_space_query_and_the_summary() {
+    let run = drive(Setup::default(), &options(&["--select", "bun", "--yes"]));
+    assert_eq!(run.code, EXIT_OK, "{}{}", run.out, run.err);
+    let depths = run.calls.borrow().disk_depths.clone();
+    // The queries before the removal are made without the guard. The one after
+    // it, which comes before the summary is printed, is made with it held.
+    assert!(depths.len() >= 2, "{depths:?}");
+    let (last, earlier) = depths.split_last().unwrap();
+    assert!(earlier.iter().all(|depth| *depth == 0), "{depths:?}");
+    assert_eq!(*last, 1, "{depths:?}");
+    assert_eq!(
+        crate::console::deleting_depth(),
+        0,
+        "the guard is released when the run returns"
+    );
 }
 
 #[test]

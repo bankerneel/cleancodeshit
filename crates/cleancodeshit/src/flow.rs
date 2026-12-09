@@ -14,7 +14,7 @@ use ccs_core::run::{CancellationToken, CleanOutcome, Confirmation, Event, RunErr
 use crate::args::{Mode, Options};
 use crate::console::Deleting;
 use crate::engine::{Engine, Scanned};
-use crate::log::RunLog;
+use crate::log::{LogState, RunLog};
 use crate::model::Listing;
 use crate::report::{self, Collector, Facts, ItemResult};
 use crate::select;
@@ -56,6 +56,9 @@ pub struct Context<'a> {
     pub version: String,
     pub stdin_is_terminal: bool,
     pub log_dir: Option<PathBuf>,
+    /// For tests: where the access checks of the log folder start. Always `None`
+    /// in a real run, which checks from the drive root.
+    pub log_anchor: Option<PathBuf>,
     pub now: SystemTime,
     /// Letters, digits and hyphens only. The clean uses `{run_id}-clean`.
     pub run_id: String,
@@ -329,9 +332,10 @@ fn clean_phase(
     let mut collector = Collector::default();
     let mut item_started = Instant::now();
     let clean_id = format!("{}-clean", cx.run_id);
-    // While items are removed a further Ctrl+C only asks again, so this function
-    // always reaches the summary below.
-    let removing = Deleting::begin();
+    // While items are removed a further Ctrl+C only asks again. The guard stays
+    // until this function returns, so that holds through the disk space query,
+    // the summary and the last line of the log, and the summary is always shown.
+    let _removing = Deleting::begin();
     let outcome = {
         let ui = &mut cx.ui;
         scan.clean(
@@ -378,7 +382,6 @@ fn clean_phase(
             &cx.cancel,
         )
     };
-    drop(removing);
     cx.ui.clear_progress();
     cx.ui.show_cursor();
 
@@ -423,6 +426,7 @@ fn clean_phase(
             space_before,
             space_after,
             log_path: log.path(),
+            log_note: log_note(&log),
         },
     );
     let code = if cancelled {
@@ -436,6 +440,15 @@ fn clean_phase(
     code
 }
 
+/// What the report says when the log is missing or incomplete.
+fn log_note(log: &RunLog) -> Option<&'static str> {
+    match log.state() {
+        LogState::Complete => None,
+        LogState::Incomplete => Some("The run log is incomplete: a write to it failed."),
+        LogState::Missing => Some("No run log was written."),
+    }
+}
+
 /// The run log for this cleanup. When its folder cannot be shown safe, for
 /// example because a link stands in for it, the run goes on without a log and
 /// says so in one line. A log is never written somewhere that was not checked.
@@ -446,7 +459,7 @@ fn open_log(cx: &mut Context<'_>) -> RunLog {
         );
         return RunLog::disabled();
     };
-    match RunLog::create(dir, &cx.version, cx.now) {
+    match RunLog::create(dir, cx.log_anchor.as_deref(), &cx.version, cx.now) {
         Ok(log) => log,
         Err(error) => {
             cx.ui.warn(&format!(

@@ -42,15 +42,16 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
     CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
-    GetLengthSid, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, TOKEN_OWNER,
-    TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
-    WinCreatorOwnerSid, WinLocalSystemSid,
+    GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
+    INHERIT_ONLY_ACE, IsValidSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY,
@@ -59,7 +60,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileAttributeTagInfo, FileDispositionInfo,
     FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
-    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -67,11 +68,16 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_DONT_REPARSE: u32 = 0x1000;
 
-/// Rights that let an account change what a folder holds or who may: add file,
-/// add folder, delete child, delete, change permissions, take ownership, and
-/// the generic write and all bits.
-const WRITE_MASK: u32 =
-    0x2 | 0x4 | 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
+/// Rights that let an account swap a folder or what it holds: delete child,
+/// delete, change permissions, take ownership, and the generic write and all
+/// bits. Another account with any of them on a folder on the way to the log can
+/// replace what comes after it.
+const REPLACE_MASK: u32 = 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
+
+/// For a folder the log is written into: the same, plus add file and add folder.
+/// An entry that only adds names to a folder above (a drive root lets every
+/// signed-in account add a folder) cannot replace anything and is allowed there.
+const CONTENT_MASK: u32 = REPLACE_MASK | 0x2 | 0x4;
 
 /// `ACCESS_ALLOWED_ACE_TYPE`, `ACCESS_ALLOWED_OBJECT_ACE_TYPE` and
 /// `ACCESS_ALLOWED_CALLBACK_ACE_TYPE`.
@@ -79,9 +85,7 @@ const ALLOWED_ACE: u8 = 0;
 const ALLOWED_OBJECT_ACE: u8 = 5;
 const ALLOWED_CALLBACK_ACE: u8 = 9;
 
-/// The owner of a log folder may be this account, its token's default owner
-/// (Administrators when elevated), SYSTEM or Administrators. Write access may
-/// also belong to CREATOR OWNER and TrustedInstaller.
+/// TrustedInstaller owns and may change many system folders.
 const TRUSTED_INSTALLER_SID: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
@@ -181,11 +185,15 @@ impl Sid {
     }
 }
 
-/// Accounts allowed to own a folder, and to hold write access to it.
+/// The accounts the log relies on. `principals` may own and change the folders
+/// on the way: this account, SYSTEM, Administrators and TrustedInstaller. The
+/// folders the log makes and writes into (`ours`) must belong to this account,
+/// or to the owner its token gives new objects, which is Administrators when
+/// elevated.
 struct Account {
     user: Sid,
-    owners: Vec<Sid>,
-    writers: Vec<Sid>,
+    principals: Vec<Sid>,
+    ours: Vec<Sid>,
 }
 
 impl Account {
@@ -200,34 +208,30 @@ impl Account {
         let default_owner = token_sid(&token, TokenOwner)?;
         let system = Sid::well_known(WinLocalSystemSid)?;
         let administrators = Sid::well_known(WinBuiltinAdministratorsSid)?;
-        let creator = Sid::well_known(WinCreatorOwnerSid)?;
         let installer = Sid::from_text(TRUSTED_INSTALLER_SID)?;
-        let owners = vec![
-            copy_of(&user)?,
-            default_owner,
-            copy_of(&system)?,
-            copy_of(&administrators)?,
-        ];
-        let writers = vec![
-            copy_of(&user)?,
-            copy_of(&system)?,
-            copy_of(&administrators)?,
-            creator,
-            installer,
-        ];
+        let ours = vec![copy_of(&user)?, default_owner];
+        let principals = vec![copy_of(&user)?, system, administrators, installer];
         Ok(Self {
             user,
-            owners,
-            writers,
+            principals,
+            ours,
         })
     }
 
-    fn owns(&self, sid: PSID) -> bool {
-        self.owners.iter().any(|trusted| trusted.matches(sid))
+    /// Whether `sid` may own a folder in this role.
+    fn may_own(&self, sid: PSID, role: Role) -> bool {
+        let owners = if role == Role::Ours {
+            &self.ours
+        } else {
+            &self.principals
+        };
+        owners.iter().any(|trusted| trusted.matches(sid))
     }
 
-    fn may_write(&self, sid: PSID) -> bool {
-        self.writers.iter().any(|trusted| trusted.matches(sid))
+    /// Whether `sid` is one of the accounts that may change what the log
+    /// relies on.
+    fn is_principal(&self, sid: PSID) -> bool {
+        self.principals.iter().any(|trusted| trusted.matches(sid))
     }
 
     /// An access list for this account, SYSTEM and Administrators only, that is
@@ -410,9 +414,34 @@ fn require_directory(handle: &OwnedHandle, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The folder belongs to this account, SYSTEM or Administrators and no one
-/// else can change what it holds.
-fn require_trusted(handle: &OwnedHandle, name: &str, account: &Account) -> io::Result<()> {
+/// How much a folder on the way to the log has to be trusted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Above where the checks start. Only reparse points are refused.
+    Above,
+    /// A folder on the way. It must not let another account replace it or what
+    /// it holds.
+    Ancestor,
+    /// A folder the log makes and writes into. Also no other account may add
+    /// to it, and it keeps a protected access list.
+    Ours,
+}
+
+/// What the check of a folder found.
+struct Safe {
+    /// The access list is protected and holds only trusted accounts.
+    private: bool,
+}
+
+/// The folder belongs to an account that may own it and no other account can
+/// replace it or what it holds. An entry that only passes down to what the
+/// folder holds does not apply to the folder itself.
+fn require_safe(
+    handle: &OwnedHandle,
+    name: &str,
+    account: &Account,
+    role: Role,
+) -> io::Result<Safe> {
     let mut owner: PSID = null_mut();
     let mut dacl: *mut ACL = null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
@@ -435,12 +464,18 @@ fn require_trusted(handle: &OwnedHandle, name: &str, account: &Account) -> io::R
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    if owner.is_null() || !account.owns(owner) {
+    if owner.is_null() || !account.may_own(owner, role) {
         return Err(refuse(format!("{name} belongs to another account")));
     }
     if dacl.is_null() {
         // A missing access list grants everyone everything.
         return Err(refuse(format!("{name} has no access list")));
+    }
+    let mut control = 0_u16;
+    let mut revision = 0_u32;
+    // SAFETY: the descriptor is live and both outputs are live integers.
+    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0 {
+        return Err(io::Error::last_os_error());
     }
     let mut information = ACL_SIZE_INFORMATION {
         AceCount: 0,
@@ -460,6 +495,12 @@ fn require_trusted(handle: &OwnedHandle, name: &str, account: &Account) -> io::R
     if queried == 0 {
         return Err(io::Error::last_os_error());
     }
+    let mask = if role == Role::Ours {
+        CONTENT_MASK
+    } else {
+        REPLACE_MASK
+    };
+    let mut only_trusted = true;
     for index in 0..information.AceCount {
         let mut entry: *mut c_void = null_mut();
         // SAFETY: the index is below the entry count and `entry` is a live
@@ -469,22 +510,31 @@ fn require_trusted(handle: &OwnedHandle, name: &str, account: &Account) -> io::R
         }
         // SAFETY: GetAce returned a pointer to an entry that begins with an
         // ACE_HEADER, inside the live descriptor.
-        let kind = unsafe { (*entry.cast::<ACE_HEADER>()).AceType };
-        match kind {
+        let header = unsafe { *entry.cast::<ACE_HEADER>() };
+        match header.AceType {
             ALLOWED_ACE | ALLOWED_CALLBACK_ACE => {
                 let allowed = entry.cast::<ACCESS_ALLOWED_ACE>();
                 // SAFETY: allow entries of these two kinds hold a mask and then
                 // a SID, as ACCESS_ALLOWED_ACE describes, inside the live
                 // descriptor.
-                let (mask, sid) = unsafe {
+                let (rights, sid) = unsafe {
                     (
                         (*allowed).Mask,
                         (&raw const (*allowed).SidStart).cast_mut().cast::<c_void>(),
                     )
                 };
-                if mask & WRITE_MASK != 0 && !account.may_write(sid) {
+                if account.is_principal(sid) {
+                    continue;
+                }
+                only_trusted = false;
+                let passes_down_only = u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0;
+                if rights & mask != 0 && !passes_down_only {
+                    // SAFETY: the SID lies inside the live descriptor.
+                    let who = unsafe { Sid::copy(sid) }
+                        .and_then(|sid| sid.text())
+                        .unwrap_or_else(|_| "an account".to_owned());
                     return Err(refuse(format!(
-                        "{name} lets another account change what it holds"
+                        "{name} lets another account ({who}) change or replace what it holds"
                     )));
                 }
             }
@@ -498,6 +548,44 @@ fn require_trusted(handle: &OwnedHandle, name: &str, account: &Account) -> io::R
             // Deny and audit entries cannot grant anything.
             _ => {}
         }
+    }
+    Ok(Safe {
+        private: only_trusted && control & SE_DACL_PROTECTED != 0,
+    })
+}
+
+/// Give a folder the log owns a protected access list for this account, SYSTEM
+/// and Administrators only. The handle needs `WRITE_DAC`, and the folder was
+/// already checked to belong to this account.
+fn protect(handle: &OwnedHandle, name: &str, account: &Account) -> io::Result<()> {
+    let descriptor = account.private_descriptor()?;
+    let mut present = 0_i32;
+    let mut defaulted = 0_i32;
+    let mut dacl: *mut ACL = null_mut();
+    // SAFETY: the descriptor is live and the outputs are live variables. The
+    // access list returned points into the descriptor.
+    let found =
+        unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted) };
+    if found == 0 || present == 0 || dacl.is_null() {
+        return Err(io::Error::other("could not build the access list"));
+    }
+    // SAFETY: the handle is a live folder handle opened with WRITE_DAC and the
+    // access list stays live until `descriptor` drops after this call.
+    let status = unsafe {
+        SetSecurityInfo(
+            handle.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(refuse(format!(
+            "{name} could not be given a protected access list (Windows error {status})"
+        )));
     }
     Ok(())
 }
@@ -569,7 +657,7 @@ fn open_root(drive: u8) -> io::Result<OwnedHandle> {
     let handle = unsafe {
         CreateFileW(
             root.as_ptr(),
-            FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             null(),
             OPEN_EXISTING,
@@ -597,24 +685,61 @@ pub struct PrivateDir {
 struct ListBuffer([u8; 16 * 1024]);
 
 impl PrivateDir {
-    /// Open `path`, creating what is missing. The last `tail` folders may be
-    /// created, must belong to this account, SYSTEM or Administrators, and must
-    /// not let anyone else write. Every folder above is only checked not to be
-    /// a link. Any link, foreign owner or open access list is refused.
-    pub fn open(path: &Path, tail: usize) -> io::Result<Self> {
+    /// Open `path`, creating what is missing, after checking every folder from
+    /// the drive root down. A link is refused anywhere. A folder on the way must
+    /// belong to this account, SYSTEM, Administrators or TrustedInstaller, and
+    /// must not let any other account delete it or what it holds, change its
+    /// permissions or take ownership. The last `tail` folders may be created,
+    /// also must not let another account add to them, and get a protected access
+    /// list for this account, SYSTEM and Administrators only. With every other
+    /// account unable to swap a folder, no folder has to be held for safety; the
+    /// handles are kept open only so the path is not looked up again.
+    ///
+    /// `trust_from` is for tests: when given, the access checks start at that
+    /// folder, which must be `path` or a folder above it, and the folders above
+    /// it are only checked not to be links. That way what the machine's own
+    /// profile and temp folders grant does not decide a test. A real run passes
+    /// `None` and checks from the drive root.
+    pub fn open_checked(path: &Path, tail: usize, trust_from: Option<&Path>) -> io::Result<Self> {
         let (drive, names) = split(path)?;
+        let first_checked = match trust_from {
+            None => None,
+            Some(anchor) => {
+                let (anchor_drive, anchor_names) = split(anchor)?;
+                let within = anchor_drive.eq_ignore_ascii_case(&drive)
+                    && anchor_names.len() <= names.len()
+                    && anchor_names
+                        .iter()
+                        .zip(&names)
+                        .all(|(above, below)| above.text.eq_ignore_ascii_case(&below.text));
+                if !within {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the trusted folder is not above the log folder",
+                    ));
+                }
+                Some(anchor_names.len() - 1)
+            }
+        };
         let account = Account::current()?;
         let mut current = open_root(drive)?;
+        if first_checked.is_none() {
+            require_safe(&current, "the drive root", &account, Role::Ancestor)?;
+        }
         let mut ancestors = Vec::with_capacity(names.len());
         let count = names.len();
         for (index, name) in names.iter().enumerate() {
             // Components left, this one included.
             let remaining = count - index;
-            let checked = remaining <= tail;
+            let role = if remaining <= tail {
+                Role::Ours
+            } else if first_checked.is_some_and(|first| index < first) {
+                Role::Above
+            } else {
+                Role::Ancestor
+            };
             let wants_add = remaining <= tail + 1;
-            let next = open_component(
-                &current, &name.text, &name.wide, checked, wants_add, &account,
-            )?;
+            let next = open_component(&current, &name.text, &name.wide, role, wants_add, &account)?;
             ancestors.push(current);
             current = next;
         }
@@ -705,22 +830,39 @@ impl PrivateDir {
     }
 }
 
+/// Check an opened folder for the role it plays, and protect it when it is one
+/// the log owns and its access list is not already private.
+fn vet(handle: &OwnedHandle, text: &str, account: &Account, role: Role) -> io::Result<()> {
+    require_directory(handle, text)?;
+    if role == Role::Above {
+        return Ok(());
+    }
+    let safe = require_safe(handle, text, account, role)?;
+    if role == Role::Ours && !safe.private {
+        protect(handle, text, account)?;
+    }
+    Ok(())
+}
+
 /// Open one folder below `parent`, or create it when it is missing.
 fn open_component(
     parent: &OwnedHandle,
     text: &str,
     wide: &[u16],
-    checked: bool,
+    role: Role,
     wants_add: bool,
     account: &Account,
 ) -> io::Result<OwnedHandle> {
     let read = FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL;
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    let rights = if wants_add {
-        read | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY
-    } else {
-        read
-    };
+    let mut rights = read;
+    if wants_add {
+        rights |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+    }
+    if role == Role::Ours {
+        // Needed to give a folder the log owns its protected access list.
+        rights |= WRITE_DAC;
+    }
     let parent = parent.as_raw_handle();
     let open = |access: u32| {
         nt_open(
@@ -734,21 +876,19 @@ fn open_component(
         )
     };
     let mut outcome = open(rights);
-    if matches!(outcome, Err(STATUS_ACCESS_DENIED)) && wants_add {
-        // The right to add is only needed to create. Opening what exists works
-        // without it, and creating will then fail with a clear error.
+    if matches!(outcome, Err(STATUS_ACCESS_DENIED)) && rights != read {
+        // The right to add, or to change the access list, is only needed to
+        // create or to protect. Opening what exists works without it, and doing
+        // either will then fail with a clear error.
         outcome = open(read);
     }
     match outcome {
         Ok(handle) => {
-            require_directory(&handle, text)?;
-            if checked {
-                require_trusted(&handle, text, account)?;
-            }
+            vet(&handle, text, account, role)?;
             Ok(handle)
         }
         Err(status)
-            if checked
+            if role == Role::Ours
                 && (status == STATUS_OBJECT_NAME_NOT_FOUND
                     || status == STATUS_OBJECT_PATH_NOT_FOUND) =>
         {
@@ -770,8 +910,7 @@ fn open_component(
                     // Someone else made it first. It is then an existing folder
                     // that has to pass every check.
                     let handle = open(rights).map_err(nt_error)?;
-                    require_directory(&handle, text)?;
-                    require_trusted(&handle, text, account)?;
+                    vet(&handle, text, account, role)?;
                     Ok(handle)
                 }
                 Err(status) => Err(nt_error(status)),

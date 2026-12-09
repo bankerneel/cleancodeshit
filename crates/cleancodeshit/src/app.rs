@@ -153,6 +153,7 @@ fn run_options(prog: &str, options: &Options, clean_supported: bool) -> u8 {
         version: VERSION.to_owned(),
         stdin_is_terminal: io::stdin().is_terminal(),
         log_dir: console::local_app_data().map(|dir| dir.join("cleancodeshit").join("logs")),
+        log_anchor: None,
         now: SystemTime::now(),
         run_id,
     };
