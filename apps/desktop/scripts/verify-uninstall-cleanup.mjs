@@ -510,34 +510,43 @@ function verifyFixture(installer) {
     const script = perUserLaunchScript(program, args, timeout);
     run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], label, timeout + 60000);
   }
-  function regExistsPerUser() {
+  function withPerUserHiveLoaded(fn) {
     // The disposable hive is loaded only while a credentialed process runs,
-    // so the existence check itself must run inside one.
-    const script = perUserLaunchScript(
-      "reg.exe",
-      ["query", "HKCU\\Software\\cleancodeshit\\Clean Code Shit"],
-    );
-    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    // and unloads when it exits. Load NTUSER.DAT directly so the runner can
+    // query what the installer persisted, then unload it again.
+    const ntuser = join(perUserProfile, "NTUSER.DAT");
+    if (!perUserSid || !existsSync(ntuser)) return undefined;
+    const loaded = spawnSync("reg.exe", ["load", `HKU\\${perUserSid}`, ntuser], {
       encoding: "utf8",
-      timeout: 120000,
       windowsHide: true,
     });
-    return result.status === 0;
+    if (loaded.status !== 0) return undefined;
+    try {
+      return fn();
+    } finally {
+      spawnSync("reg.exe", ["unload", `HKU\\${perUserSid}`], { encoding: "utf8", windowsHide: true });
+    }
+  }
+  function regExistsPerUser() {
+    const found = withPerUserHiveLoaded(
+      () => spawnSync("reg.exe", ["query", perUserRegKey()], { encoding: "utf8", windowsHide: true }).status === 0,
+    );
+    return found === true;
   }
   function perUserHiveDump() {
-    const dumpPath = join(base, "per-user-hive-dump.txt");
-    try { unlinkSync(dumpPath); } catch { /* absent is fine */ }
-    const inner = `reg query 'HKCU\\Software\\cleancodeshit' /s | Out-File -LiteralPath '${dumpPath}' -Encoding utf8; reg query 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit' /s | Out-File -LiteralPath '${dumpPath}' -Append -Encoding utf8`;
-    const script = perUserLaunchScript(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", inner],
-    );
-    spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
-      encoding: "utf8",
-      timeout: 120000,
-      windowsHide: true,
+    const dump = withPerUserHiveLoaded(() => {
+      const a = spawnSync("reg.exe", ["query", `HKU\\${perUserSid}\\Software\\cleancodeshit`, "/s"], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const b = spawnSync(
+        "reg.exe",
+        ["query", `HKU\\${perUserSid}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit`, "/s"],
+        { encoding: "utf8", windowsHide: true },
+      );
+      return `${a.stdout ?? ""}${a.stderr ?? ""}\n${b.stdout ?? ""}${b.stderr ?? ""}`;
     });
-    return existsSync(dumpPath) ? readFileSync(dumpPath, "utf8") : "(no hive dump produced)";
+    return dump ?? "(disposable hive could not be loaded for dump)";
   }
   function setupPerUser() {
     const createScript = `$pw = ConvertTo-SecureString '${perUserPassword}' -AsPlainText -Force; $u = New-LocalUser -Name '${perUserName}' -Password $pw -PasswordNeverExpires -AccountNeverExpires; $u.SID.Value`;
