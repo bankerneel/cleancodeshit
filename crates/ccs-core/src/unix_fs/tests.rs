@@ -276,7 +276,7 @@ fn hosted_hfs_protects_git_identity() {
         rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
     )
     .unwrap();
-    let protected = super::metadata(&stat).unwrap();
+    let protected = super::metadata(&stat, None).unwrap();
     assert!(matches!(
         root.inspect(alias.as_ref()),
         Err(FsError::UnsafeEntry)
@@ -305,7 +305,92 @@ fn hosted_immutable_file_is_refused() {
     let immutable = root.inspect("immutable".as_ref()).unwrap();
     assert!(matches!(
         root.delete_verified("immutable".as_ref(), immutable),
-        Err(FsError::NeedsElevation)
+        Err(FsError::Protected)
     ));
     assert_eq!(root.inspect("immutable".as_ref()).unwrap().logical_bytes, 4);
+}
+
+#[test]
+fn remove_file_and_dir_verify_identity_locks_and_hard_links() {
+    let (space, path, home) = fixture();
+    let outside = space.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let shared = outside.join("shared.bin");
+    fs::write(&shared, [9u8; 8192]).unwrap();
+
+    fs::create_dir(path.join("cache")).unwrap();
+    fs::write(path.join("cache/plain.bin"), [1u8; 8192]).unwrap();
+    fs::hard_link(&shared, path.join("cache/link.bin")).unwrap();
+    fs::write(path.join("cache/disk.iso"), b"iso").unwrap();
+    fs::create_dir(path.join("cache/.GIT")).unwrap();
+
+    let dir_meta = home.root().describe("cache".as_ref()).unwrap();
+    let opened = home
+        .root()
+        .open_removable("cache".as_ref(), dir_meta)
+        .unwrap();
+    let mut entries = opened.directory.entries().unwrap();
+    let mut names = Vec::new();
+    while let Some(res) = entries.next_checked(&|| false) {
+        let entry = res.unwrap();
+        names.push((entry.name.clone(), entry));
+    }
+    assert_eq!(entries.skipped(), 2, "disk image and .GIT are skipped");
+    assert_eq!(names.len(), 2);
+    drop(entries);
+
+    for (name, entry) in names {
+        let removed = opened
+            .directory
+            .remove_file(&name, entry.metadata, &|| false)
+            .unwrap();
+        if name == "link.bin" {
+            assert_eq!(removed.freed_bytes, Some(0));
+            assert_eq!(removed.logical_bytes, 8192);
+        } else {
+            assert!(removed.freed_bytes.is_some_and(|b| b >= 8192));
+        }
+    }
+    assert_eq!(fs::read(&shared).unwrap(), [9u8; 8192]);
+    // Still holds disk.iso and .GIT, so remove_self refuses with ENOTEMPTY.
+    assert!(opened.directory.remove_self(&|| false).is_err());
+
+    // Lock contention works across two UnixHome instances for the same dir.
+    let lock1 = home.lock_cleanup().unwrap();
+    let second_home = UnixHome::open(&path).unwrap();
+    assert!(matches!(second_home.lock_cleanup(), Err(FsError::Busy)));
+    drop(lock1);
+    assert!(second_home.lock_cleanup().is_ok());
+    assert_eq!(home.path(), path);
+    assert_eq!(home.uid(), second_home.uid());
+    assert_eq!(
+        home.root().identity().device(),
+        second_home.root().identity().device()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_getflags_unknown_and_protected_flags_fail_closed() {
+    assert!(matches!(
+        super::sys::classify_getflags_error(std::io::Error::from_raw_os_error(libc::ENOTTY)),
+        FsError::Protected
+    ));
+    assert!(matches!(
+        super::sys::classify_getflags_error(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+        FsError::Protected
+    ));
+    assert!(matches!(
+        super::sys::classify_getflags_error(std::io::Error::from_raw_os_error(libc::EINVAL)),
+        FsError::Protected
+    ));
+    assert!(matches!(
+        super::sys::reject_linux_protected_flags(0x10),
+        Err(FsError::Protected)
+    ));
+    assert!(matches!(
+        super::sys::reject_linux_protected_flags(0x20),
+        Err(FsError::Protected)
+    ));
+    assert!(super::sys::reject_linux_protected_flags(0).is_ok());
 }

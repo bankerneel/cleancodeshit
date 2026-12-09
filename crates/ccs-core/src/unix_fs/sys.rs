@@ -7,7 +7,7 @@ use std::ptr;
 
 use rustix::fs::{self, Mode, OFlags};
 
-use super::{FsError, Result};
+use super::{BirthTime, EntryKind, FsError, Result};
 
 pub(super) fn anchor() -> Result<OwnedFd> {
     Ok(fs::open("/", directory_flags(), Mode::empty())?)
@@ -41,14 +41,32 @@ fn open_child(parent: &OwnedFd, name: &CStr, flags: OFlags, within_home: bool) -
         resolve |= ResolveFlags::NO_XDEV;
     }
     match fs::openat2(parent, name, flags, Mode::empty(), resolve) {
-        Err(rustix::io::Errno::NOSYS) => Err(FsError::UnsupportedFilesystem),
+        Err(rustix::io::Errno::NOSYS) => open_child_fallback(parent, name, flags, within_home),
         result => Ok(result?),
     }
 }
 
+#[cfg(target_os = "linux")]
+fn open_child_fallback(
+    parent: &OwnedFd,
+    name: &CStr,
+    flags: OFlags,
+    within_home: bool,
+) -> Result<OwnedFd> {
+    let child = fs::openat(parent, name, flags | OFlags::NOFOLLOW, Mode::empty())?;
+    if within_home {
+        let parent_stat = fs::fstat(parent)?;
+        let child_stat = fs::fstat(&child)?;
+        if parent_stat.st_dev != child_stat.st_dev {
+            return Err(FsError::MountBoundary);
+        }
+    }
+    Ok(child)
+}
+
 #[cfg(target_os = "macos")]
 fn open_child(parent: &OwnedFd, name: &CStr, flags: OFlags, within_home: bool) -> Result<OwnedFd> {
-    let child = fs::openat(parent, name, flags, Mode::empty())?;
+    let child = fs::openat(parent, name, flags | OFlags::NOFOLLOW, Mode::empty())?;
     if within_home {
         let parent_mount = fs::fstatfs(parent)?;
         let child_mount = fs::fstatfs(&child)?;
@@ -62,18 +80,46 @@ fn open_child(parent: &OwnedFd, name: &CStr, flags: OFlags, within_home: bool) -
     Ok(child)
 }
 
+/// Inspect one child beneath `parent` without following links. Creation time is
+/// fetched only when `birth` is true.
 #[cfg(target_os = "linux")]
-pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option<OwnedFd>)> {
+pub(super) fn inspect(
+    parent: &OwnedFd,
+    name: &CStr,
+    birth: bool,
+) -> Result<(fs::Stat, Option<BirthTime>)> {
     let child = open_child(parent, name, OFlags::PATH | OFlags::CLOEXEC, true)?;
     let stat = fs::fstat(&child)?;
     if !name.to_bytes().is_ascii() {
         reject_git_alias(parent, &stat)?;
     }
-    Ok((stat, Some(child)))
+    let birth = if birth { birth_time(&child)? } else { None };
+    Ok((stat, birth))
 }
 
+#[cfg(target_os = "linux")]
+fn birth_time(entry: &OwnedFd) -> Result<Option<BirthTime>> {
+    use rustix::io::Errno;
+
+    let flags = fs::AtFlags::EMPTY_PATH | fs::AtFlags::SYMLINK_NOFOLLOW;
+    match fs::statx(entry, c"", flags, fs::StatxFlags::BTIME) {
+        Ok(statx) if statx.stx_mask & fs::StatxFlags::BTIME.bits() != 0 => Ok(Some(BirthTime {
+            seconds: statx.stx_btime.tv_sec,
+            nanoseconds: statx.stx_btime.tv_nsec,
+        })),
+        Ok(_) | Err(Errno::NOSYS | Errno::OPNOTSUPP) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Inspect one child beneath `parent` without following links. Creation time is
+/// included in `stat` and returned when `birth` is true.
 #[cfg(target_os = "macos")]
-pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option<OwnedFd>)> {
+pub(super) fn inspect(
+    parent: &OwnedFd,
+    name: &CStr,
+    birth: bool,
+) -> Result<(fs::Stat, Option<BirthTime>)> {
     let stat = fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
     if !name.to_bytes().is_ascii() {
         reject_git_alias(parent, &stat)?;
@@ -81,17 +127,34 @@ pub(super) fn inspect(parent: &OwnedFd, name: &CStr) -> Result<(fs::Stat, Option
     if stat.st_dev != fs::fstat(parent)?.st_dev {
         return Err(FsError::MountBoundary);
     }
-    if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
-        let opened = directory(parent, name, true)?;
-        let current = fs::fstat(&opened)?;
-        if current.st_dev != stat.st_dev || current.st_ino != stat.st_ino {
-            return Err(FsError::Changed);
+    let current = if fs::FileType::from_raw_mode(stat.st_mode) == fs::FileType::Directory {
+        match directory(parent, name, true) {
+            Ok(opened) => {
+                let current = fs::fstat(&opened)?;
+                if current.st_dev != stat.st_dev || current.st_ino != stat.st_ino {
+                    return Err(FsError::Changed);
+                }
+                current
+            }
+            // An unreadable directory on the same device cannot be opened here,
+            // but callers still need its metadata so they can surface NeedsElevation.
+            Err(FsError::NeedsElevation) => stat,
+            Err(error) => return Err(error),
         }
-        return Ok((current, Some(opened)));
-    }
-    // Darwin has no O_PATH. A no-follow stat avoids opening a device or FIFO
-    // if it was substituted for a regular file during inspection.
-    Ok((stat, None))
+    } else {
+        // Darwin has no O_PATH. A no-follow stat avoids opening a device or FIFO
+        // if it was substituted for a regular file during inspection.
+        stat
+    };
+    let seconds: i64 = current.st_birthtime;
+    let nanoseconds = u32::try_from(current.st_birthtime_nsec).unwrap_or(0);
+    Ok((
+        current,
+        birth.then_some(BirthTime {
+            seconds,
+            nanoseconds,
+        }),
+    ))
 }
 
 fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
@@ -106,10 +169,164 @@ fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
     }
 }
 
-pub(super) fn entries(directory: &OwnedFd) -> Result<fs::Dir> {
+pub(super) fn readable_self(directory: &OwnedFd) -> Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let readable = open_child(directory, c".", flags, true)?;
-    Ok(fs::Dir::new(readable)?)
+    open_child(directory, c".", flags, true)
+}
+
+pub(super) fn entries(directory: &OwnedFd) -> Result<fs::Dir> {
+    Ok(fs::Dir::new(readable_self(directory)?)?)
+}
+
+/// Verify an already-open non-O_PATH descriptor carries no immutable, append or
+/// restricted flags. Fails closed when flags cannot be read.
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn check_protected_fd(fd: &OwnedFd) -> Result<()> {
+    let stat = fs::fstat(fd)?;
+    check_protected_stat(&stat)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn check_protected_entry(
+    parent: &OwnedFd,
+    name: &CStr,
+    expected: &fs::Stat,
+    kind: EntryKind,
+) -> Result<()> {
+    let stat = fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
+    let meta = super::metadata(&stat, None)?;
+    if meta.identity != super::metadata_identity(expected) || meta.kind != kind {
+        return Err(FsError::Changed);
+    }
+    check_protected_stat(&stat)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::unnecessary_cast)]
+fn check_protected_stat(stat: &fs::Stat) -> Result<()> {
+    // SF_RESTRICTED (0x0008_0000) is defined in Darwin <sys/stat.h>.
+    const SF_RESTRICTED: u32 = 0x0008_0000;
+    let protected = (libc::UF_IMMUTABLE as u32)
+        | (libc::SF_IMMUTABLE as u32)
+        | (libc::UF_APPEND as u32)
+        | (libc::SF_APPEND as u32)
+        | SF_RESTRICTED;
+    if (stat.st_flags as u32) & protected != 0 {
+        return Err(FsError::Protected);
+    }
+    Ok(())
+}
+
+/// Verify an already-open non-O_PATH descriptor carries no immutable or append
+/// flags via `FS_IOC_GETFLAGS`. Fails closed when the ioctl fails or is unknown.
+#[cfg(target_os = "linux")]
+pub(super) fn check_protected_fd(fd: &OwnedFd) -> Result<()> {
+    let flags = read_linux_inode_flags(fd)?;
+    reject_linux_protected_flags(flags)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn check_protected_entry(
+    parent: &OwnedFd,
+    name: &CStr,
+    expected: &fs::Stat,
+    kind: EntryKind,
+) -> Result<()> {
+    let opath = open_child(parent, name, OFlags::PATH | OFlags::CLOEXEC, true)?;
+    let opath_stat = fs::fstat(&opath)?;
+    if opath_stat.st_dev != expected.st_dev || opath_stat.st_ino != expected.st_ino {
+        return Err(FsError::Changed);
+    }
+    check_linux_statx_protected(&opath)?;
+
+    let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if kind == EntryKind::Directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    let fd = open_child(parent, name, flags, true)?;
+    let opened_stat = fs::fstat(&fd)?;
+    if opened_stat.st_dev != expected.st_dev
+        || opened_stat.st_ino != expected.st_ino
+        || super::metadata(&opened_stat, None)?.kind != kind
+    {
+        return Err(FsError::Changed);
+    }
+    check_protected_fd(&fd)
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_statx_protected(entry: &OwnedFd) -> Result<()> {
+    use rustix::io::Errno;
+
+    let flags = fs::AtFlags::EMPTY_PATH | fs::AtFlags::SYMLINK_NOFOLLOW;
+    match fs::statx(entry, c"", flags, fs::StatxFlags::BASIC_STATS) {
+        Ok(statx) => {
+            let protected = fs::StatxAttributes::IMMUTABLE | fs::StatxAttributes::APPEND;
+            if statx.stx_attributes_mask.intersects(protected)
+                && statx.stx_attributes.intersects(protected)
+            {
+                return Err(FsError::Protected);
+            }
+            Ok(())
+        }
+        Err(Errno::NOSYS | Errno::OPNOTSUPP) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_inode_flags(fd: &OwnedFd) -> Result<u32> {
+    use std::os::fd::AsRawFd;
+
+    // `_IOR('f', 1, long)` from <linux/fs.h>. While the ioctl number encodes
+    // `sizeof(c_long)`, the kernel writes a 32-bit `int` (`c_int`).
+    const IOC_READ: u32 = 2;
+    const FS_IOC_GETFLAGS: u32 = (IOC_READ << 30)
+        | ((std::mem::size_of::<libc::c_long>() as u32) << 16)
+        | ((b'f' as u32) << 8)
+        | 1;
+
+    #[repr(C)]
+    struct FlagsBuf {
+        val: libc::c_int,
+        _tail: libc::c_int,
+    }
+
+    let mut buf = FlagsBuf { val: 0, _tail: 0 };
+    // SAFETY: `fd` is a live non-O_PATH descriptor and `buf` is an initialized,
+    // writable `c_long`-sized buffer whose leading `c_int` receives the flags.
+    let rc = unsafe {
+        libc::ioctl(
+            fd.as_raw_fd(),
+            FS_IOC_GETFLAGS as _,
+            std::ptr::from_mut(&mut buf),
+        )
+    };
+    if rc != 0 {
+        return Err(classify_getflags_error(io::Error::last_os_error()));
+    }
+    Ok(buf.val as u32)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn classify_getflags_error(err: io::Error) -> FsError {
+    match err.raw_os_error() {
+        // Unknown or unsupported inode flags fail closed as protected.
+        Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL) => FsError::Protected,
+        _ => err.into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn reject_linux_protected_flags(flags: u32) -> Result<()> {
+    const FS_IMMUTABLE_FL: u32 = 0x0000_0010;
+    const FS_APPEND_FL: u32 = 0x0000_0020;
+
+    if flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
+        return Err(FsError::Protected);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

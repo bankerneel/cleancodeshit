@@ -43,8 +43,11 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
         backend.probe_with(item, &CancellationToken::default(), &mut |_| {}, configured)
     };
     let bun = probe("bun", |_| false);
-    assert_eq!(bun.status, ItemStatus::Incomplete);
-    assert!(bun.detail.unwrap().contains("symlink"));
+    assert_eq!(bun.status, ItemStatus::Complete);
+    assert_eq!(
+        bun.detail.as_deref(),
+        Some("2 protected or skipped entries are not counted and stay in place")
+    );
     assert_eq!(bun.totals.entries, 1);
     assert_eq!(bun.totals.logical_bytes, 1024 * 1024);
     assert!(bun.totals.allocated_bytes.unwrap() < bun.totals.logical_bytes);

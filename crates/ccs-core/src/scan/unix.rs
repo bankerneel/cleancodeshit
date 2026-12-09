@@ -61,6 +61,7 @@ impl Backend {
                         progress(walker::sum(report.totals, current));
                     });
                     report.add(walked.totals);
+                    report.skip(walked.skipped);
                     if let Some(problem) = walked.problem {
                         report.note(problem);
                     }
@@ -77,10 +78,15 @@ impl Backend {
         } else {
             ItemStatus::Missing
         };
+        let detail = report.problem.or_else(|| {
+            (status == ItemStatus::Complete)
+                .then(|| skipped_note(report.skipped))
+                .flatten()
+        });
         Probe {
             totals: report.totals,
             status,
-            detail: report.problem,
+            detail,
         }
     }
 }
@@ -219,6 +225,20 @@ impl WalkEntries for WalkListing<'_> {
         } else {
             Err(FsError::Changed)
         }
+    }
+
+    fn skipped(&self) -> u64 {
+        self.entries.skipped()
+    }
+}
+
+fn skipped_note(count: u64) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 protected or skipped entry is not counted and stays in place".to_owned()),
+        count => Some(format!(
+            "{count} protected or skipped entries are not counted and stay in place"
+        )),
     }
 }
 
