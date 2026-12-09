@@ -360,7 +360,7 @@ function verifyStatic() {
   const post = at("!macro NSIS_HOOK_POSTUNINSTALL");
   const postEnd = at("!macroend", post);
   const postBody = code.slice(post, postEnd);
-  need(postBody.includes("${If} $UpdateMode <> 1"), "POSTUNINSTALL lacks $UpdateMode <> 1 guard");
+  need(postBody.includes('${If} $CCSFlagUpdate == "0"'), "POSTUNINSTALL lacks the captured update-flag guard");
 
   const langPath = join(tauriDir, "windows/english.nsh");
   need(existsSync(langPath), "windows/english.nsh is missing");

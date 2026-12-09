@@ -1196,6 +1196,7 @@ Var CCSChainRoot
     !error "installerHooks expects ${CCS_DATA_DIR} but the bundle identifier is ${BUNDLEID}"
   !endif
   ${If} $DeleteAppDataCheckboxState = 1
+  ${OrIf} $CCSFlagDeleteAppData == "1"
     StrCpy $CCSDeleteRegistryRequested 1
   ${Else}
     StrCpy $CCSDeleteRegistryRequested 0
@@ -1206,7 +1207,7 @@ Var CCSChainRoot
 ; Runs at the end of `Section Uninstall`. When not updating, honors an explicit
 ; request for installer registry cleanup while preserving all user data and cache.
 !macro NSIS_HOOK_POSTUNINSTALL
-  ${If} $UpdateMode <> 1
+  ${If} $CCSFlagUpdate == "0"
     ${If} $CCSDeleteRegistryRequested = 1
       DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
       DeleteRegKey /ifempty SHCTX "${MANUKEY}"
