@@ -1,0 +1,430 @@
+name: Desktop release
+
+on:
+  push:
+    tags: ['desktop-v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop-release.yml'
+      - 'apps/desktop/CHANGELOG.md'
+      - 'apps/desktop/scripts/release-metadata.mjs'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and verify artifacts without creating or publishing a release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+jobs:
+  prepare:
+    name: Verify desktop version and release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Verify desktop version and extract release notes
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version=$(node apps/desktop/scripts/release-metadata.mjs verify-tag "$GITHUB_REF_NAME" "$notes")
+            printf 'Tag release `%s` verified against desktop version `%s`.\n' "$GITHUB_REF_NAME" "$version" >> "$GITHUB_STEP_SUMMARY"
+          else
+            version=$(node apps/desktop/scripts/release-metadata.mjs verify-branch "$notes")
+            echo "Dry run (${GITHUB_EVENT_NAME}): workflow artifacts only; no release or tag will be created or published." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Upload release notes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+  build:
+    name: Package ${{ matrix.label }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            label: windows-x64
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            artifact: 'target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe'
+          - os: macos-15
+            label: macos-arm64
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+            artifact: 'target/aarch64-apple-darwin/release/bundle/dmg/*.dmg'
+          - os: macos-15
+            label: macos-x64
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+            artifact: 'target/x86_64-apple-darwin/release/bundle/dmg/*.dmg'
+          - os: ubuntu-24.04
+            label: linux-x64
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+            artifact: |
+              target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+              target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
+    env:
+      TOOLCHAIN: '1.100.0'
+      CCS_TARGET: ${{ matrix.target }}
+      CCS_BUNDLES: ${{ matrix.bundles }}
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}-${{ matrix.target }}-1.100.0-package
+          workspaces: '.'
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install pinned Rust toolchain and target
+        shell: bash
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup target add --toolchain "$TOOLCHAIN" "$CCS_TARGET"
+          rustup override set "$TOOLCHAIN"
+          cargo --version
+      - name: Configure apt for cached Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo tee /etc/apt/apt.conf.d/zz-ccs-ci.conf >/dev/null <<'EOF'
+          APT::Install-Recommends "false";
+          Acquire::Retries "3";
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          EOF
+      - name: Cache and install Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        with:
+          packages: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64
+          version: 1.0-libwebkit2gtk-4.1-dev-libayatana-appindicator3-dev-librsvg2-dev-patchelf-libfuse2t64
+      - name: Install local frontend dependencies and test replay
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -eu
+          npm ci
+          npm test
+      - name: Verify brand asset sizes and packaging config
+        shell: bash
+        run: node apps/desktop/scripts/verify-package-icons.mjs assets
+      - name: Verify uninstall safety configuration and hooks
+        shell: bash
+        run: node apps/desktop/scripts/verify-uninstall-cleanup.mjs static
+      - name: Bundle release with local Tauri CLI
+        id: package
+        working-directory: apps/desktop
+        shell: bash
+        run: |
+          set -eu
+          if [ "$RUNNER_OS" = Linux ]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi
+          npm run tauri -- build --ci --target "$CCS_TARGET" --bundles "$CCS_BUNDLES" -- --locked
+      - name: Verify macOS signature and target architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          bundle="target/$CCS_TARGET/release/bundle/macos/Clean Code Shit.app"
+          codesign --verify --deep --strict "$bundle"
+          codesign -d --verbose=4 "$bundle" 2>&1 | grep -q '^Signature=adhoc$'
+          expected=x86_64
+          if [ "$CCS_TARGET" = aarch64-apple-darwin ]; then expected=arm64; fi
+          test "$(lipo -archs "$bundle/Contents/MacOS/cleancodeshit-desktop")" = "$expected"
+      - name: Verify Windows application and installer icon resources
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          installers=("target/$CCS_TARGET/release/bundle/nsis/"*.exe)
+          test "${#installers[@]}" -eq 1
+          node apps/desktop/scripts/verify-package-icons.mjs windows \
+            "target/$CCS_TARGET/release/cleancodeshit-desktop.exe" "${installers[0]}"
+      - name: Verify macOS app icon and DMG background read-only
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -eu
+          dmgs=("target/$CCS_TARGET/release/bundle/dmg/"*.dmg)
+          test "${#dmgs[@]}" -eq 1
+          mount="$RUNNER_TEMP/ccs-dmg-mount"
+          mkdir -p "$mount"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "${dmgs[0]}"
+          trap 'hdiutil detach "$mount" -force' EXIT
+          node apps/desktop/scripts/verify-package-icons.mjs macos "$mount" "$mount/Clean Code Shit.app"
+      - name: Verify Linux installer files
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          ls "target/$CCS_TARGET/release/bundle/appimage/"*.AppImage
+          ls "target/$CCS_TARGET/release/bundle/deb/"*.deb
+      - name: Report app and installer sizes
+        shell: bash
+        run: |
+          set -eu
+          release="target/$CCS_TARGET/release"
+          executable="$release/cleancodeshit-desktop"
+          case "$RUNNER_OS" in
+            Windows) files=("$release/bundle/nsis/"*.exe); executable+=.exe ;;
+            macOS) files=("$release/bundle/macos/Clean Code Shit.app" "$release/bundle/dmg/"*.dmg) ;;
+            Linux) files=("$release/bundle/appimage/"*.AppImage "$release/bundle/deb/"*.deb) ;;
+          esac
+          node apps/desktop/scripts/package-sizes.mjs "$CCS_TARGET" "$executable" "${files[@]}"
+      - name: Lint enabled desktop runtime
+        shell: bash
+        run: |
+          cargo clippy --locked --release --all-targets -p ccs-desktop \
+            --features desktop-runtime --target "$CCS_TARGET" -- -D warnings
+      - name: Test enabled desktop runtime
+        # The cleanup tests use a fake scan and cannot delete. The x64 macOS job
+        # builds on an Arm runner, so it skips this native test run.
+        if: matrix.label != 'macos-x64'
+        shell: bash
+        run: |
+          cargo test --locked --release -p ccs-desktop \
+            --features desktop-runtime --target "$CCS_TARGET"
+      - name: Verify Windows uninstall safety on the disposable runner
+        if: runner.os == 'Windows' && steps.package.outcome == 'success' && !cancelled()
+        shell: bash
+        env:
+          CCS_HOSTED_DISPOSABLE_FIXTURE: '1'
+        run: |
+          set -eu
+          installers=("target/$CCS_TARGET/release/bundle/nsis/"*.exe)
+          test "${#installers[@]}" -eq 1
+          node apps/desktop/scripts/verify-uninstall-cleanup.mjs fixture "${installers[0]}"
+      - name: Upload verified installers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-build-${{ matrix.label }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Install Linux preview and display fixtures
+        if: runner.os == 'Linux' && steps.package.outcome == 'success' && !cancelled()
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -eu
+          debs=("$PWD/target/$CCS_TARGET/release/bundle/deb/"*.deb)
+          test "${#debs[@]}" -eq 1
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends "${debs[0]}" \
+            xvfb xauth weston dbus-x11 libglib2.0-bin gsettings-desktop-schemas
+      - name: Measure the installed Linux preview under X11 and Wayland
+        id: linux-budget
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/ccs-desktop-gate"
+          status=0
+          for session in x11 wayland; do
+            dbus-run-session -- bash apps/desktop/scripts/linux-gate.sh \
+              "$session" /usr/bin/cleancodeshit-desktop "$RUNNER_TEMP/ccs-desktop-gate" || status=1
+          done
+          exit "$status"
+      - name: Report a missed Linux preview budget
+        if: runner.os == 'Linux' && steps.linux-budget.outcome == 'failure' && !cancelled()
+        shell: bash
+        run: |
+          printf '%s\n' 'Linux preview missed an installed software-rendering check.' \
+            'Linux frame budget unverified on real GPU hardware.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Linux gate logs
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-release-linux-gate
+          path: ${{ runner.temp }}/ccs-desktop-gate/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  package-release:
+    name: Generate checksums and manifest
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Download verified installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: desktop-build-*
+          merge-multiple: true
+          path: raw
+      - name: Stage installers, manifest.json, and SHA256SUMS
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          mkdir -p dist
+          win=(raw/**/*.exe)
+          mac_arm=(raw/**/*_aarch64.dmg)
+          mac_x64=(raw/**/*_x64.dmg)
+          lin_app=(raw/**/*.AppImage)
+          lin_deb=(raw/**/*.deb)
+          test "${#win[@]}" -eq 1
+          test "${#mac_arm[@]}" -eq 1
+          test "${#mac_x64[@]}" -eq 1
+          test "${#lin_app[@]}" -eq 1
+          test "${#lin_deb[@]}" -eq 1
+          cp "${win[0]}" "dist/Clean-Code-Shit_${VERSION}_x64-setup.exe"
+          cp "${mac_arm[0]}" "dist/Clean-Code-Shit_${VERSION}_aarch64.dmg"
+          cp "${mac_x64[0]}" "dist/Clean-Code-Shit_${VERSION}_x64.dmg"
+          cp "${lin_app[0]}" "dist/Clean-Code-Shit_${VERSION}_amd64.AppImage"
+          cp "${lin_deb[0]}" "dist/Clean-Code-Shit_${VERSION}_amd64.deb"
+          node apps/desktop/scripts/release-metadata.mjs manifest "$VERSION" dist
+          (
+            cd dist
+            LC_ALL=C sha256sum "Clean-Code-Shit_${VERSION}_"* manifest.json > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          {
+            echo '### Desktop release assets'
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload desktop release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  attest:
+    name: Attest desktop release assets
+    needs: [prepare, package-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: desktop-release-assets
+          path: dist
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/Clean-Code-Shit_*
+            dist/manifest.json
+            dist/SHA256SUMS
+
+  publish:
+    name: Publish desktop pre-release
+    needs: [prepare, package-release, attest]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: desktop-release-assets
+          path: dist
+      - name: Download release notes
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: desktop-release-notes
+          path: notes
+      - name: Create draft, upload assets, verify checksums, and publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          test "$tag" = "desktop-v$VERSION"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --latest=false \
+              --title "Clean Code Shit $VERSION (Desktop preview)" --notes-file notes/release-notes.md
+          fi
+          draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [[ "$draft" != true ]]; then
+            echo "The release for $tag is already published. This job only fills a draft." >&2
+            exit 1
+          fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          assets=$(mktemp -d)
+          trap 'rm -rf "$assets"' EXIT
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$assets" \
+            -p 'Clean-Code-Shit_*' -p manifest.json -p SHA256SUMS
+          for file in dist/*; do
+            cmp "$file" "$assets/$(basename "$file")"
+          done
+          (cd "$assets" && sha256sum -c SHA256SUMS)
+          for file in "$assets"/Clean-Code-Shit_* "$assets/manifest.json"; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY"
+          done
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
