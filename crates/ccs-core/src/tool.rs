@@ -732,6 +732,9 @@ fn check_launchable(
     binary: ResolvedBinary,
     env: &ToolEnv,
 ) -> Result<ResolvedBinary, String> {
+    if action == ToolAction::PnpmStorePrune && is_corepack_shim(&binary) {
+        return Err(COREPACK_REASON.to_owned());
+    }
     if is_batch_script(&binary.path) {
         let args = build_clean_args(action, abs_arg_path, false);
         if let Err(error) = validate_batch_args(&args) {
@@ -740,6 +743,49 @@ fn check_launchable(
     }
     check_interpreter(action, &binary, env)?;
     Ok(binary)
+}
+
+/// Why a `pnpm` that is really a Corepack shim is never launched. Corepack
+/// downloads and runs the package manager version a project asks for, so
+/// running the shim can fetch and execute code the cleaner never verified.
+const COREPACK_REASON: &str = "pnpm through Corepack is not supported yet";
+
+/// Whether `binary` is a Corepack shim: it sits under a folder named for
+/// Corepack, or the shim script itself mentions Corepack. The scan blocks the
+/// item, and neither discovery nor cleanup ever launches it.
+fn is_corepack_shim(binary: &ResolvedBinary) -> bool {
+    let named_for_corepack = |path: &Path| {
+        path.components().any(|part| {
+            part.as_os_str()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("corepack")
+        })
+    };
+    if named_for_corepack(&binary.path) || named_for_corepack(&binary.canonical) {
+        return true;
+    }
+    [&binary.path, &binary.canonical]
+        .iter()
+        .any(|path| file_mentions_corepack(path))
+}
+
+/// Looks for the word in the first 64 KiB of a file. Shim scripts are tiny,
+/// and a native `pnpm` binary does not mention it.
+fn file_mentions_corepack(path: &Path) -> bool {
+    use std::io::Read;
+
+    const NEEDLE: &[u8] = b"corepack";
+    let mut head = Vec::new();
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    if file.take(64 * 1024).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    head.to_ascii_lowercase()
+        .windows(NEEDLE.len())
+        .any(|window| window == NEEDLE)
 }
 
 fn npm_default_rel(platform: Platform, env: &ToolEnv) -> Result<Vec<OsString>, TargetError> {

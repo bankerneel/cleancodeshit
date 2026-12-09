@@ -117,8 +117,23 @@ pub(super) fn run(
             "tool pipes were not created",
         )));
     };
-    let stdout_drain = Drain::spawn(Pipe(stdout_pipe), spec.max_capture_bytes);
-    let stderr_drain = Drain::spawn(Pipe(stderr_pipe), spec.max_capture_bytes);
+    // A reader thread that cannot start leaves the pipes unread, so stop the
+    // whole group and reap the leader before reporting the error.
+    let stdout_drain = match Drain::spawn(Pipe(stdout_pipe), spec.max_capture_bytes) {
+        Ok(drain) => drain,
+        Err(error) => {
+            kill_group(&mut child, pgid);
+            return Err(ProcessError::Supervision(error));
+        }
+    };
+    let stderr_drain = match Drain::spawn(Pipe(stderr_pipe), spec.max_capture_bytes) {
+        Ok(drain) => drain,
+        Err(error) => {
+            kill_group(&mut child, pgid);
+            let _ = stdout_drain.finish(Instant::now());
+            return Err(ProcessError::Supervision(error));
+        }
+    };
 
     let start = Instant::now();
     let mut wait_ms = 2u64;

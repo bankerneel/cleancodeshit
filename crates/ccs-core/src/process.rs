@@ -269,6 +269,15 @@ pub(crate) trait PollRead: Send + 'static {
     fn poll_read(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<PipeStep>;
 }
 
+// Test hook: makes the k-th `Drain::spawn` call on this thread fail, as if
+// the system had no threads left, after waiting the given milliseconds so
+// the tool has time to start first. `(0, _)` means never.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_DRAIN_SPAWN_AT: std::cell::Cell<(usize, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
 /// A reader thread draining one pipe into a bounded tail.
 pub(crate) struct Drain {
     stop: Arc<AtomicBool>,
@@ -276,22 +285,36 @@ pub(crate) struct Drain {
 }
 
 impl Drain {
-    pub(crate) fn spawn(mut reader: impl PollRead, max_bytes: usize) -> Self {
+    /// Starts the reader thread. Thread creation can fail under resource
+    /// pressure, so that is an error the caller must handle, with the child
+    /// stopped, and not a panic.
+    pub(crate) fn spawn(mut reader: impl PollRead, max_bytes: usize) -> io::Result<Self> {
+        #[cfg(test)]
+        {
+            let (remaining, delay_ms) = FAIL_DRAIN_SPAWN_AT.with(std::cell::Cell::get);
+            FAIL_DRAIN_SPAWN_AT.with(|at| at.set((remaining.saturating_sub(1), delay_ms)));
+            if remaining == 1 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                return Err(io::Error::other("injected thread creation failure"));
+            }
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            let mut tail = RingTail::new(max_bytes);
-            let mut chunk = [0u8; 8192];
-            while !stop_flag.load(Ordering::Acquire) {
-                match reader.poll_read(&mut chunk, POLL_INTERVAL) {
-                    Ok(PipeStep::Data(n)) => tail.push(&chunk[..n]),
-                    Ok(PipeStep::Idle) => {}
-                    Ok(PipeStep::Eof) | Err(_) => break,
+        let handle = std::thread::Builder::new()
+            .name("ccs-drain".to_owned())
+            .spawn(move || {
+                let mut tail = RingTail::new(max_bytes);
+                let mut chunk = [0u8; 8192];
+                while !stop_flag.load(Ordering::Acquire) {
+                    match reader.poll_read(&mut chunk, POLL_INTERVAL) {
+                        Ok(PipeStep::Data(n)) => tail.push(&chunk[..n]),
+                        Ok(PipeStep::Idle) => {}
+                        Ok(PipeStep::Eof) | Err(_) => break,
+                    }
                 }
-            }
-            tail.finish()
-        });
-        Self { stop, handle }
+                tail.finish()
+            })?;
+        Ok(Self { stop, handle })
     }
 
     /// Waits for end of file until `deadline`, then stops the reader and

@@ -1048,7 +1048,8 @@ fn drain_stops_at_its_deadline_and_keeps_what_it_read() {
             chunks: vec![b"second ", b"first "],
         },
         1024,
-    );
+    )
+    .unwrap();
     let started = Instant::now();
     let captured = drain.finish(Instant::now() + Duration::from_millis(300));
     assert!(
@@ -1074,7 +1075,7 @@ fn drain_returns_as_soon_as_the_pipe_reaches_end_of_file() {
             }
         }
     }
-    let drain = Drain::spawn(Finite(vec![b"done"]), 1024);
+    let drain = Drain::spawn(Finite(vec![b"done"]), 1024).unwrap();
     let started = Instant::now();
     let captured = drain.finish(Instant::now() + Duration::from_secs(30));
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -1210,4 +1211,150 @@ fn a_windows_base_that_other_accounts_can_write_to_is_refused() {
         .err()
         .expect("a writable base is refused");
     assert!(error.to_string().contains("not private"), "{error}");
+}
+
+/// Runs a tool tree that would hang forever, with the k-th reader thread
+/// failing to start after the tree is up, and returns the supervision error.
+fn run_with_failing_reader(fail_at: usize) -> ProcessError {
+    let dir = temp_dir();
+    let mut env = base_env(&[("CCS_TEST_MODE", "tree_hang")]);
+
+    #[cfg(unix)]
+    let accepted = {
+        use std::os::unix::net::UnixListener;
+        let sock = dir.path().join("reader.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        env.push((
+            OsString::from("CCS_TEST_UNIX_SOCK"),
+            sock.as_os_str().to_os_string(),
+        ));
+        thread::spawn(move || listener.accept().unwrap().0)
+    };
+    #[cfg(windows)]
+    let lock_path = {
+        let lock = dir.path().join("reader.lock");
+        let ready = dir.path().join("reader.ready");
+        env.push((
+            OsString::from("CCS_TEST_WIN_LOCK"),
+            lock.as_os_str().to_os_string(),
+        ));
+        env.push((
+            OsString::from("CCS_TEST_WIN_READY"),
+            ready.as_os_str().to_os_string(),
+        ));
+        lock
+    };
+
+    let spec = ProcessSpec {
+        executable: fake_binary().to_path_buf(),
+        args: vec![],
+        env,
+        timeout: Duration::from_secs(60),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
+    };
+    // Wait long enough for the grandchild to be running before the failure.
+    FAIL_DRAIN_SPAWN_AT.with(|at| at.set((fail_at, 1500)));
+    let started = Instant::now();
+    let result = run(&spec, &CancellationToken::default());
+    FAIL_DRAIN_SPAWN_AT.with(|at| at.set((0, 0)));
+    let error = result.expect_err("a reader that cannot start is an error");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+
+    #[cfg(unix)]
+    assert_unix_peer_closed(accepted.join().unwrap());
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if fs::OpenOptions::new().write(true).open(&lock_path).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            fs::OpenOptions::new().write(true).open(&lock_path).is_ok(),
+            "the tool tree survived a failed reader start"
+        );
+    }
+    error
+}
+
+#[test]
+fn a_stdout_reader_that_cannot_start_kills_and_reaps_the_tool_tree() {
+    let error = run_with_failing_reader(1);
+    assert!(matches!(error, ProcessError::Supervision(_)), "{error:?}");
+    assert!(error.to_string().contains("injected"), "{error}");
+}
+
+#[test]
+fn a_stderr_reader_that_cannot_start_kills_and_reaps_the_tool_tree() {
+    let error = run_with_failing_reader(2);
+    assert!(matches!(error, ProcessError::Supervision(_)), "{error:?}");
+    assert!(error.to_string().contains("injected"), "{error}");
+}
+
+#[cfg(windows)]
+mod windows_resume {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::{ChildExt, CommandExt};
+    use std::process::{Child, Command, Stdio};
+
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread, SuspendThread,
+    };
+
+    use super::super::windows::resume_main_thread;
+    use super::*;
+
+    fn suspended_holder() -> (TempDir, Child) {
+        let dir = temp_dir();
+        let mut command = Command::new(fake_binary());
+        command
+            .env_clear()
+            .env("CCS_TEST_MODE", "holder")
+            .env("CCS_TEST_HOLD_SECS", "60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        let child = command.spawn().unwrap();
+        (dir, child)
+    }
+
+    #[test]
+    fn a_suspended_tool_is_resumed_through_its_primary_thread_handle() {
+        let (_dir, mut child) = suspended_holder();
+        resume_main_thread(&child).expect("a fresh suspended tool has a suspend count of one");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn resume_refuses_any_suspend_count_other_than_one() {
+        let (_dir, mut child) = suspended_holder();
+        // SAFETY: the primary thread handle of the live child stays valid for
+        // the calls below.
+        let first = unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) };
+        assert_eq!(first, 1);
+        // The thread now runs, so its previous count is zero.
+        let error = resume_main_thread(&child).unwrap_err();
+        assert!(error.to_string().contains("suspend count of 0"), "{error}");
+
+        // Suspend it twice. Resuming then sees a previous count of two.
+        // SAFETY: same live thread handle as above.
+        unsafe {
+            SuspendThread(child.main_thread_handle().as_raw_handle());
+            SuspendThread(child.main_thread_handle().as_raw_handle());
+        }
+        let error = resume_main_thread(&child).unwrap_err();
+        assert!(error.to_string().contains("suspend count of 2"), "{error}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }

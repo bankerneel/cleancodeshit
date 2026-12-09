@@ -1,28 +1,21 @@
 use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
+use std::os::windows::process::{ChildExt, CommandExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, HANDLE, INVALID_HANDLE_VALUE,
-};
+use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-};
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread};
 
 use super::{
     CapturedOutput, DRAIN_DEADLINE, Drain, PipeStep, PollRead, ProcessError, ProcessExit,
@@ -76,59 +69,85 @@ impl JobObject {
         }
     }
 
-    fn terminate(&self) {
+    fn terminate(&self) -> io::Result<()> {
         // SAFETY: `self.0` is a live job object handle owned by this guard.
-        unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+        if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 }
 
-/// Resumes the one thread of a process created with `CREATE_SUSPENDED`. The
-/// standard library does not expose the primary thread handle, so find it by
-/// owner process ID in a thread snapshot. The process is suspended and the
-/// caller holds its handle, so the ID cannot belong to anything else.
-fn resume_main_thread(pid: u32) -> io::Result<()> {
-    // SAFETY: TH32CS_SNAPTHREAD with process ID zero snapshots every thread.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `snapshot` is a fresh valid handle that this guard now owns.
-    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+/// How long the supervisor waits for a killed tool to be gone.
+const STOP_DEADLINE: Duration = Duration::from_secs(5);
 
-    let mut entry = THREADENTRY32 {
-        dwSize: size_of::<THREADENTRY32>() as u32,
-        ..THREADENTRY32::default()
-    };
-    // SAFETY: `entry` is writable with `dwSize` set as the API requires.
-    let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
-    let mut resumed = false;
-    while more {
-        if entry.th32OwnerProcessID == pid {
-            // SAFETY: Plain handle open with the one right needed to resume.
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            if thread.is_null() {
-                return Err(io::Error::last_os_error());
+/// Ends the tool and waits a bounded time for it to be gone. With a job, the
+/// whole job is terminated and the process is killed directly only if that
+/// fails. Without one (the tool never joined it) the process is killed
+/// directly. The first failure is reported, because a tool that may still be
+/// running must not look like a clean stop.
+fn stop(job: Option<&JobObject>, child: &mut Child) -> io::Result<()> {
+    let mut failure = job.and_then(|job| job.terminate().err());
+    if job.is_none() || failure.is_some() {
+        match child.kill() {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Err(error) => {
+                failure.get_or_insert(error);
             }
-            // SAFETY: `thread` is a live handle with THREAD_SUSPEND_RESUME.
-            let previous = unsafe { ResumeThread(thread) };
-            let resume_error = io::Error::last_os_error();
-            // SAFETY: `thread` was opened above and is closed exactly once.
-            unsafe { CloseHandle(thread) };
-            if previous == u32::MAX {
-                return Err(resume_error);
-            }
-            resumed = true;
         }
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        // SAFETY: Same writable entry as above.
-        more = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
     }
-    if resumed {
-        Ok(())
-    } else {
-        Err(io::Error::other(
-            "the suspended tool has no thread to resume",
-        ))
+    let deadline = Instant::now() + STOP_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return failure.map_or(Ok(()), Err),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                return Err(failure.unwrap_or_else(|| {
+                    io::Error::other("the tool did not stop within the deadline")
+                }));
+            }
+            Err(error) => return Err(failure.unwrap_or(error)),
+        }
+    }
+}
+
+/// Stops the tool because supervision failed, and reports both the cause and,
+/// if there was one, the failure to stop it.
+fn abort(job: Option<&JobObject>, child: &mut Child, cause: io::Error) -> ProcessError {
+    ProcessError::Supervision(match stop(job, child) {
+        Ok(()) => cause,
+        Err(stopping) => io::Error::other(format!(
+            "{cause}; the tool could also not be stopped: {stopping}"
+        )),
+    })
+}
+
+/// Resumes the primary thread of a process created with `CREATE_SUSPENDED`,
+/// using the thread handle `CreateProcessW` returned for it (no thread
+/// snapshot, no process ID lookup). A freshly created suspended process has a
+/// suspend count of exactly one, so any other previous count means something
+/// else touched the thread and the launch is refused.
+///
+/// `ChildExt::main_thread_handle` is stable from Rust 1.100. That is the
+/// pinned toolchain for release builds and for every CI lane, so the Windows
+/// build requires it even though the workspace MSRV is 1.88, which is only
+/// checked on a platform where this file is not compiled. Raising the MSRV
+/// for Windows is an explicit decision for the project, so the lint that would
+/// flag it is silenced here and nowhere else.
+#[allow(clippy::incompatible_msrv)]
+pub(super) fn resume_main_thread(child: &Child) -> io::Result<()> {
+    let thread = child.main_thread_handle();
+    // SAFETY: the borrowed handle is the live primary thread handle of the
+    // child, which stays open for as long as `child` does.
+    let previous = unsafe { ResumeThread(thread.as_raw_handle()) };
+    match previous {
+        u32::MAX => Err(io::Error::last_os_error()),
+        1 => Ok(()),
+        other => Err(io::Error::other(format!(
+            "the suspended tool had an unexpected suspend count of {other}"
+        ))),
     }
 }
 
@@ -224,54 +243,69 @@ pub(super) fn run(
 
     let mut child = cmd.spawn().map_err(ProcessError::Spawn)?;
     if let Err(error) = job.assign(child.as_raw_handle()) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(ProcessError::Supervision(io::Error::other(format!(
-            "could not place the tool in its job object: {error}"
-        ))));
+        // The tool never joined the job, so it has to be killed directly.
+        return Err(abort(
+            None,
+            &mut child,
+            io::Error::other(format!(
+                "could not place the tool in its job object: {error}"
+            )),
+        ));
     }
-    if let Err(error) = resume_main_thread(child.id()) {
-        job.terminate();
-        let _ = child.wait();
-        return Err(ProcessError::Supervision(error));
+    if let Err(error) = resume_main_thread(&child) {
+        return Err(abort(Some(&job), &mut child, error));
     }
 
     let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
-        job.terminate();
-        let _ = child.wait();
-        return Err(ProcessError::Supervision(io::Error::other(
-            "tool pipes were not created",
-        )));
+        return Err(abort(
+            Some(&job),
+            &mut child,
+            io::Error::other("tool pipes were not created"),
+        ));
     };
-    let stdout_drain = Drain::spawn(Pipe(OwnedHandle::from(stdout_pipe)), spec.max_capture_bytes);
-    let stderr_drain = Drain::spawn(Pipe(OwnedHandle::from(stderr_pipe)), spec.max_capture_bytes);
+    // A reader thread that cannot start leaves the pipes unread, so stop the
+    // job and wait for the tool before reporting the error.
+    let stdout_drain =
+        match Drain::spawn(Pipe(OwnedHandle::from(stdout_pipe)), spec.max_capture_bytes) {
+            Ok(drain) => drain,
+            Err(error) => return Err(abort(Some(&job), &mut child, error)),
+        };
+    let stderr_drain =
+        match Drain::spawn(Pipe(OwnedHandle::from(stderr_pipe)), spec.max_capture_bytes) {
+            Ok(drain) => drain,
+            Err(error) => {
+                let failure = abort(Some(&job), &mut child, error);
+                let _ = stdout_drain.finish(Instant::now());
+                return Err(failure);
+            }
+        };
 
     let start = Instant::now();
     let mut wait_ms = 2u64;
     let outcome = loop {
         if cancel.is_cancelled() {
-            job.terminate();
-            let _ = child.wait();
-            break Ok(WaitOutcome::Cancelled);
+            break match stop(Some(&job), &mut child) {
+                Ok(()) => Ok(WaitOutcome::Cancelled),
+                Err(error) => Err(ProcessError::Supervision(error)),
+            };
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 // The tool is done. Kill anything it left running in the job.
-                job.terminate();
-                break Ok(WaitOutcome::Exited(status.code()));
+                break match job.terminate() {
+                    Ok(()) => Ok(WaitOutcome::Exited(status.code())),
+                    Err(error) => Err(ProcessError::Supervision(error)),
+                };
             }
             Ok(None) => {}
-            Err(error) => {
-                job.terminate();
-                let _ = child.wait();
-                break Err(ProcessError::Supervision(error));
-            }
+            Err(error) => break Err(abort(Some(&job), &mut child, error)),
         }
         let elapsed = start.elapsed();
         if elapsed >= spec.timeout {
-            job.terminate();
-            let _ = child.wait();
-            break Ok(WaitOutcome::TimedOut);
+            break match stop(Some(&job), &mut child) {
+                Ok(()) => Ok(WaitOutcome::TimedOut),
+                Err(error) => Err(ProcessError::Supervision(error)),
+            };
         }
         let remaining = spec.timeout.saturating_sub(elapsed);
         std::thread::sleep(remaining.min(Duration::from_millis(wait_ms)));

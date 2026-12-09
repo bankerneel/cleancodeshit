@@ -2140,3 +2140,83 @@ fn privilege_bits_are_checked_on_the_interpreter_that_really_executes() {
     let reason = target.resolved_tool.unwrap_err();
     assert!(reason.contains("setuid or setgid"), "{reason}");
 }
+
+fn pnpm_target(env: &ToolEnv) -> ResolvedToolTarget {
+    resolve_tool_target(
+        ToolAction::PnpmStorePrune,
+        current_platform(),
+        env,
+        &CancellationToken::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn pnpm_under_a_corepack_folder_is_blocked_and_never_launched() {
+    let setup = FakeToolSetup::new();
+    let store = pnpm_store_root(&setup);
+    fs::create_dir_all(store.join("v10")).unwrap();
+    let corepack = setup.dir.path().join("node").join("corepack").join("shims");
+    setup.install_fake_in(&corepack, "pnpm", &[("mode", "pnpm")]);
+    let env = ToolEnv::for_test(setup.home.clone()).with_var("PATH", path_of(&[&corepack]));
+
+    let target = pnpm_target(&env);
+    assert_eq!(
+        target.resolved_tool.as_ref().unwrap_err(),
+        "pnpm through Corepack is not supported yet"
+    );
+    assert!(!setup.log.exists(), "the Corepack shim was launched");
+}
+
+#[test]
+fn pnpm_script_that_references_corepack_is_blocked_and_never_launched() {
+    let setup = FakeToolSetup::new();
+    let store = pnpm_store_root(&setup);
+    fs::create_dir_all(store.join("v10")).unwrap();
+    // A shim in an ordinary folder, recognised by its content. It carries
+    // `node.exe` next to it on Windows so only the Corepack rule can refuse it.
+    #[cfg(windows)]
+    {
+        setup.install_fake("node", &[]);
+        fs::write(
+            setup.bin.join("pnpm.cmd"),
+            "@echo off\r\nrem Corepack shim\r\ncorepack pnpm %*\r\n",
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = setup.bin.join("pnpm");
+        fs::write(&script, "#!/bin/sh\nexec corepack pnpm \"$@\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let target = pnpm_target(&setup.env());
+    assert_eq!(
+        target.resolved_tool.as_ref().unwrap_err(),
+        "pnpm through Corepack is not supported yet"
+    );
+    assert!(!setup.log.exists());
+}
+
+#[test]
+fn an_ordinary_pnpm_is_not_mistaken_for_a_corepack_shim() {
+    let setup = FakeToolSetup::new();
+    let store = pnpm_store_root(&setup);
+    fs::create_dir_all(store.join("v10")).unwrap();
+    setup.install_fake("pnpm", &[("mode", "pnpm")]);
+    #[cfg(windows)]
+    setup.install_fake("node", &[]);
+    let target = pnpm_target(&setup.env());
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+}
+
+fn pnpm_store_root(setup: &FakeToolSetup) -> PathBuf {
+    if cfg!(windows) {
+        sub(&setup.home, &["AppData", "Local", "pnpm", "store"])
+    } else if cfg!(target_os = "macos") {
+        sub(&setup.home, &["Library", "pnpm", "store"])
+    } else {
+        sub(&setup.home, &[".local", "share", "pnpm", "store"])
+    }
+}
