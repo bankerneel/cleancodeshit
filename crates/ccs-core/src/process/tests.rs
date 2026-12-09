@@ -43,7 +43,11 @@ pub(crate) fn temp_dir() -> TempDir {
             let Ok(canonical) = fs::canonicalize(&base) else {
                 continue;
             };
-            if trust::check_directory(&canonical).is_ok() {
+            // On Windows the check needs the standard-user token, and the
+            // elevated refusal test builds the fake tool without one. The
+            // per-user temp folder is private there, and the policy itself is
+            // tested against real access lists in the trust tests.
+            if cfg!(windows) || trust::check_directory(&canonical).is_ok() {
                 return canonical;
             }
         }
