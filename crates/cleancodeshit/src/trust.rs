@@ -38,9 +38,11 @@
 pub const ENV_VAR: &str = "CLEANCODESHIT_TRUSTED_ACCOUNTS";
 
 /// The flag that adds one entry. It can be repeated.
+#[cfg(any(windows, test))]
 pub const FLAG: &str = "--trust-account";
 
 /// The principals that are broad enough to include accounts nobody controls.
+#[cfg(any(windows, test))]
 const BROAD: &[(&str, &str)] = &[
     ("S-1-1-0", "Everyone"),
     ("S-1-5-32-545", "Users"),
@@ -52,6 +54,7 @@ const BROAD: &[(&str, &str)] = &[
 
 /// Why a list could not be used. The text names the entry and has no program
 /// name prefix.
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub struct TrustError(pub String);
 
@@ -79,6 +82,7 @@ pub fn describe(sid: &str, name: Option<&str>) -> String {
 
 /// What this computer knows about accounts. The Windows implementation asks
 /// Windows. Tests supply a fixed one.
+#[cfg(any(windows, test))]
 pub trait Directory {
     /// The SID of the account or group with this name, as text.
     fn sid_of(&self, name: &str) -> Result<String, String>;
@@ -106,6 +110,7 @@ pub fn entries(env: Option<&str>, flags: &[String]) -> Vec<String> {
     found
 }
 
+#[cfg(any(windows, test))]
 fn looks_like_sid(entry: &str) -> bool {
     entry
         .get(..4)
@@ -114,6 +119,7 @@ fn looks_like_sid(entry: &str) -> bool {
 
 /// A SID string made of `S-1-` and decimal numbers, in upper case. `None` for
 /// anything else.
+#[cfg(any(windows, test))]
 fn normalized_sid(text: &str) -> Option<String> {
     let upper = text.trim().to_ascii_uppercase();
     let rest = upper.strip_prefix("S-1-")?;
@@ -126,6 +132,7 @@ fn normalized_sid(text: &str) -> Option<String> {
 
 /// Why a SID cannot be trusted, or `None` when it can. `machine` is the
 /// computer's account domain, `S-1-5-21-<a>-<b>-<c>`. See rules 3 and 4.
+#[cfg(any(windows, test))]
 pub fn refusal(sid: &str, machine: Option<&str>) -> Option<String> {
     let Some(sid) = normalized_sid(sid) else {
         return Some("it is not a valid SID".to_owned());
@@ -169,6 +176,7 @@ pub fn refusal(sid: &str, machine: Option<&str>) -> Option<String> {
 
 /// Turn the entries into the accounts they name, refusing the whole list when
 /// one cannot be trusted. The result holds each SID once.
+#[cfg(any(windows, test))]
 pub fn resolve(entries: &[String], directory: &dyn Directory) -> Result<Vec<Trusted>, TrustError> {
     let machine = directory.machine_domain();
     let mut accounts: Vec<Trusted> = Vec::new();
@@ -211,6 +219,7 @@ pub fn announcement(accounts: &[Trusted]) -> String {
 
 /// What a refusal says after it names an account that holds rights it should
 /// not: how to trust that account, or why it cannot be trusted.
+#[cfg(any(windows, test))]
 pub fn advice(sid: &str, name: Option<&str>, machine: Option<&str>) -> String {
     if let Some(reason) = refusal(sid, machine) {
         return format!(
