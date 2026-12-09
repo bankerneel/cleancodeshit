@@ -78,6 +78,22 @@ def reduced_report():
     return {"prefers_reduced_motion": True, "reduced_motion": True, "error": None}
 
 
+def no_scroll_report():
+    report = performance_report()
+    report.update({
+        "scroll_input_ms": None,
+        "scenario": "no-scroll",
+        "no_scroll": True,
+        "scan_initial_scroll_top_px": 0.0,
+        "scan_max_scroll_top_delta_px": 0.0,
+        "scrolled_during_scan": False,
+        "scan_no_scroll": frame_section(120, 8.0, 16.0),
+        "scan_and_scroll": None,
+        "scroll_only": None,
+    })
+    return report
+
+
 class SummarizeTest(unittest.TestCase):
     def run_summarize(self, logs):
         env = {key: value for key, value in os.environ.items() if key != "GITHUB_STEP_SUMMARY"}
@@ -137,6 +153,9 @@ class SummarizeTest(unittest.TestCase):
             self.assertEqual(data["memory"]["scan_end"]["pss_bytes"], 100663296 + 67108864)
             self.assertEqual(data["diagnostic_cpu_raster"]["frames"]["vortex"]["p95_ms"], 20.0)
             self.assertEqual(data["diagnostic_cpu_raster"]["peak_sampled_scan_rss_bytes"], 104857600)
+            # The no-scroll run is opt-in, so it is absent unless its log is present.
+            self.assertIsNone(data["diagnostic_no_scroll"])
+            self.assertNotIn("no scroll during scan", summary_md)
 
     def test_partial_report_preserves_unknowns_as_null(self):
         with tempfile.TemporaryDirectory() as logs:
@@ -187,6 +206,113 @@ class SummarizeTest(unittest.TestCase):
             self.assertIsNone(data["memory"]["scan_end"]["rss_bytes"])
             self.assertIsNone(data["memory"]["scan_end"]["pss_bytes"])
             self.assertIsNone(data["diagnostic_cpu_raster"])
+
+    def test_no_scroll_diagnostic_is_surfaced_when_requested(self):
+        with tempfile.TemporaryDirectory() as logs:
+            self.write_log(logs, "performance", performance_report(), process_report())
+            self.write_log(logs, "reduced", reduced_report())
+            process = process_report()
+            process["scan_peak_rss_bytes"] = 314572800
+            process["scan_rss_samples"] = 23
+            self.write_log(logs, "no-scroll", no_scroll_report(), process)
+
+            result = self.run_summarize(logs)
+
+            # Diagnostic evidence only: it never changes the gate result.
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            summary_md = Path(logs, "x11-summary.md").read_text(encoding="utf-8")
+            self.assertIn("default compositing, no scroll during scan (not gated)", summary_md)
+            self.assertIn("Scenario: no-scroll", summary_md)
+            self.assertIn("Entries: 10000", summary_md)
+            self.assertIn("Scrolled during scan: False", summary_md)
+            self.assertIn("Scroll verification passed", summary_md)
+            self.assertIn("Peak sampled app tree RSS 300.00 MiB", summary_md)
+            self.assertIn("same installed app binary", summary_md)
+            self.assertIn("| Scan end | webview |", summary_md)
+            data = json.loads(Path(logs, "x11-summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(data["outcome"]["passed"])
+            diagnostic = data["diagnostic_no_scroll"]
+            self.assertEqual(diagnostic["scenario"], "no-scroll")
+            self.assertEqual(diagnostic["entries"], 10000)
+            self.assertEqual(diagnostic["mounted_rows"], 35)
+            self.assertTrue(diagnostic["no_scroll"])
+            self.assertFalse(diagnostic["scrolled_during_scan"])
+            self.assertEqual(diagnostic["scan_initial_scroll_top_px"], 0.0)
+            self.assertEqual(diagnostic["scan_max_scroll_top_delta_px"], 0.0)
+            self.assertIsNone(diagnostic["error"])
+            self.assertEqual(diagnostic["frames"]["idle"]["frames"], 90)
+            self.assertEqual(diagnostic["frames"]["scan_no_scroll"]["frames"], 120)
+            self.assertEqual(diagnostic["idle"]["cpu_percent"], 0.5)
+            self.assertEqual(diagnostic["peak_sampled_scan_rss_bytes"], 314572800)
+            self.assertEqual(diagnostic["scan_rss_samples"], 23)
+            self.assertEqual(diagnostic["idle_end"]["rss_bytes"], 104857600 + 52428800)
+            self.assertEqual(diagnostic["scan_end"]["rss_bytes"], 157286400 + 104857600)
+            self.assertEqual(diagnostic["scan_end"]["pss_bytes"], 100663296 + 67108864)
+            self.assertEqual(diagnostic["scan_end"]["processes"][1]["name"], "webview")
+
+    def test_no_scroll_diagnostic_absent_mislabelled_and_scrolled(self):
+        with tempfile.TemporaryDirectory() as logs:
+            self.write_log(logs, "performance", performance_report(), process_report())
+            self.write_log(logs, "reduced", reduced_report())
+            result = self.run_summarize(logs)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            data = json.loads(Path(logs, "x11-summary.json").read_text(encoding="utf-8"))
+            self.assertIsNone(data["diagnostic_no_scroll"])
+            self.assertNotIn("no scroll during scan", Path(logs, "x11-summary.md").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as logs:
+            self.write_log(logs, "performance", performance_report(), process_report())
+            self.write_log(logs, "reduced", reduced_report())
+            # A default-gate report under the no-scroll name is not evidence.
+            self.write_log(logs, "no-scroll", performance_report(), process_report())
+            result = self.run_summarize(logs)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            summary_md = Path(logs, "x11-summary.md").read_text(encoding="utf-8")
+            self.assertIn("did not produce a valid no-scroll report", summary_md)
+            data = json.loads(Path(logs, "x11-summary.json").read_text(encoding="utf-8"))
+            self.assertIsNone(data["diagnostic_no_scroll"])
+
+        with tempfile.TemporaryDirectory() as logs:
+            self.write_log(logs, "performance", performance_report(), process_report())
+            self.write_log(logs, "reduced", reduced_report())
+            scrolled = no_scroll_report()
+            scrolled.update({
+                "scan_max_scroll_top_delta_px": 132.0,
+                "scrolled_during_scan": True,
+                "error": "The virtual list scrolled during the no-scroll diagnostic scan.",
+            })
+            self.write_log(logs, "no-scroll", scrolled, process_report())
+            result = self.run_summarize(logs)
+            # A failed scroll check is surfaced, but still does not gate.
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            summary_md = Path(logs, "x11-summary.md").read_text(encoding="utf-8")
+            self.assertIn("Scroll verification did not pass", summary_md)
+            self.assertIn("Scrolled during scan: True", summary_md)
+            data = json.loads(Path(logs, "x11-summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(data["outcome"]["passed"])
+            self.assertTrue(data["diagnostic_no_scroll"]["scrolled_during_scan"])
+            self.assertEqual(data["diagnostic_no_scroll"]["scan_max_scroll_top_delta_px"], 132.0)
+            self.assertIn("scrolled during", data["diagnostic_no_scroll"]["error"])
+
+    def test_no_scroll_diagnostic_separates_scroll_check_from_late_error(self):
+        with tempfile.TemporaryDirectory() as logs:
+            self.write_log(logs, "performance", performance_report(), process_report())
+            self.write_log(logs, "reduced", reduced_report())
+            diagnostic = no_scroll_report()
+            diagnostic["error"] = "Follow-up assertion failed."
+            process = process_report()
+            process["idle_cpu_percent"] = None
+            process["scan_end_processes"] = [{"name": "webview", "rss_bytes": None, "pss_bytes": None}]
+            self.write_log(logs, "no-scroll", diagnostic, process)
+
+            result = self.run_summarize(logs)
+
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            summary = Path(logs, "x11-summary.md").read_text(encoding="utf-8")
+            self.assertIn("Scroll verification passed", summary)
+            self.assertIn("No-scroll diagnostic error: Follow-up assertion failed.", summary)
+            self.assertIn("Idle app tree CPU (%): Unavailable", summary)
+            self.assertIn("| Scan end | webview | Unavailable | Unavailable |", summary)
 
     def test_summary_rejects_invalid_numeric_measurements(self):
         summary_data = runpy.run_path(str(HARNESS))["summary_data"]
