@@ -344,3 +344,135 @@ mod windows_policy {
         drop(exe);
     }
 }
+
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use crate::process::tests::temp_dir;
+
+    use super::super::{check_directory, check_executable};
+
+    fn add_acl(path: &Path, entry: &str) {
+        let output = Command::new("chmod")
+            .arg("+a")
+            .arg(entry)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "chmod +a {entry}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn make_exe(dir: &Path) -> PathBuf {
+        let path = dir.join("tool");
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_allow_entry_for_another_principal_makes_a_folder_and_its_program_untrusted() {
+        let root = temp_dir();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let exe = make_exe(&bin);
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+
+        // The mode bits still say rwxr-xr-x. Only the ACL lets everyone add
+        // files and delete entries.
+        add_acl(
+            &bin,
+            "group:everyone allow add_file,add_subdirectory,delete_child",
+        );
+        let reason = check_directory(&bin).unwrap_err();
+        assert!(reason.contains("access control entry"), "{reason}");
+        let reason = check_executable(&exe).unwrap_err();
+        assert!(reason.contains("access control entry"), "{reason}");
+    }
+
+    #[test]
+    fn an_acl_on_the_program_file_itself_is_read() {
+        let root = temp_dir();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let exe = make_exe(&bin);
+        add_acl(&exe, "group:everyone allow write,writesecurity");
+        let reason = check_executable(&exe).unwrap_err();
+        assert!(reason.contains("access control entry"), "{reason}");
+    }
+
+    #[test]
+    fn deny_entries_and_entries_for_the_user_do_not_make_anything_untrusted() {
+        let root = temp_dir();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let exe = make_exe(&bin);
+        add_acl(&bin, "group:everyone deny delete");
+        let user = std::env::var("USER").expect("USER is set");
+        add_acl(&bin, &format!("user:{user} allow add_file,delete_child"));
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+    }
+}
+
+#[cfg(windows)]
+mod windows_junctions {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use crate::process::tests::temp_dir;
+
+    use super::super::{check_directory, check_executable};
+
+    fn junction(link: &Path, target: &Path) {
+        let output = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn a_junction_is_refused_before_it_is_resolved() {
+        let root = temp_dir();
+        let real = root.path().join("real");
+        fs::create_dir_all(real.join("inner")).unwrap();
+        let exe = real.join("tool.exe");
+        let inner_exe = real.join("inner").join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        fs::write(&inner_exe, b"MZ").unwrap();
+        let link = root.path().join("link");
+        junction(&link, &real);
+
+        // The real paths are fine. Through the junction they are not, however
+        // trusted the target is, because whoever owns the junction can
+        // repoint it.
+        check_directory(&real).unwrap();
+        check_executable(&exe).unwrap();
+        let reason = check_directory(&link).unwrap_err();
+        assert!(reason.contains("link or junction"), "{reason}");
+        let reason = check_executable(&link.join("tool.exe")).unwrap_err();
+        assert!(reason.contains("link or junction"), "{reason}");
+        // A junction two levels above the program counts as well.
+        let reason = check_executable(&link.join("inner").join("tool.exe")).unwrap_err();
+        assert!(reason.contains("link or junction"), "{reason}");
+    }
+}

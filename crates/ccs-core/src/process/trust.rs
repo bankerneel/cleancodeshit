@@ -60,6 +60,9 @@
 
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod acl_macos;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 #[cfg(windows)]
@@ -85,6 +88,31 @@ pub(crate) fn check_directory(dir: &Path) -> Result<(), String> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn own_folder_problem(owner: u32, gid: u32, mode: u32) -> Option<&'static str> {
     unix::own_folder_problem(owner, gid, mode)
+}
+
+/// Why a folder one level of a path walk cannot be trusted: owned by root or
+/// the invoking user, not world-writable, and not group-writable unless the
+/// group is the user's private one. Used for every folder above a private
+/// scratch base while the path is walked with descriptors.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn ancestor_problem(owner: u32, gid: u32, mode: u32) -> Option<&'static str> {
+    unix::ancestor_problem(owner, gid, mode)
+}
+
+/// The macOS extended-ACL problem of an opened folder, if any. Linux has no
+/// equivalent here: POSIX ACL entries show up in the group bits, which the
+/// mode checks already refuse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn fd_acl_problem(fd: std::os::fd::BorrowedFd<'_>) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        acl_macos::fd_problem(fd, rustix::process::geteuid().as_raw())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = fd;
+        None
+    }
 }
 
 /// Checks one executable file and the folder it lives in.

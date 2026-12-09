@@ -36,6 +36,11 @@ fn open_dir_at(parent: impl AsFd, name: &OsStr) -> io::Result<OwnedFd> {
 /// every other principal. `private` also requires that not even the group can
 /// enter it, which is the rule for the base itself and the per-run folder.
 fn verify(fd: &OwnedFd, private: bool) -> io::Result<()> {
+    if let Some(problem) = trust::fd_acl_problem(fd.as_fd()) {
+        return Err(io::Error::other(format!(
+            "a folder for temporary files: {problem}"
+        )));
+    }
     let stat = fstat(fd)?;
     if let Some(problem) = trust::own_folder_problem(stat.st_uid, stat.st_gid, stat.st_mode as u32)
     {
@@ -47,6 +52,24 @@ fn verify(fd: &OwnedFd, private: bool) -> io::Result<()> {
         return Err(io::Error::other(
             "a folder for temporary files is open to other principals",
         ));
+    }
+    Ok(())
+}
+
+/// A folder above the home must be owned by root or the invoking user, must
+/// not be writable by any other principal, and must carry no extended ACL
+/// entry that lets one change it.
+fn verify_ancestor(fd: &OwnedFd) -> io::Result<()> {
+    if let Some(problem) = trust::fd_acl_problem(fd.as_fd()) {
+        return Err(io::Error::other(format!(
+            "a folder above the home: {problem}"
+        )));
+    }
+    let stat = fstat(fd)?;
+    if let Some(problem) = trust::ancestor_problem(stat.st_uid, stat.st_gid, stat.st_mode as u32) {
+        return Err(io::Error::other(format!(
+            "a folder above the home is {problem}"
+        )));
     }
     Ok(())
 }
@@ -76,10 +99,16 @@ pub(super) fn create(base: &ScratchBase, name: &str) -> io::Result<(PathBuf, Hel
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
+    verify_ancestor(&current)?;
     for component in base.home.components() {
         match component {
             Component::RootDir => {}
-            Component::Normal(part) => current = open_dir_at(&current, part)?,
+            Component::Normal(part) => {
+                current = open_dir_at(&current, part)?;
+                // Every folder on the way is checked on the descriptor that
+                // was just opened, before anything below it is trusted.
+                verify_ancestor(&current)?;
+            }
             _ => {
                 return Err(io::Error::other(
                     "the home folder is not a plain absolute path",
@@ -87,6 +116,8 @@ pub(super) fn create(base: &ScratchBase, name: &str) -> io::Result<(PathBuf, Hel
             }
         }
     }
+    // The home itself must belong to the user, which is stricter than the
+    // folders above it.
     verify(&current, false)?;
 
     for (index, part) in base

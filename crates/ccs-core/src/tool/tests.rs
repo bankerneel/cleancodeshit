@@ -2068,7 +2068,7 @@ fn tool_under_a_sticky_world_writable_folder_is_refused() {
     let env = ToolEnv::for_test(setup.home.clone()).with_var("PATH", path_of(&[&tmp_like]));
     let reason = resolve_tool_executable("go", &env, &[]).unwrap_err();
     assert!(reason.starts_with("go was refused:"), "{reason}");
-    assert!(trusted_path_dirs(&env, &[]).is_empty());
+    assert!(SearchPath::new(&env, &[]).dirs.is_empty());
 }
 
 #[cfg(unix)]
@@ -2084,7 +2084,7 @@ fn child_path_drops_entries_below_a_world_writable_ancestor() {
     fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
     let env =
         ToolEnv::for_test(setup.home.clone()).with_var("PATH", path_of(&[&inner, &setup.bin]));
-    assert_eq!(trusted_path_dirs(&env, &[]), vec![setup.bin.clone()]);
+    assert_eq!(SearchPath::new(&env, &[]).dirs, vec![setup.bin.clone()]);
 }
 
 #[cfg(unix)]
@@ -2311,4 +2311,152 @@ fn a_failed_tool_reports_how_many_entries_remain_without_claiming_elevation() {
     );
     let report = run(0);
     assert_eq!(report.detail.as_deref(), Some("npm failed (exit 1)"));
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_single_bare_name_env_shebang_is_accepted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    setup.install_fake("node", &[]);
+    let cache = setup.home.join(".npm");
+    let env = setup.env().with_var("npm_config_cache", cache.as_os_str());
+    let resolve_with = |shebang: &str| {
+        let script = setup.bin.join("npm");
+        fs::write(&script, format!("{shebang}\nexit 0\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        resolve_tool_target(
+            ToolAction::NpmCacheClean,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .resolved_tool
+    };
+
+    assert!(resolve_with("#!/usr/bin/env node").is_ok());
+    for (line, why) in [
+        ("#!/usr/bin/env -S node --flag", "options"),
+        ("#!/usr/bin/env -i node", "options"),
+        ("#!/usr/bin/env -u HOME node", "options"),
+        ("#!/usr/bin/env FOO=bar node", "assignment"),
+        ("#!/usr/bin/env node extra", "more than one word"),
+        ("#!/usr/bin/env ./node", "bare name"),
+        ("#!/usr/bin/env", "no command"),
+        ("#!/opt/bin/env node", "other than /usr/bin/env"),
+    ] {
+        let reason = resolve_with(line).unwrap_err();
+        assert!(
+            reason.contains("not supported") || reason.contains("other than"),
+            "{line} ({why}): {reason}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interpreter_lookup_uses_the_same_search_path_as_the_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    let script = setup.bin.join("npm");
+    fs::write(&script, "#!/usr/bin/env node\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    setup.install_fake("node", &[]);
+
+    // A folder inside the cache being cleaned is on PATH, first, with an
+    // untrusted `node`. The child's PATH leaves that folder out, so the
+    // interpreter check must ignore it too, or it would refuse for a `node`
+    // the child never sees (or accept a different one than the child runs).
+    let cache = setup.home.join(".npm");
+    let inside = cache.join("shims");
+    setup.install_fake_in(&inside, "node", &[]);
+    fs::set_permissions(inside.join("node"), fs::Permissions::from_mode(0o777)).unwrap();
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&inside, &setup.bin]))
+        .with_var("npm_config_cache", cache.as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+
+    // The `PATH` the child receives is exactly the search path used above.
+    let spec = evidence(target, ToolAction::NpmCacheClean, ".npm/_cacache");
+    let search = launch_search(&spec, &env);
+    assert_eq!(search.dirs, vec![setup.bin.clone()]);
+    let child_env = minimal_child_env(&env, None, false, &search);
+    let child_path = child_env
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| value.clone())
+        .unwrap();
+    assert_eq!(
+        std::env::split_paths(&child_path).collect::<Vec<_>>(),
+        search.dirs
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_shim_that_names_its_sibling_node_uses_the_sibling_and_checks_it() {
+    let setup = FakeToolSetup::new();
+    let sibling = setup.install_fake("node", &[]);
+    fs::write(
+        setup.bin.join("npm.cmd"),
+        "@echo off\r\nSET \"_prog=%~dp0\\node.exe\"\r\n\"%_prog%\" %*\r\n",
+    )
+    .unwrap();
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&setup.bin]))
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let resolve = || {
+        resolve_tool_target(
+            ToolAction::NpmCacheClean,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .resolved_tool
+    };
+    assert!(resolve().is_ok());
+    make_file_untrusted(&sibling);
+    let reason = resolve().unwrap_err();
+    assert!(reason.contains("node.exe next to"), "{reason}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_shim_that_does_not_name_a_sibling_gets_the_first_node_on_the_search_path() {
+    let setup = FakeToolSetup::new();
+    // A healthy node.exe sits beside the shim, but the shim only says `node`,
+    // so cmd.exe takes the first match along PATH, which is another one.
+    setup.install_fake("node", &[]);
+    fs::write(setup.bin.join("npm.cmd"), "@echo off\r\nnode %*\r\n").unwrap();
+    let first = setup.dir.path().join("first");
+    let first_node = setup.install_fake_in(&first, "node", &[]);
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&first, &setup.bin]))
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let resolve = || {
+        resolve_tool_target(
+            ToolAction::NpmCacheClean,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .resolved_tool
+    };
+    assert!(resolve().is_ok());
+    make_file_untrusted(&first_node);
+    let reason = resolve().unwrap_err();
+    assert!(reason.contains("needs node"), "{reason}");
+    assert!(reason.contains("refused"), "{reason}");
 }

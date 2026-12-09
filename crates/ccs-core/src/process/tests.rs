@@ -1362,3 +1362,62 @@ mod windows_resume {
         child.wait().unwrap();
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_folder_above_the_home_that_others_can_write_to_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir();
+    let open = dir.path().join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+    let home = open.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let base = ScratchBase::for_home(plain(&fs::canonicalize(&home).unwrap()));
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("a writable ancestor is refused");
+    assert!(error.to_string().contains("above the home"), "{error}");
+    assert!(
+        !home.join(".cache").exists(),
+        "something was created below an untrusted ancestor"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_extended_acl_on_a_scratch_folder_or_an_ancestor_is_refused() {
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    drop(PrivateDir::create(&base).unwrap());
+    let add = |path: &Path| {
+        let output = std::process::Command::new("chmod")
+            .arg("+a")
+            .arg("group:everyone allow add_file,delete_child")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    };
+    // On the base itself.
+    add(&base.path());
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("an ACL on the base is refused");
+    assert!(error.to_string().contains("access control"), "{error}");
+
+    // On the home above it.
+    let home = base.path().ancestors().nth(3).unwrap().to_path_buf();
+    let fresh = dir.path().join("second-home");
+    fs::create_dir(&fresh).unwrap();
+    add(&fresh);
+    let error = PrivateDir::create(&ScratchBase::for_home(plain(
+        &fs::canonicalize(&fresh).unwrap(),
+    )))
+    .err()
+    .expect("an ACL on the home is refused");
+    assert!(error.to_string().contains("access control"), "{error}");
+    let _ = home;
+}

@@ -118,6 +118,13 @@ pub(super) fn file_problem(owner: u32, gid: u32, mode: u32, who: Account) -> Opt
     None
 }
 
+/// Why a folder met while walking a path from the root cannot be trusted. The
+/// folder must be owned by root or the invoking user and closed to everyone
+/// else, exactly as for the folders above a tool.
+pub(super) fn ancestor_problem(owner: u32, gid: u32, mode: u32) -> Option<&'static str> {
+    dir_problem(owner, gid, mode, account())
+}
+
 /// Why a folder made for the runner itself (the private base for temporary
 /// directories) cannot be used: it must belong to the invoking user, not to
 /// root or anyone else, and be closed to every other principal.
@@ -165,6 +172,10 @@ impl Walk {
             }
             if let Some(problem) = dir_problem(meta.uid(), meta.gid(), meta.mode(), self.who) {
                 return Err(format!("a folder above the program is {problem}"));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(problem) = super::acl_macos::path_problem(folder, self.who.uid) {
+                return Err(format!("a folder above the program: {problem}"));
             }
         }
         Ok(())
@@ -223,6 +234,10 @@ pub(super) fn check_executable(path: &Path) -> Result<(), String> {
     }
     if let Some(problem) = file_problem(meta.uid(), meta.gid(), meta.mode(), walk.who) {
         return Err(format!("the program file is {problem}"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(problem) = super::acl_macos::path_problem(&canonical, walk.who.uid) {
+        return Err(format!("the program file: {problem}"));
     }
     #[cfg(target_os = "linux")]
     check_capabilities(&canonical)?;

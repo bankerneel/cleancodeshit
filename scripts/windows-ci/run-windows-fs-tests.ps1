@@ -181,6 +181,7 @@ $trustStandardTests = @(
     'process::trust::tests::windows_policy::program_that_users_can_change_is_refused_in_a_private_folder'
     'process::trust::tests::windows_policy::read_and_execute_for_everyone_is_allowed'
     'process::trust::tests::windows_policy::delete_child_and_change_permission_rights_are_refused'
+    'process::trust::tests::windows_junctions::a_junction_is_refused_before_it_is_resolved'
 )
 $toolStandardTests = @(
     'tool::tests::resolves_tool_from_path_ignoring_relative_and_cache_entries'
@@ -195,6 +196,8 @@ $toolStandardTests = @(
     'tool::tests::candidate_in_an_untrusted_folder_is_refused_with_a_reason'
     'tool::tests::child_path_keeps_only_absolute_existing_trusted_entries_in_original_order'
     'tool::tests::the_first_candidate_decides_and_a_failing_one_is_refused_not_skipped'
+    'tool::tests::a_shim_that_names_its_sibling_node_uses_the_sibling_and_checks_it'
+    'tool::tests::a_shim_that_does_not_name_a_sibling_gets_the_first_node_on_the_search_path'
     'tool::tests::pnpm_under_a_corepack_folder_is_blocked_and_never_launched'
     'tool::tests::pnpm_script_that_references_corepack_is_blocked_and_never_launched'
     'tool::tests::an_ordinary_pnpm_is_not_mistaken_for_a_corepack_shim'

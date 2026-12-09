@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
@@ -18,6 +19,7 @@ use windows_sys::Win32::Security::{
     IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinBuiltinAdministratorsSid,
     WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_ALLOWED_COMPOUND_ACE_TYPE: u8 = 4;
@@ -231,24 +233,47 @@ fn check_object(path: &Path, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses a path with a reparse point (a junction, a symbolic link, a mount
+/// point) at any level, the file itself included.
+///
+/// Each level is read with `symlink_metadata`, which opens it with
+/// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` and so reports
+/// the link itself instead of following it. A path is therefore never
+/// resolved before it is judged: resolving through a junction first would
+/// check the target's access list and miss that whoever owns the junction can
+/// repoint it.
+fn reject_reparse_points(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("the path is not absolute".to_owned());
+    }
+    let mut levels: Vec<&Path> = path.ancestors().collect();
+    levels.reverse();
+    for level in levels {
+        // The drive root has no parent and cannot be a reparse point here.
+        if level.parent().is_none() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(level)
+            .map_err(|_| "a level of the path cannot be inspected".to_owned())?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("the path goes through a link or junction".to_owned());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_directory(dir: &Path) -> Result<(), String> {
-    let canonical =
-        fs::canonicalize(dir).map_err(|_| "the folder cannot be inspected".to_owned())?;
-    check_object(&canonical, "folder")
+    reject_reparse_points(dir).map_err(|reason| format!("the folder: {reason}"))?;
+    check_object(dir, "folder")
 }
 
 pub(super) fn check_executable(path: &Path) -> Result<(), String> {
-    let canonical =
-        fs::canonicalize(path).map_err(|_| "the program cannot be inspected".to_owned())?;
-    check_object(&canonical, "program file")?;
-    if let Some(parent) = canonical.parent() {
+    // The path as written, never a canonical form. In particular the
+    // immediate parent must be a real folder, not a junction.
+    reject_reparse_points(path).map_err(|reason| format!("the program: {reason}"))?;
+    check_object(path, "program file")?;
+    if let Some(parent) = path.parent() {
         check_object(parent, "folder holding the program")?;
-    }
-    if let Some(parent) = path.parent()
-        && let Ok(lexical) = fs::canonicalize(parent)
-        && canonical.parent() != Some(lexical.as_path())
-    {
-        check_object(&lexical, "folder holding the program")?;
     }
     Ok(())
 }

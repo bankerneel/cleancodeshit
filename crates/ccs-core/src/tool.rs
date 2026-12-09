@@ -465,29 +465,19 @@ fn resolve_npm_target(
         .nonempty_var("npm_config_cache")
         .or_else(|| env.nonempty_var("NPM_CONFIG_CACHE"));
 
-    let (arg_rel, resolved_initial) = if let Some(raw) = override_raw {
-        let rel = validate_in_home_override(&raw, env.home())?;
-        (rel, None)
+    let arg_rel = if let Some(raw) = override_raw {
+        validate_in_home_override(&raw, env.home())?
     } else {
-        let tool = resolve_tool_executable(
-            "npm",
-            env,
-            &[default_abs.as_path(), default_cacache.as_path()],
-        );
-        if let Ok(ref binary) = tool {
-            let discovered = discover_npm_cache(
-                binary,
-                env,
-                &[default_abs.as_path(), default_cacache.as_path()],
-                cancel,
-            )?;
-            let rel = match discovered {
+        // Discovery runs npm, so it gets the same single search path a launch
+        // would build, with the default cache as the forbidden root.
+        let search = SearchPath::new(env, &[default_abs.as_path(), default_cacache.as_path()]);
+        if let Ok(binary) = search.resolve("npm", env) {
+            match discover_npm_cache(&binary, env, &search, cancel)? {
                 Some(raw) => validate_in_home_override(&raw, env.home())?,
                 None => default_rel,
-            };
-            (rel, Some(tool))
+            }
         } else {
-            (default_rel, Some(tool))
+            default_rel
         }
     };
 
@@ -496,23 +486,12 @@ fn resolve_npm_target(
     measured_rel.push(OsString::from("_cacache"));
     let abs_measured_path = join_components(env.home(), &measured_rel);
 
-    let resolved_tool = match resolved_initial {
-        Some(Ok(binary))
-            if !is_inside_any(
-                &binary.path,
-                &binary.canonical,
-                &[abs_arg_path.as_path(), abs_measured_path.as_path()],
-            ) =>
-        {
-            check_launchable(ToolAction::NpmCacheClean, &abs_arg_path, binary, env)
-        }
-        _ => resolve_and_validate_tool(
-            ToolAction::NpmCacheClean,
-            &abs_arg_path,
-            &[abs_arg_path.as_path(), abs_measured_path.as_path()],
-            env,
-        ),
-    };
+    let resolved_tool = resolve_and_validate_tool(
+        ToolAction::NpmCacheClean,
+        &abs_arg_path,
+        &[abs_arg_path.as_path(), abs_measured_path.as_path()],
+        env,
+    );
 
     Ok(ResolvedToolTarget {
         arg_rel: Some(arg_rel),
@@ -527,7 +506,7 @@ fn resolve_npm_target(
 fn discover_npm_cache(
     binary: &ResolvedBinary,
     env: &ToolEnv,
-    forbidden_roots: &[&Path],
+    search: &SearchPath,
     cancel: &CancellationToken,
 ) -> Result<Option<OsString>, TargetError> {
     // npm prunes old files in its logs directory on every start, so give it a
@@ -547,13 +526,13 @@ fn discover_npm_cache(
     if is_batch_script(&binary.path) && validate_batch_args(&args).is_err() {
         return Ok(None);
     }
-    let Ok(shim_dir) = interpreter_dir(ToolAction::NpmCacheClean, binary, env) else {
+    if check_interpreter(ToolAction::NpmCacheClean, binary, env, search).is_err() {
         return Ok(None);
-    };
+    }
     let spec = ProcessSpec {
         executable: binary.path.clone(),
         args: args.to_vec(),
-        env: minimal_child_env(env, None, false, shim_dir.as_deref(), forbidden_roots),
+        env: minimal_child_env(env, None, false, search),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: env.scratch_base(),
@@ -586,7 +565,8 @@ fn resolve_pnpm_target(
     let arg_rel = pnpm_root_rel(platform, env)?;
     let abs_arg_path = join_components(env.home(), &arg_rel);
 
-    let initial_tool = resolve_tool_executable("pnpm", env, &[abs_arg_path.as_path()]);
+    let search = SearchPath::new(env, &[abs_arg_path.as_path()]);
+    let initial_tool = search.resolve("pnpm", env);
     let pnpm_dir_exists = abs_arg_path.is_dir();
 
     let (measured_rel, resolved_tool) = if !pnpm_dir_exists {
@@ -594,15 +574,27 @@ fn resolve_pnpm_target(
         let mut fallback = arg_rel.clone();
         fallback.push(OsString::from("v10"));
         let validated = match initial_tool {
-            Ok(binary) => check_launchable(ToolAction::PnpmStorePrune, &abs_arg_path, binary, env),
+            Ok(binary) => check_launchable(
+                ToolAction::PnpmStorePrune,
+                &abs_arg_path,
+                binary,
+                env,
+                &search,
+            ),
             Err(reason) => Err(reason),
         };
         (fallback, validated)
     } else if let Ok(binary) = initial_tool {
-        let checked = check_launchable(ToolAction::PnpmStorePrune, &abs_arg_path, binary, env);
+        let checked = check_launchable(
+            ToolAction::PnpmStorePrune,
+            &abs_arg_path,
+            binary,
+            env,
+            &search,
+        );
         match checked {
             Ok(binary) => {
-                let store_raw = discover_pnpm_store(&binary, &abs_arg_path, env, cancel)?;
+                let store_raw = discover_pnpm_store(&binary, &abs_arg_path, env, &search, cancel)?;
                 let store_rel = validate_in_home_override(&store_raw, env.home())?;
                 if !store_rel.starts_with(&arg_rel) {
                     return Err(TargetError::Unavailable(
@@ -641,6 +633,7 @@ fn discover_pnpm_store(
     binary: &ResolvedBinary,
     pnpm_root: &Path,
     env: &ToolEnv,
+    search: &SearchPath,
     cancel: &CancellationToken,
 ) -> Result<OsString, TargetError> {
     let args = vec![
@@ -654,12 +647,12 @@ fn discover_pnpm_store(
     {
         return Err(TargetError::Unavailable(error.to_string()));
     }
-    let shim_dir = interpreter_dir(ToolAction::PnpmStorePrune, binary, env)
+    check_interpreter(ToolAction::PnpmStorePrune, binary, env, search)
         .map_err(TargetError::Unavailable)?;
     let spec = ProcessSpec {
         executable: binary.path.clone(),
         args,
-        env: minimal_child_env(env, None, false, shim_dir.as_deref(), &[pnpm_root]),
+        env: minimal_child_env(env, None, false, search),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: env.scratch_base(),
@@ -729,8 +722,9 @@ fn resolve_and_validate_tool(
     forbidden_roots: &[&Path],
     env: &ToolEnv,
 ) -> Result<ResolvedBinary, String> {
-    let binary = resolve_tool_executable(action.binary_name(), env, forbidden_roots)?;
-    check_launchable(action, abs_arg_path, binary, env)
+    let search = SearchPath::new(env, forbidden_roots);
+    let binary = search.resolve(action.binary_name(), env)?;
+    check_launchable(action, abs_arg_path, binary, env, &search)
 }
 
 /// Final per-launch checks on a resolved binary: batch arguments on Windows
@@ -740,6 +734,7 @@ fn check_launchable(
     abs_arg_path: &Path,
     binary: ResolvedBinary,
     env: &ToolEnv,
+    search: &SearchPath,
 ) -> Result<ResolvedBinary, String> {
     if action == ToolAction::PnpmStorePrune && is_corepack_shim(&binary) {
         return Err(COREPACK_REASON.to_owned());
@@ -750,7 +745,7 @@ fn check_launchable(
             return Err(error.to_string());
         }
     }
-    check_interpreter(action, &binary, env)?;
+    check_interpreter(action, &binary, env, search)?;
     Ok(binary)
 }
 
@@ -1153,28 +1148,92 @@ fn path_entries(env: &ToolEnv) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The filtered `PATH`: absolute, existing folders that pass the trust policy
-/// and are not inside `forbidden_roots` (the cache being cleaned), in the
-/// user's original order. The resolver searches exactly these folders and the
-/// child receives exactly this `PATH`, so the lookup the resolver does and the
-/// lookup the child does (`env`, `cmd.exe`) see the same folders in the same
-/// order.
-fn trusted_path_dirs(env: &ToolEnv, forbidden_roots: &[&Path]) -> Vec<PathBuf> {
-    let canonical_forbidden: Vec<PathBuf> = forbidden_roots
-        .iter()
-        .filter_map(|p| fs::canonicalize(p).ok())
-        .collect();
-    path_entries(env)
-        .into_iter()
-        .filter(|dir| {
-            dir.is_dir()
-                && trust::check_directory(dir).is_ok()
-                && !fs::canonicalize(dir).is_ok_and(|canonical| {
-                    is_path_inside_list(dir, forbidden_roots)
-                        || is_path_inside_list(&canonical, &canonical_forbidden)
-                })
-        })
-        .collect()
+/// The one search path of a launch: the filtered `PATH`, which is absolute,
+/// existing folders that pass the trust policy and are not inside the cache
+/// being cleaned, in the user's original order.
+///
+/// It is built once and used for everything that depends on lookup: the
+/// resolver, the interpreter checks, and the `PATH` the child receives. The
+/// lookup the resolver does and the lookup the child does (`env`, `cmd.exe`)
+/// therefore see the same folders in the same order, and validation and launch
+/// can never pick different programs because they searched different lists.
+struct SearchPath {
+    dirs: Vec<PathBuf>,
+    /// The cache roots a candidate must not resolve into, as given and
+    /// canonical.
+    forbidden: Vec<PathBuf>,
+    forbidden_canonical: Vec<PathBuf>,
+}
+
+impl SearchPath {
+    fn new(env: &ToolEnv, forbidden_roots: &[&Path]) -> Self {
+        let forbidden_canonical: Vec<PathBuf> = forbidden_roots
+            .iter()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .collect();
+        let dirs = path_entries(env)
+            .into_iter()
+            .filter(|dir| {
+                dir.is_dir()
+                    && trust::check_directory(dir).is_ok()
+                    && !fs::canonicalize(dir).is_ok_and(|canonical| {
+                        is_path_inside_list(dir, forbidden_roots)
+                            || is_path_inside_list(&canonical, &forbidden_canonical)
+                    })
+            })
+            .collect();
+        Self {
+            dirs,
+            forbidden: forbidden_roots.iter().map(|p| p.to_path_buf()).collect(),
+            forbidden_canonical,
+        }
+    }
+
+    /// The `PATH` value the child gets, or `None` when no folder is left.
+    fn path_var(&self) -> Option<OsString> {
+        if self.dirs.is_empty() {
+            None
+        } else {
+            std::env::join_paths(&self.dirs).ok()
+        }
+    }
+
+    /// Resolves `binary` the way the child's own lookup will:
+    /// - never searches the current working directory
+    /// - walks these folders in order and takes the first candidate
+    /// - refuses, with a reason, when that first candidate fails the trust
+    ///   policy or resolves into the cache being cleaned, instead of moving on
+    ///   to a later one
+    /// - reports why when the program exists only in a folder the filter left
+    ///   out
+    fn resolve(&self, binary: &str, env: &ToolEnv) -> Result<ResolvedBinary, String> {
+        if binary.is_empty() || binary.contains(['/', '\\', '\0']) || matches!(binary, "." | "..") {
+            return Err(format!("{binary} is not installed"));
+        }
+        for dir in &self.dirs {
+            match find_in_dir(dir, binary, env, self) {
+                Lookup::Found(found) => return Ok(found),
+                Lookup::Refused(reason) => return Err(reason),
+                Lookup::Absent => {}
+            }
+        }
+        // Not in any folder the child will search. Say so when a folder that
+        // the filter removed holds it, so the reason is not a bare "not
+        // installed".
+        for dir in path_entries(env) {
+            if !self.dirs.contains(&dir) && candidate_exists(&dir, binary, env) {
+                return Err(format!(
+                    "{binary} was refused: it is only in a folder that other accounts can change or that is inside the cache being cleaned"
+                ));
+            }
+        }
+        Err(format!("{binary} is not installed"))
+    }
+
+    fn inside_forbidden(&self, candidate: &Path, canonical: &Path) -> bool {
+        is_path_inside_list(candidate, &self.forbidden)
+            || is_path_inside_list(canonical, &self.forbidden_canonical)
+    }
 }
 
 /// What a search of one `PATH` folder found.
@@ -1185,45 +1244,15 @@ enum Lookup {
     Absent,
 }
 
-/// Resolves `binary` the way the child's own lookup will:
-/// - never searches the current working directory
-/// - walks the filtered `PATH` (see [`trusted_path_dirs`]) in order and takes
-///   the first candidate
-/// - refuses, with a reason, when that first candidate fails the trust policy
-///   or sits inside `forbidden_roots`, instead of moving on to a later one
-/// - reports why when the program exists only in a folder the filter removed
+/// Resolves `binary` over a fresh search path. Callers that go on to launch
+/// build one [`SearchPath`] and keep it instead.
+#[cfg(test)]
 pub(crate) fn resolve_tool_executable(
     binary: &str,
     env: &ToolEnv,
     forbidden_roots: &[&Path],
 ) -> Result<ResolvedBinary, String> {
-    if binary.is_empty() || binary.contains(['/', '\\', '\0']) || matches!(binary, "." | "..") {
-        return Err(format!("{binary} is not installed"));
-    }
-    let canonical_forbidden: Vec<PathBuf> = forbidden_roots
-        .iter()
-        .filter_map(|p| fs::canonicalize(p).ok())
-        .collect();
-
-    let trusted = trusted_path_dirs(env, forbidden_roots);
-    for dir in &trusted {
-        match find_in_dir(dir, binary, env, forbidden_roots, &canonical_forbidden) {
-            Lookup::Found(found) => return Ok(found),
-            Lookup::Refused(reason) => return Err(reason),
-            Lookup::Absent => {}
-        }
-    }
-
-    // Not in any folder the child will search. Say so when a folder that the
-    // filter removed holds it, so the reason is not a bare "not installed".
-    for dir in path_entries(env) {
-        if !trusted.contains(&dir) && candidate_exists(&dir, binary, env) {
-            return Err(format!(
-                "{binary} was refused: it is only in a folder that other accounts can change or that is inside the cache being cleaned"
-            ));
-        }
-    }
-    Err(format!("{binary} is not installed"))
+    SearchPath::new(env, forbidden_roots).resolve(binary, env)
 }
 
 fn refusal(binary: &str, reason: &str) -> Lookup {
@@ -1279,33 +1308,27 @@ fn file_identity(canonical: &Path, _meta: &fs::Metadata) -> Option<ToolFileIdent
 /// The first existing candidate in a folder decides for that folder, in
 /// lookup order (`PATHEXT` order on Windows), so a refused `.com` is never
 /// passed over for an `.exe` beside it.
-fn find_in_dir(
-    dir: &Path,
-    binary: &str,
-    env: &ToolEnv,
-    forbidden_raw: &[&Path],
-    forbidden_canon: &[PathBuf],
-) -> Lookup {
+fn find_in_dir(dir: &Path, binary: &str, env: &ToolEnv, search: &SearchPath) -> Lookup {
     for name in candidate_names(binary, env) {
         let candidate = dir.join(name);
-        let Ok(meta) = fs::metadata(&candidate) else {
+        // Links are followed for the target here. The trust policy reads each
+        // link itself, and the folder that holds it, before it is trusted.
+        let Ok(target_meta) = fs::metadata(&candidate) else {
             continue;
         };
-        if !meta.is_file() || !can_execute(&candidate) {
+        if !target_meta.is_file() || !can_execute(&candidate) {
             continue;
         }
         let Ok(canonical) = fs::canonicalize(&candidate) else {
             continue;
         };
-        if is_path_inside_list(&candidate, forbidden_raw)
-            || is_path_inside_list(&canonical, forbidden_canon)
-        {
+        if search.inside_forbidden(&candidate, &canonical) {
             return refusal(binary, "it is inside the cache being cleaned");
         }
         if let Err(reason) = trust::check_executable(&candidate) {
             return refusal(binary, &reason);
         }
-        let Some(identity) = file_identity(&canonical, &meta) else {
+        let Some(identity) = file_identity(&canonical, &target_meta) else {
             return refusal(binary, "its file identity could not be read");
         };
         return Lookup::Found(ResolvedBinary {
@@ -1317,47 +1340,66 @@ fn find_in_dir(
     Lookup::Absent
 }
 
-/// The folder to put first on a child's `PATH` so the interpreter next to a
-/// Windows `.cmd` shim wins, or the reason the shim cannot be run safely.
+/// Checks the interpreter a Windows `.cmd` shim of `npm` or `pnpm` will start,
+/// modelling `cmd.exe` exactly:
 ///
-/// - The shim's folder when `node.exe` sits next to it. The sibling must pass
-///   the trust policy.
-/// - Otherwise `node` must resolve by the same first-match rule over the
-///   filtered `PATH`; if the first `node` there fails the trust policy, or
-///   `node` only exists in a folder the filter removed, or nowhere, the shim
+/// - When the shim names `node.exe` next to itself with `%~dp0` (the way the
+///   stock npm and pnpm shims do) and that file exists, that explicit path is
+///   what runs first. It must pass the trust policy.
+/// - Otherwise `node` is looked up by `cmd.exe` in the working directory,
+///   which is an empty private folder, and then along `PATH` in `PATHEXT`
+///   order. That `PATH` is the search path this launch built, so the first
+///   match there is what runs. It must exist and pass the policy, or the shim
 ///   is refused.
 ///
-/// Anything that is not a `.cmd` or `.bat` shim of `npm` or `pnpm` returns
-/// `Ok(None)`.
-fn interpreter_dir(
+/// Anything that is not a `.cmd` or `.bat` shim of `npm` or `pnpm` passes.
+#[cfg(windows)]
+fn check_shim_interpreter(
     action: ToolAction,
     binary: &ResolvedBinary,
     env: &ToolEnv,
-) -> Result<Option<PathBuf>, String> {
+    search: &SearchPath,
+) -> Result<(), String> {
     if !is_batch_script(&binary.path)
         || !matches!(
             action,
             ToolAction::NpmCacheClean | ToolAction::PnpmStorePrune
         )
     {
-        return Ok(None);
+        return Ok(());
     }
     let name = binary.path.file_name().map_or_else(
         || "the tool".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     );
-    let Some(shim_dir) = binary.path.parent() else {
-        return Err(format!("{name} has no folder"));
-    };
-    let sibling = shim_dir.join("node.exe");
-    if sibling.is_file() {
-        trust::check_executable(&sibling)
-            .map_err(|reason| format!("node.exe next to {name} was refused: {reason}"))?;
-        return Ok(Some(shim_dir.to_path_buf()));
+    if let Some(shim_dir) = binary.path.parent() {
+        let sibling = shim_dir.join("node.exe");
+        if shim_names_sibling_node(&binary.path) && sibling.is_file() {
+            return trust::check_executable(&sibling)
+                .map_err(|reason| format!("node.exe next to {name} was refused: {reason}"));
+        }
     }
-    resolve_tool_executable("node", env, &[])
-        .map(|_| None)
+    search
+        .resolve("node", env)
+        .map(|_| ())
         .map_err(|reason| format!("{name} needs node, but {reason}"))
+}
+
+/// Whether a `.cmd` shim names `node.exe` beside itself through `%~dp0` or the
+/// `%dp0%` variable the stock shims define. Read from the first 16 KiB.
+#[cfg(windows)]
+fn shim_names_sibling_node(shim: &Path) -> bool {
+    use std::io::Read;
+
+    let mut head = Vec::new();
+    let Ok(file) = fs::File::open(shim) else {
+        return false;
+    };
+    if file.take(16 * 1024).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+    (text.contains("%~dp0") || text.contains("%dp0%")) && text.contains("node.exe")
 }
 
 /// Checks the interpreter a resolved program starts, so privilege or a swap
@@ -1367,8 +1409,9 @@ fn check_interpreter(
     action: ToolAction,
     binary: &ResolvedBinary,
     env: &ToolEnv,
+    search: &SearchPath,
 ) -> Result<(), String> {
-    interpreter_dir(action, binary, env).map(|_| ())
+    check_shim_interpreter(action, binary, env, search)
 }
 
 /// The most interpreters followed from one program (a script whose
@@ -1376,9 +1419,12 @@ fn check_interpreter(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_INTERPRETER_DEPTH: usize = 4;
 
-/// On Unix a `#!` script names its interpreter. A direct path must pass the
-/// trust policy, and `#!/usr/bin/env name` needs `name` as the first match on
-/// the filtered `PATH`, which is the same lookup `env` does in the child. The
+/// On Unix a `#!` script names its interpreter. A direct absolute interpreter
+/// must pass the trust policy. The env form is accepted only exactly as
+/// `#!/usr/bin/env NAME` or `#!/bin/env NAME`, with one bare `NAME`: `-S`,
+/// `-i`, `-u`, `NAME=VALUE` and any other form are refused, because `env`
+/// would then run something this check cannot name. `NAME` is looked up in the
+/// launch's search path, which is the lookup `env` does in the child. The
 /// interpreter that will actually execute is the one checked, including its
 /// setuid, setgid and capability bits, and it is followed in turn when it is
 /// a script too. Native programs have no interpreter.
@@ -1387,12 +1433,13 @@ fn check_interpreter(
     _action: ToolAction,
     binary: &ResolvedBinary,
     env: &ToolEnv,
+    search: &SearchPath,
 ) -> Result<(), String> {
     let program = binary.path.file_name().map_or_else(
         || "the tool".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     );
-    check_script_chain(&program, &binary.canonical, env, 0)
+    check_script_chain(&program, &binary.canonical, env, search, 0)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1400,6 +1447,7 @@ fn check_script_chain(
     program: &str,
     script: &Path,
     env: &ToolEnv,
+    search: &SearchPath,
     depth: usize,
 ) -> Result<(), String> {
     if depth > MAX_INTERPRETER_DEPTH {
@@ -1408,10 +1456,12 @@ fn check_script_chain(
     let Some(line) = read_shebang(script) else {
         return Ok(());
     };
-    let mut words = line.split_whitespace();
-    let Some(interpreter) = words.next() else {
+    let (interpreter, rest) = line
+        .split_once(char::is_whitespace)
+        .map_or((line.as_str(), ""), |(first, rest)| (first, rest.trim()));
+    if interpreter.is_empty() {
         return Ok(());
-    };
+    }
     let interpreter = Path::new(interpreter);
     if !interpreter.is_absolute() {
         return Err(format!("{program} starts a relative interpreter"));
@@ -1420,23 +1470,48 @@ fn check_script_chain(
     trust::check_executable(interpreter).map_err(refused)?;
     let mut executed = interpreter.to_path_buf();
     if interpreter.file_name().is_some_and(|name| name == "env") {
-        let command = words.find(|word| !word.starts_with('-') && !word.contains('='));
-        if let Some(command) = command {
-            if command.contains('/') {
-                trust::check_executable(Path::new(command)).map_err(refused)?;
-                executed = PathBuf::from(command);
-            } else {
-                executed = resolve_tool_executable(command, env, &[])
-                    .map_err(|reason| format!("{program} needs {command}, but {reason}"))?
-                    .path;
-            }
+        if interpreter != Path::new("/usr/bin/env") && interpreter != Path::new("/bin/env") {
+            return Err(format!(
+                "{program} uses an env interpreter at a path other than /usr/bin/env or /bin/env"
+            ));
         }
+        let name = env_shebang_name(rest).map_err(|why| {
+            format!("{program} uses an env shebang that is not supported ({why})")
+        })?;
+        executed = search
+            .resolve(name, env)
+            .map_err(|reason| format!("{program} needs {name}, but {reason}"))?
+            .path;
     }
     // What `env` starts may be a script too (a version-manager wrapper), so
     // follow it to the file that really executes.
     let canonical = fs::canonicalize(&executed)
         .map_err(|_| format!("the interpreter of {program} cannot be inspected"))?;
-    check_script_chain(program, &canonical, env, depth + 1)
+    check_script_chain(program, &canonical, env, search, depth + 1)
+}
+
+/// The one bare command name of an `env` shebang, or why the form is refused.
+/// Only `NAME` is accepted: no options (`-S`, `-i`, `-u`, `--`), no `VAR=value`
+/// assignments, no path, no second word.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn env_shebang_name(rest: &str) -> Result<&str, &'static str> {
+    let mut words = rest.split_whitespace();
+    let Some(name) = words.next() else {
+        return Err("no command is named");
+    };
+    if words.next().is_some() {
+        return Err("more than one word follows env");
+    }
+    if name.starts_with('-') {
+        return Err("env options such as -S, -i or -u are not allowed");
+    }
+    if name.contains('=') {
+        return Err("a NAME=VALUE assignment is not allowed");
+    }
+    if name.contains('/') {
+        return Err("the command must be a bare name, not a path");
+    }
+    Ok(name)
 }
 
 /// The first line of a script after `#!`, when the file starts with one.
@@ -1562,42 +1637,19 @@ pub(crate) fn build_clean_args(
 
 /// The `PATH` a child gets: the trusted entries of the user's `PATH` in their
 /// original order, with the folder of a Windows shim's own interpreter first.
-fn child_path(
-    env: &ToolEnv,
-    interpreter_dir: Option<&Path>,
-    forbidden_roots: &[&Path],
-) -> Option<OsString> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = interpreter_dir {
-        dirs.push(dir.to_path_buf());
-    }
-    for dir in trusted_path_dirs(env, forbidden_roots) {
-        if !dirs
-            .iter()
-            .any(|seen| path_starts_with(seen, &dir) && path_starts_with(&dir, seen))
-        {
-            dirs.push(dir);
-        }
-    }
-    if dirs.is_empty() {
-        return None;
-    }
-    std::env::join_paths(dirs).ok()
-}
-
 fn minimal_child_env(
     env: &ToolEnv,
     tool_binding: Option<(ToolAction, &Path)>,
     force_c_locale: bool,
-    interpreter_dir: Option<&Path>,
-    forbidden_roots: &[&Path],
+    search: &SearchPath,
 ) -> Vec<(OsString, OsString)> {
     let mut vars = Vec::new();
     let mut push = |k: &str, v: OsString| {
         vars.push((OsString::from(k), v));
     };
 
-    if let Some(path) = child_path(env, interpreter_dir, forbidden_roots) {
+    // Exactly the search path the resolver and the interpreter checks used.
+    if let Some(path) = search.path_var() {
         push("PATH", path);
     }
 
@@ -1792,7 +1844,7 @@ pub(crate) fn run_tool_cleanup(
     };
 
     // Revalidate the tool executable on PATH before anything else.
-    let current_tool = match revalidate_tool(spec, expected_tool, env) {
+    let current_tool = match revalidate_tool(spec, expected_tool, env, &launch_search(spec, env)) {
         Ok(tool) => tool,
         Err(reason) => return ItemReport::skipped(reason),
     };
@@ -1980,6 +2032,28 @@ fn remaining_text(entries: u64) -> Option<String> {
     }
 }
 
+/// The search path of a cleanup launch: the cache roots the tool will touch
+/// are the forbidden ones.
+fn launch_search(spec: &ToolEvidenceSpec, env: &ToolEnv) -> SearchPath {
+    SearchPath::new(
+        env,
+        &[
+            spec.abs_arg_path.as_path(),
+            spec.abs_measured_path.as_path(),
+        ],
+    )
+}
+
+/// Resolves the tool over `search` and runs the launch checks on it.
+fn launch_target(
+    spec: &ToolEvidenceSpec,
+    env: &ToolEnv,
+    search: &SearchPath,
+) -> Result<ResolvedBinary, String> {
+    let binary = search.resolve(spec.action.binary_name(), env)?;
+    check_launchable(spec.action, &spec.abs_arg_path, binary, env, search)
+}
+
 /// Resolves the tool again and requires it to be the one the scan saw. Run
 /// right before each launch, so a swap during the run (including the `uv`
 /// lock wait) is caught.
@@ -1987,16 +2061,9 @@ fn revalidate_tool(
     spec: &ToolEvidenceSpec,
     expected: &ResolvedBinary,
     env: &ToolEnv,
+    search: &SearchPath,
 ) -> Result<ResolvedBinary, String> {
-    let current = resolve_and_validate_tool(
-        spec.action,
-        &spec.abs_arg_path,
-        &[
-            spec.abs_arg_path.as_path(),
-            spec.abs_measured_path.as_path(),
-        ],
-        env,
-    )?;
+    let current = launch_target(spec, env, search)?;
     if current.canonical != expected.canonical || current.identity != expected.identity {
         return Err(format!(
             "{} changed since the scan; scan again",
@@ -2146,16 +2213,17 @@ impl ToolRun<'_> {
         c_locale: bool,
         timeout: Duration,
     ) -> Result<ProcessExit, ToolExecError> {
-        let current =
-            revalidate_tool(self.spec, self.expected, self.env).map_err(ToolExecError::Refused)?;
+        // One search path for this launch: it validates the tool and the
+        // interpreter, and it is the `PATH` the child receives.
+        let search = launch_search(self.spec, self.env);
+        let current = revalidate_tool(self.spec, self.expected, self.env, &search)
+            .map_err(ToolExecError::Refused)?;
         if current.path != binary.path {
             return Err(ToolExecError::Refused(format!(
                 "{} changed since the scan; scan again",
                 self.spec.action.binary_name()
             )));
         }
-        let shim_dir = interpreter_dir(self.spec.action, &current, self.env)
-            .map_err(ToolExecError::Refused)?;
         // npm prunes its logs directory on start. Give it an empty private one.
         let logs_dir = if self.spec.action == ToolAction::NpmCacheClean {
             let dir = PrivateDir::create(&self.env.scratch_base())
@@ -2168,16 +2236,7 @@ impl ToolRun<'_> {
         let proc_spec = ProcessSpec {
             executable: current.path.clone(),
             args,
-            env: minimal_child_env(
-                self.env,
-                binding,
-                c_locale,
-                shim_dir.as_deref(),
-                &[
-                    self.spec.abs_arg_path.as_path(),
-                    self.spec.abs_measured_path.as_path(),
-                ],
-            ),
+            env: minimal_child_env(self.env, binding, c_locale, &search),
             timeout,
             max_capture_bytes: MAX_OUTPUT_BYTES,
             scratch: self.env.scratch_base(),
