@@ -18,13 +18,24 @@ internet-zone mark, and it never removes one that is there.
 
 The install record. One file, %LOCALAPPDATA%\cleancodeshit\install-record.json,
 is the only thing that says what this installer owns. It lists each file the
-installer created with its SHA-256, the folders it created, and the PATH
-segment it added. Before each change the installer writes the change into the
-record as pending, and marks it done afterwards, so an interrupted run can be
-finished by running the installer or the uninstaller again. The record is
-written to a temporary file and moved over the old one, and it is only trusted
+installer created with its SHA-256, the folders it created, the PATH segment it
+added, and a random install id. Before each change the installer writes the
+change into the record as pending, and marks it done afterwards, so an
+interrupted run can be finished by running the installer or the uninstaller
+again. The record is written to a new file with a random name next to it (never
+to a name that could already exist), protected, written through and flushed, and
+then moved over the old one with replace and write-through. It is only trusted
 when it belongs to you, has a protected access list and lets no one else write
 to it.
+
+The install id is also the proof of ownership. Every folder the installer
+creates gets a small marker file, .ccs-owner, that holds the id. A folder is
+recorded before it is made, but if another account makes it first, or the
+installer cannot create it, the entry is dropped and the folder is never claimed.
+When an interrupted run is finished, a folder is removed only if it belongs to
+you and holds the marker with the record's id. The command line program writes
+the same id into the first line of every run log, and -RemoveLogs deletes only
+logs whose first line carries it.
 
   - A file that is already in the install folder and is not in the record is
     never overwritten. If it is cleancodeshit.exe the install stops. LICENSE,
@@ -58,7 +69,10 @@ PATH. It reads the user PATH without expanding %VARIABLES%, appends exactly one
 segment, keeps every other segment byte for byte (empty and trailing ones
 included, quoted ones too) and writes the value back with its original type
 (REG_SZ or REG_EXPAND_SZ). A PATH that did not exist is created as
-REG_EXPAND_SZ. It decides whether the install folder is already on PATH the way
+REG_EXPAND_SZ. A PATH whose last segment has a double quote that is never closed
+is not edited at all, because appending would change that segment; the installer
+says how to add the folder by hand. Names and segments are compared exactly (an
+invisible character such as a soft hyphen makes a different name). It decides whether the install folder is already on PATH the way
 Windows reads the value: quotes are removed, and %VARIABLES% are expanded only
 in a REG_EXPAND_SZ value, so a literal %NAME% in a REG_SZ value is just text. An
 equivalent entry that is already there is never added again and never removed.
@@ -66,10 +80,23 @@ It will not make the value longer than 32767 characters. Uninstall removes the
 one segment it added, and only when exactly one segment matches that text
 exactly. Otherwise it leaves PATH alone and says what to remove.
 
+Trusting other accounts. The checks are strict: only you, SYSTEM, Administrators
+and TrustedInstaller may own or change the folders on the way. If a folder
+grants rights to another LOCAL account or group that you control (for example
+the group a coding agent sandbox runs under), say so with -TrustAccount or the
+per-user environment variable CLEANCODESHIT_TRUSTED_ACCOUNTS, names or SIDs
+separated by semicolons, for example MACHINE\CodexSandboxUsers. A trusted
+account counts like you in every folder and access check. The installer refuses
+to trust Everyone, Users, Authenticated Users, Interactive, Guests, Anonymous,
+any domain account or group, any app capability SID (S-1-15-*) and any other
+well-known principal. It prints "Trusting local accounts: ..." whenever a list
+is in use, and a refusal names the account and its SID and says how to trust it.
+
 Uninstall: run with -Uninstall. It removes the recorded files, the PATH segment
 it added, and the folders it created that are now empty. Run logs stay unless
--RemoveLogs is given; only files named like this program's logs, and only plain
-files inside a checked log folder, are removed.
+-RemoveLogs is given; then only plain files in the checked log folder whose
+first line carries this install's id are removed, and the rest are listed and
+left.
 
 .PARAMETER Version
 The release to install, such as 2.0.0-alpha.1. A copy of this script attached to
@@ -93,7 +120,15 @@ Do not change the user PATH.
 Remove the installed files and the PATH entry instead of installing.
 
 .PARAMETER RemoveLogs
-With -Uninstall, also remove the run logs this program wrote.
+With -Uninstall, also remove the run logs this install wrote: the files in the
+log folder whose first line carries the install id from the install record. Any
+other file in that folder is listed and left alone.
+
+.PARAMETER TrustAccount
+One or more local accounts or groups to trust like yourself when checking the
+folders on the way, by name (MACHINE\Name) or SID. Entries may also be separated
+by semicolons. See CLEANCODESHIT_TRUSTED_ACCOUNTS above. Refused: broad groups,
+domain accounts and groups, capability SIDs and well-known principals.
 
 .PARAMETER UserEnvironmentKey
 The registry key under HKEY_CURRENT_USER that holds the user PATH. It exists so
@@ -120,6 +155,7 @@ param(
     [switch] $NoPath,
     [switch] $Uninstall,
     [switch] $RemoveLogs,
+    [string[]] $TrustAccount,
     [string] $UserEnvironmentKey = 'Environment',
     [string] $LocalDataRoot
 )
@@ -150,6 +186,19 @@ $ReplaceMask = 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x40000000 -bor 
 $ContentMask = $ReplaceMask -bor 0x2 -bor 0x4
 # The longest value Windows accepts for an environment variable.
 $MaxPathLength = 32767
+# The opt-in trust list: local accounts the person says are theirs. The rules
+# match crates/cleancodeshit/src/trust.rs and the tool trust in ccs-core.
+$TrustVariable = 'CLEANCODESHIT_TRUSTED_ACCOUNTS'
+$BroadPrincipals = @{
+    'S-1-1-0' = 'Everyone'
+    'S-1-5-32-545' = 'Users'
+    'S-1-5-11' = 'Authenticated Users'
+    'S-1-5-4' = 'Interactive'
+    'S-1-5-32-546' = 'Guests'
+    'S-1-5-7' = 'Anonymous'
+}
+$script:TrustedAccounts = $null
+$script:ProblemSid = $null
 $script:Trust = $null
 $script:Win32 = $null
 $script:LastErrorWorks = $false
@@ -159,8 +208,9 @@ $script:InstallationStarted = $false
 #
 # A few Win32 calls are defined in memory with Reflection.Emit instead of being
 # compiled from C#: compiling costs seconds on every run. They create a folder
-# with a protected access list in one step, move a file over another one, and
-# tell running programs that the environment changed.
+# with a protected access list in one step, move a file over another one, tell
+# running programs that the environment changed, and read this computer's
+# account domain for the trust list.
 #
 # Each call that can fail carries SetLastError, and the error is read in the
 # statement right after the call with Marshal.GetLastWin32Error(). Reading it
@@ -189,7 +239,9 @@ function New-NativeType([bool] $WithLastError) {
         @('kernel32.dll', 'MoveFileExW', [bool], @([string], [string], [uint32]), $true),
         @('kernel32.dll', 'LocalFree', [IntPtr], @([IntPtr]), $false),
         @('advapi32.dll', 'ConvertStringSecurityDescriptorToSecurityDescriptorW', [bool], @([string], [uint32], [IntPtr].MakeByRefType(), [IntPtr]), $true),
-        @('user32.dll', 'SendMessageTimeoutW', [IntPtr], @([IntPtr], [uint32], [UIntPtr], [string], [uint32], [uint32], [UIntPtr].MakeByRefType()), $false)
+        @('user32.dll', 'SendMessageTimeoutW', [IntPtr], @([IntPtr], [uint32], [UIntPtr], [string], [uint32], [uint32], [UIntPtr].MakeByRefType()), $false),
+        @('netapi32.dll', 'NetUserModalsGet', [uint32], @([string], [uint32], [IntPtr].MakeByRefType()), $false),
+        @('netapi32.dll', 'NetApiBufferFree', [uint32], @([IntPtr]), $false)
     )
     foreach ($call in $calls) {
         if ($WithLastError) {
@@ -409,6 +461,143 @@ function Test-FolderWithin([string] $Folder, [string] $Directory) {
     return ((Test-SameName $Folder $Directory) -or $Folder.StartsWith($Directory.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))
 }
 
+# ---- The trust list ---------------------------------------------------------
+#
+# Strict by default. The person can say that named LOCAL accounts or groups are
+# theirs, with -TrustAccount (one or more names, or SIDs) and the per-user
+# environment variable CLEANCODESHIT_TRUSTED_ACCOUNTS (names or SIDs separated by
+# semicolons). Each entry becomes a SID and counts like the current account in
+# every chain and access check. Refused: Everyone, Users, Authenticated Users,
+# Interactive, Guests, Anonymous, anything S-1-15-* (an app capability), every
+# other well-known principal, a domain account or group, and the well-known
+# local accounts below RID 1000. A SID with no name (a deleted sandbox account)
+# is fine when it belongs to this computer.
+
+function Get-TrustEntries {
+    # The value of the environment variable first, then each -TrustAccount value.
+    # Values are split on semicolons, blanks are dropped, entries are trimmed and
+    # a repeat (ignoring case) is kept once.
+    $values = New-Object System.Collections.Generic.List[string]
+    $fromEnvironment = [Environment]::GetEnvironmentVariable($TrustVariable)
+    if (-not [string]::IsNullOrEmpty($fromEnvironment)) { $values.Add($fromEnvironment) }
+    foreach ($flag in @($TrustAccount)) {
+        if ($null -ne $flag) { $values.Add([string] $flag) }
+    }
+    $found = New-Object System.Collections.Generic.List[string]
+    foreach ($value in $values) {
+        foreach ($part in $value.Split(';')) {
+            $entry = $part.Trim()
+            if ($entry.Length -eq 0) { continue }
+            $seen = $false
+            foreach ($other in $found) { if (Test-SameName $other $entry) { $seen = $true } }
+            if (-not $seen) { $found.Add($entry) }
+        }
+    }
+    return , $found.ToArray()
+}
+
+function Get-MachineDomainSid {
+    # S-1-5-21-a-b-c: the account domain of this computer, which every local
+    # account's SID starts with. $null when it cannot be read.
+    try {
+        Initialize-Native
+        $buffer = [IntPtr]::Zero
+        $status = $script:Win32::NetUserModalsGet($null, [uint32] 2, [ref] $buffer)
+        if (($status -ne 0) -or ($buffer -eq [IntPtr]::Zero)) { return $null }
+        try {
+            # USER_MODALS_INFO_2: the domain name, then a pointer to the domain SID.
+            $pointer = [Runtime.InteropServices.Marshal]::ReadIntPtr($buffer, [IntPtr]::Size)
+            return ((New-Object Security.Principal.SecurityIdentifier($pointer)).Value.ToUpperInvariant())
+        } finally {
+            [void] $script:Win32::NetApiBufferFree($buffer)
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Get-AccountName([string] $Sid) {
+    try {
+        return ((New-Object Security.Principal.SecurityIdentifier($Sid)).Translate([Security.Principal.NTAccount]).Value)
+    } catch {
+        return $null
+    }
+}
+
+function Get-TrustRefusal([string] $Sid, [string] $Machine) {
+    # Why a SID cannot be trusted, or $null when it can.
+    $upper = $Sid.Trim().ToUpperInvariant()
+    if ($upper -cnotmatch '^S-1-[0-9]{1,10}(-[0-9]{1,10})*$') { return 'it is not a valid SID' }
+    if ($BroadPrincipals.ContainsKey($upper)) {
+        return ($BroadPrincipals[$upper] + ' is a broad group that includes accounts you do not control')
+    }
+    if ($upper.StartsWith('S-1-15-', [StringComparison]::Ordinal)) { return 'it is an app capability SID' }
+    if (-not $upper.StartsWith('S-1-5-21-', [StringComparison]::Ordinal)) {
+        return 'only a local account or group of this computer can be trusted, not a well-known or built-in principal'
+    }
+    $parts = $upper.Substring(9).Split('-')
+    if ($parts.Count -ne 4) { return 'it is not the SID of an account or group' }
+    $rid = [uint32] 0
+    if (-not [uint32]::TryParse($parts[3], [ref] $rid)) { return 'it is not a valid SID' }
+    if ($rid -lt 1000) { return 'it is a well-known account or group, not one you made' }
+    if ([string]::IsNullOrEmpty($Machine)) {
+        return 'this computer''s own account domain could not be read, so a local account cannot be told from a domain one'
+    }
+    $prefix = 'S-1-5-21-' + $parts[0] + '-' + $parts[1] + '-' + $parts[2]
+    if (-not (Test-SameName $prefix $Machine)) {
+        return 'it is not a local account or group of this computer (a domain account or group cannot be trusted)'
+    }
+    return $null
+}
+
+function Initialize-Trust {
+    # Reads the list once. A bad entry stops the run before anything is touched.
+    if ($null -ne $script:TrustedAccounts) { return }
+    $entries = Get-TrustEntries
+    $accounts = New-Object System.Collections.Generic.List[object]
+    if ($entries.Count -gt 0) {
+        $machine = Get-MachineDomainSid
+        foreach ($entry in $entries) {
+            if (($entry.Length -ge 4) -and (Test-SameName $entry.Substring(0, 4) 'S-1-')) {
+                $sid = $entry.ToUpperInvariant()
+            } else {
+                try {
+                    $sid = (New-Object Security.Principal.NTAccount($entry)).Translate([Security.Principal.SecurityIdentifier]).Value.ToUpperInvariant()
+                } catch {
+                    throw ('Cannot trust ''' + $entry + ''': no account has that name. Name a local account or group of this computer, or give its SID. Nothing was changed.')
+                }
+            }
+            $why = Get-TrustRefusal $sid $machine
+            if ($null -ne $why) {
+                throw ('Cannot trust ''' + $entry + ''' (' + $sid + '): ' + $why + '. Nothing was changed.')
+            }
+            $known = $false
+            foreach ($account in $accounts) { if (Test-SameText $account.Sid $sid) { $known = $true } }
+            if (-not $known) { $accounts.Add([pscustomobject]@{ Sid = $sid; Name = (Get-AccountName $sid) }) }
+        }
+    }
+    $script:TrustedAccounts = $accounts.ToArray()
+    if ($script:TrustedAccounts.Count -gt 0) {
+        $described = @($script:TrustedAccounts | ForEach-Object { if ($null -ne $_.Name) { $_.Name + ' (' + $_.Sid + ')' } else { $_.Sid } })
+        Write-Step ('Trusting local accounts: ' + ($described -join ', '))
+    }
+}
+
+function Get-TrustAdvice {
+    # What to do about the account the last refusal named: how to trust it, or
+    # why it cannot be trusted. Empty when the refusal named no account.
+    $sid = $script:ProblemSid
+    if ($null -eq $sid) { return '' }
+    $why = Get-TrustRefusal $sid (Get-MachineDomainSid)
+    if ($null -ne $why) {
+        return (' That account cannot be trusted (' + $why + '). Remove its access to the folder instead.')
+    }
+    $name = Get-AccountName $sid
+    $who = if ($null -ne $name) { $name } else { $sid }
+    $who = $who.Replace('''', '''''')
+    return (' If that account is yours, trust it. In PowerShell run [Environment]::SetEnvironmentVariable(''' + $TrustVariable + ''', ''' + $who + ''', ''User'') (separate several accounts with semicolons) and open a new terminal, or pass -TrustAccount ''' + $who + ''' to this script. The command takes --trust-account ''' + $who + '''.')
+}
+
 # ---- Trusted folders --------------------------------------------------------
 
 function Get-Trust {
@@ -416,13 +605,20 @@ function Get-Trust {
     # SYSTEM, Administrators and TrustedInstaller. The files and folders the
     # installer creates itself must belong to you, or to the owner your token
     # gives new objects (Administrators when elevated).
+    # The local accounts the person chose to trust (-TrustAccount and the
+    # CLEANCODESHIT_TRUSTED_ACCOUNTS variable) count exactly like you in every
+    # check of a folder on the way. A folder this installer makes must still be
+    # yours.
     if ($null -ne $script:Trust) { return $script:Trust }
+    Initialize-Trust
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $user = $identity.User.Value
     $owner = if ($null -ne $identity.Owner) { $identity.Owner.Value } else { $user }
+    $principals = @($user, 'S-1-5-18', 'S-1-5-32-544', $TrustedInstallerSid)
+    foreach ($account in $script:TrustedAccounts) { $principals += $account.Sid }
     $script:Trust = [pscustomobject]@{
         User = $user
-        Principals = @($user, 'S-1-5-18', 'S-1-5-32-544', $TrustedInstallerSid)
+        Principals = $principals
         Ours = @($user, $owner)
     }
     return $script:Trust
@@ -448,17 +644,22 @@ function Get-AclProblem($Acl, [bool] $Ours, [int] $Mask) {
     # entry with a right in $Mask. An entry that only passes down to what the
     # object holds does not apply to the object.
     $trust = Get-Trust
+    $script:ProblemSid = $null
     $owner = $Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     $owners = if ($Ours) { $trust.Ours } else { $trust.Principals }
-    if ($owners -notcontains $owner) {
+    if (-not (Test-InList $owners $owner)) {
+        # Trusting an account would not let this installer use a folder it made
+        # that belongs to someone else, so no advice for that case.
+        if (-not $Ours) { $script:ProblemSid = $owner }
         return ('is owned by ' + (Format-Principal $owner))
     }
     foreach ($rule in $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         if ($rule.AccessControlType -ne 'Allow') { continue }
         if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
         $sid = $rule.IdentityReference.Value
-        if ($trust.Principals -contains $sid) { continue }
+        if (Test-InList $trust.Principals $sid) { continue }
         if ((([int] $rule.FileSystemRights) -band $Mask) -eq 0) { continue }
+        $script:ProblemSid = $sid
         return ('lets ' + (Format-Principal $sid) + ' change or replace what it holds')
     }
     return $null
@@ -467,6 +668,7 @@ function Get-AclProblem($Acl, [bool] $Ours, [int] $Mask) {
 function Get-FolderProblem([string] $Path, [int] $Attributes, [bool] $Target, [bool] $Ours) {
     # Why a folder cannot be trusted, or $null. $Target is the folder the
     # installer writes into: it also must not let another account add to it.
+    $script:ProblemSid = $null
     if (($Attributes -band [int] [IO.FileAttributes]::ReparsePoint) -ne 0) {
         return 'is a link, junction or other reparse point'
     }
@@ -517,7 +719,7 @@ function Test-Chain([string] $Path, [string[]] $OursPaths) {
         $ours = [bool] ($OursPaths -contains $prefix)
         $problem = Get-FolderProblem $prefix ([int] $attributes) $target $ours
         if ($null -ne $problem) {
-            throw ('Refusing to use ' + $Path + ': ' + $prefix + ' ' + $problem + '. Nothing was changed.')
+            throw ('Refusing to use ' + $Path + ': ' + $prefix + ' ' + $problem + '. Nothing was changed.' + (Get-TrustAdvice))
         }
     }
     return , $missing.ToArray()
@@ -539,7 +741,7 @@ function Test-AlreadyProtected($Acl) {
     if (-not $Acl.AreAccessRulesProtected) { return $false }
     $trust = Get-Trust
     foreach ($rule in $Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
-        if ($trust.Principals -notcontains $rule.IdentityReference.Value) { return $false }
+        if (-not (Test-InList $trust.Principals $rule.IdentityReference.Value)) { return $false }
     }
     return $true
 }
@@ -571,7 +773,7 @@ function New-OwnedFolder([string] $Folder) {
     if (New-PrivateDirectory $Folder (Get-PrivateSddl)) { return $true }
     $attributes = Get-Attributes $Folder 'Checking'
     $problem = if ($null -eq $attributes) { 'vanished' } else { Get-FolderProblem $Folder ([int] $attributes) $true $true }
-    if ($null -ne $problem) { throw ('Refusing to use ' + $Folder + ': it ' + $problem + '. Nothing was changed.') }
+    if ($null -ne $problem) { throw ('Refusing to use ' + $Folder + ': it ' + $problem + '. Nothing was changed.' + (Get-TrustAdvice)) }
     return $false
 }
 
@@ -834,7 +1036,7 @@ function Read-Record([string] $StateDir) {
     if ($null -eq $attributes) { return $null }
     $problem = Get-RecordFileProblem $path ([int] $attributes)
     if ($null -ne $problem) {
-        throw ('Refusing to use the install record ' + $path + ' because it ' + $problem + '. Nothing was changed.')
+        throw ('Refusing to use the install record ' + $path + ' because it ' + $problem + '. Nothing was changed.' + (Get-TrustAdvice))
     }
     try {
         $bytes = [IO.File]::ReadAllBytes($path)
@@ -1331,6 +1533,7 @@ function Remove-OwnLogs([string] $LogsDir, [string] $InstallId) {
 # ---- Install and uninstall --------------------------------------------------
 
 function Invoke-Install {
+    Initialize-Trust
     if ([string]::IsNullOrWhiteSpace($Version)) { $Version = $env:CLEANCODESHIT_VERSION }
     if ([string]::IsNullOrWhiteSpace($Version) -and $StampedVersion -ne '@VERSION@') { $Version = $StampedVersion }
     if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -1517,6 +1720,7 @@ function Invoke-Install {
 }
 
 function Invoke-Uninstall {
+    Initialize-Trust
     $local = Get-LocalRoot
     $stateDir = Join-Path $local 'cleancodeshit'
     $logsDir = Join-Path $stateDir 'logs'

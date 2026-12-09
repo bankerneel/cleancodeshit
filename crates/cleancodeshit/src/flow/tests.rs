@@ -244,6 +244,7 @@ struct Setup {
     input: Vec<Line>,
     items: Vec<ScannedItem>,
     blockers: Vec<(String, Option<String>)>,
+    trusted: Vec<Trusted>,
 }
 
 impl Default for Setup {
@@ -258,6 +259,7 @@ impl Default for Setup {
             input: Vec::new(),
             items: default_items(),
             blockers: default_blockers(),
+            trusted: Vec::new(),
         }
     }
 }
@@ -339,7 +341,7 @@ fn drive(setup: Setup, options: &Options) -> Outcome {
                 .log_dir
                 .then(|| base.join("cleancodeshit").join("logs")),
             log_anchor: Some(base.clone()),
-            trusted: Vec::new(),
+            trusted: setup.trusted,
             now: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
             run_id: "cli-1-2".to_owned(),
         };
@@ -360,6 +362,40 @@ fn options(args: &[&str]) -> Options {
         Ok(crate::args::Parsed::Run(options)) => options,
         other => panic!("not a run: {other:?}"),
     }
+}
+
+#[test]
+fn a_run_that_trusts_accounts_says_so_once_and_a_plain_run_says_nothing() {
+    let setup = Setup {
+        trusted: vec![
+            Trusted {
+                sid: "S-1-5-21-1-2-3-1007".to_owned(),
+                name: Some("BOX\\Agents".to_owned()),
+            },
+            Trusted {
+                sid: "S-1-5-21-1-2-3-1999".to_owned(),
+                name: None,
+            },
+        ],
+        ..Setup::default()
+    };
+    let run = drive(setup, &options(&["--list"]));
+    assert_eq!(run.code, EXIT_OK);
+    let lines: Vec<&str> = run
+        .out
+        .lines()
+        .filter(|line| line.contains("Trusting local accounts"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{}", run.out);
+    assert!(
+        lines[0].contains(
+            "Trusting local accounts: BOX\\Agents (S-1-5-21-1-2-3-1007), S-1-5-21-1-2-3-1999"
+        ),
+        "{}",
+        lines[0]
+    );
+    let plain = drive(Setup::default(), &options(&["--list"]));
+    assert!(!plain.out.contains("Trusting"), "{}", plain.out);
 }
 
 #[test]

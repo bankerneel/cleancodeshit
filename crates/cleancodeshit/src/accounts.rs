@@ -174,3 +174,48 @@ fn last_error_text() -> String {
         None => "Windows could not look it up".to_owned(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trust::{self, resolve};
+
+    #[test]
+    fn the_machine_domain_is_this_computers_account_domain_sid() {
+        let machine = Accounts.machine_domain().unwrap();
+        let rest = machine.strip_prefix("S-1-5-21-").unwrap();
+        assert_eq!(rest.split('-').count(), 3, "{machine}");
+        assert!(rest.split('-').all(|part| part.parse::<u32>().is_ok()));
+    }
+
+    #[test]
+    fn a_name_and_its_sid_round_trip_and_an_unknown_name_is_refused() {
+        // Administrators is a built-in alias on every Windows.
+        let administrators = "S-1-5-32-544";
+        let name = Accounts.name_of(administrators).unwrap();
+        assert!(name.contains('\\'), "{name}");
+        assert_eq!(Accounts.sid_of(&name).unwrap(), administrators);
+        let error = Accounts.sid_of("no-such-account-xyz-91234").unwrap_err();
+        assert!(error.contains("no account"), "{error}");
+        assert!(Accounts.sid_of("").is_err());
+        assert!(Accounts.name_of("S-1-5-21-1-2-3-91234").is_none());
+    }
+
+    #[test]
+    fn the_real_directory_accepts_a_local_sid_and_refuses_broad_groups() {
+        let machine = Accounts.machine_domain().unwrap();
+        let local = format!("{machine}-91234");
+        let accepted = resolve(std::slice::from_ref(&local), &Accounts).unwrap();
+        assert_eq!(accepted[0].sid, local);
+        // A broad group, by SID and by the name Windows gives it.
+        let users = Accounts.name_of("S-1-5-32-545").unwrap();
+        for entry in ["S-1-5-32-545", "S-1-1-0", users.as_str()] {
+            let refused = resolve(&[entry.to_owned()], &Accounts).unwrap_err();
+            assert!(refused.0.contains("cannot trust"), "{}", refused.0);
+        }
+        // A domain account is not a local one, even with the right shape.
+        let foreign = resolve(&["S-1-5-21-1-2-3-91234".to_owned()], &Accounts).unwrap_err();
+        assert!(foreign.0.contains("not a local account"), "{}", foreign.0);
+        assert!(trust::refusal(&local, Some(&machine)).is_none());
+    }
+}

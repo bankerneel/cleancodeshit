@@ -37,7 +37,16 @@ from the same release page. It keeps one record of exactly what it created. To
 remove it again, run install.ps1 -Uninstall: it removes only the files in that
 record that have not changed, the one PATH entry it added, and folders it
 created that are now empty. Anything it cannot remove yet stays in the record,
-so running it again finishes the job.
+so running it again finishes the job. Add -RemoveLogs to also remove the run
+logs this install wrote (their first line carries the install id); other files
+in the log folder are listed and left.
+
+The installer and the program refuse a folder that another local account can
+change. If that account is yours, for example the group a coding agent sandbox
+runs under, trust it with -TrustAccount NAME (installer), --trust-account NAME
+(program) or the user environment variable CLEANCODESHIT_TRUSTED_ACCOUNTS
+(names or SIDs separated by semicolons). Broad groups and domain accounts are
+refused.
 
 Created by Neel Banker, based on real-life usage.
 https://cleancodeshit.app/

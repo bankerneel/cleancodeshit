@@ -4,6 +4,7 @@ use std::process::Command;
 
 use super::*;
 use crate::log::private_base;
+use crate::trust::Directory;
 
 /// The account that every Windows install has and that is never trusted here:
 /// BUILTIN\Users.
@@ -31,6 +32,64 @@ fn icacls(path: &Path, args: &[&str]) {
 
 fn grant_users(path: &Path, rights: &str) {
     icacls(path, &["/grant", &format!("*{USERS}:{rights}")]);
+}
+
+/// A local account of this computer that has no name, like a deleted sandbox
+/// account, and another one. Nothing needs to exist for an access entry to name
+/// them, but they must be in this computer's own account domain for the advice
+/// to offer trusting them.
+fn local_sid(rid: u32) -> String {
+    let machine = Accounts.machine_domain().unwrap();
+    format!("{machine}-{rid}")
+}
+
+fn sandbox() -> String {
+    local_sid(91_234)
+}
+
+fn other() -> String {
+    local_sid(91_235)
+}
+
+/// Add an allow entry for `sid` with `rights` (a .NET `FileSystemRights` name),
+/// passed down to what the folder holds. icacls cannot name a SID that no
+/// account has, so this goes through Windows PowerShell. Only the access section
+/// is read and written, so no extra privilege is needed.
+fn grant(path: &Path, sid: &str, rights: &str) {
+    let scripts = tempfile::tempdir().unwrap();
+    let script = scripts.path().join("grant.ps1");
+    fs::write(
+        &script,
+        "param([string] $Path, [string] $Sid, [string] $Rights)
+         $ErrorActionPreference = 'Stop'
+         $identity = New-Object Security.Principal.SecurityIdentifier $Sid
+         $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity, $Rights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+         $acl = [IO.Directory]::GetAccessControl($Path, [Security.AccessControl.AccessControlSections]::Access)
+         $acl.AddAccessRule($rule)
+         [IO.Directory]::SetAccessControl($Path, $acl)
+",
+    )
+    .unwrap();
+    let done = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .arg(path)
+        .arg(sid)
+        .arg(rights)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+fn trusting(sid: &str) -> Vec<Trusted> {
+    vec![Trusted {
+        sid: sid.to_owned(),
+        name: None,
+    }]
+}
+
+fn open_trusting(base: &Path, path: &Path, accounts: &[Trusted]) -> io::Result<PrivateDir> {
+    PrivateDir::open_checked_trusting(path, 2, Some(base), accounts)
 }
 
 /// Open below `base`, which is a clean folder this test made: the checks start
@@ -299,6 +358,92 @@ fn an_ancestor_that_another_account_can_replace_is_refused() {
     assert!(text.contains("another account"), "{text}");
     assert!(text.contains(USERS), "{text}");
     assert!(!mid.join("cleancodeshit").exists(), "nothing was created");
+}
+
+#[test]
+fn a_refusal_names_the_account_and_its_sid_and_says_how_to_trust_it() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let mid = base.join("mid");
+    fs::create_dir(&mid).unwrap();
+    grant(&mid, &sandbox(), "Modify");
+    let error = open_in(&base, &logs_in(&mid)).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    let text = error.to_string();
+    assert!(text.contains(&sandbox()), "{text}");
+    assert!(text.contains("change or replace what it holds"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "[Environment]::SetEnvironmentVariable('CLEANCODESHIT_TRUSTED_ACCOUNTS', '{}', 'User')",
+            sandbox()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("--trust-account '{}'", sandbox())),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_trusted_account_counts_like_the_current_one_on_a_folder_on_the_way() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let mid = base.join("mid");
+    fs::create_dir(&mid).unwrap();
+    grant(&mid, &sandbox(), "Modify");
+    assert!(open_in(&base, &logs_in(&mid)).is_err());
+    // Trusted, the same folder is accepted and the log folders are made.
+    let dir = open_trusting(&base, &logs_in(&mid), &trusting(&sandbox())).unwrap();
+    assert!(logs_in(&mid).is_dir());
+    // The folders this program makes are still private to this account.
+    for handle in [&dir.handle, dir._ancestors.last().unwrap()] {
+        assert!(is_protected(handle));
+        let sids: Vec<String> = allowed(handle).into_iter().map(|(sid, _)| sid).collect();
+        assert!(!sids.iter().any(|sid| *sid == sandbox()), "{sids:?}");
+    }
+}
+
+#[test]
+fn a_trusted_account_may_also_hold_rights_on_a_folder_the_log_owns() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let logs = logs_in(&base);
+    drop(open_in(&base, &logs).unwrap());
+    grant(&logs, &sandbox(), "AppendData");
+    assert!(open_in(&base, &logs).is_err());
+    open_trusting(&base, &logs, &trusting(&sandbox())).unwrap();
+}
+
+#[test]
+fn trusting_one_account_does_not_excuse_another() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let mid = base.join("mid");
+    fs::create_dir(&mid).unwrap();
+    grant(&mid, &sandbox(), "Modify");
+    let error = open_trusting(&base, &logs_in(&mid), &trusting(&other()))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    let text = error.to_string();
+    assert!(text.contains(&sandbox()), "{text}");
+    assert!(!text.contains(&other()), "{text}");
+    assert!(!mid.join("cleancodeshit").exists(), "nothing was created");
+}
+
+#[test]
+fn a_broad_group_is_refused_and_the_message_says_to_remove_its_access() {
+    let root = tempfile::tempdir().unwrap();
+    let base = private_base(root.path());
+    let mid = base.join("mid");
+    fs::create_dir(&mid).unwrap();
+    grant_users(&mid, "(OI)(CI)M");
+    let text = open_in(&base, &logs_in(&mid)).err().unwrap().to_string();
+    assert!(text.contains(USERS), "{text}");
+    assert!(text.contains("cannot be trusted"), "{text}");
+    assert!(text.contains("Remove its access"), "{text}");
+    assert!(!text.contains("--trust-account"), "{text}");
 }
 
 #[test]

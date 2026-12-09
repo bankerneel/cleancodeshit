@@ -293,6 +293,29 @@ mod tests {
     }
 
     #[test]
+    fn trust_account_can_repeat_and_takes_a_separate_or_attached_value() {
+        let options = run(&[
+            "--trust-account",
+            "BOX\\Agents",
+            "--trust-account=S-1-5-21-1-2-3-1007",
+        ]);
+        assert_eq!(
+            options.trust_accounts,
+            ["BOX\\Agents", "S-1-5-21-1-2-3-1007"]
+        );
+        assert!(run(&[]).trust_accounts.is_empty());
+        assert_eq!(error(&["--trust-account"]), "--trust-account needs a value");
+        assert_eq!(
+            error(&["--trust-account", "  "]),
+            "--trust-account needs a non-empty value"
+        );
+        assert_eq!(
+            error(&["--trust-account="]),
+            "--trust-account needs a non-empty value"
+        );
+    }
+
+    #[test]
     fn combined_short_flags_positionals_and_unknown_options_are_refused() {
         assert_eq!(error(&["-ny"]), "unknown option '-ny' (try --help)");
         assert_eq!(error(&["bun"]), "unknown option 'bun' (try --help)");
@@ -339,6 +362,8 @@ mod tests {
         assert!(text.starts_with("ccsh 2.0.0-alpha.1:"));
         assert!(text.contains("  ccsh --list "));
         assert!(text.contains("  ccsh --select ITEMS --yes "));
+        assert!(text.contains("--trust-account NAME"));
+        assert!(text.contains("CLEANCODESHIT_TRUSTED_ACCOUNTS"));
         assert!(!text.contains("cleancodeshit --"), "{text}");
         for code in ["  0 ", "  1 ", "  2 ", "  130 "] {
             assert!(text.contains(code), "{code}");

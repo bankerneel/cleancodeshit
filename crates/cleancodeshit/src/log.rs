@@ -461,6 +461,75 @@ mod tests {
         assert!(name.starts_with("cleancodeshit-20231114-221320."));
     }
 
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    fn first_line(log: &RunLog) -> String {
+        let text = fs::read_to_string(log.path().unwrap()).unwrap();
+        text.lines().next().unwrap().to_owned()
+    }
+
+    /// The record sits in the folder above the log folder, as the installer
+    /// keeps it. The first log makes both folders.
+    fn record_in(base: &Path, text: &str) {
+        let logs = logs_in(base);
+        drop(RunLog::create(&logs, Some(base), "1", at(0)).unwrap());
+        fs::write(base.join("cleancodeshit").join(RECORD_NAME), text).unwrap();
+    }
+
+    #[test]
+    fn the_first_line_carries_the_install_id_from_the_record() {
+        let root = tempfile::tempdir().unwrap();
+        let base = private_base(root.path());
+        record_in(&base, &format!("{{\"schema\":3,\"installId\":\"{ID}\"}}"));
+        let log = RunLog::create(&logs_in(&base), Some(&base), "2.0.0", at(1_700_000_000)).unwrap();
+        assert_eq!(
+            first_line(&log),
+            format!("cleancodeshit 2.0.0 run at 2023-11-14 22:13:20 UTC install {ID}")
+        );
+    }
+
+    #[test]
+    fn without_a_usable_record_the_first_line_has_no_id() {
+        let root = tempfile::tempdir().unwrap();
+        let base = private_base(root.path());
+        // No record at all.
+        let plain =
+            RunLog::create(&logs_in(&base), Some(&base), "2.0.0", at(1_700_000_000)).unwrap();
+        assert_eq!(
+            first_line(&plain),
+            "cleancodeshit 2.0.0 run at 2023-11-14 22:13:20 UTC"
+        );
+        // A record that is damaged, has no id, or an id that is not 32 lowercase
+        // hex digits.
+        for text in [
+            "not json".to_owned(),
+            "{\"schema\":3}".to_owned(),
+            format!("{{\"installId\":\"{}\"}}", ID.to_uppercase()),
+            format!("{{\"installId\":\"{}\"}}", &ID[..31]),
+            format!("{{\"installId\":\"{ID}0\"}}"),
+            "{\"installId\":7}".to_owned(),
+        ] {
+            fs::write(base.join("cleancodeshit").join(RECORD_NAME), &text).unwrap();
+            let log =
+                RunLog::create(&logs_in(&base), Some(&base), "2.0.0", at(1_700_000_001)).unwrap();
+            assert_eq!(
+                first_line(&log),
+                "cleancodeshit 2.0.0 run at 2023-11-14 22:13:21 UTC",
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_that_is_a_folder_gives_no_id() {
+        let root = tempfile::tempdir().unwrap();
+        let base = private_base(root.path());
+        drop(RunLog::create(&logs_in(&base), Some(&base), "1", at(0)).unwrap());
+        fs::create_dir(base.join("cleancodeshit").join(RECORD_NAME)).unwrap();
+        let log = RunLog::create(&logs_in(&base), Some(&base), "2.0.0", at(1_700_000_000)).unwrap();
+        assert!(first_line(&log).ends_with(" UTC"), "{}", first_line(&log));
+    }
+
     #[test]
     fn two_logs_in_the_same_second_get_different_files() {
         let root = tempfile::tempdir().unwrap();

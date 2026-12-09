@@ -173,6 +173,20 @@ function Invoke-Installer([hashtable] $Arguments) {
     return [pscustomobject]@{ Code = $LASTEXITCODE; Text = $output }
 }
 
+function Test-Output([string] $Text, [string] $Needle) {
+    # Whether the output holds the text. A refusal reaches the output as an error
+    # message, which the host may wrap at its width, so whitespace is ignored.
+    $flat = [regex]::Replace($Text, '\s', '')
+    return $flat.Contains([regex]::Replace($Needle, '\s', ''))
+}
+
+function Get-MachineSid {
+    # The account domain SID of this computer: any local account's SID without
+    # its last part.
+    $account = Get-CimInstance -ClassName Win32_UserAccount -Filter 'LocalAccount=True' | Select-Object -First 1
+    return ([string] (New-Object Security.Principal.SecurityIdentifier($account.SID)).AccountDomainSid.Value)
+}
+
 function Get-ScratchPath {
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($scratchKey)
     try {
@@ -504,6 +518,7 @@ try {
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $openDir; NoPath = $true }
     Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing')) 'an install folder that other accounts can write to is refused'
     Assert-That (-not (Test-Path (Join-Path $openDir 'cleancodeshit.exe'))) 'nothing was installed into it'
+    Assert-That ((Test-Output $run.Text $strangers) -and (Test-Output $run.Text 'cannot be trusted') -and (Test-Output $run.Text 'Remove its access')) 'a broad group is named with its SID and the refusal says it cannot be trusted'
 
     $shared = Join-Path $root 'shared'
     New-Item -ItemType Directory -Path $shared | Out-Null
@@ -824,6 +839,67 @@ try {
     Set-ScratchPath $lookalike 'ExpandString'
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $hyphenDir; UserEnvironmentKey = $scratchKey }
     Assert-That ([string]::Equals((Get-ScratchPath).Raw, $lookalike, [StringComparison]::Ordinal)) 'uninstall does not remove a segment that differs only by a soft hyphen'
+
+    # 30. The opt-in trust list. Strict by default: a local account that can
+    # change a folder on the way is refused, and the refusal names it and says
+    # how to trust it. -TrustAccount or CLEANCODESHIT_TRUSTED_ACCOUNTS makes the
+    # installer accept it. Broad groups, domain accounts and capability SIDs can
+    # never be trusted.
+    $machineSid = Get-MachineSid
+    Assert-That ($machineSid -match '^S-1-5-21-\d+-\d+-\d+$') 'the computer has an account domain SID'
+    $sandboxSid = $machineSid + '-91234'
+    $otherSid = $machineSid + '-91235'
+    Use-FreshLocalRoot
+    $trustParent = Join-Path $root 'trust-parent'
+    New-Item -ItemType Directory -Path $trustParent | Out-Null
+    Grant-Access $trustParent $sandboxSid 'Modify' 'ContainerInherit,ObjectInherit'
+    $trustDir = Join-Path $trustParent 'bin'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $trustDir; NoPath = $true }
+    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing') -and (Test-Output $run.Text $sandboxSid)) 'a local account that can change a folder on the way is refused by default, named with its SID'
+    Assert-That ((Test-Output $run.Text "[Environment]::SetEnvironmentVariable('CLEANCODESHIT_TRUSTED_ACCOUNTS', '$sandboxSid', 'User')") -and (Test-Output $run.Text "-TrustAccount '$sandboxSid'") -and (Test-Output $run.Text "--trust-account '$sandboxSid'")) 'the refusal says exactly how to trust it'
+    Assert-That (-not (Test-Path -LiteralPath $trustDir)) 'nothing was made for the refused install'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $trustDir; NoPath = $true; TrustAccount = $otherSid }
+    Assert-That (($run.Code -ne 0) -and (Test-Output $run.Text $sandboxSid) -and ($run.Text -match 'Trusting local accounts')) 'trusting some other account does not excuse it'
+    Assert-That (-not (Test-Path -LiteralPath $trustDir)) 'and nothing was made then either'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $trustDir; NoPath = $true; TrustAccount = $sandboxSid }
+    Assert-That ($run.Code -eq 0) 'a trusted local account is accepted'
+    if ($run.Code -ne 0) { Write-Host $run.Text }
+    Assert-That (Test-Output $run.Text ('Trusting local accounts: ' + $sandboxSid)) 'and the installer says it is trusting it'
+    Assert-That (Test-Path -LiteralPath (Join-Path $trustDir 'cleancodeshit.exe')) 'the program is installed'
+    $trustedAcl = Get-Acl -LiteralPath $trustDir
+    $trustedSids = @($trustedAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value })
+    Assert-That ($trustedAcl.AreAccessRulesProtected -and ($trustedSids -notcontains $sandboxSid)) 'the folder it made is still private to you, SYSTEM and Administrators'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $trustDir; NoPath = $true }
+    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing')) 'uninstall without the trust is refused'
+    Assert-That (Test-Path -LiteralPath (Join-Path $trustDir 'cleancodeshit.exe')) 'and nothing was removed'
+    $env:CLEANCODESHIT_TRUSTED_ACCOUNTS = ' ; ' + $sandboxSid + ';' + $sandboxSid.ToLowerInvariant()
+    try {
+        $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $trustDir; NoPath = $true }
+    } finally {
+        Remove-Item Env:\CLEANCODESHIT_TRUSTED_ACCOUNTS
+    }
+    Assert-That (($run.Code -eq 0) -and -not (Test-Path -LiteralPath $trustDir)) 'the environment variable trusts it too, and uninstall then works'
+    Assert-That ([regex]::Matches($run.Text, 'Trusting local accounts').Count -eq 1) 'the trust line is printed once however many entries repeat'
+
+    # Entries that can never be trusted stop the run before anything is made.
+    $noTrust = Join-Path $root 'bin-no-trust'
+    foreach ($case in @(
+            @('S-1-5-32-545', 'Users'), @('S-1-1-0', 'Everyone'), @('S-1-5-11', 'Authenticated Users'),
+            @('S-1-5-4', 'Interactive'), @('S-1-5-32-546', 'Guests'), @('S-1-5-7', 'Anonymous'),
+            @('S-1-15-3-1024-1065365936-1281604716', 'capability'), @('S-1-5-21-1-2-3-91234', 'not a local account'),
+            @(($machineSid + '-500'), 'well-known'), @('S-1-5-18', 'only a local account'))) {
+        $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $noTrust; NoPath = $true; TrustAccount = $case[0] }
+        Assert-That (($run.Code -ne 0) -and (Test-Output $run.Text 'Cannot trust') -and (Test-Output $run.Text $case[1]) -and -not (Test-Path -LiteralPath $noTrust)) ("$($case[0]) cannot be trusted ($($case[1]))")
+    }
+    $env:CLEANCODESHIT_TRUSTED_ACCOUNTS = 'S-1-1-0'
+    try {
+        $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $noTrust; NoPath = $true }
+    } finally {
+        Remove-Item Env:\CLEANCODESHIT_TRUSTED_ACCOUNTS
+    }
+    Assert-That (($run.Code -ne 0) -and (Test-Output $run.Text 'Cannot trust') -and -not (Test-Path -LiteralPath $noTrust)) 'a bad entry in the environment variable stops the run too'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $noTrust; NoPath = $true; TrustAccount = 'no-such-account-91234' }
+    Assert-That (($run.Code -ne 0) -and (Test-Output $run.Text 'no account has that name') -and -not (Test-Path -LiteralPath $noTrust)) 'a name that no account has is refused'
 }
 finally {
     $env:Path = $savedPath
