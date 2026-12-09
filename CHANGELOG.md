@@ -10,6 +10,11 @@ All notable changes to Clean Code Shit are recorded here. The format follows [Ke
 - Windows user-local installer (`packaging/windows/install.ps1`) with SHA-256 verification against `SHA256SUMS`, user `PATH` registration only, conditional `ccsh.exe` installation, and `-Uninstall` (`-RemoveLogs`), plus pre-release Windows x64 and ARM64 ZIP packaging in `.github/workflows/release.yml`. The installer keeps one install record in `%LOCALAPPDATA%\cleancodeshit`, written as pending before each change and replaced in one step, and only ever overwrites or removes files it recorded and whose SHA-256 still matches. It checks every folder from the drive root down and refuses links, junctions and folders that other accounts can replace, creates new folders with a protected access list, unpacks in a private staging folder, and changes the user `PATH` by exactly one segment read the way Windows reads it, keeping every other segment and the value type as they were. The record is written to a new random-named file and moved into place, every folder the installer makes holds a marker with the record's install id and is removed only with that evidence, `-RemoveLogs` deletes only logs whose first line carries the install id, names and `PATH` segments are compared exactly, and a `PATH` with an unclosed quote is left alone.
 - An opt-in trust list for the Windows preview: `CLEANCODESHIT_TRUSTED_ACCOUNTS`, `--trust-account` and the installer's `-TrustAccount` name local accounts or groups that count like you in the folder and access checks. Broad groups, domain accounts, capability SIDs and well-known principals are refused, and every access refusal names the account and its SID and says how to trust it.
 
+### Fixed
+
+- Homebrew installs pour a prebuilt bottle and no longer need the Command Line Tools.
+- The stale folder scan no longer triggers the developer tools prompt on Macs without them.
+
 ## [1.4.0] - 2026-12-08
 
 ### Added

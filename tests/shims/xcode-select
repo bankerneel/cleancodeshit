@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# shellcheck source=_log.sh
+. "$(dirname -- "$0")/_log.sh"
+ccs_shim_log xcode-select "$@"
+if [ "${CCS_FAKE_XCODE_SELECT:-fail}" = ok ]; then
+  printf '%s\n' '/Library/Developer/CommandLineTools'
+  exit 0
+fi
+exit 1

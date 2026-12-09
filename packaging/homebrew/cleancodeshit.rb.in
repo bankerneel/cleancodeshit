@@ -4,6 +4,8 @@ class Cleancodeshit < Formula
   url "https://github.com/bankerneel/cleancodeshit/archive/refs/tags/v1.4.0.tar.gz"
   sha256 "@TARBALL_SHA256@"
   license "MIT"
+  # The release workflow adds the bottle block to the tap copy of this
+  # formula after the release is published. See README.md in this folder.
 
   def install
     bin.install "cleancodeshit"

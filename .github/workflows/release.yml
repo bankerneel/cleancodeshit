@@ -175,6 +175,177 @@ jobs:
           gh auth setup-git --hostname github.com
           git push
 
+  # The formula is a Bash script plus a ccsh link, so one bottle tagged
+  # `all` serves every Mac. For a stable tag this job runs after the tap
+  # formula update above: it builds the bottle on macOS with Homebrew's own
+  # tooling, uploads it to the published release, adds the bottle block to
+  # the tap formula, and proves the tap install pours the bottle. A manual
+  # dry run (workflow_dispatch with dry_run true) builds the bottle from
+  # the formula currently in the tap, pours it from a scratch folder, and
+  # uploads and pushes nothing. jobs.homebrew is skipped on a dispatch, so
+  # this job accepts a skipped homebrew result as well as a successful one.
+  homebrew-bottle:
+    name: Build and verify the Homebrew bottle
+    needs: homebrew
+    if: ${{ !cancelled() && (needs.homebrew.result == 'success' || needs.homebrew.result == 'skipped') && ((github.event_name == 'push' && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run)) }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    concurrency:
+      group: homebrew-tap
+    permissions:
+      contents: write
+    env:
+      HOMEBREW_NO_ANALYTICS: '1'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_FROM_API: '1'
+    steps:
+      - name: Decide whether to build a bottle
+        id: mode
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          dry_run=false
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DRY_RUN_INPUT" == true ]]; then
+            dry_run=true
+          fi
+          run_bottle=true
+          if [[ "$dry_run" != true && -z "$TAP_TOKEN" ]]; then
+            run_bottle=false
+            echo 'Homebrew bottle skipped because HOMEBREW_TAP_TOKEN is unavailable.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
+          echo "run_bottle=$run_bottle" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.mode.outputs.run_bottle == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.mode.outputs.run_bottle == 'true'
+        with:
+          repository: bankerneel/homebrew-tap
+          path: tap
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Work out the version and bottle URL
+        id: version
+        if: steps.mode.outputs.run_bottle == 'true'
+        env:
+          DRY_RUN: ${{ steps.mode.outputs.dry_run }}
+        run: |
+          if [[ "$DRY_RUN" == true ]]; then
+            version=$(sed -n 's|.*archive/refs/tags/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)\.tar\.gz.*|\1|p' tap/Formula/cleancodeshit.rb | head -n 1)
+            test -n "$version"
+            root_url="file://$RUNNER_TEMP/bottles"
+          else
+            version=${GITHUB_REF_NAME#v}
+            root_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "root_url=$root_url" >> "$GITHUB_OUTPUT"
+      - name: Link the tap checkout into Homebrew
+        if: steps.mode.outputs.run_bottle == 'true'
+        run: |
+          taps="$(brew --repository)/Library/Taps/bankerneel"
+          mkdir -p "$taps" "$RUNNER_TEMP/bottles"
+          if [[ ! -e "$taps/homebrew-tap" ]]; then
+            ln -s "$PWD/tap" "$taps/homebrew-tap"
+          fi
+          # brew bottle --merge reads the formula history at origin/HEAD.
+          git -C tap symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main || true
+      - name: Build the bottle with Homebrew
+        if: steps.mode.outputs.run_bottle == 'true'
+        env:
+          ROOT_URL: ${{ steps.version.outputs.root_url }}
+        run: |
+          set -euo pipefail
+          brew install --build-bottle bankerneel/tap/cleancodeshit
+          brew bottle --skip-relocation --json --root-url="$ROOT_URL" bankerneel/tap/cleancodeshit
+          ls -l cleancodeshit--*.bottle.tar.gz cleancodeshit--*.bottle.json
+      - name: Retag the bottle as all and write the bottle block
+        id: bottle
+        if: steps.mode.outputs.run_bottle == 'true'
+        env:
+          DRY_RUN: ${{ steps.mode.outputs.dry_run }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          json=$(ls cleancodeshit--"$VERSION".*.bottle.json | grep -v '\.all\.bottle\.json$')
+          test "$(printf '%s\n' "$json" | wc -l | tr -d ' ')" -eq 1
+          # brew bottle --merge only retags to `all` when it merges more
+          # than one identical bottle, which is how a multi-platform build
+          # of this script-only formula would look. Duplicate the built
+          # tag in the JSON so the merge sees that shape, then let brew
+          # copy the tarball to the all filename and write the bottle block.
+          python3 - "$json" <<'PY'
+          import copy
+          import json
+          import sys
+          path = sys.argv[1]
+          with open(path) as handle:
+              data = json.load(handle)
+          for holding in data.values():
+              tags = holding["bottle"]["tags"]
+              first = next(iter(tags))
+              second = next(
+                  tag for tag in ("x86_64_linux", "arm64_linux", "arm64_tahoe", "x86_64_tahoe")
+                  if tag not in tags
+              )
+              tags[second] = copy.deepcopy(tags[first])
+          with open(path, "w") as handle:
+              json.dump(data, handle, indent=2)
+          PY
+          brew bottle --merge --write --no-commit "$json"
+          all_file="cleancodeshit--$VERSION.all.bottle.tar.gz"
+          test -f "$all_file"
+          sha=$(shasum -a 256 "$all_file" | awk '{print $1}')
+          test "$(grep -c "all: \"$sha\"" tap/Formula/cleancodeshit.rb)" -eq 1
+          grep -Fq 'root_url' tap/Formula/cleancodeshit.rb
+          git -C tap diff -- Formula/cleancodeshit.rb >> "$GITHUB_STEP_SUMMARY" || true
+          echo "file=$all_file" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          if [[ "$DRY_RUN" == true ]]; then
+            cp "$all_file" "$RUNNER_TEMP/bottles/$all_file"
+          fi
+      - name: Upload the bottle to the release
+        if: steps.mode.outputs.run_bottle == 'true' && steps.mode.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOTTLE_FILE: ${{ steps.bottle.outputs.file }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$BOTTLE_FILE"
+      - name: Push the bottle block to the tap
+        if: steps.mode.outputs.run_bottle == 'true' && steps.mode.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cd tap
+          git diff -- Formula/cleancodeshit.rb
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- Formula/cleancodeshit.rb
+          git commit -m "Add cleancodeshit $VERSION bottle"
+          gh auth setup-git --hostname github.com
+          git push
+      - name: Pour the bottle and check both commands
+        if: steps.mode.outputs.run_bottle == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          brew uninstall --force cleancodeshit || true
+          rm -f "$(brew --cache)"/downloads/*cleancodeshit* 2>/dev/null || true
+          log="$RUNNER_TEMP/brew-pour.log"
+          if ! brew install --verbose bankerneel/tap/cleancodeshit >"$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          cat "$log"
+          pouring=$(grep -F "Pouring cleancodeshit--$VERSION.all.bottle" "$log")
+          echo "$pouring" >> "$GITHUB_STEP_SUMMARY"
+          test "$("$(brew --prefix)/bin/cleancodeshit" --version)" = "cleancodeshit $VERSION"
+          test "$("$(brew --prefix)/bin/ccsh" --version)" = "cleancodeshit $VERSION"
+
   aur:
     name: Update AUR package
     needs: publish

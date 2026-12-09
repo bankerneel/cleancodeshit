@@ -78,6 +78,52 @@ load test_helper
   [ -f "$PROJECT_ROOT/node_modules/demo/index.js" ]
 }
 
+@test "stale scan on macOS without developer tools never calls the system git shim" {
+  # A fake /usr/bin/git stands in for the macOS shim that prompts to install
+  # the Command Line Tools. It records every call, so the test fails if the
+  # scanner invokes it. The failing xcode-select says no tools are present.
+  make_project demo
+  fixture "$PROJECT_ROOT/.git/index"
+  mkdir -p -- "$CASE_ROOT/usr/bin"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'printf "%s\n" invoked >> "${CCS_FAKE_GIT_MARKER:-/dev/null}"' \
+    'exit 99' > "$CASE_ROOT/usr/bin/git"
+  chmod +x -- "$CASE_ROOT/usr/bin/git"
+  export CCS_FAKE_UNAME=Darwin CCS_FAKE_XCODE_SELECT=fail
+  export CCS_FAKE_GIT_MARKER="$CASE_ROOT/git-invoked"
+  export PATH="$CASE_ROOT/usr/bin:$PATH"
+  run ccs --list --in "$HOME/work"
+  [ "$status" -eq 0 ]
+  [ ! -e "$CCS_FAKE_GIT_MARKER" ]
+  lacks 'demo/node_modules'
+  [ -d "$PROJECT_ROOT/node_modules" ]
+}
+
+@test "stale scan on macOS still uses a Homebrew git from PATH" {
+  make_project demo
+  fixture "$PROJECT_ROOT/.git/index"
+  mkdir -p -- "$CASE_ROOT/homebrew/bin"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'printf "%s\n" invoked >> "${CCS_FAKE_GIT_MARKER:-/dev/null}"' \
+    'for arg in "$@"; do' \
+    '  case "$arg" in' \
+    '    ls-files) exit 0 ;;' \
+    '    check-ignore) exit 0 ;;' \
+    '  esac' \
+    'done' \
+    'exit 99' > "$CASE_ROOT/homebrew/bin/git"
+  chmod +x -- "$CASE_ROOT/homebrew/bin/git"
+  export CCS_FAKE_UNAME=Darwin CCS_FAKE_XCODE_SELECT=fail
+  export CCS_FAKE_GIT_MARKER="$CASE_ROOT/git-invoked"
+  export PATH="$CASE_ROOT/homebrew/bin:$PATH"
+  run ccs --list --in "$HOME/work"
+  [ "$status" -eq 0 ]
+  [ -e "$CCS_FAKE_GIT_MARKER" ]
+  has 'demo/node_modules'
+}
+
 @test "stale scanner checks the ancestor index of a nested monorepo package" {
   make_project monorepo/apps/web
   repo="$HOME/work/monorepo"
