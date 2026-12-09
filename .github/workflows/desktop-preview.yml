@@ -1,7 +1,7 @@
 name: Desktop preview
 
-# Benchmark only (ci/dev-drive-benchmark): manual dispatch only, with no
-# automatic push or pull-request triggers on this temporary branch.
+# Benchmark only (ci/dev-drive-benchmark): manual dispatch only, Windows
+# x64 only, with no automatic push or pull-request triggers on this branch.
 on:
   workflow_dispatch:
 
@@ -20,7 +20,6 @@ concurrency:
 
 jobs:
   preview:
-    if: github.event_name == 'workflow_dispatch' && matrix.label == 'windows-x64'
     name: Package ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -33,23 +32,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundles: nsis
             artifact: 'target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe'
-          - os: macos-15
-            label: macos-arm64
-            target: aarch64-apple-darwin
-            bundles: app,dmg
-            artifact: 'target/aarch64-apple-darwin/release/bundle/dmg/*.dmg'
-          - os: macos-15
-            label: macos-x64
-            target: x86_64-apple-darwin
-            bundles: app,dmg
-            artifact: 'target/x86_64-apple-darwin/release/bundle/dmg/*.dmg'
-          - os: ubuntu-24.04
-            label: linux-x64
-            target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb
-            artifact: |
-              target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
-              target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
     env:
       TOOLCHAIN: '1.100.0'
       CCS_TARGET: ${{ matrix.target }}
