@@ -110,8 +110,12 @@ function verifyStatic() {
   need(code.includes(`!define CCS_DATA_DIR "${OWNED}"`), "CCS_DATA_DIR is not the bundle identifier");
 
   const installStart = at("!macro CCS_ASSERT_LOCAL_ATTR");
-  const postInstallBody = code.slice(installStart, preIdx);
-  need(postInstallBody.includes("!macro NSIS_HOOK_POSTINSTALL"), "hooks.nsh lacks NSIS_HOOK_POSTINSTALL");
+  const preInstallIdx = at("!macro NSIS_HOOK_PREINSTALL", installStart);
+  const postInstallMacroIdx = at("!macro NSIS_HOOK_POSTINSTALL", preInstallIdx);
+  need(preInstallIdx < postInstallMacroIdx, "hooks.nsh must define NSIS_HOOK_PREINSTALL before NSIS_HOOK_POSTINSTALL");
+  const installBody = code.slice(installStart, preIdx);
+  const preInstallBody = code.slice(preInstallIdx, postInstallMacroIdx);
+  const postInstallBody = code.slice(postInstallMacroIdx, preIdx);
   for (const [pattern, why] of [
     [/\bRMDir\b/i, "RMDir"],
     [/(^|\s)Delete\s/i, "Delete (file delete)"],
@@ -121,12 +125,25 @@ function verifyStatic() {
     [/\bcmd(\.exe)?\b|powershell|pwsh|\brd\s|\brmdir\b|\bdel\s/i, "shell commands"],
     [/\$APPDATA\b|\$LOCALAPPDATA\b|\$PROFILE\b|\$DOCUMENTS\b|\$DESKTOP\b|\$TEMP\b/i, "a user folder variable"],
     [/\/T\b/i, "recursive /T"],
-  ]) need(!pattern.test(postInstallBody), `hooks.nsh POSTINSTALL uses ${why}`);
+  ]) need(!pattern.test(installBody), `hooks.nsh install hooks use ${why}`);
+  need(installBody.includes('"$SYSDIR\\icacls.exe"') && installBody.includes("/reset"), "install hardening must run icacls /reset to strip unsafe explicit ACEs");
+  need(installBody.includes('"*S-1-5-32-544"'), "install hardening must assign Administrators ownership via System32 icacls");
+  need(installBody.includes("GetFileAttributesW") && installBody.includes("0x0400"), "install hooks must check reparse points");
+  need(installBody.includes("GetNamedSecurityInfoW") && installBody.includes("CCS_CHECK_TRUSTED_SID"), "install hooks must verify owner and ACLs via Win32 security descriptors");
+  need(preInstallBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "PREINSTALL must require AllUsers mode");
+  need(preInstallBody.includes('${If} $INSTDIR == "$PROGRAMFILES64\\${PRODUCTNAME}"'), "PREINSTALL must validate exact Program Files root");
+  need(
+    installBody.includes("FindFirst") && preInstallBody.includes("CCS_VALIDATE_PREEXISTING_SUBTREE"),
+    "PREINSTALL must validate ancestors and preexisting entries before writes",
+  );
+  need(
+    preInstallBody.includes("CCS_ASSERT_TRUSTED_ACL"),
+    "PREINSTALL must validate root and ancestor ACLs before writes",
+  );
   need(postInstallBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "POSTINSTALL must require AllUsers mode");
   need(postInstallBody.includes('${If} $INSTDIR == "$PROGRAMFILES64\\${PRODUCTNAME}"'), "POSTINSTALL must validate exact Program Files root");
-  need(postInstallBody.includes("GetFileAttributesW") && postInstallBody.includes("0x0400"), "POSTINSTALL must check reparse points");
-  need(postInstallBody.includes('"$SYSDIR\\icacls.exe"') && postInstallBody.includes('"*S-1-5-32-544"'), "POSTINSTALL must assign Administrators ownership via System32 icacls");
-  need(postInstallBody.includes('"$INSTDIR\\ccs-elevate.exe"'), "POSTINSTALL must harden ccs-elevate.exe");
+  need(postInstallBody.includes('"$INSTDIR\\ccs-elevate.exe"') && postInstallBody.includes('"$INSTDIR\\uninstall.exe"'), "POSTINSTALL must harden and verify ccs-elevate.exe and uninstall.exe");
+  need(postInstallBody.includes('"$INSTDIR\\cleancodeshit-desktop.exe" --check-admin-retry'), "POSTINSTALL must verify helper trust after writes");
 
   // Hooks: switch off Tauri's bundled delete block for all modes and guard registry cleanup by UpdateMode.
   const pre = at("!macro NSIS_HOOK_PREUNINSTALL");
@@ -230,10 +247,11 @@ function verifyCheckAdminRetry(exe, expectedEnabled, label) {
   }
 }
 
-function verifyPerMachineInstallAcls(installRoot, exePath, elevatePath) {
+function verifyPerMachineInstallAcls(installRoot, exePath, elevatePath, uninstallPath) {
   const script = `
     $ErrorActionPreference = 'Stop'
     $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $allowedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545', 'S-1-15-2-1', 'S-1-15-2-2')
     $denyMask = [int64](
       0x40000000L -bor
       0x10000000L -bor
@@ -243,7 +261,7 @@ function verifyPerMachineInstallAcls(installRoot, exePath, elevatePath) {
       [int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
       [int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership
     )
-    foreach ($item in @(${quotePs(installRoot)}, ${quotePs(exePath)}, ${quotePs(elevatePath)})) {
+    foreach ($item in @(${quotePs(installRoot)}, ${quotePs(exePath)}, ${quotePs(elevatePath)}, ${quotePs(uninstallPath)})) {
       $acl = Get-Acl -LiteralPath $item
       if (-not $acl.AreAccessRulesProtected) {
         throw "Expected protected DACL on $($item)"
@@ -255,8 +273,11 @@ function verifyPerMachineInstallAcls(installRoot, exePath, elevatePath) {
       foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
         $inheritOnly = ([int]$rule.PropagationFlags -band [int][System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0
         if ($inheritOnly) { continue }
-        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
         $sid = $rule.IdentityReference.Value
+        if ($sid -notin $allowedSids) {
+          throw "Unexpected ACE SID retained on $($item): sid=$sid type=$($rule.AccessControlType)"
+        }
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
         if ($sid -notin $trusted -and (([int64]$rule.FileSystemRights -band $denyMask) -ne 0)) {
           $maskHex = '0x{0:X}' -f ([int64]$rule.FileSystemRights -band 0xFFFFFFFFL)
           throw "Non-admin writable/control ACE on $($item): sid=$sid rights=$maskHex"
@@ -389,9 +410,34 @@ function verifyFixture(installer) {
     scenario("target-is-junction", ["/S"], { seedOptions: { targetIsJunction: true }, expectRegistryKept: true });
     scenario("target-absent", ["/S"], { seedOptions: { absent: true }, expectRegistryKept: true });
 
-    // Clear per-user installer registry state before installing in per-machine mode.
+    // Pre-install fail-closed check: a pre-planted junction at the per-machine
+    // target must abort before any binary extraction or uninstaller creation.
     spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
-    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: install");
+    spawnSync("reg.exe", ["delete", HKLM_REG_KEY, "/f"], { windowsHide: true });
+    removeTree(perMachineDir);
+    const junctionSink = join(base, "pm-junction-sink");
+    mkdirSync(junctionSink, { recursive: true });
+    symlinkSync(junctionSink, perMachineDir, "junction");
+    const blockedInstall = spawnSync(installer, ["/S", "/NS", "/AllUsers"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    need(
+      blockedInstall.status !== 0,
+      `per-machine: installer unexpectedly succeeded over pre-planted junction (${blockedInstall.status})`,
+    );
+    need(
+      !existsSync(join(junctionSink, "cleancodeshit-desktop.exe"))
+        && !existsSync(join(junctionSink, "ccs-elevate.exe"))
+        && !existsSync(join(junctionSink, "uninstall.exe")),
+      "per-machine: installer wrote binaries through pre-planted junction before aborting",
+    );
+    need(!regExists(HKLM_REG_KEY), "per-machine: aborted pre-install still wrote HKLM key");
+    removeTree(perMachineDir);
+    removeTree(junctionSink);
+
+    // Fresh per-machine install in Program Files.
+    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh install");
     const pmExe = join(perMachineDir, "cleancodeshit-desktop.exe");
     const pmElevateExe = join(perMachineDir, "ccs-elevate.exe");
     const pmUninstallExe = join(perMachineDir, "uninstall.exe");
@@ -401,13 +447,32 @@ function verifyFixture(installer) {
     );
     need(regExists(HKLM_REG_KEY), `per-machine: installer did not write ${HKLM_REG_KEY}`);
     need(!regExists(REG_KEY), `per-machine: installer unexpectedly wrote ${REG_KEY}`);
-    verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe);
+    verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
     run(
       process.execPath,
       [join(dirname(fileURLToPath(import.meta.url)), "verify-elevate-pe.mjs"), "--forbid-ci-autoconfirm", pmElevateExe],
       "per-machine: verify installed ccs-elevate PE",
     );
-    verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS");
+    verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS fresh");
+
+    // Seed explicit unsafe ACEs onto the installed Program Files directory and
+    // elevated helper, verify runtime check fails closed, then upgrade over it
+    // and assert all unsafe ACEs are stripped cleanly.
+    run(
+      "icacls.exe",
+      [perMachineDir, "/grant", "*S-1-1-0:(M)", "*S-1-5-32-545:(W)"],
+      "per-machine: seed unsafe explicit dir ACEs for upgrade test",
+    );
+    run(
+      "icacls.exe",
+      [pmElevateExe, "/grant", "*S-1-1-0:(M)", "*S-1-5-32-545:(W)"],
+      "per-machine: seed unsafe explicit exe ACEs for upgrade test",
+    );
+    verifyCheckAdminRetry(pmExe, false, "per-machine pre-upgrade unsafe ACL must refuse retry");
+
+    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: upgrade over unsafe explicit ACEs");
+    verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
+    verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS upgrade");
 
     const pmOutside = seed("per-machine");
     const pmLinks = ["symlink-dir", "symlink-file"].filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
