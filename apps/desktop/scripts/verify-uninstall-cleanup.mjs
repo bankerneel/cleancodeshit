@@ -628,7 +628,11 @@ function verifyFixture(installer) {
         ["query", `HKU\\${perUserSid}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit`, "/s"],
         { encoding: "utf8", windowsHide: true },
       );
-      return `${a.stdout ?? ""}${a.stderr ?? ""}\n${b.stdout ?? ""}${b.stderr ?? ""}`;
+      const m = spawnSync("reg.exe", ["query", HKLM_REG_KEY, "/s"], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      return `${a.stdout ?? ""}${a.stderr ?? ""}\n${b.stdout ?? ""}${b.stderr ?? ""}\nHKLM:\n${m.stdout ?? ""}${m.stderr ?? ""}`;
     });
     return dump ?? "(disposable hive could not be loaded for dump)";
   }
@@ -723,10 +727,12 @@ function verifyFixture(installer) {
       .filter((entry) => probe(join(perUserOwned, entry))?.isSymbolicLink());
     runAsPerUser(join(installDir, "uninstall.exe"), [...flags, "/CurrentUser", `_?=${installDir}`], `${name}: uninstall`);
     need(!existsSync(exe) && !existsSync(elevateExe), `${name}: the uninstaller did not run to its end`);
-    need(
-      regExistsPerUser() === expectRegistryKept,
-      `${name}: expected ${perUserRegKey()} to be ${expectRegistryKept ? "kept" : "removed"}`,
-    );
+    if (regExistsPerUser() !== expectRegistryKept) {
+      need(
+        false,
+        `${name}: expected ${perUserRegKey()} to be ${expectRegistryKept ? "kept" : "removed"}; disposable hive dump:\n${perUserHiveDump()}`,
+      );
+    }
     if (absent) {
       need(!probe(perUserOwned), `${name}: ${perUserOwned} should stay absent`);
     } else if (targetIsJunction) {
