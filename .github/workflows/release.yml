@@ -190,8 +190,10 @@ jobs:
     if: ${{ !cancelled() && (needs.homebrew.result == 'success' || needs.homebrew.result == 'skipped') && ((github.event_name == 'push' && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run)) }}
     runs-on: macos-latest
     timeout-minutes: 30
+    # Only the tag path pushes to the tap, so only it shares the tap group.
+    # A dry run gets a group of its own and never queues behind a release.
     concurrency:
-      group: homebrew-tap
+      group: ${{ github.event_name == 'workflow_dispatch' && format('homebrew-bottle-dry-{0}', github.run_id) || 'homebrew-tap' }}
     permissions:
       contents: write
     env:
