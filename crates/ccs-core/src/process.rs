@@ -5,6 +5,8 @@
 //! without blocking, enforces a monotonic timeout, and terminates the whole
 //! process tree on timeout or cancellation.
 //!
+//! PARITY BAR: running a tool through the cleaner must never be more exposed than the user running the same command in their own terminal from an empty directory, and additionally must never gain privileges, allow command or argument injection, bypass consent, or execute anything from a world-writable or other-user-writable location.
+//!
 //! Containment rules, applied to every launch:
 //!
 //! - The child never inherits the caller's working directory. It starts in a

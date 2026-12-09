@@ -325,8 +325,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use tempfile::TempDir;
-
     use super::*;
     use crate::live::run;
     use crate::process::tests::fake_binary;
@@ -352,7 +350,7 @@ mod tests {
 
     #[test]
     fn a_second_standard_cleanup_gets_busy_while_the_first_holds_the_home_lock() {
-        let dir = TempDir::new().unwrap();
+        let dir = crate::process::tests::temp_dir();
         let home = dir.path().canonicalize().unwrap().join("home");
         fs::create_dir_all(&home).unwrap();
         let pinned = UnixHome::open(&home).unwrap();
@@ -384,7 +382,7 @@ mod tests {
 
     #[test]
     fn chmod_555_or_000_cache_maps_to_needs_elevation_and_rejects_busy_second_run() {
-        let dir = TempDir::new().unwrap();
+        let dir = crate::process::tests::temp_dir();
         let home = dir.path().canonicalize().unwrap().join("home");
         let bin = dir.path().canonicalize().unwrap().join("bin");
         let log = dir.path().canonicalize().unwrap().join("npm.log");

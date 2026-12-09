@@ -5,6 +5,13 @@
 //! and always pass the scan-resolved cache root explicitly where the Bash CLI
 //! does.
 //!
+//! # Parity bar
+//!
+//! PARITY BAR: running a tool through the cleaner must never be more exposed than the user running the same command in their own terminal from an empty directory, and additionally must never gain privileges, allow command or argument injection, bypass consent, or execute anything from a world-writable or other-user-writable location.
+//!
+//! This is the stopping rule for hardening. A residue that the user's own
+//! terminal run would share is accepted and documented, not engineered away.
+//!
 //! # Threat model
 //!
 //! Another process running as the same user is out of scope: it already has the
@@ -14,21 +21,29 @@
 //!
 //! # Containment of every launch
 //!
-//! - **Trusted executables.** A tool is resolved only from `PATH` entries that
-//!   are absolute, exist and pass the trust policy in
-//!   [`crate::process::trust`] (no other account can write to the folder or the
-//!   file; no setuid, setgid or file-capability privilege). The policy is
+//! - **Trusted executables.** The search folders are the filtered `PATH`:
+//!   absolute, existing entries that pass the trust policy in
+//!   [`crate::process::trust`], are not inside the cache being cleaned, and
+//!   whose path, as written and as resolved, passes through no world-writable
+//!   or other-user-writable folder, sticky or not. The resolver walks those
+//!   folders in the user's order and takes the first candidate. If that
+//!   candidate fails the policy (owner, writable by others, setuid, setgid,
+//!   file capabilities, a link owned by someone else) the tool is refused with
+//!   a reason; a later candidate is never used in its place. The policy is
 //!   re-checked immediately before every spawn, including the `uv` help and
 //!   `--force` launches.
 //! - **Private working directory.** Every child starts in a fresh, empty,
 //!   private temporary directory, never in the home or the current directory,
 //!   so no project file (`package.json`, `.npmrc`, a planted `node.exe`) is
 //!   found there.
-//! - **Filtered `PATH`.** The child gets only the trusted `PATH` entries, in
-//!   their original order. On Windows a `.cmd` shim also prefers the
-//!   `node.exe` that sits next to it, and is refused when `node` could only be
-//!   found through an untrusted folder. On Unix a `#!` interpreter is checked
-//!   the same way.
+//! - **Filtered `PATH`.** The child gets exactly the filtered `PATH` the
+//!   resolver searched, in the same order, so `env` shebang lookup and the
+//!   `cmd.exe` search see the folders the resolver saw. On Windows a `.cmd`
+//!   shim also prefers the `node.exe` next to it; without one, `node` must be
+//!   the first match on the filtered `PATH` and pass the policy, or the shim
+//!   is refused. On Unix a `#!` interpreter is resolved by the same first-match
+//!   rule and followed to the interpreter that will really execute, which gets
+//!   the setuid, setgid and capability checks.
 //! - **No new privileges.** On Linux the child sets `PR_SET_NO_NEW_PRIVS`
 //!   before `exec`.
 //!
@@ -433,7 +448,12 @@ fn resolve_npm_target(
             &[default_abs.as_path(), default_cacache.as_path()],
         );
         if let Ok(ref binary) = tool {
-            let discovered = discover_npm_cache(binary, env, cancel)?;
+            let discovered = discover_npm_cache(
+                binary,
+                env,
+                &[default_abs.as_path(), default_cacache.as_path()],
+                cancel,
+            )?;
             let rel = match discovered {
                 Some(raw) => validate_in_home_override(&raw, env.home())?,
                 None => default_rel,
@@ -480,6 +500,7 @@ fn resolve_npm_target(
 fn discover_npm_cache(
     binary: &ResolvedBinary,
     env: &ToolEnv,
+    forbidden_roots: &[&Path],
     cancel: &CancellationToken,
 ) -> Result<Option<OsString>, TargetError> {
     // npm prunes old files in its logs directory on every start, so give it a
@@ -505,7 +526,7 @@ fn discover_npm_cache(
     let spec = ProcessSpec {
         executable: binary.path.clone(),
         args: args.to_vec(),
-        env: minimal_child_env(env, None, false, shim_dir.as_deref()),
+        env: minimal_child_env(env, None, false, shim_dir.as_deref(), forbidden_roots),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
     };
@@ -610,7 +631,7 @@ fn discover_pnpm_store(
     let spec = ProcessSpec {
         executable: binary.path.clone(),
         args,
-        env: minimal_child_env(env, None, false, shim_dir.as_deref()),
+        env: minimal_child_env(env, None, false, shim_dir.as_deref(), &[pnpm_root]),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
     };
@@ -1057,29 +1078,45 @@ fn path_entries(env: &ToolEnv) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The `PATH` entries a child may keep: absolute, existing folders that pass
-/// the trust policy, in the user's original order.
-fn trusted_path_dirs(env: &ToolEnv) -> Vec<PathBuf> {
+/// The filtered `PATH`: absolute, existing folders that pass the trust policy
+/// and are not inside `forbidden_roots` (the cache being cleaned), in the
+/// user's original order. The resolver searches exactly these folders and the
+/// child receives exactly this `PATH`, so the lookup the resolver does and the
+/// lookup the child does (`env`, `cmd.exe`) see the same folders in the same
+/// order.
+fn trusted_path_dirs(env: &ToolEnv, forbidden_roots: &[&Path]) -> Vec<PathBuf> {
+    let canonical_forbidden: Vec<PathBuf> = forbidden_roots
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
     path_entries(env)
         .into_iter()
-        .filter(|dir| dir.is_dir() && trust::check_directory(dir).is_ok())
+        .filter(|dir| {
+            dir.is_dir()
+                && trust::check_directory(dir).is_ok()
+                && !fs::canonicalize(dir).is_ok_and(|canonical| {
+                    is_path_inside_list(dir, forbidden_roots)
+                        || is_path_inside_list(&canonical, &canonical_forbidden)
+                })
+        })
         .collect()
 }
 
 /// What a search of one `PATH` folder found.
 enum Lookup {
     Found(ResolvedBinary),
-    /// A matching program exists but is not trusted.
+    /// A matching program exists but must not be used.
     Refused(String),
     Absent,
 }
 
-/// Resolves `binary` from `env`'s `PATH` strictly:
+/// Resolves `binary` the way the child's own lookup will:
 /// - never searches the current working directory
-/// - ignores empty or relative `PATH` entries (and UNC/verbatim entries on Windows)
-/// - ignores any candidate (or symlink target) inside `forbidden_roots`
-/// - refuses candidates that fail the trust policy, and reports why when no
-///   trusted candidate exists
+/// - walks the filtered `PATH` (see [`trusted_path_dirs`]) in order and takes
+///   the first candidate
+/// - refuses, with a reason, when that first candidate fails the trust policy
+///   or sits inside `forbidden_roots`, instead of moving on to a later one
+/// - reports why when the program exists only in a folder the filter removed
 pub(crate) fn resolve_tool_executable(
     binary: &str,
     env: &ToolEnv,
@@ -1093,66 +1130,80 @@ pub(crate) fn resolve_tool_executable(
         .filter_map(|p| fs::canonicalize(p).ok())
         .collect();
 
-    let mut refusal = None;
-    for dir in path_entries(env) {
-        match find_in_dir(&dir, binary, env, forbidden_roots, &canonical_forbidden) {
+    let trusted = trusted_path_dirs(env, forbidden_roots);
+    for dir in &trusted {
+        match find_in_dir(dir, binary, env, forbidden_roots, &canonical_forbidden) {
             Lookup::Found(found) => return Ok(found),
-            Lookup::Refused(reason) => {
-                refusal.get_or_insert(reason);
-            }
+            Lookup::Refused(reason) => return Err(reason),
             Lookup::Absent => {}
         }
     }
 
-    Err(refusal.unwrap_or_else(|| format!("{binary} is not installed")))
+    // Not in any folder the child will search. Say so when a folder that the
+    // filter removed holds it, so the reason is not a bare "not installed".
+    for dir in path_entries(env) {
+        if !trusted.contains(&dir) && candidate_exists(&dir, binary, env) {
+            return Err(format!(
+                "{binary} was refused: it is only in a folder that other accounts can change or that is inside the cache being cleaned"
+            ));
+        }
+    }
+    Err(format!("{binary} is not installed"))
 }
 
 fn refusal(binary: &str, reason: &str) -> Lookup {
     Lookup::Refused(format!("{binary} was refused: {reason}"))
 }
 
+/// The file names tried for `binary` in one folder, in lookup order. On
+/// Windows that is `PATHEXT` order, restricted to the extensions that run.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn find_in_dir(
-    dir: &Path,
-    binary: &str,
-    _env: &ToolEnv,
-    forbidden_raw: &[&Path],
-    forbidden_canon: &[PathBuf],
-) -> Lookup {
-    use std::os::unix::fs::MetadataExt;
+fn candidate_names(binary: &str, _env: &ToolEnv) -> Vec<OsString> {
+    vec![OsString::from(binary)]
+}
 
-    let candidate = dir.join(binary);
-    let Ok(meta) = fs::metadata(&candidate) else {
-        return Lookup::Absent;
-    };
-    if !meta.is_file() {
-        return Lookup::Absent;
-    }
-    if rustix::fs::access(&candidate, rustix::fs::Access::EXEC_OK).is_err() {
-        return Lookup::Absent;
-    }
-    let Ok(canonical) = fs::canonicalize(&candidate) else {
-        return Lookup::Absent;
-    };
-    if is_path_inside_list(&candidate, forbidden_raw)
-        || is_path_inside_list(&canonical, forbidden_canon)
-    {
-        return Lookup::Absent;
-    }
-    if let Err(reason) = trust::check_executable(&candidate) {
-        return refusal(binary, &reason);
-    }
-    Lookup::Found(ResolvedBinary {
-        path: candidate,
-        canonical,
-        identity: (meta.dev(), meta.ino()),
-    })
+#[cfg(windows)]
+fn candidate_names(binary: &str, env: &ToolEnv) -> Vec<OsString> {
+    windows_allowed_pathext(env)
+        .into_iter()
+        .map(|ext| {
+            let mut name = OsString::from(binary);
+            name.push(&ext);
+            name
+        })
+        .collect()
+}
+
+fn candidate_exists(dir: &Path, binary: &str, env: &ToolEnv) -> bool {
+    candidate_names(binary, env)
+        .iter()
+        .any(|name| fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn can_execute(candidate: &Path) -> bool {
+    rustix::fs::access(candidate, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
+#[cfg(windows)]
+fn can_execute(_candidate: &Path) -> bool {
+    true
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn file_identity(_canonical: &Path, meta: &fs::Metadata) -> Option<ToolFileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(canonical: &Path, _meta: &fs::Metadata) -> Option<ToolFileIdentity> {
+    crate::windows_fs::WindowsHome::path_identity(canonical).ok()
 }
 
 /// The first existing candidate in a folder decides for that folder, in
-/// `PATHEXT` order, so a refused `.com` is never skipped in favour of a later
-/// `.exe` next to it.
-#[cfg(windows)]
+/// lookup order (`PATHEXT` order on Windows), so a refused `.com` is never
+/// passed over for an `.exe` beside it.
 fn find_in_dir(
     dir: &Path,
     binary: &str,
@@ -1160,15 +1211,12 @@ fn find_in_dir(
     forbidden_raw: &[&Path],
     forbidden_canon: &[PathBuf],
 ) -> Lookup {
-    let extensions = windows_allowed_pathext(env);
-    for ext in extensions {
-        let mut name = OsString::from(binary);
-        name.push(&ext);
+    for name in candidate_names(binary, env) {
         let candidate = dir.join(name);
         let Ok(meta) = fs::metadata(&candidate) else {
             continue;
         };
-        if !meta.is_file() {
+        if !meta.is_file() || !can_execute(&candidate) {
             continue;
         }
         let Ok(canonical) = fs::canonicalize(&candidate) else {
@@ -1177,13 +1225,13 @@ fn find_in_dir(
         if is_path_inside_list(&candidate, forbidden_raw)
             || is_path_inside_list(&canonical, forbidden_canon)
         {
-            continue;
+            return refusal(binary, "it is inside the cache being cleaned");
         }
         if let Err(reason) = trust::check_executable(&candidate) {
             return refusal(binary, &reason);
         }
-        let Ok(identity) = crate::windows_fs::WindowsHome::path_identity(&canonical) else {
-            return Lookup::Absent;
+        let Some(identity) = file_identity(&canonical, &meta) else {
+            return refusal(binary, "its file identity could not be read");
         };
         return Lookup::Found(ResolvedBinary {
             path: candidate,
@@ -1199,8 +1247,10 @@ fn find_in_dir(
 ///
 /// - The shim's folder when `node.exe` sits next to it. The sibling must pass
 ///   the trust policy.
-/// - Otherwise `node` must resolve through a trusted `PATH` entry; if it only
-///   exists in an untrusted folder, or nowhere, the shim is refused.
+/// - Otherwise `node` must resolve by the same first-match rule over the
+///   filtered `PATH`; if the first `node` there fails the trust policy, or
+///   `node` only exists in a folder the filter removed, or nowhere, the shim
+///   is refused.
 ///
 /// Anything that is not a `.cmd` or `.bat` shim of `npm` or `pnpm` returns
 /// `Ok(None)`.
@@ -1246,16 +1296,41 @@ fn check_interpreter(
     interpreter_dir(action, binary, env).map(|_| ())
 }
 
+/// The most interpreters followed from one program (a script whose
+/// interpreter is itself a script, and so on).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const MAX_INTERPRETER_DEPTH: usize = 4;
+
 /// On Unix a `#!` script names its interpreter. A direct path must pass the
-/// trust policy and `#!/usr/bin/env name` needs `name` in a trusted `PATH`
-/// folder. Native programs have no interpreter.
+/// trust policy, and `#!/usr/bin/env name` needs `name` as the first match on
+/// the filtered `PATH`, which is the same lookup `env` does in the child. The
+/// interpreter that will actually execute is the one checked, including its
+/// setuid, setgid and capability bits, and it is followed in turn when it is
+/// a script too. Native programs have no interpreter.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_interpreter(
     _action: ToolAction,
     binary: &ResolvedBinary,
     env: &ToolEnv,
 ) -> Result<(), String> {
-    let Some(line) = read_shebang(&binary.canonical) else {
+    let program = binary.path.file_name().map_or_else(
+        || "the tool".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    check_script_chain(&program, &binary.canonical, env, 0)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_script_chain(
+    program: &str,
+    script: &Path,
+    env: &ToolEnv,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_INTERPRETER_DEPTH {
+        return Err(format!("{program} starts too many nested interpreters"));
+    }
+    let Some(line) = read_shebang(script) else {
         return Ok(());
     };
     let mut words = line.split_whitespace();
@@ -1263,29 +1338,30 @@ fn check_interpreter(
         return Ok(());
     };
     let interpreter = Path::new(interpreter);
-    let program = binary.path.file_name().map_or_else(
-        || "the tool".to_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
     if !interpreter.is_absolute() {
         return Err(format!("{program} starts a relative interpreter"));
     }
-    trust::check_executable(interpreter)
-        .map_err(|reason| format!("the interpreter of {program} was refused: {reason}"))?;
+    let refused = |reason: String| format!("the interpreter of {program} was refused: {reason}");
+    trust::check_executable(interpreter).map_err(refused)?;
+    let mut executed = interpreter.to_path_buf();
     if interpreter.file_name().is_some_and(|name| name == "env") {
         let command = words.find(|word| !word.starts_with('-') && !word.contains('='));
         if let Some(command) = command {
             if command.contains('/') {
-                trust::check_executable(Path::new(command)).map_err(|reason| {
-                    format!("the interpreter of {program} was refused: {reason}")
-                })?;
+                trust::check_executable(Path::new(command)).map_err(refused)?;
+                executed = PathBuf::from(command);
             } else {
-                resolve_tool_executable(command, env, &[])
-                    .map_err(|reason| format!("{program} needs {command}, but {reason}"))?;
+                executed = resolve_tool_executable(command, env, &[])
+                    .map_err(|reason| format!("{program} needs {command}, but {reason}"))?
+                    .path;
             }
         }
     }
-    Ok(())
+    // What `env` starts may be a script too (a version-manager wrapper), so
+    // follow it to the file that really executes.
+    let canonical = fs::canonicalize(&executed)
+        .map_err(|_| format!("the interpreter of {program} cannot be inspected"))?;
+    check_script_chain(program, &canonical, env, depth + 1)
 }
 
 /// The first line of a script after `#!`, when the file starts with one.
@@ -1411,12 +1487,16 @@ pub(crate) fn build_clean_args(
 
 /// The `PATH` a child gets: the trusted entries of the user's `PATH` in their
 /// original order, with the folder of a Windows shim's own interpreter first.
-fn child_path(env: &ToolEnv, interpreter_dir: Option<&Path>) -> Option<OsString> {
+fn child_path(
+    env: &ToolEnv,
+    interpreter_dir: Option<&Path>,
+    forbidden_roots: &[&Path],
+) -> Option<OsString> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(dir) = interpreter_dir {
         dirs.push(dir.to_path_buf());
     }
-    for dir in trusted_path_dirs(env) {
+    for dir in trusted_path_dirs(env, forbidden_roots) {
         if !dirs
             .iter()
             .any(|seen| path_starts_with(seen, &dir) && path_starts_with(&dir, seen))
@@ -1435,13 +1515,14 @@ fn minimal_child_env(
     tool_binding: Option<(ToolAction, &Path)>,
     force_c_locale: bool,
     interpreter_dir: Option<&Path>,
+    forbidden_roots: &[&Path],
 ) -> Vec<(OsString, OsString)> {
     let mut vars = Vec::new();
     let mut push = |k: &str, v: OsString| {
         vars.push((OsString::from(k), v));
     };
 
-    if let Some(path) = child_path(env, interpreter_dir) {
+    if let Some(path) = child_path(env, interpreter_dir, forbidden_roots) {
         push("PATH", path);
     }
 
@@ -1939,7 +2020,16 @@ impl ToolRun<'_> {
         let proc_spec = ProcessSpec {
             executable: current.path.clone(),
             args,
-            env: minimal_child_env(self.env, binding, c_locale, shim_dir.as_deref()),
+            env: minimal_child_env(
+                self.env,
+                binding,
+                c_locale,
+                shim_dir.as_deref(),
+                &[
+                    self.spec.abs_arg_path.as_path(),
+                    self.spec.abs_measured_path.as_path(),
+                ],
+            ),
             timeout,
             max_capture_bytes: MAX_OUTPUT_BYTES,
         };

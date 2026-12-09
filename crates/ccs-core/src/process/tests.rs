@@ -11,6 +11,47 @@ use tempfile::TempDir;
 use super::*;
 use crate::run::CancellationToken;
 
+/// A temp directory in a place the trust policy accepts.
+///
+/// The policy refuses any path through a world-writable folder, sticky or
+/// not, so `/tmp` does not do on Linux. Tests that run fake tools use the
+/// first of the system temp folder, `~/.cache` and the build folder whose
+/// private `ccs-test` subfolder passes the same check the product applies.
+pub(crate) fn temp_dir() -> TempDir {
+    static BASE: OnceLock<PathBuf> = OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        let mut candidates = vec![std::env::temp_dir()];
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(PathBuf::from(home).join(".cache"));
+        }
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("target"),
+        );
+        for candidate in candidates {
+            let base = candidate.join("ccs-test");
+            if fs::create_dir_all(&base).is_err() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+            }
+            let Ok(canonical) = fs::canonicalize(&base) else {
+                continue;
+            };
+            if trust::check_directory(&canonical).is_ok() {
+                return canonical;
+            }
+        }
+        panic!("no folder for test fixtures passes the trust policy");
+    });
+    TempDir::new_in(base).expect("create a test directory")
+}
+
 struct FakeBin {
     _dir: TempDir,
     exe: PathBuf,
@@ -331,7 +372,7 @@ fn main() {
 pub(crate) fn fake_binary() -> &'static Path {
     static BIN: OnceLock<FakeBin> = OnceLock::new();
     &BIN.get_or_init(|| {
-        let dir = TempDir::new().expect("create temp dir for fake helper binary");
+        let dir = temp_dir();
         if let Some(prebuilt) = std::env::var_os("CCS_TEST_FAKE_BINARY") {
             let path = PathBuf::from(prebuilt);
             if path.is_file() {
@@ -400,7 +441,7 @@ fn base_env(extra: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
 
 #[test]
 fn captures_bounded_output_and_inherits_only_allowlisted_env() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let log = dir.path().join("run.log");
     let log_str = log.to_str().unwrap();
 
@@ -450,7 +491,7 @@ fn captures_bounded_output_and_inherits_only_allowlisted_env() {
 
 #[test]
 fn env_clear_prevents_inheriting_unlisted_parent_env() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let log = dir.path().join("env.log");
     let env = vec![
         (
@@ -475,7 +516,7 @@ fn env_clear_prevents_inheriting_unlisted_parent_env() {
 
 #[test]
 fn timeout_kills_entire_process_tree() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let mut env = base_env(&[("CCS_TEST_MODE", "tree_hang")]);
 
     #[cfg(unix)]
@@ -564,7 +605,7 @@ fn timeout_kills_entire_process_tree() {
 
 #[test]
 fn cancellation_kills_entire_process_tree() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let cancel = CancellationToken::default();
     let mut env = base_env(&[("CCS_TEST_MODE", "tree_hang")]);
 
@@ -648,7 +689,7 @@ fn cancellation_kills_entire_process_tree() {
 #[cfg(windows)]
 #[test]
 fn windows_batch_scripts_reject_unsafe_cmd_characters() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let shim = dir.path().join("npm.cmd");
     fs::write(&shim, "@echo off\r\necho %*\r\n").unwrap();
 
@@ -732,7 +773,7 @@ fn temp_root() -> PathBuf {
 
 #[test]
 fn child_runs_in_an_empty_private_directory_that_is_removed_afterwards() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let log = dir.path().join("cwd.log");
     let spec = ProcessSpec {
         executable: fake_binary().to_path_buf(),
@@ -780,7 +821,7 @@ fn private_directories_are_unique_and_empty() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_child_has_no_new_privs_set() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let log = dir.path().join("nnp.log");
     let spec = ProcessSpec {
         executable: fake_binary().to_path_buf(),
@@ -802,7 +843,7 @@ fn linux_child_has_no_new_privs_set() {
 fn setuid_executable_is_refused_before_it_is_spawned() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let log = dir.path().join("never.log");
     let exe = dir.path().join("tool");
     fs::copy(fake_binary(), &exe).unwrap();
@@ -827,7 +868,7 @@ fn setuid_executable_is_refused_before_it_is_spawned() {
 fn executable_in_a_world_writable_folder_is_refused_before_it_is_spawned() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let open = dir.path().join("open");
     fs::create_dir(&open).unwrap();
     fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
@@ -852,7 +893,7 @@ fn executable_in_a_world_writable_folder_is_refused_before_it_is_spawned() {
 
 #[test]
 fn wrapper_that_spawns_a_grandchild_and_exits_leaves_nothing_running() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let ready = dir.path().join("wrapper.ready");
     let mut env = base_env(&[
         ("CCS_TEST_MODE", "wrapper_exit"),
@@ -915,7 +956,7 @@ fn wrapper_that_spawns_a_grandchild_and_exits_leaves_nothing_running() {
 #[cfg(unix)]
 #[test]
 fn pipe_holder_that_left_the_group_does_not_hang_the_run_past_the_deadline() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let ready = dir.path().join("escape.ready");
     let env = base_env(&[
         ("CCS_TEST_MODE", "escape_exit"),

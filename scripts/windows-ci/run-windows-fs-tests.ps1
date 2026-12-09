@@ -187,6 +187,7 @@ $toolStandardTests = @(
     'tool::tests::tool_timeout_reports_a_fixed_category'
     'tool::tests::candidate_in_an_untrusted_folder_is_refused_with_a_reason'
     'tool::tests::child_path_keeps_only_absolute_existing_trusted_entries_in_original_order'
+    'tool::tests::the_first_candidate_decides_and_a_failing_one_is_refused_not_skipped'
     'tool::tests::child_runs_in_an_empty_temp_directory_not_the_home'
     'tool::tests::npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone'
     'tool::tests::uv_binary_swapped_during_the_lock_wait_is_refused_before_help_and_force'

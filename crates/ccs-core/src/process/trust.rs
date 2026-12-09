@@ -1,32 +1,57 @@
 //! Trust policy for the executables the tool runner launches.
 //!
-//! Threat model. Another process running as the same user is out of scope: it
-//! already has the user's delete rights. In scope are other accounts, other
-//! principals, privilege gain through the launched program, and accidental
-//! behaviour of the tools themselves.
+//! # Parity bar
+//!
+//! PARITY BAR: running a tool through the cleaner must never be more exposed than the user running the same command in their own terminal from an empty directory, and additionally must never gain privileges, allow command or argument injection, bypass consent, or execute anything from a world-writable or other-user-writable location.
+//!
+//! This is the stopping rule for hardening here. A residue that a user's own
+//! terminal run would share is accepted and written down, not engineered away.
+//!
+//! # Threat model
+//!
+//! Another process running as the same user is out of scope: it already has
+//! the user's delete rights. In scope are other accounts, other principals,
+//! privilege gain through the launched program, and accidental behaviour of
+//! the tools themselves.
 //!
 //! An executable is trusted only when no principal other than the invoking
 //! user, the system and administrators can change it or swap it for another
-//! file. The same applies to the folder it lives in, so that it cannot be
-//! renamed away and replaced.
+//! file. The same applies to the folders it is reached through, so that it
+//! cannot be renamed away and replaced.
 //!
-//! - **Unix.** The file and every folder above it, along both the path as
-//!   given and its fully resolved form, must be owned by root or the invoking
-//!   user and must not be group- or world-writable. A sticky, root-owned
-//!   folder such as `/tmp` is allowed to be writable because other accounts
-//!   cannot remove or rename entries they do not own. A group-writable entry
-//!   is also allowed when the group is the invoking user's private group (the
-//!   `useradd` default, where the user is the only member), because no other
-//!   principal can use it. Files with the setuid or setgid bit are refused on
-//!   macOS and Linux, and on Linux so are files with a `security.capability`
-//!   extended attribute.
+//! - **Unix.** The file and every folder above it, along the path as given
+//!   and along its fully resolved form, must be owned by root or the invoking
+//!   user and must not be world-writable. A world-writable folder is refused
+//!   whether or not it is sticky, so a tool under `/tmp` is refused. Every
+//!   link on the way is read with `lstat` before it is followed: its owner
+//!   must be root or the invoking user, and the folder that holds it must be
+//!   trusted. A group-writable file or folder is refused too, unless the group
+//!   is the invoking user's private group (the `useradd` default, where the
+//!   user is the only member), because no other principal can use that group.
+//!   The private group is read from `/etc/passwd` and `/etc/group` on every
+//!   check: it needs the user's own name, exactly one record in the group
+//!   database, no other member and no other account with it as primary group.
+//!   Files with the setuid or setgid bit are refused on macOS and Linux, and
+//!   on Linux so are files with a `security.capability` extended attribute.
 //! - **Windows.** The file and its parent folder must be owned by the
 //!   invoking user, SYSTEM, Administrators or TrustedInstaller, and their
 //!   access lists must not grant write, append, delete, change-permission or
-//!   take-ownership rights to any other SID (Everyone, Users and Authenticated
-//!   Users included). Deny entries are ignored, which is conservative.
-//!   Folders higher up are not inspected because the root of a volume
-//!   normally lets Authenticated Users create folders.
+//!   take-ownership rights to any other SID (Everyone, Users and
+//!   Authenticated Users included). Deny entries are ignored, which is
+//!   conservative. Folders higher up are not inspected, because the root of a
+//!   volume normally lets Authenticated Users create folders.
+//!
+//! # Accepted residue
+//!
+//! - **Windows grandparent replacement.** An account that may delete or
+//!   replace a folder two or more levels above the tool (for example by
+//!   holding delete-child on a grandparent) can swap the whole subtree. Only
+//!   the file and its parent are inspected, as above. A user running the same
+//!   command in a terminal is exposed to the same replacement.
+//! - **NSS group exclusivity.** The private-group test reads local files.
+//!   Directory services behind NSS (LDAP, SSSD) can add members or records
+//!   that are not in those files, so a group that looks private can have
+//!   another member. A terminal run is exposed to the same group.
 //!
 //! Checks work on paths, so a replacement between the check and the spawn is
 //! not excluded. The callers keep a file-identity comparison and call this

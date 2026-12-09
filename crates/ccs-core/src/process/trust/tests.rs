@@ -4,9 +4,9 @@ mod unix_policy {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
-    use tempfile::TempDir;
+    use crate::process::tests::temp_dir;
 
-    use super::super::unix::{Account, dir_problem, file_problem, private_group};
+    use super::super::unix::{Account, dir_problem, file_problem, link_problem, private_group};
     use super::super::{check_directory, check_executable};
 
     const ME: Account = Account {
@@ -18,12 +18,19 @@ mod unix_policy {
     fn folder_policy_table() {
         assert_eq!(dir_problem(1000, 1000, 0o755, ME), None);
         assert_eq!(dir_problem(0, 0, 0o755, ME), None);
-        // /tmp: sticky and root-owned, so being writable is fine.
-        assert_eq!(dir_problem(0, 0, 0o1777, ME), None);
-        // Sticky but not root-owned does not protect the entries.
+        // /tmp: sticky keeps other accounts from removing entries they do
+        // not own, but anyone can still plant a file beside a tool. Refused.
+        assert_eq!(
+            dir_problem(0, 0, 0o1777, ME),
+            Some("writable by every account")
+        );
         assert_eq!(
             dir_problem(1000, 1000, 0o1777, ME),
             Some("writable by every account")
+        );
+        assert_eq!(
+            dir_problem(0, 0, 0o1775, ME),
+            Some("writable by a shared group")
         );
         assert_eq!(
             dir_problem(0, 0, 0o777, ME),
@@ -87,6 +94,12 @@ mod unix_policy {
         let group = "root:x:0:\nalice:x:1000:\nstaff:x:50:alice\n";
         assert_eq!(private_group(passwd, group, 1000), Some(1000));
 
+        // A second record for the same GID makes it not exclusively theirs.
+        let duplicate = "root:x:0:\nalice:x:1000:\nbackup:x:1000:\n";
+        assert_eq!(private_group(passwd, duplicate, 1000), None);
+        let duplicate_same_name = "alice:x:1000:\nalice:x:1000:\n";
+        assert_eq!(private_group(passwd, duplicate_same_name, 1000), None);
+
         // Another member makes the group shared.
         let shared = "root:x:0:\nalice:x:1000:bob\n";
         assert_eq!(private_group(passwd, shared, 1000), None);
@@ -120,7 +133,7 @@ mod unix_policy {
 
     #[test]
     fn private_folder_and_file_are_trusted() {
-        let root = TempDir::new().unwrap();
+        let root = temp_dir();
         let bin = make_dir(root.path(), "bin", 0o755);
         let exe = make_exe(&bin, "tool", 0o755);
         check_directory(&bin).unwrap();
@@ -129,7 +142,7 @@ mod unix_policy {
 
     #[test]
     fn world_writable_folder_is_refused_for_the_folder_and_its_programs() {
-        let root = TempDir::new().unwrap();
+        let root = temp_dir();
         let open = make_dir(root.path(), "open", 0o777);
         let exe = make_exe(&open, "tool", 0o755);
         let reason = check_directory(&open).unwrap_err();
@@ -140,7 +153,7 @@ mod unix_policy {
 
     #[test]
     fn a_writable_ancestor_taints_everything_below_it() {
-        let root = TempDir::new().unwrap();
+        let root = temp_dir();
         let open = make_dir(root.path(), "open", 0o777);
         let inner = make_dir(&open, "inner", 0o755);
         let exe = make_exe(&inner, "tool", 0o755);
@@ -153,7 +166,7 @@ mod unix_policy {
 
     #[test]
     fn world_writable_program_in_a_private_folder_is_refused() {
-        let root = TempDir::new().unwrap();
+        let root = temp_dir();
         let bin = make_dir(root.path(), "bin", 0o755);
         let exe = make_exe(&bin, "tool", 0o757);
         let reason = check_executable(&exe).unwrap_err();
@@ -162,7 +175,7 @@ mod unix_policy {
 
     #[test]
     fn setuid_and_setgid_programs_are_refused() {
-        let root = TempDir::new().unwrap();
+        let root = temp_dir();
         let bin = make_dir(root.path(), "bin", 0o755);
         for mode in [0o4755, 0o2755, 0o6755] {
             let exe = make_exe(&bin, &format!("tool{mode:o}"), mode);
@@ -172,8 +185,66 @@ mod unix_policy {
     }
 
     #[test]
+    fn link_policy_looks_at_the_owner_only() {
+        assert_eq!(link_problem(1000, ME), None);
+        assert_eq!(link_problem(0, ME), None);
+        assert_eq!(link_problem(1001, ME), Some("owned by another account"));
+    }
+
+    #[test]
+    fn sticky_world_writable_folder_is_refused_like_tmp() {
+        let root = temp_dir();
+        let tmp_like = make_dir(root.path(), "tmp-like", 0o1777);
+        let exe = make_exe(&tmp_like, "tool", 0o755);
+        let reason = check_directory(&tmp_like).unwrap_err();
+        assert!(reason.contains("writable by every account"), "{reason}");
+        let reason = check_executable(&exe).unwrap_err();
+        assert!(reason.contains("writable by every account"), "{reason}");
+    }
+
+    #[test]
+    fn a_path_through_a_world_writable_folder_is_refused_even_if_the_target_is_safe() {
+        let root = temp_dir();
+        let safe = make_dir(root.path(), "safe", 0o755);
+        let exe = make_exe(&safe, "tool", 0o755);
+        let open = make_dir(root.path(), "open", 0o777);
+        std::os::unix::fs::symlink(&safe, open.join("link")).unwrap();
+        // Resolved, the program is fine. As written it goes through `open`.
+        check_executable(&exe).unwrap();
+        let through = open.join("link").join("tool");
+        let reason = check_executable(&through).unwrap_err();
+        assert!(reason.contains("writable by every account"), "{reason}");
+        let reason = check_directory(&open.join("link")).unwrap_err();
+        assert!(reason.contains("writable by every account"), "{reason}");
+    }
+
+    #[test]
+    fn a_link_held_by_a_trusted_folder_to_a_trusted_target_is_accepted() {
+        let root = temp_dir();
+        let real = make_dir(root.path(), "real", 0o755);
+        let exe = make_exe(&real, "tool", 0o755);
+        let bin = make_dir(root.path(), "bin", 0o755);
+        std::os::unix::fs::symlink(&exe, bin.join("tool")).unwrap();
+        check_executable(&bin.join("tool")).unwrap();
+        check_directory(&bin).unwrap();
+    }
+
+    #[test]
+    fn a_link_that_is_retargetable_through_a_shared_folder_is_refused() {
+        let root = temp_dir();
+        let real = make_dir(root.path(), "real", 0o755);
+        let exe = make_exe(&real, "tool", 0o755);
+        // The link sits in a world-writable folder, so anyone could replace it.
+        let open = make_dir(root.path(), "open", 0o777);
+        let link = open.join("tool");
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        let reason = check_executable(&link).unwrap_err();
+        assert!(reason.contains("writable by every account"), "{reason}");
+    }
+
+    #[test]
     fn symlink_to_a_writable_target_folder_is_refused() {
-        let root = TempDir::new().unwrap();
+        let root = temp_dir();
         let open = make_dir(root.path(), "open", 0o777);
         let target = make_exe(&open, "real", 0o755);
         let bin = make_dir(root.path(), "bin", 0o755);
@@ -190,7 +261,7 @@ mod windows_policy {
     use std::path::Path;
     use std::process::Command;
 
-    use tempfile::TempDir;
+    use crate::process::tests::temp_dir;
 
     use super::super::{check_directory, check_executable};
 
@@ -214,7 +285,7 @@ mod windows_policy {
 
     #[test]
     fn private_temp_folder_and_file_are_trusted() {
-        let dir = TempDir::new().unwrap();
+        let dir = temp_dir();
         let exe = dir.path().join("tool.exe");
         fs::write(&exe, b"MZ").unwrap();
         check_directory(dir.path()).unwrap();
@@ -224,7 +295,7 @@ mod windows_policy {
     #[test]
     fn folder_that_everyone_can_write_to_is_refused() {
         for sid in [EVERYONE, USERS, AUTHENTICATED_USERS] {
-            let dir = TempDir::new().unwrap();
+            let dir = temp_dir();
             let exe = dir.path().join("tool.exe");
             fs::write(&exe, b"MZ").unwrap();
             grant(dir.path(), sid, "(W)", "(OI)(CI)");
@@ -237,7 +308,7 @@ mod windows_policy {
 
     #[test]
     fn program_that_users_can_change_is_refused_in_a_private_folder() {
-        let dir = TempDir::new().unwrap();
+        let dir = temp_dir();
         let exe = dir.path().join("tool.exe");
         fs::write(&exe, b"MZ").unwrap();
         grant(&exe, USERS, "(M)", "");
@@ -247,7 +318,7 @@ mod windows_policy {
 
     #[test]
     fn read_and_execute_for_everyone_is_allowed() {
-        let dir = TempDir::new().unwrap();
+        let dir = temp_dir();
         let exe = dir.path().join("tool.exe");
         fs::write(&exe, b"MZ").unwrap();
         grant(dir.path(), EVERYONE, "(RX)", "(OI)(CI)");
@@ -259,13 +330,13 @@ mod windows_policy {
     fn delete_child_and_change_permission_rights_are_refused() {
         // `DC` (delete child) on a folder and `WDAC` (change permissions) on a
         // file let another account remove or replace the program.
-        let dir = TempDir::new().unwrap();
+        let dir = temp_dir();
         let exe = dir.path().join("tool.exe");
         fs::write(&exe, b"MZ").unwrap();
         grant(dir.path(), EVERYONE, "(DC)", "");
         assert!(check_directory(dir.path()).is_err());
 
-        let dir = TempDir::new().unwrap();
+        let dir = temp_dir();
         let exe2 = dir.path().join("tool.exe");
         fs::write(&exe2, b"MZ").unwrap();
         grant(&exe2, EVERYONE, "(WDAC)", "");

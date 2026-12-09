@@ -7,7 +7,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::*;
-use crate::process::tests::fake_binary;
+use crate::process::tests::{fake_binary, temp_dir};
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 
 const TAB: char = '\t';
@@ -47,7 +47,7 @@ fn clean_temp_root(dir: &TempDir) -> PathBuf {
 
 impl FakeToolSetup {
     fn new() -> Self {
-        let dir = TempDir::new().unwrap();
+        let dir = temp_dir();
         let root = clean_temp_root(&dir);
         let home = root.join("home");
         let bin = root.join("bin");
@@ -133,10 +133,9 @@ fn resolves_tool_from_path_ignoring_relative_and_cache_entries() {
     ])
     .unwrap();
     let env_bad = ToolEnv::for_test(setup.home.clone()).with_var("PATH", bad_path);
-    assert_eq!(
-        resolve_tool_executable("uv", &env_bad, &[cache.as_path()]).unwrap_err(),
-        "uv is not installed"
-    );
+    let reason = resolve_tool_executable("uv", &env_bad, &[cache.as_path()]).unwrap_err();
+    assert!(reason.starts_with("uv was refused:"), "{reason}");
+    assert!(reason.contains("inside the cache"), "{reason}");
 
     // Real bin dir after ignored entries still resolves cleanly.
     let good = setup.install_fake("uv", &[]);
@@ -159,10 +158,9 @@ fn unix_symlink_on_path_pointing_into_cache_is_ignored() {
     symlink(&in_cache, setup.bin.join("npm")).unwrap();
 
     let env = setup.env();
-    assert_eq!(
-        resolve_tool_executable("npm", &env, &[cache.as_path()]).unwrap_err(),
-        "npm is not installed"
-    );
+    let reason = resolve_tool_executable("npm", &env, &[cache.as_path()]).unwrap_err();
+    assert!(reason.starts_with("npm was refused:"), "{reason}");
+    assert!(reason.contains("inside the cache"), "{reason}");
 }
 
 #[cfg(windows)]
@@ -1987,4 +1985,142 @@ fn npm_shim_is_refused_when_node_only_resolves_through_an_untrusted_folder() {
     let reason = target.resolved_tool.unwrap_err();
     assert!(reason.contains("needs node"), "{reason}");
     assert!(reason.contains("refused"), "{reason}");
+}
+
+/// Makes a file that other accounts can change: world-writable on Unix, and
+/// modifiable by Users through its access list on Windows.
+fn make_file_untrusted(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .args(["/grant", "*S-1-5-32-545:(M)"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[test]
+fn the_first_candidate_decides_and_a_failing_one_is_refused_not_skipped() {
+    let setup = FakeToolSetup::new();
+    let second = setup.dir.path().join("bin2");
+    let first = setup.install_fake("go", &[]);
+    setup.install_fake_in(&second, "go", &[]);
+    let env =
+        ToolEnv::for_test(setup.home.clone()).with_var("PATH", path_of(&[&setup.bin, &second]));
+
+    // Both are fine: the first on PATH is the one that resolves.
+    let resolved = resolve_tool_executable("go", &env, &[]).unwrap();
+    assert_eq!(resolved.canonical, fs::canonicalize(&first).unwrap());
+
+    // The first one now fails the policy. The later, healthy one must not be
+    // used in its place, because the child's own lookup would not skip it.
+    make_file_untrusted(&first);
+    let reason = resolve_tool_executable("go", &env, &[]).unwrap_err();
+    assert!(reason.starts_with("go was refused:"), "{reason}");
+}
+
+#[cfg(unix)]
+#[test]
+fn tool_under_a_sticky_world_writable_folder_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    let tmp_like = setup.dir.path().join("tmp-like");
+    fs::create_dir_all(&tmp_like).unwrap();
+    setup.install_fake_in(&tmp_like, "go", &[]);
+    fs::set_permissions(&tmp_like, fs::Permissions::from_mode(0o1777)).unwrap();
+    let env = ToolEnv::for_test(setup.home.clone()).with_var("PATH", path_of(&[&tmp_like]));
+    let reason = resolve_tool_executable("go", &env, &[]).unwrap_err();
+    assert!(reason.starts_with("go was refused:"), "{reason}");
+    assert!(trusted_path_dirs(&env, &[]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn child_path_drops_entries_below_a_world_writable_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    let open = setup.dir.path().join("open");
+    let inner = open.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+    let env =
+        ToolEnv::for_test(setup.home.clone()).with_var("PATH", path_of(&[&inner, &setup.bin]));
+    assert_eq!(trusted_path_dirs(&env, &[]), vec![setup.bin.clone()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn env_shebang_follows_the_first_node_on_the_filtered_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    let script = setup.bin.join("npm");
+    fs::write(&script, "#!/usr/bin/env node\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let second = setup.dir.path().join("bin2");
+    let first_node = setup.install_fake("node", &[]);
+    setup.install_fake_in(&second, "node", &[]);
+    let cache = setup.home.join(".npm");
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&setup.bin, &second]))
+        .with_var("npm_config_cache", cache.as_os_str());
+    let resolve = |env: &ToolEnv| {
+        resolve_tool_target(
+            ToolAction::NpmCacheClean,
+            current_platform(),
+            env,
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .resolved_tool
+    };
+    assert!(resolve(&env).is_ok());
+
+    // The first `node` is what `env` would start, and it is now untrusted. The
+    // healthy `node` further along PATH must not rescue it.
+    fs::set_permissions(&first_node, fs::Permissions::from_mode(0o777)).unwrap();
+    let reason = resolve(&env).unwrap_err();
+    assert!(reason.contains("needs node"), "{reason}");
+    assert!(reason.contains("refused"), "{reason}");
+}
+
+#[cfg(unix)]
+#[test]
+fn privilege_bits_are_checked_on_the_interpreter_that_really_executes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    let script = setup.bin.join("npm");
+    fs::write(&script, "#!/usr/bin/env node\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // `node` is itself a wrapper script. Its interpreter is a setuid program.
+    let privileged = setup.install_fake_in(&setup.dir.path().join("priv"), "runner", &[]);
+    fs::set_permissions(&privileged, fs::Permissions::from_mode(0o4755)).unwrap();
+    let node = setup.bin.join("node");
+    fs::write(&node, format!("#!{}\n", privileged.display())).unwrap();
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = setup
+        .env()
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(reason.contains("setuid or setgid"), "{reason}");
 }
