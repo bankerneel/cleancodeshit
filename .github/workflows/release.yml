@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - run: pacman -Syu --noconfirm --needed git
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Render PKGBUILD and .SRCINFO from the tag archive
@@ -50,7 +50,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -113,11 +113,11 @@ jobs:
           else
             echo 'Homebrew tap update skipped because HOMEBREW_TAP_TOKEN is unavailable.' >> "$GITHUB_STEP_SUMMARY"
           fi
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.credentials.outputs.available == 'true'
         with:
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.credentials.outputs.available == 'true'
         with:
           repository: bankerneel/homebrew-tap
@@ -175,7 +175,7 @@ jobs:
           fi
       - if: steps.credentials.outputs.available == 'true'
         run: pacman -Syu --noconfirm --needed git openssh
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.credentials.outputs.available == 'true'
         with:
           persist-credentials: false
