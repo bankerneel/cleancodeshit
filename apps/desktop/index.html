@@ -89,6 +89,7 @@
           <div>
             <h1 id="title" tabindex="-1">Scan developer caches</h1>
             <p id="subtitle" role="status">Loading preview...</p>
+            <p id="announcer" class="sr-only" role="status" aria-atomic="true"></p>
           </div>
           <div id="metric" class="metric" hidden>
             <strong id="amount"></strong><span id="amount-label"></span>
@@ -101,6 +102,7 @@
           <li id="stat-selected">0 selected</li>
         </ul>
         <p id="error" class="error" role="alert" hidden></p>
+        <p id="empty-state" class="note" hidden>Scan finished. Nothing was found in the locations checked. Tools that are not installed show as not found in Details.</p>
         <section id="review" aria-label="Cleanup selection" hidden>
           <div class="toolbar">
             <button type="button" id="clear">Clear</button>

@@ -33,6 +33,8 @@
 </head>
 <body data-version="1.4.0">
 
+<a class="skip-link" href="#content">Skip to content</a>
+
 <div class="loader" id="loader" aria-hidden="true">
   <div class="loader__box">
     <svg viewBox="0 0 32 32">
@@ -62,11 +64,11 @@
   <a href="#flush">Flush it</a>
 </div>
 
-<main>
+<main id="content" tabindex="-1">
   <section class="hero wrap" id="top" data-fill=".15">
     <p class="kicker">cleancodeshit 1.4.0 · free and MIT · macOS and Linux</p>
     <h1><span>Your disk is</span><span class="l2">full of</span><span class="l3">shit.</span></h1>
-    <p class="lede">AI agents write code fast. They also leave <mark class="junk stale" tabindex="0" data-tag="stale · 9.8 GB" data-labels="node_modules">node_modules</mark>, <mark class="junk caution" tabindex="0" data-tag="caution · browser downloads" data-labels="chromium, headless_shell">browsers</mark>, <mark class="junk danger" tabindex="0" data-tag="danger · containers and images" data-labels="Docker volume, image layer">Docker layers</mark> and <mark class="junk caution" tabindex="0" data-tag="caution · large re-download" data-labels="gguf, safetensors">model weights</mark> all over your machine. Clean Code Shit finds the mess, shows what each pile costs, and flushes only what you pick.</p>
+    <p class="lede">AI agents write code fast. They also leave <button type="button" class="junk stale" data-tag="stale · 9.8 GB" data-labels="node_modules" aria-expanded="false" aria-label="node_modules, stale · 9.8 GB">node_modules</button>, <button type="button" class="junk caution" data-tag="caution · browser downloads" data-labels="chromium, headless_shell" aria-expanded="false" aria-label="browsers, caution · browser downloads">browsers</button>, <button type="button" class="junk danger" data-tag="danger · containers and images" data-labels="Docker volume, image layer" aria-expanded="false" aria-label="Docker layers, danger · containers and images">Docker layers</button> and <button type="button" class="junk caution" data-tag="caution · large re-download" data-labels="gguf, safetensors" aria-expanded="false" aria-label="model weights, caution · large re-download">model weights</button> all over your machine. Clean Code Shit finds the mess, shows what each pile costs, and flushes only what you pick.</p>
     <div class="cta"><a class="btn" href="#install">Install 1.4.0</a><a class="btn ghost" href="#story">Watch it fill up</a></div>
     <p class="hint">Scroll to build the pile.</p>
   </section>
@@ -76,28 +78,28 @@
       <div class="inner">
 
         <h2><span>It starts small.</span></h2>
-        <p>A <mark class="junk safe" tabindex="0" data-tag="safe · package downloads" data-labels="npx, uv cache, pip wheels, pnpm-store">package cache</mark> here, a <mark class="junk safe" tabindex="0" data-tag="safe · rebuildable" data-labels="go-build, DerivedData, debug.txt, build cache">build folder</mark> there. Nobody notices a few gigabytes until the disk does.</p>
+        <p>A <button type="button" class="junk safe" data-tag="safe · package downloads" data-labels="npx, uv cache, pip wheels, pnpm-store" aria-expanded="false" aria-label="package cache, safe · package downloads">package cache</button> here, a <button type="button" class="junk safe" data-tag="safe · rebuildable" data-labels="go-build, DerivedData, debug.txt, build cache" aria-expanded="false" aria-label="build folder, safe · rebuildable">build folder</button> there. Nobody notices a few gigabytes until the disk does.</p>
       </div>
     </section>
     <section class="step right wrap" data-fill=".5">
       <div class="inner">
 
         <h2><span>Then the agents show up.</span></h2>
-        <p>Five at a time. <mark class="junk safe" tabindex="0" data-tag="safe · 3.4 GB" data-labels="uvx">uvx</mark> pulls tools, a <mark class="junk caution" tabindex="0" data-tag="caution · browser downloads" data-labels="chromium, headless_shell">browser</mark> downloads for one run, and <mark class="junk caution" tabindex="0" data-tag="caution · large re-download" data-labels="gguf, safetensors, ollama blob, torch hub">model weights</mark> land just in case. <mark class="junk caution" tabindex="0" data-tag="caution · slow re-download" data-labels=".gradle, Homebrew">Toolchains</mark> join the pile.</p>
+        <p>Five at a time. <button type="button" class="junk safe" data-tag="safe · 3.4 GB" data-labels="uvx" aria-expanded="false" aria-label="uvx, safe · 3.4 GB">uvx</button> pulls tools, a <button type="button" class="junk caution" data-tag="caution · browser downloads" data-labels="chromium, headless_shell" aria-expanded="false" aria-label="browser, caution · browser downloads">browser</button> downloads for one run, and <button type="button" class="junk caution" data-tag="caution · large re-download" data-labels="gguf, safetensors, ollama blob, torch hub" aria-expanded="false" aria-label="model weights, caution · large re-download">model weights</button> land just in case. <button type="button" class="junk caution" data-tag="caution · slow re-download" data-labels=".gradle, Homebrew" aria-expanded="false" aria-label="Toolchains, caution · slow re-download">Toolchains</button> join the pile.</p>
       </div>
     </section>
     <section class="step wrap" data-fill=".75">
       <div class="inner">
 
         <h2><span>Every run leaves residue.</span></h2>
-        <p><mark class="junk stale" tabindex="0" data-tag="stale · opt-in" data-labels="node_modules, .venv, target, .next, dist, .turbo">Stale project folders</mark> outlive the projects. <mark class="junk danger" tabindex="0" data-tag="danger · 14.6 GB" data-labels="image layer">Image layers</mark> and <mark class="junk danger" tabindex="0" data-tag="danger · 1.1 GB" data-labels="rollout.jsonl">agent transcripts</mark> nobody reads pile up behind them.</p>
+        <p><button type="button" class="junk stale" data-tag="stale · opt-in" data-labels="node_modules, .venv, target, .next, dist, .turbo" aria-expanded="false" aria-label="Stale project folders, stale · opt-in">Stale project folders</button> outlive the projects. <button type="button" class="junk danger" data-tag="danger · 14.6 GB" data-labels="image layer" aria-expanded="false" aria-label="Image layers, danger · 14.6 GB">Image layers</button> and <button type="button" class="junk danger" data-tag="danger · 1.1 GB" data-labels="rollout.jsonl" aria-expanded="false" aria-label="agent transcripts, danger · 1.1 GB">agent transcripts</button> nobody reads pile up behind them.</p>
       </div>
     </section>
     <section class="step right wrap" data-fill="1" data-slab>
       <div class="inner">
 
         <h2><span>One day the disk says no.</span></h2>
-        <p><mark class="junk danger" tabindex="0" data-tag="danger · needs yes" data-labels="Docker volume, container, image layer">Docker volumes</mark> are still there, never in a preset. And <mark class="junk safe" tabindex="0" data-tag="sample · 57 GB" data-labels="~/.cache/uv">~/.cache/uv</mark> is holding 57&nbsp;GB on its own.</p>
+        <p><button type="button" class="junk danger" data-tag="danger · needs yes" data-labels="Docker volume, container, image layer" aria-expanded="false" aria-label="Docker volumes, danger · needs yes">Docker volumes</button> are still there, never in a preset. And <button type="button" class="junk safe" data-tag="sample · 57 GB" data-labels="~/.cache/uv" aria-expanded="false" aria-label="~/.cache/uv, sample · 57 GB">~/.cache/uv</button> is holding 57&nbsp;GB on its own.</p>
       </div>
     </section>
   </div>
@@ -111,8 +113,8 @@
       </div>
       <div class="dual" role="group" aria-label="Flush with a preset">
         <div class="dual__in">
-          <button type="button" class="small" data-preset="safe" aria-label="Small flush: clean safe items">safe<small>--select safe</small></button>
-          <button type="button" class="big" data-preset="all" aria-label="Big flush: clean safe and caution items">all<small>--select all</small></button>
+          <button type="button" class="small" data-preset="safe" aria-label="safe, small flush: clean safe items">safe<small>--select safe</small></button>
+          <button type="button" class="big" data-preset="all" aria-label="all, big flush: clean safe and caution items">all<small>--select all</small></button>
         </div>
       </div>
       <div class="legend" aria-label="Risk legend">
@@ -125,11 +127,12 @@
       <div id="danger-items" role="group" aria-label="Danger items that need confirmation"></div>
       <div id="danger-confirm"></div>
       <button type="button" class="again" id="again" hidden>Refill the pile</button>
+      <noscript><p class="noscript-note">JavaScript is off, so the interactive pile is unavailable. Run <code>cleancodeshit --dry-run</code> in a terminal to preview cleanup, then <code>cleancodeshit --select safe</code> or <code>cleancodeshit --select all</code> to clean.</p></noscript>
     </div>
     <div class="flush__result">
       <div class="term" id="term" role="region" aria-label="Sample terminal">
         <pre class="term__log" id="term-log" tabindex="0" aria-label="Cleanup commands and items"><span class="mute"># Sample disk. Pick a flush to run a cleanup.</span></pre>
-        <div class="term__summary" id="term-summary" aria-live="polite" hidden></div>
+        <div class="term__summary" id="term-summary" aria-live="polite" tabindex="-1" hidden></div>
       </div>
     </div>
   </section>
@@ -140,6 +143,7 @@
       <h2>41 kinds of mess.<br>Five bins.</h2>
       <p class="intro">Every item is probed first and shown with its size and risk. Tools you do not have are skipped. Plus one opt-in sweep for stale project folders. <a href="https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md">Full item reference</a>.</p>
       <div class="bins" id="bins"></div>
+      <noscript><p class="noscript-note">JavaScript is off, so the item list is unavailable here. See the <a href="https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md">full item reference</a> for every item, its size probe, and its risk level.</p></noscript>
     </div>
   </section>
 
@@ -264,6 +268,8 @@ makepkg -si</pre>
     </nav>
   </div>
 </footer>
+
+<p id="copy-status" class="sr-only" role="status"></p>
 
 <script src="assets/app.js" defer></script>
 </body>
