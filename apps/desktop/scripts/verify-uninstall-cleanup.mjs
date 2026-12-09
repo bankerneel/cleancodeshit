@@ -514,8 +514,8 @@ function verifyFixture(installer) {
     // The disposable hive is loaded only while a credentialed process runs,
     // so the existence check itself must run inside one.
     const script = perUserLaunchScript(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", "if (Test-Path 'HKCU:\\Software\\cleancodeshit\\Clean Code Shit') { exit 0 } else { exit 1 }"],
+      "reg.exe",
+      ["query", "HKCU\\Software\\cleancodeshit\\Clean Code Shit"],
     );
     const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
       encoding: "utf8",
@@ -523,6 +523,21 @@ function verifyFixture(installer) {
       windowsHide: true,
     });
     return result.status === 0;
+  }
+  function perUserHiveDump() {
+    const dumpPath = join(base, "per-user-hive-dump.txt");
+    try { unlinkSync(dumpPath); } catch { /* absent is fine */ }
+    const inner = `reg query 'HKCU\\Software\\cleancodeshit' /s | Out-File -LiteralPath '${dumpPath}' -Encoding utf8; reg query 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit' /s | Out-File -LiteralPath '${dumpPath}' -Append -Encoding utf8`;
+    const script = perUserLaunchScript(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", inner],
+    );
+    spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+      timeout: 120000,
+      windowsHide: true,
+    });
+    return existsSync(dumpPath) ? readFileSync(dumpPath, "utf8") : "(no hive dump produced)";
   }
   function setupPerUser() {
     const createScript = `$pw = ConvertTo-SecureString '${perUserPassword}' -AsPlainText -Force; $u = New-LocalUser -Name '${perUserName}' -Password $pw -PasswordNeverExpires -AccountNeverExpires; $u.SID.Value`;
@@ -601,7 +616,9 @@ function verifyFixture(installer) {
     const exe = join(installDir, "cleancodeshit-desktop.exe");
     const elevateExe = join(installDir, "ccs-elevate.exe");
     need(existsSync(exe) && existsSync(elevateExe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install all binaries`);
-    need(regExistsPerUser(), `${name}: installer did not write ${perUserRegKey()}`);
+    if (!regExistsPerUser()) {
+      need(false, `${name}: installer did not write ${perUserRegKey()}; disposable hive dump:\n${perUserHiveDump()}`);
+    }
     need(!regExists(HKLM_REG_KEY), `${name}: per-user installer unexpectedly wrote ${HKLM_REG_KEY}`);
     if (checkRetryDisabled) {
       verifyCheckAdminRetry(exe, false, `${name}: per-user`);
