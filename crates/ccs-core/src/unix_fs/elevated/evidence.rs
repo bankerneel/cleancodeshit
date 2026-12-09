@@ -250,7 +250,9 @@ impl Walk<'_> {
             .pinned
             .verify_root_controlled_parent(self.authority.principal, owner)
             .is_ok();
-        let mut listing = match directory.entries() {
+        // The scan lists as the user does. The strict ownership rules belong to
+        // the removal, which the helper applies to every entry again.
+        let mut listing = match directory.scan_entries() {
             Ok(listing) => listing,
             // A directory that the user cannot list holds entries that the scan
             // cannot name, so it stays.
