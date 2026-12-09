@@ -56,6 +56,9 @@ const FONT = '700 12px "Plex Mono", ui-monospace, monospace';
 const MICRO = '700 8px "Plex Mono", ui-monospace, monospace';
 const MORE_ID = "~more";
 const MAX_DUST = 48;
+// The pile never shows more than 31 pieces (30 entries plus the more chip),
+// so retained sprite canvases past this cap are pure backing-store memory.
+const MAX_SPRITES = 48;
 const GRAVITY = 1650;
 const VORTEX_END = 1.6;
 const VORTEX_TRAVEL = 1.43;
@@ -320,7 +323,7 @@ export class Pile {
       else this.drawChip(g, kind, text, w, h, !entry);
     }
     this.sprites.set(key, canvas);
-    trimMap(this.sprites, 120);
+    trimMap(this.sprites, MAX_SPRITES);
     return { sprite: canvas, w, h, key };
   }
 

@@ -1,5 +1,8 @@
 const rowHeight = 52;
 const overscan = 5;
+// Recycled row views past this many are dropped instead of pooling their DOM
+// subtrees. Mounted rows at any window size stay far below it.
+const poolLimit = 32;
 
 interface RowView<T> {
   node: HTMLElement;
@@ -36,6 +39,7 @@ export class VirtualList<T> {
     this.rows = rows;
     this.generation++;
     this.mounted.forEach(view => this.pool.push(view));
+    while (this.pool.length > poolLimit) this.pool.shift();
     this.mounted.clear();
     this.spacer.replaceChildren();
     this.spacer.style.height = `${rows.length * rowHeight}px`;
@@ -67,7 +71,7 @@ export class VirtualList<T> {
     }
     view.node.remove();
     this.mounted.delete(index);
-    this.pool.push(view);
+    if (this.pool.length < poolLimit) this.pool.push(view);
   };
 
   private render(): void {
