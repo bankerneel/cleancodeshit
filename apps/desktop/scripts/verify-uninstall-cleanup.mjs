@@ -755,7 +755,7 @@ function verifyFixture(installer) {
     );
     run(
       "reg.exe",
-      ["add", hklmUninstallKey, "/v", "AllUsers", "/t", "REG_SZ", "/d", "1", "/f"],
+      ["add", registeredMachineKey, "/v", "AllUsers", "/t", "REG_SZ", "/d", "1", "/f"],
       "registered-machine: seed machine install mode",
     );
     run(
@@ -771,14 +771,14 @@ function verifyFixture(installer) {
     );
     need(!probe(perMachineDir), "registered-machine: silent per-user install wrote into Program Files");
     need(regExistsPerUser(), "registered-machine: silent per-user install did not write the per-user key");
-    const machineModeQuery = spawnSync("reg.exe", ["query", hklmUninstallKey, "/v", "AllUsers"], { encoding: "utf8", windowsHide: true });
+    const machineModeQuery = spawnSync("reg.exe", ["query", registeredMachineKey, "/v", "AllUsers"], { encoding: "utf8", windowsHide: true });
     need(
       machineModeQuery.status === 0 && (machineModeQuery.stdout ?? "").includes("1"),
       "registered-machine: silent per-user install changed the machine install mode value",
     );
     runAsPerUser(join(installDir, "uninstall.exe"), ["/S", "/CurrentUser", `_?=${installDir}`], "registered-machine: silent per-user uninstall");
     need(!existsSync(join(installDir, "cleancodeshit-desktop.exe")), "registered-machine: per-user uninstaller did not run to its end");
-    spawnSync("reg.exe", ["delete", hklmUninstallKey, "/f"], { windowsHide: true });
+    spawnSync("reg.exe", ["delete", registeredMachineKey, "/f"], { windowsHide: true });
     spawnSync("reg.exe", ["delete", HKLM_REG_KEY, "/f"], { windowsHide: true });
     removeTree(installDir);
     console.log("ok registered-machine-silent-currentuser (/CurrentUser)");
@@ -864,8 +864,8 @@ function verifyFixture(installer) {
     runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh reinstall after untrusted refusal");
     verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
 
-    const hklmUninstallKey = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
-    const originalUninst = spawnSync("reg.exe", ["query", hklmUninstallKey, "/v", "UninstallString"], {
+    const registeredMachineKey = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
+    const originalUninst = spawnSync("reg.exe", ["query", registeredMachineKey, "/v", "UninstallString"], {
       encoding: "utf8",
       windowsHide: true,
     });
