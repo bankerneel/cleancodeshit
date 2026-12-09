@@ -8,3 +8,11 @@ The tap is live at [bankerneel/homebrew-tap](https://github.com/bankerneel/homeb
 4. Install and test the formula with `brew install bankerneel/tap/cleancodeshit` and `brew test bankerneel/tap/cleancodeshit`.
 
 From this template onward, the formula installs `cleancodeshit` and a `ccsh` link to it, and its test runs `--version` through both names. Users can uninstall the formula with `brew uninstall cleancodeshit`. To remove the tap too, run `brew untap bankerneel/tap`.
+
+## The bottle
+
+The formula is a Bash script plus a `ccsh` link, so it is architecture independent and ships one `all` bottle. The template carries no bottle block. For a stable tag, the release workflow adds the block to the tap copy after the tap formula update: a macOS job installs the formula with `brew install --build-bottle`, creates the bottle with `brew bottle --json --root-url` pointing at the release, retags the bottle file to `all` with `brew bottle --merge --write --no-commit`, uploads the bottle as a release asset under both the local double-hyphen filename `cleancodeshit--X.Y.Z.all.bottle.tar.gz` and the single-hyphen download name `cleancodeshit-X.Y.Z.all.bottle.tar.gz` that brew builds from the root_url, and pushes the updated formula to the tap. It then reinstalls from the tap and checks that the install pours the bottle and that `cleancodeshit --version` and `ccsh --version` work. Pouring a bottle needs no compiler and no Xcode Command Line Tools.
+
+To prove the bottle steps without a tag, run the release workflow manually with the `dry_run` input left true. The dry run uses the formula currently in the tap, writes the bottle into a scratch folder, and verifies the pour from there. It uploads nothing and pushes nothing.
+
+If you update the tap by hand (step 3 above), add the same bottle block after the release asset exists, with the asset SHA-256 as the `all` checksum, or users will get a source install and Homebrew will ask for the Command Line Tools.

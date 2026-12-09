@@ -42,7 +42,7 @@ Clean Code Shit does the boring part for you:
 brew install bankerneel/tap/cleancodeshit
 ```
 
-Releases that include the short name `ccsh` install it alongside `cleancodeshit`. Upgrade with `brew upgrade cleancodeshit`; uninstall with `brew uninstall cleancodeshit`, which removes every command the formula installed.
+Releases that include the short name `ccsh` install it alongside `cleancodeshit`. Upgrade with `brew upgrade cleancodeshit`; uninstall with `brew uninstall cleancodeshit`, which removes every command the formula installed. From 1.4.1, the formula ships a prebuilt bottle, so installing it does not need the Xcode Command Line Tools; if you are stuck on 1.4.0 without those tools, use the manual install below instead.
 
 ### Manual install
 

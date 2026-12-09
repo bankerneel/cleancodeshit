@@ -339,6 +339,28 @@ esac
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# On macOS without the Command Line Tools, /usr/bin/git is a shim that
+# prompts to install them when run. Never call it in that state: treat git
+# as unavailable unless the resolved git is somewhere else (for example a
+# Homebrew git), or xcode-select -p names a developer folder that still has
+# git in it. Removing the tools folder by hand to free space leaves the
+# selected path in place, so the folder itself is checked too. Probing with
+# xcode-select -p only prints a path and does not trigger the prompt, so it
+# is safe. Do not probe with git, xcrun, or xcodebuild, which can trigger
+# the prompt.
+git_available() {
+  local resolved developer
+  resolved=$(command -v git 2>/dev/null) || return 1
+  [ "$OS" = Darwin ] || return 0
+  case "$resolved" in
+    */usr/bin/git)
+      have xcode-select || return 1
+      developer=$(xcode-select -p 2>/dev/null) || return 1
+      [ -n "$developer" ] && [ -x "$developer/usr/bin/git" ] ;;
+    *) return 0 ;;
+  esac
+}
+
 HOME_PHYSICAL=""
 if [ -n "${HOME:-}" ]; then HOME_PHYSICAL=$(CDPATH='' cd -P -- "$HOME" 2>/dev/null && pwd -P); fi
 
@@ -1293,6 +1315,7 @@ stale_has_context() {
 stale_git() (
   local project="$1"
   shift
+  git_available || exit 1
   unset GIT_COMMON_DIR GIT_INDEX_FILE GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
   GIT_OPTIONAL_LOCKS=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
     git -c core.fsmonitor=false -c core.excludesfile=/dev/null \
@@ -1305,7 +1328,7 @@ stale_safe_artifact() {
   relative="./${path#"$repo"/}"
   [ ! -L "$repo/.git" ] && [ ! -f "$repo/.git" ] || return 1
   if [ -f "$repo/.git/index" ]; then
-    [ ! -L "$repo/.git/index" ] && have git || return 1
+    [ ! -L "$repo/.git/index" ] && git_available || return 1
     if tracked=$(stale_git "$repo" ls-files -- "$relative" 2>/dev/null); then
       [ -z "$tracked" ] || return 1
       if stale_git "$repo" check-ignore -q -- "$relative" 2>/dev/null; then
