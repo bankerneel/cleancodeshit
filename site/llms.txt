@@ -1,6 +1,6 @@
 # Clean Code Shit
 
-> Clean Code Shit is a local command that cleans the residue AI coding agents leave behind: package caches, browser downloads, model weights, Docker layers, and agent logs. It scans, shows the size and risk of each item, and removes only what you confirm. Free and MIT licensed, for macOS and Linux today, with Windows planned for 2.0. Current version 1.4.0.
+> Clean Code Shit is a local command that cleans the residue AI coding agents leave behind: package caches, browser downloads, model weights, Docker layers, and agent logs. It scans, shows the size and risk of each item, and removes only what you confirm. Free and MIT licensed, for macOS and Linux today, with Windows planned for 2.0. Current version 1.4.1.
 
 Base URL: https://cleancodeshit.app/
 
@@ -9,9 +9,9 @@ This is a short guide for agents. The full documentation is available as plain m
 ## Install
 
 - [Homebrew](https://github.com/bankerneel/cleancodeshit#homebrew): `brew install bankerneel/tap/cleancodeshit`, the shortest install on macOS and Linux. Releases that include the short name also link `ccsh`.
-- [Manual install with checksum](https://github.com/bankerneel/cleancodeshit#manual-install): download `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh` from the v1.4.0 release, verify with `shasum -a 256 -c` on macOS or `sha256sum -c` on Linux, then run `bash install.sh` into `~/.local/bin`. When included in the release, the installer also links `ccsh` if no `ccsh` already exists.
+- [Manual install with checksum](https://github.com/bankerneel/cleancodeshit#manual-install): download `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh` from the v1.4.1 release, verify with `shasum -a 256 -c` on macOS or `sha256sum -c` on Linux, then run `bash install.sh` into `~/.local/bin`. When included in the release, the installer also links `ccsh` if no `ccsh` already exists.
 - [Arch Linux PKGBUILD](https://github.com/bankerneel/cleancodeshit#arch-linux-aur): with `base-devel` installed, download and review the release `PKGBUILD`, then run `makepkg -si` as a normal user. Packages built from releases with the short-name step also install `ccsh`.
-- [Releases](https://github.com/bankerneel/cleancodeshit/releases/latest): published assets and notes; current stable version is 1.4.0.
+- [Releases](https://github.com/bankerneel/cleancodeshit/releases/latest): published assets and notes; current stable version is 1.4.1.
 
 ## Safety model
 

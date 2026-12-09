@@ -1,6 +1,6 @@
 # Clean Code Shit: full documentation
 
-> Generated from README.md and docs/items.md for version 1.4.0. Do not edit by hand.
+> Generated from README.md and docs/items.md for version 1.4.1. Do not edit by hand.
 
 ## README.md
 
@@ -42,11 +42,11 @@ Clean Code Shit does the boring part for you:
 brew install bankerneel/tap/cleancodeshit
 ```
 
-Releases that include the short name `ccsh` install it alongside `cleancodeshit`. Upgrade with `brew upgrade cleancodeshit`; uninstall with `brew uninstall cleancodeshit`, which removes every command the formula installed. From 1.4.1, the formula ships a prebuilt bottle, so installing it does not need the Xcode Command Line Tools; if you are stuck on 1.4.0 without those tools, use the manual install below instead.
+Releases that include the short name `ccsh` install it alongside `cleancodeshit`. Upgrade with `brew upgrade cleancodeshit`; uninstall with `brew uninstall cleancodeshit`, which removes every command the formula installed. The formula ships a prebuilt bottle, so installing it does not need the Xcode Command Line Tools. If Homebrew still asks for them, run `brew update` and try again, or use the manual install below.
 
 ### Manual install
 
-Download the three files from the [v1.4.0 release](https://github.com/bankerneel/cleancodeshit/releases/tag/v1.4.0) into one directory: `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh`. Keep them together, then check the checksum before running anything.
+Download the three files from the [v1.4.1 release](https://github.com/bankerneel/cleancodeshit/releases/tag/v1.4.1) into one directory: `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh`. Keep them together, then check the checksum before running anything.
 
 ```sh
 # Linux
@@ -302,7 +302,7 @@ Released under the MIT License. Copyright (c) 2026 Neel Banker.
 
 # Items, paths, and sources
 
-This is the reference for every item the Clean Code Shit 1.4.0 Bash cleaner can clean on macOS and Linux. Paths are defaults unless an override is named. `<project>`, `<publisher>`, `<model>`, and `YYYY/MM/DD` are placeholders for values from your own system. Most macOS caches live under `~/Library/Caches`, while Linux uses `$XDG_CACHE_HOME`, defaulting to `~/.cache`. XDG-style items use `$XDG_CACHE_HOME` or `~/.cache` on macOS too, so read each row's path rather than assuming one root per platform. The scan ignores filesystem targets outside the physical home directory. The Windows planning table below covers the 2.0 Rust core and is not part of the 1.4.0 Bash cleaner.
+This is the reference for every item the Clean Code Shit 1.4.1 Bash cleaner can clean on macOS and Linux. Paths are defaults unless an override is named. `<project>`, `<publisher>`, `<model>`, and `YYYY/MM/DD` are placeholders for values from your own system. Most macOS caches live under `~/Library/Caches`, while Linux uses `$XDG_CACHE_HOME`, defaulting to `~/.cache`. XDG-style items use `$XDG_CACHE_HOME` or `~/.cache` on macOS too, so read each row's path rather than assuming one root per platform. The scan ignores filesystem targets outside the physical home directory. The Windows planning table below covers the 2.0 Rust core and is not part of the 1.4.1 Bash cleaner.
 
 Rows marked **danger** need the full word `yes` at the confirmation prompt. Rows marked **caution** are never selected by the `safe` preset. Stale folders are opt-in only and are never in any preset.
 
@@ -366,7 +366,7 @@ Docker items go through the Docker CLI rather than filesystem paths. Sizes come 
 | `windsurf` | `Windsurf/{logs,crashpad}` and `Devin/{logs,crashpad}` under `~/Library/Application Support` on macOS or the XDG config root on Linux | Remove logs and crash dumps | safe | [Devin Desktop data paths and migration exclusions](https://docs.devin.ai/desktop/devin-desktop-faq#what-local-file-paths-does-the-application-read-from-and-write-to), [Electron appData](https://www.electronjs.org/docs/latest/api/app#appgetpathname) |
 <!-- ccs-catalog:end:Editors -->
 
-VS Code path overrides `VSCODE_APPDATA` and `VSCODE_PORTABLE` are honoured before the XDG and macOS defaults. Cursor is offered on macOS only in 1.4.0. The scan skips these editor items while the respective application is running. Generic OS temporary directories and editor local history are excluded.
+VS Code path overrides `VSCODE_APPDATA` and `VSCODE_PORTABLE` are honoured before the XDG and macOS defaults. Cursor is offered on macOS only in 1.4.1. The scan skips these editor items while the respective application is running. Generic OS temporary directories and editor local history are excluded.
 
 ## AI agent logs and history
 

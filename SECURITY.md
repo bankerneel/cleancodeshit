@@ -4,7 +4,8 @@
 
 | Version | Status |
 | --- | --- |
-| 1.4.0 | Supported, latest release |
+| 1.4.1 | Supported, latest release |
+| 1.4.0 | Not supported, superseded by 1.4.1 |
 | 1.3.0 | Not supported, superseded by 1.4.0 |
 | 1.2.1 | Not supported, superseded by 1.3.0 |
 | 1.2.0 | Not supported, superseded by 1.2.1 |

@@ -1,7 +1,7 @@
 class Cleancodeshit < Formula
   desc "Interactive cleanup for AI coding agent and developer caches"
   homepage "https://github.com/bankerneel/cleancodeshit"
-  url "https://github.com/bankerneel/cleancodeshit/archive/refs/tags/v1.4.0.tar.gz"
+  url "https://github.com/bankerneel/cleancodeshit/archive/refs/tags/v1.4.1.tar.gz"
   sha256 "@TARBALL_SHA256@"
   license "MIT"
   # The release workflow adds the bottle block to the tap copy of this
@@ -13,7 +13,7 @@ class Cleancodeshit < Formula
   end
 
   test do
-    assert_match "cleancodeshit 1.4.0", shell_output("#{bin}/cleancodeshit --version")
+    assert_match "cleancodeshit 1.4.1", shell_output("#{bin}/cleancodeshit --version")
     assert_match "cleancodeshit #{version}", shell_output("#{bin}/ccsh --version")
     assert_equal "cleancodeshit", (bin/"ccsh").readlink.to_s
   end
