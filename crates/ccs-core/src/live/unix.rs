@@ -415,6 +415,7 @@ fn measure(
     if entry.identity != identity
         || entry.kind != root.kind
         || root.leaf_birth().is_some_and(|b| entry.birth != Some(b))
+        || (root.kind == EntryKind::File && entry.logical_bytes != root.leaf_size)
         || entry.identity.device() != home_device
     {
         return Measured::Changed;
@@ -888,7 +889,7 @@ impl ItemState {
                     count_entries(self.removed),
                     match freed {
                         Some(bytes) => format!(
-                            "{bytes} allocated bytes ({} logical bytes) were verified freed before it stopped",
+                            "estimated {bytes} allocated bytes ({} logical bytes; APFS clones, snapshots, and open files may retain blocks) before it stopped",
                             self.logical_total
                         ),
                         None => "the bytes freed so far were not verified".to_owned(),
@@ -953,7 +954,7 @@ impl ItemState {
         }
         parts.push(match freed {
             Some(bytes) => format!(
-                "{bytes} allocated bytes freed ({} logical bytes) by the removals confirmed",
+                "estimated {bytes} allocated bytes freed ({} logical bytes; APFS clones, snapshots, and open files may retain blocks)",
                 self.logical_total
             ),
             None => "reduction in allocated size not verified".to_owned(),
@@ -1298,9 +1299,13 @@ mod tests {
         let (result, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].outcome, CleanOutcome::Cleaned);
-        assert_eq!(
-            result.items[0].freed_bytes,
-            snapshot.items()[0].totals.allocated_bytes
+        let (outcome, freed, detail) = item_event(&events, "bun");
+        assert_eq!(outcome, CleanOutcome::Cleaned, "{detail}");
+        assert_eq!(freed, snapshot.items()[0].totals.allocated_bytes);
+        assert!(detail.contains("estimated "), "{detail}");
+        assert!(
+            detail.contains("APFS clones, snapshots, and open files may retain blocks"),
+            "{detail}"
         );
         assert!(events.iter().any(
             |event| matches!(event, Event::CleanProgress { item_id, .. } if item_id == "bun")
@@ -1757,8 +1762,9 @@ mod tests {
             },
         );
         assert!(matches!(res, Err(RunError::Cancelled)));
-        let (bun_outcome, bun_freed, _) = item_event(&events, "bun");
-        assert_eq!(bun_outcome, CleanOutcome::Cancelled);
+        let (bun_outcome, bun_freed, bun_detail) = item_event(&events, "bun");
+        assert_eq!(bun_outcome, CleanOutcome::Cancelled, "{bun_detail}");
+        assert!(bun_detail.contains("estimated "), "{bun_detail}");
         let removed_allocated: u64 = allocated
             .iter()
             .filter(|(path, _)| !path.exists())

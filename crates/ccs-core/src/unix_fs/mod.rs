@@ -391,8 +391,9 @@ impl PinnedDirectory {
 /// What one verified removal released.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Removed {
-    /// Allocated bytes freed when this was the file's last link (`st_nlink == 1`),
-    /// `Some(0)` for directories and extra hard links, or `None` when not sized.
+    /// Estimated allocated bytes released when this was the file's last link
+    /// (`st_nlink == 1`), `Some(0)` for directories and extra hard links, or
+    /// `None` when not sized. APFS clones, snapshots, and open files may retain blocks.
     pub freed_bytes: Option<u64>,
     pub logical_bytes: u64,
 }
@@ -482,10 +483,7 @@ impl Directory {
         let (stat, birth) = sys::inspect(&self.pinned.fd, &name, expected.birth.is_some(), false)
             .map_err(changed_if_missing)?;
         let actual = metadata(&stat, birth)?;
-        if actual.identity != expected.identity
-            || actual.kind != expected.kind
-            || expected.birth.is_some_and(|b| actual.birth != Some(b))
-        {
+        if !matches_verified_entry(actual, expected, false) {
             return Err(FsError::Changed);
         }
         if actual.identity.device != self.pinned.identity.device {
@@ -496,9 +494,8 @@ impl Directory {
         let current = self
             .inspect_component(&name, expected.birth.is_some(), false)
             .map_err(changed_if_missing)?;
-        if current.identity != actual.identity
-            || current.kind != actual.kind
-            || current.birth != actual.birth
+        if !matches_verified_entry(current, actual, true)
+            || (actual.kind == EntryKind::File && current.logical_bytes != expected.logical_bytes)
         {
             return Err(FsError::Changed);
         }
@@ -525,8 +522,7 @@ impl Directory {
         self.pinned.verify_chain(true)?;
         let (stat, birth) = sys::inspect(&self.pinned.fd, &name, expected.birth.is_some(), false)?;
         let actual = metadata(&stat, birth)?;
-        let same_birth = expected.birth.is_none_or(|b| actual.birth == Some(b));
-        if actual.identity != expected.identity || actual.kind != EntryKind::File || !same_birth {
+        if !matches_verified_entry(actual, expected, false) {
             return Err(FsError::Changed);
         }
         if actual.identity.device != self.pinned.identity.device {
@@ -534,14 +530,13 @@ impl Directory {
         }
         sys::check_protected_entry(&self.pinned.fd, &name, &stat, EntryKind::File, false)?;
 
-        // Re-verify the parent chain and child right before unlinkat.
+        // Re-verify the parent chain, identity, birth time, and sealed size right before unlinkat.
         self.pinned.verify_chain(true)?;
         let (current_stat, current_birth) =
             sys::inspect(&self.pinned.fd, &name, expected.birth.is_some(), false)?;
         let current = metadata(&current_stat, current_birth)?;
-        if current.identity != actual.identity
-            || current.kind != EntryKind::File
-            || current.birth != actual.birth
+        if !matches_verified_entry(current, actual, true)
+            || current.logical_bytes != expected.logical_bytes
         {
             return Err(FsError::Changed);
         }
@@ -860,6 +855,24 @@ fn metadata(stat: &fs::Stat, birth: Option<BirthTime>) -> Result<EntryMetadata> 
 
 fn directory_identity(stat: &fs::Stat) -> Result<FileIdentity> {
     Ok(metadata(stat, None)?.identity)
+}
+
+fn matches_verified_entry(
+    observed: EntryMetadata,
+    expected: EntryMetadata,
+    require_exact_birth: bool,
+) -> bool {
+    let same_birth = if require_exact_birth {
+        observed.birth == expected.birth
+    } else {
+        expected.birth.is_none_or(|b| observed.birth == Some(b))
+    };
+    let same_size =
+        observed.kind != EntryKind::File || observed.logical_bytes == expected.logical_bytes;
+    observed.identity == expected.identity
+        && observed.kind == expected.kind
+        && same_birth
+        && same_size
 }
 
 #[cfg(all(test, target_os = "macos"))]

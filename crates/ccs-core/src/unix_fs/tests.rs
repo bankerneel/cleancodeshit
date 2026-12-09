@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -367,6 +368,37 @@ fn remove_file_and_dir_verify_identity_locks_and_hard_links() {
         home.root().identity().device(),
         second_home.root().identity().device()
     );
+}
+
+#[test]
+fn remove_file_and_delete_verified_refuse_in_place_size_changes() {
+    let (_space, path, home) = fixture();
+    let dir = path.join("cache");
+    fs::create_dir(&dir).unwrap();
+    let target = dir.join("growing.bin");
+    fs::write(&target, b"initial").unwrap();
+
+    let cache = home.root().open_dir("cache".as_ref()).unwrap();
+    let sealed = cache.describe("growing.bin".as_ref()).unwrap();
+    assert_eq!(sealed.logical_bytes, 7);
+
+    // Grow in place while preserving device, inode, and birth time.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&target)
+        .unwrap()
+        .write_all(b"-more")
+        .unwrap();
+
+    assert!(matches!(
+        cache.remove_file("growing.bin".as_ref(), sealed, &|| false),
+        Err(FsError::Changed)
+    ));
+    assert!(matches!(
+        cache.delete_verified("growing.bin".as_ref(), sealed),
+        Err(FsError::Changed)
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"initial-more");
 }
 
 #[cfg(target_os = "linux")]
