@@ -3,7 +3,7 @@
 import type { RunEvent } from "./events.ts";
 import {
   applyElevatedFailure, applyElevatedReport, cancelElevatedConfirm, elevatedConfirmReady,
-  elevatedNeedsDangerWord, initialElevatedState, markElevatedCancelling,
+  elevatedNeedsDangerWord, expireElevatedPreview, initialElevatedState, markElevatedCancelling,
   mergeElevatedIntoResult, openElevatedConfirm, startElevatedRetry, typeElevatedConsent,
 } from "./clean-elevated.ts";
 import type {
@@ -162,7 +162,7 @@ export class CleanController {
     if (this.expiresAt !== null && this.env.now() >= this.expiresAt) {
       this.dispatch({
         type: "elevated",
-        elevated: applyElevatedFailure(state.elevated, { kind: "expired" }),
+        elevated: applyElevatedFailure(expireElevatedPreview(state.elevated), { kind: "expired" }),
       });
       return;
     }

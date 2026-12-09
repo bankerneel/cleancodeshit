@@ -33,6 +33,73 @@
 ; 1 when the interactive checkbox or /DELETEAPPDATA requested installer cleanup.
 Var CCSDeleteRegistryRequested
 
+!macro CCS_ASSERT_LOCAL_ATTR TARGET_PATH EXPECT_DIR
+  StrCpy $R0 "${TARGET_PATH}"
+  System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+  ${If} $0 = -1
+    Abort "Missing expected installation path during per-machine hardening."
+  ${EndIf}
+  IntOp $1 $0 & 0x0400
+  ${If} $1 <> 0
+    Abort "Refusing reparse point inside per-machine installation path."
+  ${EndIf}
+  IntOp $1 $0 & 0x0010
+  !if "${EXPECT_DIR}" == "1"
+    ${If} $1 = 0
+      Abort "Expected directory inside per-machine installation path."
+    ${EndIf}
+  !else
+    ${If} $1 <> 0
+      Abort "Expected file inside per-machine installation path."
+    ${EndIf}
+  !endif
+!macroend
+
+!macro CCS_HARDEN_PER_MACHINE_FILE FILE_PATH
+  !insertmacro CCS_ASSERT_LOCAL_ATTR "${FILE_PATH}" 0
+  nsExec::ExecToStack '"$SYSDIR\icacls.exe" "${FILE_PATH}" /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(RX)" "*S-1-15-2-1:(RX)" "*S-1-15-2-2:(RX)"'
+  Pop $0
+  Pop $1
+  ${If} $0 != "0"
+    Abort "Could not lock per-machine DACL on installed file."
+  ${EndIf}
+  nsExec::ExecToStack '"$SYSDIR\icacls.exe" "${FILE_PATH}" /setowner "*S-1-5-32-544"'
+  Pop $0
+  Pop $1
+  ${If} $0 != "0"
+    Abort "Could not assign Administrators owner on installed file."
+  ${EndIf}
+!macroend
+
+; Runs after Tauri copies files into $INSTDIR. Hardens only genuine per-machine
+; installs inside $PROGRAMFILES64\${PRODUCTNAME} after checking for reparse
+; points so owner (Administrators group S-1-5-32-544) and protected DACL are
+; deterministic regardless of the installing admin's personal TokenOwner.
+!macro NSIS_HOOK_POSTINSTALL
+  ${If} $MultiUser.InstallMode == "AllUsers"
+    ${If} $INSTDIR == "$PROGRAMFILES64\${PRODUCTNAME}"
+      !insertmacro CCS_ASSERT_LOCAL_ATTR "$PROGRAMFILES64" 1
+      !insertmacro CCS_ASSERT_LOCAL_ATTR "$INSTDIR" 1
+      nsExec::ExecToStack '"$SYSDIR\icacls.exe" "$INSTDIR" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-32-545:(OI)(CI)(RX)" "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)"'
+      Pop $0
+      Pop $1
+      ${If} $0 != "0"
+        Abort "Could not lock per-machine DACL on install directory."
+      ${EndIf}
+      nsExec::ExecToStack '"$SYSDIR\icacls.exe" "$INSTDIR" /setowner "*S-1-5-32-544"'
+      Pop $0
+      Pop $1
+      ${If} $0 != "0"
+        Abort "Could not assign Administrators owner on install directory."
+      ${EndIf}
+      !insertmacro CCS_HARDEN_PER_MACHINE_FILE "$INSTDIR\ccs-elevate.exe"
+      !insertmacro CCS_HARDEN_PER_MACHINE_FILE "$INSTDIR\cleancodeshit-desktop.exe"
+      !insertmacro CCS_HARDEN_PER_MACHINE_FILE "$INSTDIR\uninstall.exe"
+      DetailPrint "Applied per-machine Administrators ownership and DACL to $INSTDIR"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 ; Runs in `Section Uninstall` before Tauri's bundled delete-app-data block.
 ; Reading and zeroing `$DeleteAppDataCheckboxState` ensures `RmDir /r` never runs
 ; on either LocalAppData or Roaming AppData.

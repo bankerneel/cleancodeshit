@@ -61,7 +61,7 @@ function preview(patch: Partial<ElevatedRetryPreview> = {}): ElevatedRetryPrevie
     retry_enabled: true,
     retry_disabled_reason: null,
     manual_powershell_command:
-      "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked.dat'\nRemove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\dir-denied'",
+      "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked.dat'",
     ...patch,
   };
 }
@@ -645,14 +645,29 @@ test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UA
     assert.equal(findByText(container, "Retry with administrator rights"), null);
     const perUserText = collectText(container);
     assert.match(perUserText, /locked\.dat/);
-    assert.match(perUserText, /Installing Clean Code Shit for all users enables one-click retry/);
+    assert.match(perUserText, /dir-denied/);
+    assert.match(perUserText, /all users inside Program Files/i);
+    assert.match(perUserText, /Directory entry is omitted from manual PowerShell commands/i);
+    assert.match(perUserText, /no sealed file-identity, reparse-point, or attribute guarantee/i);
     assert.match(perUserText, /Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked\.dat'/);
+    assert.doesNotMatch(perUserText, /Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\dir-denied'/);
     const copyButton = findByText(container, "Copy PowerShell command");
     assert(copyButton);
     copyButton.click();
     await flush();
     assert.equal(copied, perUserPreview.manual_powershell_command);
     assert.equal(elevatedRetryAvailable(initialElevatedState(perUserPreview)), false);
+
+    // Expired per-user scan must omit manual PowerShell commands and Copy button.
+    const expiredPerUser = preview({
+      retry_enabled: false,
+      expired: true,
+    });
+    renderElevatedPanel(container as unknown as HTMLElement, summary, initialElevatedState(expiredPerUser), actions);
+    assert.equal(findByText(container, "Copy PowerShell command"), null);
+    const expiredText = collectText(container);
+    assert.match(expiredText, /older than 30 minutes, so manual removal commands are omitted/i);
+    assert.doesNotMatch(expiredText, /Remove-Item/);
   } finally {
     (globalThis as { document?: unknown }).document = prevDocument;
   }

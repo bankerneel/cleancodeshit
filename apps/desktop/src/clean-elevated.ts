@@ -130,6 +130,18 @@ export function elevatedConfirmReady(state: ElevatedRetryState, hasDanger: boole
   );
 }
 
+export function expireElevatedPreview(state: ElevatedRetryState): ElevatedRetryState {
+  if (!state.preview || state.preview.expired) return state;
+  return {
+    ...state,
+    preview: {
+      ...state.preview,
+      expired: true,
+      manual_powershell_command: "",
+    },
+  };
+}
+
 export function openElevatedConfirm(state: ElevatedRetryState): ElevatedRetryState {
   if (!elevatedRetryAvailable(state)) return state;
   return { ...state, stage: "confirm", typed: "", notice: null };
@@ -494,59 +506,85 @@ export function renderElevatedPanel(
       const installNote = makeEl(
         "p",
         "sheet-hint",
-        "One-click administrator retry is disabled for per-user installs. Installing Clean Code Shit for all users enables one-click retry.",
+        "One-click administrator retry is disabled unless Clean Code Shit is installed for all users inside Program Files.",
       );
       nodes.push(installNote);
 
-      if (preview.too_many) {
+      const dirCount = preview.entries.filter(entry => entry.kind === "directory").length;
+      if (dirCount > 0) {
         nodes.push(
           makeEl(
             "p",
             "sheet-hint",
-            `Only the first ${preview.entries.length} of ${preview.total_entries} denied entries are listed here.`,
+            `${pluralCount(dirCount, "directory entry is", "directory entries are")} omitted from manual PowerShell commands because removing a directory manually could affect unreviewed child entries.`,
           ),
         );
       }
 
-      if (preview.manual_powershell_command) {
-        const cmdBox = makeEl("div", "sheet-admin-command");
-        const cmdHeading = makeEl(
-          "p",
-          "sheet-hint",
-          "Run these exact commands in an Administrator PowerShell window:",
+      if (preview.expired) {
+        nodes.push(
+          makeEl(
+            "p",
+            "sheet-hint",
+            "This scan is older than 30 minutes, so manual removal commands are omitted. Click Done to start a new scan.",
+          ),
         );
-        const pre = makeEl("pre", "sheet-powershell");
-        pre.tabIndex = 0;
-        pre.setAttribute("aria-label", "Administrator PowerShell commands");
-        const code = makeEl("code", "", preview.manual_powershell_command);
-        pre.append(code);
+      } else {
+        if (preview.too_many) {
+          nodes.push(
+            makeEl(
+              "p",
+              "sheet-hint",
+              `Only the first ${preview.entries.length} of ${preview.total_entries} denied entries are listed here.`,
+            ),
+          );
+        }
 
-        const copyRow = makeEl("div", "sheet-admin-actions");
-        const copyStatus = makeEl("span", "sheet-hint sheet-copy-status", "");
-        copyStatus.setAttribute("role", "status");
-        copyStatus.setAttribute("aria-live", "polite");
-        const copyBtn = makeEl("button", "sheet-copy-ps", "Copy PowerShell command");
-        copyBtn.type = "button";
-        copyBtn.addEventListener("click", () => {
-          void (async () => {
-            try {
-              if (actions.onCopyCommand) {
-                await actions.onCopyCommand(preview.manual_powershell_command);
-              } else if (globalThis.navigator?.clipboard?.writeText) {
-                await globalThis.navigator.clipboard.writeText(preview.manual_powershell_command);
-              } else {
-                copyStatus.textContent = "Clipboard unavailable; copy the command above manually.";
-                return;
+        if (preview.manual_powershell_command) {
+          const cmdBox = makeEl("div", "sheet-admin-command");
+          const cmdHeading = makeEl(
+            "p",
+            "sheet-hint",
+            "Run these exact file commands in an Administrator PowerShell window:",
+          );
+          const unsealedNote = makeEl(
+            "p",
+            "sheet-hint",
+            "Manual commands run by path only and carry no sealed file-identity, reparse-point, or attribute guarantee. Verify each path before running.",
+          );
+          const pre = makeEl("pre", "sheet-powershell");
+          pre.tabIndex = 0;
+          pre.setAttribute("aria-label", "Administrator PowerShell commands");
+          const code = makeEl("code", "", preview.manual_powershell_command);
+          pre.append(code);
+
+          const copyRow = makeEl("div", "sheet-admin-actions");
+          const copyStatus = makeEl("span", "sheet-hint sheet-copy-status", "");
+          copyStatus.setAttribute("role", "status");
+          copyStatus.setAttribute("aria-live", "polite");
+          const copyBtn = makeEl("button", "sheet-copy-ps", "Copy PowerShell command");
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", () => {
+            void (async () => {
+              try {
+                if (actions.onCopyCommand) {
+                  await actions.onCopyCommand(preview.manual_powershell_command);
+                } else if (globalThis.navigator?.clipboard?.writeText) {
+                  await globalThis.navigator.clipboard.writeText(preview.manual_powershell_command);
+                } else {
+                  copyStatus.textContent = "Clipboard unavailable; copy the command above manually.";
+                  return;
+                }
+                copyStatus.textContent = "Copied command to clipboard.";
+              } catch {
+                copyStatus.textContent = "Could not access clipboard; copy the command above manually.";
               }
-              copyStatus.textContent = "Copied command to clipboard.";
-            } catch {
-              copyStatus.textContent = "Could not access clipboard; copy the command above manually.";
-            }
-          })();
-        });
-        copyRow.append(copyStatus, copyBtn);
-        cmdBox.append(cmdHeading, pre, copyRow);
-        nodes.push(cmdBox);
+            })();
+          });
+          copyRow.append(copyStatus, copyBtn);
+          cmdBox.append(cmdHeading, unsealedNote, pre, copyRow);
+          nodes.push(cmdBox);
+        }
       }
 
       container.replaceChildren(...nodes);

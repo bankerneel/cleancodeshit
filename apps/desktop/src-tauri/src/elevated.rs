@@ -77,21 +77,41 @@ pub(crate) fn admin_retry_trust() -> AdminRetryStatus {
 }
 
 #[cfg(any(windows, test))]
+fn is_powershell_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn quote_powershell_literal(path: &str) -> Option<String> {
-    if path.is_empty() || path.chars().any(char::is_control) {
+    if path.is_empty()
+        || path
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}'))
+    {
         return None;
     }
-    let escaped = path.replace('\'', "''");
+    let mut escaped = String::with_capacity(path.len() + 8);
+    for ch in path.chars() {
+        escaped.push(ch);
+        if is_powershell_single_quote(ch) {
+            escaped.push(ch);
+        }
+    }
     Some(format!("Remove-Item -LiteralPath '{escaped}'"))
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn format_powershell_remove_commands<'a>(
-    paths: impl IntoIterator<Item = &'a str>,
+pub(crate) fn format_powershell_remove_entries<'a>(
+    entries: impl IntoIterator<Item = (bool, &'a str)>,
+    expired: bool,
 ) -> String {
-    paths
+    if expired {
+        return String::new();
+    }
+    entries
         .into_iter()
-        .filter_map(quote_powershell_literal)
+        .filter(|(is_file, _)| *is_file)
+        .filter_map(|(_, path)| quote_powershell_literal(path))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -186,8 +206,12 @@ impl ElevateRunner for CoreElevateRunner {
     fn preview(&self, clean_run_id: &str) -> Option<ElevatedRetryPreview> {
         let preview = self.result.elevated_preview()?;
         let trust = admin_retry_trust();
-        let manual_powershell_command = format_powershell_remove_commands(
-            preview.entries.iter().map(|entry| entry.full_path.as_str()),
+        let manual_powershell_command = format_powershell_remove_entries(
+            preview
+                .entries
+                .iter()
+                .map(|entry| (entry.kind == EntryKind::File, entry.full_path.as_str())),
+            preview.expired,
         );
         let entries = preview
             .entries

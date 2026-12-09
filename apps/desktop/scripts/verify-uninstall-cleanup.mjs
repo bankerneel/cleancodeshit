@@ -84,7 +84,12 @@ function verifyStatic() {
     .filter((line) => !line.trimStart().startsWith(";"))
     .join("\n");
 
-  // Nothing that removes files/directories, clears attributes, spawns a process, or names profile folders.
+  // Separate the postinstall hardening section from the uninstall/common code so
+  // uninstall hooks retain strict zero-process / zero-INSTDIR guarantees while
+  // per-machine postinstall hardening is audited under its own strict contract.
+  const preIdx = code.indexOf("!macro NSIS_HOOK_PREUNINSTALL");
+  need(preIdx >= 0, "hooks.nsh lacks NSIS_HOOK_PREUNINSTALL");
+  const uninstallAndHeader = code.slice(0, code.indexOf("!macro CCS_ASSERT_LOCAL_ATTR")) + code.slice(preIdx);
   for (const [pattern, why] of [
     [/\bRMDir\b/i, "RMDir"],
     [/(^|\s)Delete\s/i, "Delete (file delete)"],
@@ -95,7 +100,7 @@ function verifyStatic() {
     [/\bcmd(\.exe)?\b|powershell|\brd\s|\brmdir\b|\bdel\s/i, "shell commands"],
     [/\$APPDATA\b|\$LOCALAPPDATA\b|\$PROFILE\b|\$DOCUMENTS\b|\$DESKTOP\b|\$TEMP\b/i, "a user folder variable"],
     [/\$INSTDIR\b/i, "INSTDIR"],
-  ]) need(!pattern.test(code), `hooks.nsh uses ${why}`);
+  ]) need(!pattern.test(uninstallAndHeader), `hooks.nsh uninstall/common code uses ${why}`);
 
   const at = (text, from = 0) => {
     const index = code.indexOf(text, from);
@@ -103,6 +108,25 @@ function verifyStatic() {
     return index;
   };
   need(code.includes(`!define CCS_DATA_DIR "${OWNED}"`), "CCS_DATA_DIR is not the bundle identifier");
+
+  const installStart = at("!macro CCS_ASSERT_LOCAL_ATTR");
+  const postInstallBody = code.slice(installStart, preIdx);
+  need(postInstallBody.includes("!macro NSIS_HOOK_POSTINSTALL"), "hooks.nsh lacks NSIS_HOOK_POSTINSTALL");
+  for (const [pattern, why] of [
+    [/\bRMDir\b/i, "RMDir"],
+    [/(^|\s)Delete\s/i, "Delete (file delete)"],
+    [/\bSetFileAttributes/i, "SetFileAttributes"],
+    [/\bRemoveDirectory/i, "RemoveDirectory"],
+    [/\bDeleteFile/i, "DeleteFile"],
+    [/\bcmd(\.exe)?\b|powershell|pwsh|\brd\s|\brmdir\b|\bdel\s/i, "shell commands"],
+    [/\$APPDATA\b|\$LOCALAPPDATA\b|\$PROFILE\b|\$DOCUMENTS\b|\$DESKTOP\b|\$TEMP\b/i, "a user folder variable"],
+    [/\/T\b/i, "recursive /T"],
+  ]) need(!pattern.test(postInstallBody), `hooks.nsh POSTINSTALL uses ${why}`);
+  need(postInstallBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "POSTINSTALL must require AllUsers mode");
+  need(postInstallBody.includes('${If} $INSTDIR == "$PROGRAMFILES64\\${PRODUCTNAME}"'), "POSTINSTALL must validate exact Program Files root");
+  need(postInstallBody.includes("GetFileAttributesW") && postInstallBody.includes("0x0400"), "POSTINSTALL must check reparse points");
+  need(postInstallBody.includes('"$SYSDIR\\icacls.exe"') && postInstallBody.includes('"*S-1-5-32-544"'), "POSTINSTALL must assign Administrators ownership via System32 icacls");
+  need(postInstallBody.includes('"$INSTDIR\\ccs-elevate.exe"'), "POSTINSTALL must harden ccs-elevate.exe");
 
   // Hooks: switch off Tauri's bundled delete block for all modes and guard registry cleanup by UpdateMode.
   const pre = at("!macro NSIS_HOOK_PREUNINSTALL");
@@ -221,6 +245,9 @@ function verifyPerMachineInstallAcls(installRoot, exePath, elevatePath) {
     )
     foreach ($item in @(${quotePs(installRoot)}, ${quotePs(exePath)}, ${quotePs(elevatePath)})) {
       $acl = Get-Acl -LiteralPath $item
+      if (-not $acl.AreAccessRulesProtected) {
+        throw "Expected protected DACL on $($item)"
+      }
       $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
       if ($owner -notin $trusted) {
         throw "Untrusted owner on $($item): $owner"
