@@ -154,7 +154,7 @@ Every ID, exact path, action, and official source is listed in [docs/items.md](d
 | Build and tool caches | `playwright` | downloaded Playwright browsers | caution | macOS `~/Library/Caches/ms-playwright`. Linux `$XDG_CACHE_HOME/ms-playwright` |
 | Build and tool caches | `electron` | Electron and electron-builder downloads | safe | macOS `~/Library/Caches/electron` and `~/Library/Caches/electron-builder`. Linux `$XDG_CACHE_HOME/electron` and `$XDG_CACHE_HOME/electron-builder` |
 | Build and tool caches | `nodegyp` | node-gyp headers | safe | macOS `~/Library/Caches/node-gyp`. Linux `$XDG_CACHE_HOME/node-gyp` |
-| Build and tool caches | `typescript` | TypeScript incremental type cache | safe | macOS `~/Library/Caches/typescript` and Linux `$XDG_CACHE_HOME/typescript` (default `~/.cache/typescript`) |
+| Build and tool caches | `typescript` | TypeScript automatic type acquisition cache | safe | macOS `~/Library/Caches/typescript` and Linux `$XDG_CACHE_HOME/typescript` (default `~/.cache/typescript`) |
 | Build and tool caches | `go` | Go build cache | safe | `GOCACHE` or `go-build` under the platform cache root |
 | Build and tool caches | `cargo` | Cargo crate downloads | safe | `~/.cargo/registry/cache` |
 | Build and tool caches | `cocoapods` | CocoaPods cache | safe | macOS `~/Library/Caches/CocoaPods` on macOS only |

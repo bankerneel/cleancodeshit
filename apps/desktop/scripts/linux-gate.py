@@ -188,6 +188,239 @@ def diagnostic_comparison(session, logs):
     return lines
 
 
+def no_scroll_comparison(session, logs):
+    """Opt-in default-compositing run with the list held still during the scan.
+
+    Absent unless the harness flag ran it. Never fails the gate, and never
+    presents its numbers as comparable with another run on its own: pairing
+    needs the same installed app, session and 10,000-item mock fixture.
+    """
+    log = Path(logs, f"{session}-no-scroll.log")
+    if not log.exists():
+        return []
+    lines = ["#### Diagnostic: default compositing, no scroll during scan (not gated)", ""]
+    report = _no_scroll_data(session, logs)
+    if report is None:
+        lines.append("The no-scroll diagnostic run did not produce a valid no-scroll report.")
+        return lines
+
+    def metric(value):
+        return "Unavailable" if value is None else str(value)
+
+    def mib(value, digits):
+        value = _measurement(value)
+        return "Unavailable" if value is None else f"{value / 2**20:.{digits}f}"
+
+    verified = report["entries"] == 10_000 and report["scrolled_during_scan"] is False
+    lines += ["| Phase | Frame intervals | p50 (ms) | p95 (ms) | Main thread p50 (ms) | Main thread p95 (ms) |",
+              "| --- | ---: | ---: | ---: | ---: | ---: |"]
+    for name, key in (("Idle", "idle"), ("Scan (no scroll)", "scan_no_scroll")):
+        section = report["frames"][key]
+        values = (metric(section[field]) for field in ("frames", "p50_ms", "p95_ms", "main_p50_ms", "main_p95_ms"))
+        lines.append(f"| {name} | " + " | ".join(values) + " |")
+    peak = mib(report["peak_sampled_scan_rss_bytes"], 2)
+    if peak != "Unavailable":
+        peak += " MiB"
+    idle = report["idle"]
+    lines += ["",
+              f"Scenario: {report['scenario']}. Entries: {metric(report['entries'])}. "
+              f"Initial scan scrollTop (px): {metric(report['scan_initial_scroll_top_px'])}. "
+              f"Max scrollTop change during scan (px): {metric(report['scan_max_scroll_top_delta_px'])}. "
+              f"Scrolled during scan: {metric(report['scrolled_during_scan'])}.",
+              f"Scroll verification {'passed' if verified else 'did not pass'}. "
+              f"Peak sampled app tree RSS {peak}. "
+              f"Idle app tree CPU (%): {metric(idle['cpu_percent'])}. Idle sample (s): {metric(idle['seconds'])}.",
+              "This run keeps default compositing (WEBKIT_DISABLE_COMPOSITING_MODE is not set for it) and holds the "
+              "virtual list scroll position fixed, so its scan covers scan updates without scroll-driven row changes. "
+              "Treat this as a paired measurement with the performance run only when the same installed app binary, "
+              "session and 10,000-item mock fixture were used; this summary does not establish that by itself. "
+              "It is evidence only and does not change the gate.",
+              "", "App tree memory for the no-scroll run:", "",
+              "| Moment | Process | RSS (MiB) | PSS (MiB) |", "| --- | --- | ---: | ---: |"]
+    for label, key in (("Idle end", "idle_end"), ("Scan end", "scan_end")):
+        for row in report[key]["processes"] or []:
+            lines.append(f"| {label} | {metric(row['name'])} | {mib(row['rss_bytes'], 1)} | {mib(row['pss_bytes'], 1)} |")
+    if report["error"]:
+        lines += ["", f"No-scroll diagnostic error: {report['error']}"]
+    lines.append("")
+    return lines
+
+
+# Machine-readable counterpart to the Markdown summary, written next to it as
+# "<session>-summary.json" (schema "ccs-linux-gate-summary", version 1). Units appear
+# in field or group names. "available" means the source section is nonempty. Each
+# missing or invalid measurement is null. A memory total is null unless every
+# process in the snapshot reported that metric. PSS is recorded at idle end and
+# scan end. Scan RSS is the only peak sampled memory figure.
+def _measurement(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) and value >= 0 else None
+    except OverflowError:
+        return None
+
+
+def _count(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _flag(value):
+    return value if isinstance(value, bool) else None
+
+
+def _text(value):
+    return value if isinstance(value, str) else None
+
+
+def _duration_ms(start, end):
+    start, end = _measurement(start), _measurement(end)
+    if start is None or end is None:
+        return None
+    duration = end - start
+    return duration if math.isfinite(duration) and duration >= 0 else None
+
+
+def _frame_section(metrics):
+    unavailable = {"available": False, "frames": None, "p50_ms": None, "p95_ms": None,
+                   "main_p50_ms": None, "main_p95_ms": None}
+    if not isinstance(metrics, dict) or not metrics:
+        return unavailable
+    return {"available": True, "frames": _count(metrics.get("frames")),
+            "p50_ms": _measurement(metrics.get("p50_ms")), "p95_ms": _measurement(metrics.get("p95_ms")),
+            "main_p50_ms": _measurement(metrics.get("main_p50_ms")),
+            "main_p95_ms": _measurement(metrics.get("main_p95_ms"))}
+
+
+def _memory_snapshot(processes):
+    unavailable = {"available": False, "processes": None, "rss_bytes": None, "pss_bytes": None}
+    if not isinstance(processes, list) or not processes:
+        return unavailable
+    rows = []
+    for process in processes:
+        if not isinstance(process, dict):
+            process = {}
+        rows.append({"name": _text(process.get("name")), "rss_bytes": _count(process.get("rss_bytes")),
+                     "pss_bytes": _count(process.get("pss_bytes"))})
+
+    def total(key):
+        values = [row[key] for row in rows]
+        return sum(values) if all(value is not None for value in values) else None
+
+    return {"available": True, "processes": rows, "rss_bytes": total("rss_bytes"), "pss_bytes": total("pss_bytes")}
+
+
+def _diagnostic_data(session, logs):
+    # Best-effort copy of the non-gating cpu-raster diagnostic run, parsed the same
+    # way diagnostic_comparison reads it. Null when that run produced no report.
+    try:
+        lines = Path(logs, f"{session}-cpu-raster.log").read_text(errors="replace").splitlines()
+        gate = json.loads(next(line[len(GATE_PREFIX):] for line in lines if line.startswith(GATE_PREFIX)))
+        process = json.loads(next(line[len(PROCESS_PREFIX):] for line in lines if line.startswith(PROCESS_PREFIX)))
+    except (OSError, ValueError, StopIteration):
+        return None
+    if not isinstance(gate, dict) or not isinstance(process, dict):
+        return None
+    return {
+        "frames": {key: _frame_section(gate.get(key)) for key in ("idle", "scan_and_scroll", "scroll_only", "vortex")},
+        "peak_sampled_scan_rss_bytes": _count(process.get("scan_peak_rss_bytes")),
+    }
+
+
+def _no_scroll_data(session, logs):
+    # Best-effort copy of the opt-in no-scroll diagnostic. Null when that run
+    # was not requested, produced no report, or did not label itself no-scroll,
+    # so a default run is never presented as no-scroll evidence.
+    try:
+        lines = Path(logs, f"{session}-no-scroll.log").read_text(errors="replace").splitlines()
+        gate = json.loads(next(line[len(GATE_PREFIX):] for line in lines if line.startswith(GATE_PREFIX)))
+        process = json.loads(next(line[len(PROCESS_PREFIX):] for line in lines if line.startswith(PROCESS_PREFIX)))
+    except (OSError, ValueError, StopIteration):
+        return None
+    if not isinstance(gate, dict) or not isinstance(process, dict):
+        return None
+    if gate.get("scenario") != "no-scroll" or gate.get("no_scroll") is not True:
+        return None
+    return {
+        "scenario": "no-scroll",
+        "entries": _count(gate.get("entries")),
+        "mounted_rows": _count(gate.get("mounted_rows")),
+        "no_scroll": True,
+        "scrolled_during_scan": _flag(gate.get("scrolled_during_scan")),
+        "scan_initial_scroll_top_px": _measurement(gate.get("scan_initial_scroll_top_px")),
+        "scan_max_scroll_top_delta_px": _measurement(gate.get("scan_max_scroll_top_delta_px")),
+        "error": _text(gate.get("error")),
+        "frames": {key: _frame_section(gate.get(key)) for key in ("idle", "scan_no_scroll")},
+        "idle": {
+            "cpu_percent": _measurement(process.get("idle_cpu_percent")),
+            "seconds": _measurement(process.get("idle_seconds")),
+            "process_set_stable": _flag(process.get("idle_process_set_stable")),
+        },
+        "peak_sampled_scan_rss_bytes": _count(process.get("scan_peak_rss_bytes")),
+        "scan_rss_samples": _count(process.get("scan_rss_samples")),
+        "idle_end": _memory_snapshot(process.get("idle_end_processes")),
+        "scan_end": _memory_snapshot(process.get("scan_end_processes")),
+    }
+
+
+def summary_data(session, logs, performance, reduced, process, issues):
+    launch_epoch_ms = process.get("launch_epoch_ms")
+    return {
+        "schema": "ccs-linux-gate-summary",
+        "schema_version": 1,
+        "session": session,
+        "workload": {
+            "scenario": "performance",
+            "entries": _count(performance.get("entries")),
+            "mounted_rows": _count(performance.get("mounted_rows")),
+        },
+        "outcome": {
+            "passed": not issues,
+            "issues": list(issues),
+            "simple_rendering": _flag(performance.get("simple_rendering")),
+            "reduced_motion_fallback": _flag(reduced.get("reduced_motion")),
+            "prefers_reduced_motion": {
+                "performance": _flag(performance.get("prefers_reduced_motion")),
+                "reduced": _flag(reduced.get("prefers_reduced_motion")),
+            },
+            "cross_origin_isolated": _flag(performance.get("cross_origin_isolated")),
+            "performance_error": _text(performance.get("error")),
+            "reduced_error": _text(reduced.get("error")),
+        },
+        "frames": {key: _frame_section(performance.get(key))
+                   for key in ("idle", "scan_and_scroll", "scroll_only", "vortex")},
+        "startup_ms": {
+            "first_paint": _duration_ms(launch_epoch_ms, performance.get("first_paint_epoch_ms")),
+            "first_contentful_paint": _duration_ms(
+                launch_epoch_ms, performance.get("first_contentful_paint_epoch_ms")),
+            "first_render_opportunity": _duration_ms(
+                launch_epoch_ms, performance.get("first_render_opportunity_epoch_ms")),
+            "interactive": _duration_ms(launch_epoch_ms, performance.get("interactive_epoch_ms")),
+        },
+        "input_ms": {
+            "scan": _measurement(performance.get("scan_input_ms")),
+            "scan_handler": _measurement(performance.get("scan_handler_ms")),
+            "scroll": _measurement(performance.get("scroll_input_ms")),
+            "clean": _measurement(performance.get("clean_input_ms")),
+            "clean_handler": _measurement(performance.get("clean_handler_ms")),
+            "now_resolution": _measurement(performance.get("now_resolution_ms")),
+        },
+        "idle": {
+            "cpu_percent": _measurement(process.get("idle_cpu_percent")),
+            "seconds": _measurement(process.get("idle_seconds")),
+            "process_set_stable": _flag(process.get("idle_process_set_stable")),
+        },
+        "memory": {
+            "peak_sampled_scan_rss_bytes": _count(process.get("scan_peak_rss_bytes")),
+            "scan_rss_samples": _count(process.get("scan_rss_samples")),
+            "idle_end": _memory_snapshot(process.get("idle_end_processes")),
+            "scan_end": _memory_snapshot(process.get("scan_end_processes")),
+        },
+        "diagnostic_cpu_raster": _diagnostic_data(session, logs),
+        "diagnostic_no_scroll": _no_scroll_data(session, logs),
+    }
+
+
 def summarize(session, logs):
     issues = []
 
@@ -264,9 +497,7 @@ def summarize(session, logs):
         return f"{value:.2f} {unit}"
 
     def launch_to(key):
-        start = process.get("launch_epoch_ms")
-        end = performance.get(key)
-        return format_metric(None if start is None or end is None else end - start, "ms")
+        return format_metric(_duration_ms(process.get("launch_epoch_ms"), performance.get(key)), "ms")
 
     rss = process.get("scan_peak_rss_bytes")
     summary = "\n".join([
@@ -319,10 +550,13 @@ def summarize(session, logs):
         "", "PSS divides shared pages among the processes that map them, so the PSS sum is a fairer total than the RSS sum. "
         "RSS remains the budget measurement.", "",
         *diagnostic_comparison(session, logs), "",
+        *no_scroll_comparison(session, logs),
         *(f"- {issue}" for issue in issues), "",
     ])
     print(summary)
     Path(logs, f"{session}-summary.md").write_text(summary, encoding="utf-8")
+    report = summary_data(session, logs, performance, reduced, process, issues)
+    Path(logs, f"{session}-summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if destination := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(destination, "a", encoding="utf-8") as artifact:
             artifact.write(summary + "\n")

@@ -10,7 +10,7 @@ import { Terminal } from "./terminal.ts";
 import type { LineClass } from "./terminal.ts";
 import { VirtualList } from "./virtual-list.ts";
 import {
-  diskShares, fit, formatBytes, isPileItem, kindOf, kinds, measured, padEnd, pathFor, rankPile, summarizePlan,
+  diskShares, fit, formatBytes, isPileItem, kindOf, kinds, measured, padEnd, pathFor, rankPile, scanProgressAnnouncement, summarizePlan,
 } from "./view.ts";
 import type { Kind } from "./view.ts";
 import "./styles.css";
@@ -63,9 +63,15 @@ function setWidth(node: HTMLElement, percent: number): void {
   node.style.width = width;
 }
 
+const elementCache = new Map<string, HTMLElement>();
+
+// The interface markup is static, so a looked-up element never moves to a new node.
 export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
+  const known = elementCache.get(id);
+  if (known) return known as T;
   const element = document.getElementById(id);
   if (!element) throw new Error(`Missing interface element ${id}`);
+  elementCache.set(id, element);
   return element as T;
 }
 
@@ -126,11 +132,13 @@ export class Desktop {
   private lastCap = 0;
   private measuredTotal = 0;
   private largest: Item | undefined;
+  private largestSize = 0;
   private diskTotal: number | null = null;
   private diskFree: number | null = null;
   private cleanBaseFree = sampleDiskFree;
   private lineCredit = lineBudget;
   private lineOverflow = 0;
+  private scanAnnouncedDecile = -1;
 
   // The native scan and the gate fixture share one row layout and one size accounting path.
   private readonly detailed: boolean;
@@ -259,7 +267,11 @@ export class Desktop {
 
   private previews(id: string, preset: "safe" | "all"): boolean {
     const item = this.items.get(id);
-    return item !== undefined && item.status === "complete" && !item.cleaned && this.presetItem(item.info, preset);
+    if (item === undefined || item.status !== "complete" || item.cleaned) return false;
+    // The same test as presetItem, read from the cached kind: the pile mark
+    // callback runs for every chip on every animated frame.
+    if (item.kind !== "safe" && !(preset === "all" && item.kind === "caution")) return false;
+    return !this.interactive || item.info.selectable;
   }
 
   // The pile shows the plan: a hovered preset first, otherwise the current selection.
@@ -282,10 +294,13 @@ export class Desktop {
   private syncViewport(): void {
     const hide = this.phase === "clean" || !this.detailsOpen;
     this.list.viewport.hidden = hide;
-    if (!hide) this.list.invalidate();
+    if (!hide) this.list.invalidate(true);
   }
 
   private setDetails(open: boolean): void {
+    if (!open && this.list.viewport.contains(document.activeElement)) {
+      this.detailsToggle.focus({ preventScroll: true });
+    }
     this.detailsOpen = open;
     this.detailsToggle.setAttribute("aria-expanded", String(open));
     this.syncViewport();
@@ -407,9 +422,8 @@ export class Desktop {
   }
 
   private measuredCount(): number {
-    let count = 0;
-    for (const tally of Object.values(this.kindTally)) count += tally.count;
-    return count;
+    const tally = this.kindTally;
+    return tally.safe.count + tally.caution.count + tally.stale.count + tally.danger.count;
   }
 
   /* ---------- derived totals, pile and disk bar ---------- */
@@ -430,15 +444,20 @@ export class Desktop {
     this.safePlan.count = this.safePlan.bytes = this.allPlan.count = this.allPlan.bytes = 0;
     this.measuredTotal = 0;
     this.largest = undefined;
+    this.largestSize = 0;
+    const planOnly = !this.interactive;
     for (const item of this.items.values()) {
       if (item.cleaned) continue;
       const size = measured(item.totals);
-      if (item.status === "complete") {
-        if (this.presetItem(item.info, "safe")) {
+      if (item.status === "complete" && (planOnly || item.info.selectable)) {
+        // The presetItem test for both plans, read from the cached kind. Stale
+        // and danger kinds belong to neither plan, exactly as the id test did.
+        if (item.kind === "safe") {
           this.safePlan.count++;
           this.safePlan.bytes += size;
-        }
-        if (this.presetItem(item.info, "all")) {
+          this.allPlan.count++;
+          this.allPlan.bytes += size;
+        } else if (item.kind === "caution") {
           this.allPlan.count++;
           this.allPlan.bytes += size;
         }
@@ -448,7 +467,10 @@ export class Desktop {
       tally.count++;
       tally.bytes += size;
       this.measuredTotal += size;
-      if (!this.largest || size > measured(this.largest.totals)) this.largest = item;
+      if (!this.largest || size > this.largestSize) {
+        this.largest = item;
+        this.largestSize = size;
+      }
     }
     this.renderSummary();
     this.renderDisk();
@@ -489,7 +511,15 @@ export class Desktop {
       : this.items.size ? plural(this.measuredCount(), "item") + " found" : "0 items");
     setText(byId("stat-largest"), this.largest
       ? `Largest ${this.largest.info.label} ${formatBytes(measured(this.largest.totals))}`
-      : scanning ? "Measuring..." : "No scan yet");
+      : scanning ? "Measuring..." : ready ? "Nothing found" : "No scan yet");
+    for (const chip of this.chips.values()) chip.disabled = !ready;
+    if (scanning) {
+      const announcement = scanProgressAnnouncement(this.scanned, this.items.size, this.scanAnnouncedDecile);
+      if (announcement) {
+        this.scanAnnouncedDecile = announcement.decile;
+        setText(byId("announcer"), announcement.text);
+      }
+    }
     setText(byId("safe-sub"), ready ? formatBytes(this.safePlan.bytes) : scanning ? "Scanning" : "Scan first");
     setText(byId("all-sub"), ready ? formatBytes(this.allPlan.bytes) : scanning ? "Scanning" : "Scan first");
     this.safeButton.title = ready ? plural(this.safePlan.count, "item") : "";
@@ -640,7 +670,8 @@ export class Desktop {
     if (this.phase === "scan") {
       if (this.detailed) this.setLiveMetric();
       else this.setMetric(this.scanBytes, `${this.scanned}/${this.items.size} sample items checked`);
-      this.list.invalidate();
+      // Totals behind the same row objects changed, and the batch only repaints rows once.
+      this.list.invalidate(true);
     } else {
       if (lastCleanProgress) {
         const { item_id, entries_done, entries_total } = lastCleanProgress;
@@ -676,6 +707,8 @@ export class Desktop {
     this.typedNeeded = false;
     this.danger.value = "";
     this.scanned = 0;
+    this.scanAnnouncedDecile = -1;
+    byId("empty-state").hidden = true;
     this.scanBytes = 0;
     this.missing = 0;
     this.hover = null;
@@ -704,12 +737,14 @@ export class Desktop {
       for (const item of this.items.values()) item.info.selectable = cleanable.has(item.info.id);
     }
     if (terminal?.type === "done") {
+      this.setDetails(true);
       this.setPhase("review", sample ? "Review sample items" : "Review scan results",
         sample ? "All selects available safe and caution items. Select danger items individually."
           : "Sizes cover measured entries in the supported locations.");
       this.list.setRows(this.reviewRows());
       this.endRun(sample ? "Preview cleanup" : "Scan again");
       this.recount();
+      byId("empty-state").hidden = this.measuredCount() > 0;
       this.refreshPile();
       if (!sample) void this.loadDisk();
       if (sample) this.preset("safe");
@@ -759,12 +794,13 @@ export class Desktop {
     byId("confirmation").hidden = this.phase !== "review" || !this.typedNeeded;
     this.updateConfirmation();
     setText(byId("stat-selected"), `${plural(plan.count, "item")} selected, ${formatBytes(plan.bytes)}`);
+    setText(byId("announcer"), `${plural(plan.count, "item")} selected, ${formatBytes(plan.bytes)} estimated`);
     this.applyMark();
     this.live?.setSelection([...this.selected].map(item => ({
       id: item.info.id, label: item.info.label, group: item.info.group,
       risk: item.info.risk, bytes: measured(item.totals),
     })));
-    this.list.invalidate();
+    this.list.invalidate(true);
   }
 
   private updateConfirmation(): void {
@@ -844,6 +880,9 @@ export class Desktop {
     name.append(label, status);
     const value = document.createElement("div");
     value.className = "value";
+    status.id = `item-status-${this.rowSerial}`;
+    value.id = `item-value-${this.rowSerial}`;
+    check.setAttribute("aria-describedby", `${status.id} ${value.id}`);
     const logical = document.createElement("div");
     const allocated = document.createElement("small");
     value.append(logical, allocated);
@@ -1010,19 +1049,24 @@ const firstRenderOpportunity = afterRenderOpportunity();
 async function start(): Promise<void> {
   try {
     const preview = await invoke<{
-      items: SampleItem[]; paths: Record<string, string>; mode: "live" | "demo" | "linux_gate";
+      items: SampleItem[];
+      paths: Record<string, string>;
+      mode: "live" | "demo" | "linux_gate" | "linux_gate_no_scroll";
     }>("preview_catalog");
     if (preview.mode !== "live" && !preview.items.length) throw new Error("empty catalog");
-    const gate = preview.mode === "linux_gate";
+    const gate = preview.mode === "linux_gate" || preview.mode === "linux_gate_no_scroll";
     const desktop = new Desktop(preview.mode === "live" ? null
       : gate ? gateCatalog(preview.items) : preview.items, gate, preview.paths);
-    if (preview.mode === "linux_gate") {
+    if (gate) {
       const interactive = performance.now();
       const { runGate } = await import("./linux-gate.ts");
-      await runGate(desktop, await firstRenderOpportunity, interactive);
+      await runGate(desktop, await firstRenderOpportunity, interactive, preview.mode === "linux_gate_no_scroll");
     }
   } catch {
     byId("subtitle").textContent = "Could not start the desktop preview.";
+    const error = byId("error");
+    error.textContent = "Could not start the desktop preview. Restart the app to try again.";
+    error.hidden = false;
   }
 }
 

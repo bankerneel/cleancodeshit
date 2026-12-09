@@ -4,7 +4,7 @@ import type { ItemInfo } from "../src/events.ts";
 import { isPresetItem } from "../src/mock.ts";
 import { Packer, unitHash } from "../src/pack.ts";
 import {
-  byteScale, diskShares, fit, formatBytes, kindOf, padEnd, pathFor, rankPile, summarizePlan,
+  byteScale, diskShares, fit, formatBytes, kindOf, padEnd, pathFor, rankPile, scanProgressAnnouncement, summarizePlan, trimMap,
 } from "../src/view.ts";
 import type { Kind, PileSource } from "../src/view.ts";
 
@@ -70,6 +70,22 @@ test("plan summaries count danger items and measured bytes", () => {
   assert.deepEqual(plan, { count: 2, bytes: 5 * MiB, danger: 1 });
 });
 
+test("byte formatting is stable across repeats and cache trims keep the newest entries", () => {
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(1024), "1 KiB");
+  assert.equal(formatBytes(1536), "1.5 KiB");
+  assert.equal(formatBytes(1536), formatBytes(1536));
+  assert.equal(formatBytes(0), "0 B");
+  const cache = new Map<string, number>();
+  for (let index = 0; index < 10; index++) cache.set(`k${index}`, index);
+  trimMap(cache, 4);
+  assert.deepEqual([...cache.keys()], ["k6", "k7", "k8", "k9"]);
+  trimMap(cache, 4);
+  assert.equal(cache.size, 4);
+  trimMap(cache, 0);
+  assert.equal(cache.size, 0);
+});
+
 test("sizes, paths and text fitting stay bounded", () => {
   assert.match(formatBytes(1536 * MiB), /GiB$/);
   assert.equal(formatBytes(null), "Unknown");
@@ -125,6 +141,16 @@ test("packed chips stay inside the band, never overlap and report what did not f
   }
   assert.equal(unitHash("same"), unitHash("same"));
   assert(unitHash("a") >= 0 && unitHash("a") < 1);
+});
+
+test("scan progress announcements fire once per decile and stay silent at the ends", () => {
+  assert.equal(scanProgressAnnouncement(0, 100, -1), null);
+  assert.equal(scanProgressAnnouncement(5, 100, -1), null);
+  assert.deepEqual(scanProgressAnnouncement(10, 100, -1), { text: "10 of 100 checked", decile: 1 });
+  assert.equal(scanProgressAnnouncement(19, 100, 1), null);
+  assert.deepEqual(scanProgressAnnouncement(95, 100, 1), { text: "95 of 100 checked", decile: 9 });
+  assert.equal(scanProgressAnnouncement(100, 100, 9), null);
+  assert.equal(scanProgressAnnouncement(3, 0, -1), null);
 });
 
 test("shrinking reclaimable and used space updates disk shares monotonically", () => {

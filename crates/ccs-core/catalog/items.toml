@@ -1103,7 +1103,7 @@ roots = [{ root = "local_app_data", path = "pip/Cache", overrides = ["PIP_CACHE_
 [windows.docs]
 section = "Windows planning group: package, build and browser caches"
 path = '%LOCALAPPDATA%\pip\Cache. PIP_CACHE_DIR can select another approved root inside the home'
-action = 'Remove the http, http-v2, wheels and selfcache allowlist only. Installed packages are preserved'
+action = 'Remove the http, http-v2, wheels and selfcheck allowlist only. Installed packages are preserved'
 sources = [
   { label = "pip caching", url = "https://pip.pypa.io/en/stable/topics/caching/" },
 ]

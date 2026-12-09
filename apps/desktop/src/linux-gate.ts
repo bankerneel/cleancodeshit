@@ -34,8 +34,14 @@ interface Report {
   clean_handler_ms: number | null;
   entries: number;
   mounted_rows: number;
+  scenario: string;
+  no_scroll: boolean;
+  scan_initial_scroll_top_px: number | null;
+  scan_max_scroll_top_delta_px: number | null;
+  scrolled_during_scan: boolean | null;
   idle: Frames | null;
   scan_and_scroll: Frames | null;
+  scan_no_scroll: Frames | null;
   scroll_only: Frames | null;
   vortex: Frames | null;
   cross_origin_isolated: boolean;
@@ -317,13 +323,18 @@ async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promis
   assert(progress.value > 0 && progress.value === progress.max, "The fallback did not report completed progress.");
 }
 
-export async function runGate(desktop: Desktop, firstRenderOpportunity: number, interactive: number): Promise<void> {
+export async function runGate(
+  desktop: Desktop, firstRenderOpportunity: number, interactive: number, noScroll = false,
+): Promise<void> {
   const report: Report = {
     first_paint_epoch_ms: null, first_contentful_paint_epoch_ms: null,
     first_render_opportunity_epoch_ms: performance.timeOrigin + firstRenderOpportunity,
     interactive_epoch_ms: performance.timeOrigin + interactive,
     scan_input_ms: null, scan_handler_ms: null, scroll_input_ms: null, clean_input_ms: null, clean_handler_ms: null,
-    entries: 0, mounted_rows: 0, idle: null, scan_and_scroll: null, scroll_only: null, vortex: null,
+    entries: 0, mounted_rows: 0,
+    scenario: noScroll ? "no-scroll" : "default-gate", no_scroll: noScroll,
+    scan_initial_scroll_top_px: null, scan_max_scroll_top_delta_px: null, scrolled_during_scan: null,
+    idle: null, scan_and_scroll: null, scan_no_scroll: null, scroll_only: null, vortex: null,
     cross_origin_isolated: self.crossOriginIsolated === true, now_resolution_ms: clockResolution(),
     prefers_reduced_motion: null, reduced_motion: false, simple_rendering: false, error: null,
   };
@@ -350,11 +361,23 @@ export async function runGate(desktop: Desktop, firstRenderOpportunity: number, 
       let scrolledBeforeInput = 0;
       let scanInput: Promise<InputTiming> | undefined;
       let scrollInput: Promise<InputTiming> | undefined;
+      // No-scroll diagnostic only: fix the position recorded before the scan
+      // starts, then never write scrollTop while the scan is measured.
+      const scanInitialScrollTop = list.viewport.scrollTop;
+      let scanMaxScrollTopDelta = 0;
+      if (noScroll) report.scan_initial_scroll_top_px = scanInitialScrollTop;
       await mark("scan_start");
-      report.scan_and_scroll = await measure(() => !cancel.hidden, () => {
+      const scanFrames = await measure(() => !cancel.hidden, () => {
         scanInput = measureInput(clickPrimary, () => !cancel.hidden && preview.dataset.phase === "scan");
       }, (now, count) => {
         report.mounted_rows = Math.max(report.mounted_rows, list.mountedCount);
+        if (noScroll) {
+          scanMaxScrollTopDelta = Math.max(
+            scanMaxScrollTopDelta, Math.abs(list.viewport.scrollTop - scanInitialScrollTop));
+          report.scan_max_scroll_top_delta_px = scanMaxScrollTopDelta;
+          report.scrolled_during_scan = scanMaxScrollTopDelta > 0;
+          return;
+        }
         // Keep the scroll speed independent of the number of callbacks the display delivers.
         if (count === 0) scrollOrigin = now;
         if (count === 10) {
@@ -371,22 +394,41 @@ export async function runGate(desktop: Desktop, firstRenderOpportunity: number, 
           list.viewport.scrollTop = Math.round((now - scrollOrigin) * 2.64);
         }
       });
+      if (noScroll) {
+        // One last read before scan_end closes the measured scan window.
+        scanMaxScrollTopDelta = Math.max(
+          scanMaxScrollTopDelta, Math.abs(list.viewport.scrollTop - scanInitialScrollTop));
+        report.scan_initial_scroll_top_px = scanInitialScrollTop;
+        report.scan_max_scroll_top_delta_px = scanMaxScrollTopDelta;
+        report.scrolled_during_scan = scanMaxScrollTopDelta > 0;
+        report.scan_no_scroll = scanFrames;
+      } else {
+        report.scan_and_scroll = scanFrames;
+      }
       await mark("scan_end");
       await desktop.settled();
-      assert(scanInput && scrollInput, "The scan did not collect both input samples.");
+      assert(scanInput, noScroll
+        ? "The no-scroll scan did not collect a scan input sample."
+        : "The scan did not collect both input samples.");
       const scan = await scanInput;
       report.scan_input_ms = scan.total;
       report.scan_handler_ms = scan.handler;
-      report.scroll_input_ms = (await scrollInput).total;
       report.entries = desktop.itemCount;
       assert(list.viewport.scrollHeight >= 10_000 * 52, "The virtual list did not contain the full fixture.");
       assert(list.viewport.clientHeight > 0, "The virtual list had no visible viewport.");
-      assert(scrolledBeforeInput >= 44, "The scan did not scroll the virtual list.");
-      // Diagnostic only: the same scroll over the finished list separates scroll cost from scan updates.
-      report.scroll_only = await measure(count => count < 90, undefined, (now, count) => {
-        if (count === 0) scrollOrigin = now;
-        list.viewport.scrollTop = Math.round((now - scrollOrigin) * 2.64);
-      });
+      if (noScroll) {
+        assert(report.entries === 10_000, "The no-scroll diagnostic scan did not complete with 10,000 entries.");
+        assert(report.scrolled_during_scan === false, "The virtual list scrolled during the no-scroll diagnostic scan.");
+      } else {
+        assert(scrollInput, "The scan did not collect both input samples.");
+        report.scroll_input_ms = (await scrollInput).total;
+        assert(scrolledBeforeInput >= 44, "The scan did not scroll the virtual list.");
+        // Diagnostic only: the same scroll over the finished list separates scroll cost from scan updates.
+        report.scroll_only = await measure(count => count < 90, undefined, (now, count) => {
+          if (count === 0) scrollOrigin = now;
+          list.viewport.scrollTop = Math.round((now - scrollOrigin) * 2.64);
+        });
+      }
       const junkBefore = checkPostScanUi(desktop);
       byId("all").click();
       checked("dry-run", false);

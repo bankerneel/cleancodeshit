@@ -1262,12 +1262,15 @@ mod tests {
             FileIdentity::test_value(7),
             HashMap::new(),
         );
+        // A snapshot's Instant can contain the same digits as the fixture UID.
+        for shown in [format!("{evidence:?}"), format!("{evidence:#?}")] {
+            assert!(!shown.contains("1000"), "{shown}");
+        }
         let snapshot = ScanSnapshot::new("scan".to_owned(), Vec::new())
             .with_sealed(crate::live::Sealed::new(evidence));
         for shown in [format!("{snapshot:?}"), format!("{snapshot:#?}")] {
             assert!(shown.contains("Evidence"), "{shown}");
             assert!(!shown.contains("secret-fixture-marker"), "{shown}");
-            assert!(!shown.contains("1000"), "{shown}");
         }
     }
 
