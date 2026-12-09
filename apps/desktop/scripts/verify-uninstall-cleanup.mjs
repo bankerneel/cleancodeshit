@@ -149,6 +149,8 @@ function verifyStatic() {
   need(preInstallIdx < postInstallMacroIdx, "hooks.nsh must define NSIS_HOOK_PREINSTALL before NSIS_HOOK_POSTINSTALL");
   const installBody = code.slice(installStart, preIdx);
   const preMaintBody = code.slice(preMaintIdx, preInstallIdx);
+  const validateExistingIdx0 = code.indexOf("!macro CCS_VALIDATE_EXISTING_INSTALL", installStart);
+  const validateExistingBody = code.slice(validateExistingIdx0, preMaintIdx);
   const preInstallBody = code.slice(preInstallIdx, postInstallMacroIdx);
   const postInstallBody = code.slice(postInstallMacroIdx, preIdx);
   for (const [pattern, why] of [
@@ -160,9 +162,11 @@ function verifyStatic() {
     [/\bicacls\b/i, "icacls pathname hardening"],
     [/\/reset\b/i, "ACL /reset"],
     [/\bcmd(\.exe)?\b|powershell|pwsh|\brd\s|\brmdir\b|\bdel\s/i, "shell commands"],
-    [/\$APPDATA\b|\$LOCALAPPDATA\b|\$PROFILE\b|\$DOCUMENTS\b|\$DESKTOP\b|\$TEMP\b/i, "a user folder variable"],
+    [/\$APPDATA\b|\$LOCALAPPDATA\b|\$PROFILE\b|\$DOCUMENTS\b|\$DESKTOP\b/i, "a user folder variable"],
     [/\/T\b/i, "recursive /T"],
   ]) need(!pattern.test(installBody), `hooks.nsh install hooks use ${why}`);
+  // $TEMP is allowed only for the stage log file inside CCS_LOG_STAGE.
+  need(code.split("$TEMP").length - 1 === 1, "$TEMP may only be used by the CCS_LOG_STAGE stage log");
   need(
     installBody.includes("CreateFileW")
       && installBody.includes("GetFileInformationByHandle")
@@ -176,10 +180,11 @@ function verifyStatic() {
       && installBody.includes("ConvertStringSecurityDescriptorToSecurityDescriptorW"),
     "install hardening must create absent target directories atomically with SDDL security attributes",
   );
-  need(preMaintBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "PREMAINTENANCE must require AllUsers mode");
+  need(preMaintBody.includes("CCS_VALIDATE_EXISTING_INSTALL"), "PREMAINTENANCE must delegate to the shared existing-install validation");
+  need(validateExistingBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "existing-install validation must require AllUsers mode");
   need(
-    preMaintBody.includes("UninstallString") && preMaintBody.includes("CCS_VALIDATE_EXISTING_TREE"),
-    "PREMAINTENANCE must verify registered uninstall command and prior tree before execution",
+    validateExistingBody.includes("UninstallString") && validateExistingBody.includes("CCS_VALIDATE_EXISTING_TREE"),
+    "existing-install validation must verify registered uninstall command and prior tree before execution",
   );
   need(preInstallBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "PREINSTALL must require AllUsers mode");
   need(preInstallBody.includes('${If} $INSTDIR == "$PROGRAMFILES64\\${PRODUCTNAME}"'), "PREINSTALL must validate exact Program Files root");
@@ -194,6 +199,43 @@ function verifyStatic() {
     "POSTINSTALL must verify and lock ccs-elevate.exe and uninstall.exe handles",
   );
   need(postInstallBody.includes('"$INSTDIR\\cleancodeshit-desktop.exe" --check-admin-retry'), "POSTINSTALL must verify helper trust after writes");
+
+  // Stage diagnostics: every failure path must name its stage in the log file
+  // the fixture reads, and missing-target checks must capture the Win32 error
+  // in the same System call that read the attributes.
+  need(installBody.includes("CCS_LOG_STAGE"), "install hooks must emit stage log lines");
+  need(installBody.includes("cleancodeshit-installer-stages.log"), "stage log must go to the $TEMP stage log file");
+  need(installBody.includes('!insertmacro CCS_LOG_STAGE "stage failed:'), "CCS_FAIL must log the failing assertion");
+  need(preInstallBody.includes("stage preinstall:"), "PREINSTALL must log its stages");
+  need(postInstallBody.includes("stage postinstall:"), "POSTINSTALL must log its stages");
+  need(postInstallBody.includes("--check-admin-retry exit"), "POSTINSTALL must log the runtime trust exit code");
+  need(
+    installBody.includes("CCS_GET_FILE_ATTRS") && installBody.includes("?e") && installBody.includes("Pop $1"),
+    "missing-target checks must capture GetLastError in the same System call (?e)",
+  );
+  need(!code.includes("kernel32::GetLastError()"), "hooks must not read GetLastError in a separate System call");
+  need(
+    installBody.includes("*$R5(i .r1, i, i, i, i, i, i, i, i, i, i .r2)"),
+    "handle metadata must read nNumberOfLinks at BY_HANDLE_FILE_INFORMATION offset 40",
+  );
+  const validateExistingIdx = code.indexOf("!macro CCS_VALIDATE_EXISTING_INSTALL");
+  need(validateExistingIdx >= 0, "hooks.nsh lacks CCS_VALIDATE_EXISTING_INSTALL");
+  const findWixIdx = code.indexOf("Call FindWixInstall", validateExistingIdx);
+  const wixCheckIdx = code.indexOf('$WixSearchResult != ""', validateExistingIdx);
+  need(
+    findWixIdx >= 0 && wixCheckIdx > findWixIdx,
+    "existing-install validation must run FindWixInstall before checking $WixSearchResult",
+  );
+  const multiuserInitIdx = templateCode.indexOf("!insertmacro MULTIUSER_INIT");
+  const onInitHookIdx = templateCode.indexOf("!insertmacro NSIS_HOOK_ONINIT");
+  need(
+    onInitHookIdx > multiuserInitIdx && multiuserInitIdx >= 0,
+    "installer.nsi must validate existing installs in .onInit after MULTIUSER_INIT",
+  );
+  need(code.includes("!macro NSIS_HOOK_ONINIT"), "hooks.nsh lacks NSIS_HOOK_ONINIT");
+  const fixtureSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
+  need(fixtureSource.includes("function runInstaller"), "fixture must run the installer through the stage-capturing helper");
+  need(fixtureSource.includes("installer stages"), "fixture must report installer stage logs on failure");
 
   // Hooks: switch off Tauri's bundled delete block for all modes and guard registry cleanup by UpdateMode.
   const pre = at("!macro NSIS_HOOK_PREUNINSTALL");
@@ -257,6 +299,41 @@ function put(path, text) {
 function run(program, args, label, timeout = 180000) {
   const result = spawnSync(program, args, { encoding: "utf8", timeout, windowsHide: true });
   need(result.status === 0, `${label} failed (status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}): ${result.stdout ?? ""}${result.stderr ?? ""}`);
+}
+
+// The installer appends stage lines to cleancodeshit-installer-stages.log under
+// $TEMP. Capture them around every installer run so a nonzero exit names the
+// exact preflight or post-install stage that stopped the install.
+const STAGE_LOG_NAME = "cleancodeshit-installer-stages.log";
+function stageLogCandidates() {
+  const dirs = [process.env.TEMP, process.env.TMP, process.env.RUNNER_TEMP].filter(Boolean);
+  return [...new Set(dirs)].map((dir) => join(dir, STAGE_LOG_NAME));
+}
+function clearStageLogs() {
+  for (const path of stageLogCandidates()) {
+    try { unlinkSync(path); } catch { /* absent is fine */ }
+  }
+}
+function readStageLog() {
+  for (const path of stageLogCandidates()) {
+    if (existsSync(path)) return readFileSync(path, "utf8");
+  }
+  return "";
+}
+function execInstaller(installer, args, label, timeout = 180000) {
+  clearStageLogs();
+  const result = spawnSync(installer, args, { encoding: "utf8", timeout, windowsHide: true });
+  const stages = readStageLog();
+  if (stages) console.log(`installer stages (${label}):\n${stages.trimEnd()}`);
+  return { result, stages };
+}
+function runInstaller(installer, args, label, timeout = 180000) {
+  const { result, stages } = execInstaller(installer, args, label, timeout);
+  need(
+    result.status === 0,
+    `${label} failed (status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}); installer stages:\n${stages || "(no installer stage log captured)"}`,
+  );
+  return result;
 }
 
 function regExists(key) {
@@ -407,7 +484,7 @@ function verifyFixture(installer) {
 
   function scenario(name, flags, { seedOptions, expectRegistryKept = true, checkRetryDisabled = false } = {}) {
     removeTree(installDir);
-    run(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], `${name}: install`);
+    runInstaller(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], `${name}: install`);
     const exe = join(installDir, "cleancodeshit-desktop.exe");
     const elevateExe = join(installDir, "ccs-elevate.exe");
     need(existsSync(exe) && existsSync(elevateExe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install all binaries`);
@@ -468,13 +545,10 @@ function verifyFixture(installer) {
     const junctionSink = join(base, "pm-junction-sink");
     mkdirSync(junctionSink, { recursive: true });
     symlinkSync(junctionSink, perMachineDir, "junction");
-    const blockedInstall = spawnSync(installer, ["/S", "/NS", "/AllUsers"], {
-      encoding: "utf8",
-      windowsHide: true,
-    });
+    const { result: blockedInstall, stages: blockedStages } = execInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: junction-blocked install");
     need(
       blockedInstall.status !== 0,
-      `per-machine: installer unexpectedly succeeded over pre-planted junction (${blockedInstall.status})`,
+      `per-machine: installer unexpectedly succeeded over pre-planted junction (${blockedInstall.status}); installer stages:\n${blockedStages || "(no installer stage log captured)"}`,
     );
     need(
       !existsSync(join(junctionSink, "cleancodeshit-desktop.exe"))
@@ -487,7 +561,7 @@ function verifyFixture(installer) {
     removeTree(junctionSink);
 
     // Fresh per-machine install in Program Files.
-    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh install");
+    runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh install");
     const pmExe = join(perMachineDir, "cleancodeshit-desktop.exe");
     const pmElevateExe = join(perMachineDir, "ccs-elevate.exe");
     const pmUninstallExe = join(perMachineDir, "uninstall.exe");
@@ -521,21 +595,15 @@ function verifyFixture(installer) {
     );
     verifyCheckAdminRetry(pmExe, false, "per-machine unsafe ACL refuses retry");
 
-    const refusedSilent = spawnSync(installer, ["/S", "/NS", "/AllUsers"], {
-      encoding: "utf8",
-      windowsHide: true,
-    });
+    const { result: refusedSilent, stages: refusedSilentStages } = execInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: silent install over untrusted tree");
     need(
       refusedSilent.status !== 0,
-      `per-machine: silent installer migrated/accepted untrusted tree (${refusedSilent.status})`,
+      `per-machine: silent installer migrated/accepted untrusted tree (${refusedSilent.status}); installer stages:\n${refusedSilentStages || "(no installer stage log captured)"}`,
     );
-    const refusedPassive = spawnSync(installer, ["/P", "/NS", "/AllUsers"], {
-      encoding: "utf8",
-      windowsHide: true,
-    });
+    const { result: refusedPassive, stages: refusedPassiveStages } = execInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: passive install over untrusted tree");
     need(
       refusedPassive.status !== 0,
-      `per-machine: passive installer executed/accepted untrusted tree (${refusedPassive.status})`,
+      `per-machine: passive installer executed/accepted untrusted tree (${refusedPassive.status}); installer stages:\n${refusedPassiveStages || "(no installer stage log captured)"}`,
     );
     verifyCheckAdminRetry(pmExe, false, "per-machine untrusted tree remained untouched after refusal");
 
@@ -544,7 +612,7 @@ function verifyFixture(installer) {
     // trusted passive reinstall (/P) and trusted silent upgrade (/S).
     removeTree(perMachineDir);
     spawnSync("reg.exe", ["delete", HKLM_REG_KEY, "/f"], { windowsHide: true });
-    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh reinstall after untrusted refusal");
+    runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh reinstall after untrusted refusal");
     verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
 
     const hklmUninstallKey = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
@@ -559,13 +627,10 @@ function verifyFixture(installer) {
       ["add", hklmUninstallKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `cmd.exe /c echo pwned>"${decoyMarker}"`, "/f"],
       "per-machine: poison UninstallString for maintenance refusal test",
     );
-    const refusedSpoofedPassive = spawnSync(installer, ["/P", "/NS", "/AllUsers"], {
-      encoding: "utf8",
-      windowsHide: true,
-    });
+    const { result: refusedSpoofedPassive, stages: refusedSpoofedStages } = execInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: passive maintenance with spoofed UninstallString");
     need(
       refusedSpoofedPassive.status !== 0 && !existsSync(decoyMarker),
-      "per-machine: passive maintenance executed spoofed UninstallString",
+      `per-machine: passive maintenance executed spoofed UninstallString; installer stages:\n${refusedSpoofedStages || "(no installer stage log captured)"}`,
     );
     run(
       "reg.exe",
@@ -573,11 +638,11 @@ function verifyFixture(installer) {
       "per-machine: restore genuine UninstallString",
     );
 
-    run(installer, ["/P", "/NS", "/AllUsers"], "per-machine: trusted passive maintenance reinstall (/P)");
+    runInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: trusted passive maintenance reinstall (/P)");
     verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
     verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS after passive maintenance");
 
-    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: trusted silent upgrade (/S)");
+    runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: trusted silent upgrade (/S)");
     verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
     verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS after silent upgrade");
 

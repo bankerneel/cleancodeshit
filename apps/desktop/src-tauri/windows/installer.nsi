@@ -380,6 +380,12 @@ Function .onInit
     !insertmacro MULTIUSER_INIT
   !endif
 
+  ; Validate any existing AllUsers install before pages, sections, or a
+  ; previous uninstaller can touch the install directory (automated modes).
+  !ifmacrodef NSIS_HOOK_ONINIT
+    !insertmacro NSIS_HOOK_ONINIT
+  !endif
+
   ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
   ; silent, passive and update
   !if "${ALLOWDOWNGRADES}" == "false"

@@ -33,6 +33,11 @@
 ; 1 when the interactive checkbox or /DELETEAPPDATA requested installer cleanup.
 Var CCSDeleteRegistryRequested
 
+; File handle scratch for stage diagnostics. Stage lines go to the install
+; log window and are appended to a log file under $TEMP (never $INSTDIR, so
+; diagnostics write nothing into the install tree before trust checks pass).
+Var CCSLogHandle
+
 !macro CCS_ASSERT_LOCAL_ATTR TARGET_PATH EXPECT_DIR
 !macroend
 
@@ -47,7 +52,32 @@ Var CCSDeleteRegistryRequested
   StrCpy ${HANDLE_REG} 0
 !macroend
 
+; Appends one stage line to DetailPrint output and to the $TEMP stage log.
+; Best effort only: a failed log open never changes the install outcome, and
+; the farthest stage line reached names the failing assertion.
+!macro CCS_LOG_STAGE STAGE_TEXT
+  DetailPrint "${STAGE_TEXT}"
+  ClearErrors
+  FileOpen $CCSLogHandle "$TEMP\cleancodeshit-installer-stages.log" a
+  ${IfNot} ${Errors}
+    FileSeek $CCSLogHandle 0 END
+    FileWrite $CCSLogHandle "${STAGE_TEXT}$\r$\n"
+    FileClose $CCSLogHandle
+  ${EndIf}
+!macroend
+
+; GetFileAttributesW with the Win32 error captured in the same System call
+; (`?e` option pushes GetLastError onto the stack at procedure end), instead
+; of a separate GetLastError call whose result earlier NSIS activity may have
+; overwritten. Leaves attributes in $0 and the Win32 error in $1.
+!macro CCS_GET_FILE_ATTRS TARGET_PATH
+  StrCpy $R0 "${TARGET_PATH}"
+  System::Call "kernel32::GetFileAttributesW(w R0) i .r0 ?e"
+  Pop $1
+!macroend
+
 !macro CCS_FAIL FAIL_MODE MSG
+  !insertmacro CCS_LOG_STAGE "stage failed: ${MSG}"
   !insertmacro CCS_CLOSE_HANDLE $R1
   !if "${FAIL_MODE}" == "page"
     DetailPrint "${MSG}"
@@ -103,6 +133,8 @@ Var CCSDeleteRegistryRequested
   ${EndIf}
   System::Call "kernel32::GetFileInformationByHandle(p R1, p R5) i .r0"
   ${If} $0 <> 0
+    ; BY_HANDLE_FILE_INFORMATION dwords: 0 attributes, 1-2 creation, 3-4 last
+    ; access, 5-6 last write, 7 volume serial, 8-9 file size, 10 link count.
     System::Call "*$R5(i .r1, i, i, i, i, i, i, i, i, i, i .r2)"
   ${EndIf}
   System::Free $R5
@@ -364,10 +396,12 @@ Var CCSDeleteRegistryRequested
   !insertmacro CCS_CLOSE_HANDLE $R1
 
   !insertmacro CCS_VALIDATE_PREEXISTING_SUBTREE "$INSTDIR" 1 "${FAIL_MODE}"
-  StrCpy $R0 "$INSTDIR\licenses"
-  System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+  !insertmacro CCS_GET_FILE_ATTRS "$INSTDIR\licenses"
   ${If} $0 <> -1
     !insertmacro CCS_VALIDATE_PREEXISTING_SUBTREE "$INSTDIR\licenses" 0 "${FAIL_MODE}"
+  ${ElseIf} $1 <> 2
+  ${AndIf} $1 <> 3
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Inaccessible licenses directory in AllUsers target."
   ${EndIf}
 !macroend
 
@@ -443,8 +477,12 @@ Var CCSDeleteRegistryRequested
 !macroend
 
 !macro CCS_ENSURE_AND_HARDEN_DIR DIR_PATH
-  StrCpy $R0 "${DIR_PATH}"
-  System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+  !insertmacro CCS_GET_FILE_ATTRS "${DIR_PATH}"
+  ${If} $0 = -1
+  ${AndIf} $1 <> 2
+  ${AndIf} $1 <> 3
+    Abort "Refusing inaccessible AllUsers directory."
+  ${EndIf}
   ${If} $0 = -1
     !insertmacro CCS_CREATE_PROTECTED_DIR "${DIR_PATH}"
   ${Else}
@@ -453,54 +491,92 @@ Var CCSDeleteRegistryRequested
 !macroend
 
 !macro CCS_HARDEN_IF_PRESENT FILE_PATH
-  StrCpy $R0 "${FILE_PATH}"
-  System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+  !insertmacro CCS_GET_FILE_ATTRS "${FILE_PATH}"
   ${If} $0 <> -1
     !insertmacro CCS_HARDEN_VERIFIED_HANDLE "${FILE_PATH}" 0
+  ${ElseIf} $1 <> 2
+  ${AndIf} $1 <> 3
+    Abort "Refusing inaccessible AllUsers file."
   ${EndIf}
 !macroend
 
-; Runs inside `Page custom CCS_PageReinstall CCS_PageLeaveReinstall` BEFORE stock
-; maintenance can display or run `ExecWait '$UninstallCommand'` / `Delete` / `RMDir`.
-!macro NSIS_HOOK_PREMAINTENANCE
+; Validates a preexisting AllUsers install before anything may touch the
+; install directory or run a previous uninstaller. Called from
+; `NSIS_HOOK_PREMAINTENANCE` (before stock `PageReinstall` can display or run
+; `ExecWait '$UninstallCommand'` / `Delete` / `RMDir`) and from
+; `NSIS_HOOK_ONINIT` for automated silent/passive/update runs, where page
+; functions must not be the only line of defense. A preexisting tree that is
+; not already fully trusted (protected DACL, trusted owner, no non-admin
+; writable ACEs, no reparse points) is refused deterministically; ACLs are
+; never reset or repaired in place during an upgrade.
+!macro CCS_VALIDATE_EXISTING_INSTALL FAIL_MODE
   ${If} $MultiUser.InstallMode == "AllUsers"
+    !insertmacro CCS_LOG_STAGE "stage validate-existing: start"
+    ; FindWixInstall must run first: the stock reinstall page only calls it
+    ; inside PageReinstall, after this hook on first entry, so checking
+    ; $WixSearchResult without searching would never see a WiX install.
+    Call FindWixInstall
     ${If} $WixSearchResult != ""
-      !insertmacro CCS_FAIL "page" "Refusing unverified prior WiX uninstaller execution in AllUsers mode."
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unverified prior WiX uninstaller execution in AllUsers mode."
     ${EndIf}
 
     ReadRegStr $ExistingUninstallKeyValue SHCTX "${UNINSTKEY}" ""
     ReadRegStr $ExistingUninstallString SHCTX "${UNINSTKEY}" "UninstallString"
     ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
 
-    StrCpy $R0 "$PROGRAMFILES64\${PRODUCTNAME}"
-    System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+    !insertmacro CCS_GET_FILE_ATTRS "$PROGRAMFILES64\${PRODUCTNAME}"
+    StrCpy $R9 $0
 
     ${If} "$ExistingUninstallKeyValue$ExistingUninstallString$PreviousInstallDir" != ""
-    ${OrIf} $0 <> -1
+    ${OrIf} $R9 <> -1
       ${If} $INSTDIR != "$PROGRAMFILES64\${PRODUCTNAME}"
-        !insertmacro CCS_FAIL "page" "Refusing AllUsers maintenance outside Program Files."
+        !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing AllUsers maintenance outside Program Files."
       ${EndIf}
       ${If} $PreviousInstallDir != ""
       ${AndIf} $PreviousInstallDir != "$PROGRAMFILES64\${PRODUCTNAME}"
-        !insertmacro CCS_FAIL "page" "Refusing tampered prior AllUsers install location."
+        !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing tampered prior AllUsers install location."
       ${EndIf}
       ${If} $ExistingUninstallString != ""
       ${AndIf} $ExistingUninstallString != "$\"$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe$\""
       ${AndIf} $ExistingUninstallString != "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe"
-        !insertmacro CCS_FAIL "page" "Refusing untrusted prior AllUsers uninstaller command."
+        !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing untrusted prior AllUsers uninstaller command."
       ${EndIf}
 
-      !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "page"
+      !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "${FAIL_MODE}"
+      !insertmacro CCS_LOG_STAGE "stage validate-existing: ancestors validated"
       ${If} $ExistingUninstallString != ""
-        !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" 0x00020080 0 "page"
-        !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "page"
+        !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" 0x00020080 0 "${FAIL_MODE}"
+        !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
         !insertmacro CCS_CLOSE_HANDLE $R1
       ${EndIf}
-      StrCpy $R0 "$INSTDIR"
-      System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+      !insertmacro CCS_GET_FILE_ATTRS "$INSTDIR"
       ${If} $0 <> -1
-        !insertmacro CCS_VALIDATE_EXISTING_TREE "page"
+        !insertmacro CCS_VALIDATE_EXISTING_TREE "${FAIL_MODE}"
+      ${ElseIf} $1 <> 2
+      ${AndIf} $1 <> 3
+        !insertmacro CCS_FAIL "${FAIL_MODE}" "Inaccessible AllUsers install directory during maintenance validation."
       ${EndIf}
+      !insertmacro CCS_LOG_STAGE "stage validate-existing: existing tree validated"
+    ${EndIf}
+    !insertmacro CCS_LOG_STAGE "stage validate-existing: done"
+  ${EndIf}
+!macroend
+
+; Runs inside `Page custom CCS_PageReinstall CCS_PageLeaveReinstall` BEFORE stock
+; maintenance can display or run `ExecWait '$UninstallCommand'` / `Delete` / `RMDir`.
+!macro NSIS_HOOK_PREMAINTENANCE
+  !insertmacro CCS_VALIDATE_EXISTING_INSTALL "page"
+!macroend
+
+; Runs in `.onInit` after MULTIUSER_INIT. Automated silent, passive and update
+; runs validate any existing AllUsers install here, before any page, section
+; or previous-uninstaller execution can touch the install directory.
+!macro NSIS_HOOK_ONINIT
+  ${If} $MultiUser.InstallMode == "AllUsers"
+    ${If} ${Silent}
+    ${OrIf} $PassiveMode = 1
+    ${OrIf} $UpdateMode = 1
+      !insertmacro CCS_VALIDATE_EXISTING_INSTALL "section"
     ${EndIf}
   ${EndIf}
 !macroend
@@ -511,28 +587,37 @@ Var CCSDeleteRegistryRequested
 ; closed on any untrusted preexisting directory/file without ACL resets.
 !macro NSIS_HOOK_PREINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"
+    !insertmacro CCS_LOG_STAGE "stage preinstall: start"
     ${If} $INSTDIR == "$PROGRAMFILES64\${PRODUCTNAME}"
       ReadRegStr $R0 SHCTX "${UNINSTKEY}" "MainBinaryName"
       ${If} $R0 != ""
       ${AndIf} $R0 != "${MAINBINARYNAME}.exe"
+        !insertmacro CCS_LOG_STAGE "stage preinstall: unexpected prior MainBinaryName in AllUsers registry"
         Abort "Refusing unexpected prior MainBinaryName in AllUsers registry."
       ${EndIf}
+      !insertmacro CCS_LOG_STAGE "stage preinstall: registry checked, validating drive root and Program Files"
       !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "section"
+      !insertmacro CCS_LOG_STAGE "stage preinstall: ancestors validated"
 
-      StrCpy $R0 "$INSTDIR"
-      System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+      !insertmacro CCS_GET_FILE_ATTRS "$INSTDIR"
       ${If} $0 = -1
-        System::Call "kernel32::GetLastError() i .r0"
-        ${If} $0 <> 2
+        ${If} $1 <> 2
+        ${AndIf} $1 <> 3
+          !insertmacro CCS_LOG_STAGE "stage preinstall: install target inaccessible, Win32 error $1"
           Abort "Refusing inaccessible AllUsers install target."
         ${EndIf}
+        !insertmacro CCS_LOG_STAGE "stage preinstall: install target absent (Win32 error $1), creating protected directory"
         !insertmacro CCS_CREATE_PROTECTED_DIR "$INSTDIR"
+        !insertmacro CCS_LOG_STAGE "stage preinstall: protected install directory created"
       ${Else}
+        !insertmacro CCS_LOG_STAGE "stage preinstall: existing install tree present, validating before writes"
         !insertmacro CCS_VALIDATE_EXISTING_TREE "section"
+        !insertmacro CCS_LOG_STAGE "stage preinstall: existing install tree validated"
       ${EndIf}
 
-      DetailPrint "Validated trusted AllUsers destination $INSTDIR before writes"
+      !insertmacro CCS_LOG_STAGE "stage preinstall: validated trusted AllUsers destination $INSTDIR before writes"
     ${Else}
+      !insertmacro CCS_LOG_STAGE "stage preinstall: install directory is not the Program Files target"
       Abort "Refusing AllUsers install outside $PROGRAMFILES64\${PRODUCTNAME}."
     ${EndIf}
   ${EndIf}
@@ -543,35 +628,51 @@ Var CCSDeleteRegistryRequested
 ; after verifying handle integrity and executes `--check-admin-retry`.
 !macro NSIS_HOOK_POSTINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"
+    !insertmacro CCS_LOG_STAGE "stage postinstall: start"
     ${If} $INSTDIR == "$PROGRAMFILES64\${PRODUCTNAME}"
       ReadRegStr $R0 SHCTX "${UNINSTKEY}" "MainBinaryName"
       ${If} $R0 != ""
       ${AndIf} $R0 != "${MAINBINARYNAME}.exe"
+        !insertmacro CCS_LOG_STAGE "stage postinstall: unexpected prior MainBinaryName in AllUsers registry"
         Abort "Refusing unexpected prior MainBinaryName in AllUsers registry."
       ${EndIf}
       !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "section"
+      !insertmacro CCS_LOG_STAGE "stage postinstall: ancestors validated, hardening install directory"
       !insertmacro CCS_HARDEN_VERIFIED_HANDLE "$INSTDIR" 1
+      !insertmacro CCS_LOG_STAGE "stage postinstall: install directory hardened, hardening ccs-elevate.exe"
       !insertmacro CCS_HARDEN_VERIFIED_HANDLE "$INSTDIR\ccs-elevate.exe" 0
+      !insertmacro CCS_LOG_STAGE "stage postinstall: ccs-elevate.exe hardened, hardening cleancodeshit-desktop.exe"
       !insertmacro CCS_HARDEN_VERIFIED_HANDLE "$INSTDIR\cleancodeshit-desktop.exe" 0
+      !insertmacro CCS_LOG_STAGE "stage postinstall: cleancodeshit-desktop.exe hardened, hardening uninstall.exe"
       !insertmacro CCS_HARDEN_VERIFIED_HANDLE "$INSTDIR\uninstall.exe" 0
+      !insertmacro CCS_LOG_STAGE "stage postinstall: uninstall.exe hardened"
 
-      StrCpy $R0 "$INSTDIR\licenses"
-      System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+      !insertmacro CCS_GET_FILE_ATTRS "$INSTDIR\licenses"
       ${If} $0 <> -1
+        !insertmacro CCS_LOG_STAGE "stage postinstall: hardening licenses directory and files"
         !insertmacro CCS_ENSURE_AND_HARDEN_DIR "$INSTDIR\licenses"
         !insertmacro CCS_HARDEN_IF_PRESENT "$INSTDIR\licenses\cleancodeshit.txt"
         !insertmacro CCS_HARDEN_IF_PRESENT "$INSTDIR\licenses\archivo-black.txt"
         !insertmacro CCS_HARDEN_IF_PRESENT "$INSTDIR\licenses\ibm-plex-mono.txt"
+        !insertmacro CCS_LOG_STAGE "stage postinstall: licenses hardened"
+      ${ElseIf} $1 <> 2
+      ${AndIf} $1 <> 3
+        !insertmacro CCS_LOG_STAGE "stage postinstall: licenses directory inaccessible, Win32 error $1"
+        Abort "Refusing inaccessible AllUsers licenses directory."
       ${EndIf}
 
+      !insertmacro CCS_LOG_STAGE "stage postinstall: running --check-admin-retry"
       nsExec::ExecToStack '"$INSTDIR\cleancodeshit-desktop.exe" --check-admin-retry'
       Pop $0
       Pop $1
+      !insertmacro CCS_LOG_STAGE "stage postinstall: --check-admin-retry exit $0 output $1"
       ${If} $0 != "0"
+        !insertmacro CCS_LOG_STAGE "stage postinstall: runtime helper trust verification failed"
         Abort "Installed AllUsers binaries failed runtime helper trust verification."
       ${EndIf}
-      DetailPrint "Verified handle-hardened AllUsers install and helper trust in $INSTDIR"
+      !insertmacro CCS_LOG_STAGE "stage postinstall: verified handle-hardened AllUsers install and helper trust in $INSTDIR"
     ${Else}
+      !insertmacro CCS_LOG_STAGE "stage postinstall: install directory is not the Program Files target"
       Abort "Refusing AllUsers hardening outside $PROGRAMFILES64\${PRODUCTNAME}."
     ${EndIf}
   ${EndIf}
