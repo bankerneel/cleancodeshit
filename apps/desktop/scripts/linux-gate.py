@@ -199,35 +199,37 @@ def no_scroll_comparison(session, logs):
     if not log.exists():
         return []
     lines = ["#### Diagnostic: default compositing, no scroll during scan (not gated)", ""]
-    try:
-        text = log.read_text(errors="replace").splitlines()
-        gate = json.loads(next(line[len(GATE_PREFIX):] for line in text if line.startswith(GATE_PREFIX)))
-        process = json.loads(next(line[len(PROCESS_PREFIX):] for line in text if line.startswith(PROCESS_PREFIX)))
-        if not isinstance(gate, dict) or not isinstance(process, dict):
-            raise ValueError("diagnostic report is not an object")
-        if gate.get("scenario") != "no-scroll" or gate.get("no_scroll") is not True:
-            raise ValueError("diagnostic report is not labelled no-scroll")
-    except (OSError, ValueError, StopIteration):
+    report = _no_scroll_data(session, logs)
+    if report is None:
         lines.append("The no-scroll diagnostic run did not produce a valid no-scroll report.")
         return lines
-    rss = process.get("scan_peak_rss_bytes")
-    peak = (f"{rss / 2**20:.2f} MiB" if isinstance(rss, (int, float)) and not isinstance(rss, bool)
-            and math.isfinite(rss) and rss >= 0 else "Unavailable")
-    verified = gate.get("entries") == 10_000 and gate.get("scrolled_during_scan") is False and not gate.get("error")
+
+    def metric(value):
+        return "Unavailable" if value is None else str(value)
+
+    def mib(value, digits):
+        value = _measurement(value)
+        return "Unavailable" if value is None else f"{value / 2**20:.{digits}f}"
+
+    verified = report["entries"] == 10_000 and report["scrolled_during_scan"] is False
     lines += ["| Phase | Frame intervals | p50 (ms) | p95 (ms) | Main thread p50 (ms) | Main thread p95 (ms) |",
               "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for name, key in (("Idle", "idle"), ("Scan (no scroll)", "scan_no_scroll")):
-        m = gate.get(key) or {}
-        lines.append(f"| {name} | {m.get('frames', 'Missing')} | {m.get('p50_ms', 'Missing')} | {m.get('p95_ms', 'Missing')} "
-                     f"| {m.get('main_p50_ms', 'Missing')} | {m.get('main_p95_ms', 'Missing')} |")
+        section = report["frames"][key]
+        values = (metric(section[field]) for field in ("frames", "p50_ms", "p95_ms", "main_p50_ms", "main_p95_ms"))
+        lines.append(f"| {name} | " + " | ".join(values) + " |")
+    peak = mib(report["peak_sampled_scan_rss_bytes"], 2)
+    if peak != "Unavailable":
+        peak += " MiB"
+    idle = report["idle"]
     lines += ["",
-              f"Scenario: {gate.get('scenario')}. Entries: {gate.get('entries')}. "
-              f"Initial scan scrollTop (px): {gate.get('scan_initial_scroll_top_px')}. "
-              f"Max scrollTop change during scan (px): {gate.get('scan_max_scroll_top_delta_px')}. "
-              f"Scrolled during scan: {gate.get('scrolled_during_scan')}.",
+              f"Scenario: {report['scenario']}. Entries: {metric(report['entries'])}. "
+              f"Initial scan scrollTop (px): {metric(report['scan_initial_scroll_top_px'])}. "
+              f"Max scrollTop change during scan (px): {metric(report['scan_max_scroll_top_delta_px'])}. "
+              f"Scrolled during scan: {metric(report['scrolled_during_scan'])}.",
               f"Scroll verification {'passed' if verified else 'did not pass'}. "
               f"Peak sampled app tree RSS {peak}. "
-              f"Idle app tree CPU: {process.get('idle_cpu_percent')}. Idle sample (s): {process.get('idle_seconds')}.",
+              f"Idle app tree CPU (%): {metric(idle['cpu_percent'])}. Idle sample (s): {metric(idle['seconds'])}.",
               "This run keeps default compositing (WEBKIT_DISABLE_COMPOSITING_MODE is not set for it) and holds the "
               "virtual list scroll position fixed, so its scan covers scan updates without scroll-driven row changes. "
               "Treat this as a paired measurement with the performance run only when the same installed app binary, "
@@ -235,18 +237,11 @@ def no_scroll_comparison(session, logs):
               "It is evidence only and does not change the gate.",
               "", "App tree memory for the no-scroll run:", "",
               "| Moment | Process | RSS (MiB) | PSS (MiB) |", "| --- | --- | ---: | ---: |"]
-    for label, key in (("Idle end", "idle_end_processes"), ("Scan end", "scan_end_processes")):
-        for row in process.get(key) or []:
-            if isinstance(row, dict):
-                rss_bytes = row.get("rss_bytes")
-                rss_mib = (rss_bytes / 2**20 if isinstance(rss_bytes, (int, float)) and not isinstance(rss_bytes, bool)
-                           and math.isfinite(rss_bytes) and rss_bytes >= 0 else 0.0)
-                pss = row.get("pss_bytes")
-                pss_mib = (f"{pss / 2**20:.1f}" if isinstance(pss, (int, float)) and not isinstance(pss, bool)
-                           and math.isfinite(pss) and pss >= 0 else "Unavailable")
-                lines.append(f"| {label} | {row.get('name')} | {rss_mib:.1f} | {pss_mib} |")
-    if gate.get("error"):
-        lines += ["", f"No-scroll diagnostic error: {gate.get('error')}"]
+    for label, key in (("Idle end", "idle_end"), ("Scan end", "scan_end")):
+        for row in report[key]["processes"] or []:
+            lines.append(f"| {label} | {metric(row['name'])} | {mib(row['rss_bytes'], 1)} | {mib(row['pss_bytes'], 1)} |")
+    if report["error"]:
+        lines += ["", f"No-scroll diagnostic error: {report['error']}"]
     lines.append("")
     return lines
 

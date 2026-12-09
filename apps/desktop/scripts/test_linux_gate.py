@@ -294,6 +294,26 @@ class SummarizeTest(unittest.TestCase):
             self.assertEqual(data["diagnostic_no_scroll"]["scan_max_scroll_top_delta_px"], 132.0)
             self.assertIn("scrolled during", data["diagnostic_no_scroll"]["error"])
 
+    def test_no_scroll_diagnostic_separates_scroll_check_from_late_error(self):
+        with tempfile.TemporaryDirectory() as logs:
+            self.write_log(logs, "performance", performance_report(), process_report())
+            self.write_log(logs, "reduced", reduced_report())
+            diagnostic = no_scroll_report()
+            diagnostic["error"] = "Follow-up assertion failed."
+            process = process_report()
+            process["idle_cpu_percent"] = None
+            process["scan_end_processes"] = [{"name": "webview", "rss_bytes": None, "pss_bytes": None}]
+            self.write_log(logs, "no-scroll", diagnostic, process)
+
+            result = self.run_summarize(logs)
+
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            summary = Path(logs, "x11-summary.md").read_text(encoding="utf-8")
+            self.assertIn("Scroll verification passed", summary)
+            self.assertIn("No-scroll diagnostic error: Follow-up assertion failed.", summary)
+            self.assertIn("Idle app tree CPU (%): Unavailable", summary)
+            self.assertIn("| Scan end | webview | Unavailable | Unavailable |", summary)
+
     def test_summary_rejects_invalid_numeric_measurements(self):
         summary_data = runpy.run_path(str(HARNESS))["summary_data"]
         with tempfile.TemporaryDirectory() as logs:

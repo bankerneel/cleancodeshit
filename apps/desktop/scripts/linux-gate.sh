@@ -93,6 +93,7 @@ launch_gate() (
 ) > "$logs/$session-$1.log" 2>&1
 
 status=0
+rm -f -- "$logs/$session-no-scroll.log"
 launch_gate performance true || status=1
 launch_gate reduced false || status=1
 launch_gate cpu-raster true || printf 'The diagnostic cpu-raster run did not finish and does not affect the gate.
