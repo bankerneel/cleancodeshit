@@ -500,6 +500,34 @@ test("mergeElevatedIntoResult handles refused, failed, not_attempted, and outcom
     item_id: "cargo", path: "x", status: "not_attempted", logical_bytes: null, estimated_reclaimed_bytes: null,
     refusal_reason: null, failure_code: null,
   }), "Stopped before this entry.");
+  assert.equal(entryOutcomeBadge({
+    item_id: "cargo", path: "x", status: "pending", logical_bytes: null, estimated_reclaimed_bytes: null,
+    refusal_reason: null, failure_code: null,
+  }), "Pending");
+  assert.match(entryOutcomeDetail({
+    item_id: "cargo", path: "x", status: "pending", logical_bytes: null, estimated_reclaimed_bytes: null,
+    refusal_reason: null, failure_code: null,
+  }) ?? "", /not confirmed gone yet/);
+
+  const pendingReport: RetryElevatedReport = {
+    ...partial,
+    entries: [
+      partial.entries[0],
+      {
+        item_id: "cargo",
+        path: "C:\\Users\\alice\\.cargo\\registry\\held.dat",
+        status: "pending",
+        logical_bytes: null,
+        estimated_reclaimed_bytes: null,
+        refusal_reason: "deletion is applied but the name is not confirmed gone yet; rescan to verify",
+        failure_code: null,
+      },
+    ],
+  };
+  const mergedPending = mergeElevatedIntoResult(baseSummary, pendingReport, preview());
+  assert.equal(mergedPending.freedBytes, 5 * KiB, "a pending entry frees nothing");
+  assert.equal(mergedPending.needsAdmin.heldBytes, 2 * KiB, "a pending entry stays held");
+  assert.match(mergedPending.needsAdmin.sentence, /1 removed, 1 left in place/);
   assert.equal(formatEntrySize({ estimated_bytes: 0, logical_bytes: 512 }), "512 B logical");
   assert.equal(reportSummaryHeading(partial), "Removed 1 of 2 entries (4 KiB)");
 });

@@ -343,10 +343,28 @@ fn send_expired_remaining(
     pre_refused: &mut [Option<EntryStatus>],
     start: usize,
 ) -> HelperResult<()> {
-    for (rem_idx, slot) in pre_refused.iter_mut().enumerate().skip(start) {
-        let rem_outcome = slot.take().unwrap_or(EntryStatus::Refused {
+    send_remaining_with_default(
+        channel,
+        pre_refused,
+        start,
+        EntryStatus::Refused {
             reason: Refusal::Consent,
-        });
+        },
+    )
+}
+
+/// Send exact outcomes for every entry from `start` on: pre-refused entries
+/// keep their refusal, the rest get `default` (consent refusal on expiry,
+/// not-attempted on cancellation). Used so a cancel or deadline after the
+/// helper started never leaves the launcher to guess at unreported entries.
+fn send_remaining_with_default(
+    channel: &transport::PipeChannel,
+    pre_refused: &mut [Option<EntryStatus>],
+    start: usize,
+    default: EntryStatus,
+) -> HelperResult<()> {
+    for (rem_idx, slot) in pre_refused.iter_mut().enumerate().skip(start) {
+        let rem_outcome = slot.take().unwrap_or_else(|| default.clone());
         let rem_idx_u32 = u32::try_from(rem_idx).unwrap_or(u32::MAX);
         if !channel.send(&Message::Entry {
             index: rem_idx_u32,
@@ -378,7 +396,15 @@ where
     for (index, target) in manifest.targets.iter().enumerate() {
         match channel.poll_stop() {
             PollStop::Continue => {}
-            PollStop::Cancelled | PollStop::ChannelLost => return Err(HelperError::Cancelled),
+            // Nothing has been deleted yet, but say so in protocol terms
+            // instead of leaving the launcher to time out into unknown.
+            PollStop::Cancelled => {
+                let _ = channel.send(&Message::Refused {
+                    reason: Refusal::Cancelled,
+                });
+                return Err(HelperError::Cancelled);
+            }
+            PollStop::ChannelLost => return Err(HelperError::Cancelled),
         }
         match validate_one(home, target, client_token) {
             Ok((_logical_bytes, estimated_reclaimed)) => {
@@ -450,6 +476,12 @@ where
                 PollStop::Continue => {}
                 PollStop::Cancelled => {
                     cancelled = true;
+                    send_remaining_with_default(
+                        channel,
+                        &mut pre_refused,
+                        index,
+                        EntryStatus::NotAttempted,
+                    )?;
                     break;
                 }
                 PollStop::ChannelLost => return Err(HelperError::Cancelled),
@@ -460,6 +492,12 @@ where
                 break;
             }
             match delete_one(home, target, client_token, &stop_check, &expired_check) {
+                Ok(removed) if removed.pending => {
+                    // Disposition applied, name not yet confirmed gone: never
+                    // report this entry (or the batch) as removed.
+                    all_removed = false;
+                    EntryStatus::Pending
+                }
                 Ok(removed) => EntryStatus::Removed {
                     logical_bytes: removed.logical_bytes,
                     estimated_reclaimed_bytes: removed.freed_bytes,
@@ -471,6 +509,12 @@ where
                 }
                 Err(FsError::Cancelled) => {
                     cancelled = true;
+                    send_remaining_with_default(
+                        channel,
+                        &mut pre_refused,
+                        index,
+                        EntryStatus::NotAttempted,
+                    )?;
                     break;
                 }
                 Err(error) => {
@@ -485,6 +529,16 @@ where
             outcome,
         }) {
             return Err(HelperError::Cancelled);
+        }
+    }
+    // Final deadline and cancel recheck: entries already reported keep their
+    // exact outcomes, but a deadline or cancel that landed during the last
+    // entry must not let this helper exit as a clean success.
+    if !expired && !cancelled {
+        if expired_check() {
+            expired = true;
+        } else if matches!(channel.poll_stop(), PollStop::Cancelled) {
+            cancelled = true;
         }
     }
     let _ = channel.send(&Message::Finished);

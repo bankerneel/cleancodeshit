@@ -576,3 +576,46 @@ fn deadline_expiry_is_asked_before_disposition_and_delete_pending_is_refused() {
         "{pending_error:?}"
     );
 }
+
+#[test]
+fn applied_disposition_with_name_still_listed_is_pending_not_removed() {
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+
+    let (_temp, home) = fixture();
+    let held_path = home.join("held.bin");
+    fs::write(&held_path, [5u8; 4096]).unwrap();
+
+    let handle = pin(&home);
+    let metadata = inspect(&handle, "held.bin");
+    let name = super::filename(OsStr::new("held.bin")).unwrap();
+
+    // A reader that shares delete access keeps the name listed after the
+    // disposition is applied, until the reader itself closes.
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE | FILE_SHARE_DELETE)
+        .open(&held_path)
+        .expect("open reader sharing delete access");
+
+    let removed = handle
+        .root()
+        .dispose_entry_with_sizes(
+            &name,
+            metadata.identity,
+            Some(metadata.kind),
+            true,
+            true,
+            super::DisposeGuards {
+                stop: &never,
+                expired: &never,
+            },
+        )
+        .expect("the applied disposition is reported, not refused");
+
+    assert!(removed.pending, "{removed:?}");
+    assert_eq!(removed.freed_bytes, None, "nothing is freed while pending");
+    assert!(held_path.exists(), "the name stays listed while held");
+
+    drop(reader);
+    assert!(!held_path.exists(), "the name goes once the reader closes");
+}

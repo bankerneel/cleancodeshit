@@ -315,6 +315,10 @@ fn per_user_install_refuses_retry_and_formats_quoted_powershell_commands() {
             true,
             "C:\\Users\\alice\\AppData\\Local\\\"dquote\"\\\u{201C}curl\u{201D}\\$(calc);&[1]*?.txt",
         ),
+        (
+            true,
+            "C:\\Users\\alice smith\\my cache\\locked [1] $dollar `tick`.bin",
+        ),
         (false, r"C:\Users\alice\AppData\Local\unreviewed-dir"),
         (true, "bad\nline"),
         (true, "bad\u{2028}sep"),
@@ -326,7 +330,8 @@ fn per_user_install_refuses_retry_and_formats_quoted_powershell_commands() {
         concat!(
             "Remove-Item -LiteralPath 'C:\\Users\\alice\\AppData\\Local\\temp''s\\locked.dat'\n",
             "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\\u{2018}\u{2018}q1\u{2019}\u{2019}\u{201A}\u{201A}q2\u{201B}\u{201B}\\crate.crate'\n",
-            "Remove-Item -LiteralPath 'C:\\Users\\alice\\AppData\\Local\\\"dquote\"\\\u{201C}curl\u{201D}\\$(calc);&[1]*?.txt'"
+            "Remove-Item -LiteralPath 'C:\\Users\\alice\\AppData\\Local\\\"dquote\"\\\u{201C}curl\u{201D}\\$(calc);&[1]*?.txt'\n",
+            "Remove-Item -LiteralPath 'C:\\Users\\alice smith\\my cache\\locked [1] $dollar `tick`.bin'"
         )
     );
     assert!(!command.contains("unreviewed-dir"));
@@ -380,6 +385,8 @@ fn powershell_parser_only_verifies_delimiters_without_execution() {
         "C:\\Users\\alice\\quote\"and\u{201C}curl\u{201D}\u{201E}\\;Invoke-Expression.txt",
         "C:\\Users\\alice\\`tick\\$(Remove-Item C:\\)\\&calc|[a-z]*?.log",
         "C:\\Users\\alice\\ümlaut\\äöü\\nested.bin",
+        r"C:\Users\alice smith\my cache\locked [1].bin",
+        "C:\\Users\\alice\\a'b\u{2019}c\\$dollar `tick` [x]*?.log",
     ];
     let script = format_powershell_remove_entries(
         adversarial_paths
@@ -402,8 +409,8 @@ fn powershell_parser_only_verifies_delimiters_without_execution() {
             throw "Parse errors: $($errors | ForEach-Object { $_.Message })"
         }
         $stmts = $ast.EndBlock.Statements
-        if ($stmts.Count -ne 5) {
-            throw "Expected 5 statements, got $($stmts.Count)"
+        if ($stmts.Count -ne 7) {
+            throw "Expected 7 statements, got $($stmts.Count)"
         }
         foreach ($stmt in $stmts) {
             if ($stmt.PipelineElements.Count -ne 1) {
@@ -581,5 +588,46 @@ fn cross_account_refusal_keeps_resealed_manual_commands_until_expired() {
                 remaining_secs: 1800,
             }),
         }
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn pending_entry_is_not_counted_as_removed_or_complete() {
+    let report = ElevatedReport {
+        finished: true,
+        entries: vec![
+            ccs_core::elevated_delete::EntryReport {
+                item_id: "bun".to_owned(),
+                components: [".bun", "install", "cache", "held.bin"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                status: EntryStatus::Pending,
+            },
+            ccs_core::elevated_delete::EntryReport {
+                item_id: "bun".to_owned(),
+                components: [".bun", "install", "cache", "gone.bin"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                status: EntryStatus::Removed {
+                    logical_bytes: 10,
+                    estimated_reclaimed_bytes: Some(4096),
+                },
+            },
+        ],
+    };
+    let mapped = map_windows_report(&report);
+    assert_eq!(mapped.status, RetryOutcomeKind::Partial);
+    assert_eq!(mapped.removed_count, 1);
+    assert_eq!(mapped.estimated_reclaimed_bytes, 4096);
+    let pending = &mapped.entries[0];
+    assert_eq!(pending.status, RetryEntryStatus::Pending);
+    assert_eq!(pending.estimated_reclaimed_bytes, None);
+    assert_eq!(pending.logical_bytes, None);
+    assert!(
+        pending
+            .refusal_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not confirmed gone"))
     );
 }

@@ -142,6 +142,7 @@ pub(crate) enum RetryEntryStatus {
     Removed,
     Refused,
     Failed,
+    Pending,
     NotAttempted,
     Unknown,
 }
@@ -337,6 +338,18 @@ fn map_windows_report(report: &ElevatedReport) -> RetryElevatedReport {
                     estimated_reclaimed_bytes: None,
                     refusal_reason: None,
                     failure_code: *code,
+                },
+                EntryStatus::Pending => RetryEntryOutcome {
+                    item_id: entry.item_id.clone(),
+                    path,
+                    status: RetryEntryStatus::Pending,
+                    logical_bytes: None,
+                    estimated_reclaimed_bytes: None,
+                    refusal_reason: Some(
+                        "deletion is applied but the name is not confirmed gone yet; rescan to verify"
+                            .to_owned(),
+                    ),
+                    failure_code: None,
                 },
                 EntryStatus::NotAttempted => RetryEntryOutcome {
                     item_id: entry.item_id.clone(),

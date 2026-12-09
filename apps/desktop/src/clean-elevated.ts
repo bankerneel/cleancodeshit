@@ -45,7 +45,7 @@ export interface RetryElevatedRequest {
   typed_confirmation: string | null;
 }
 
-export type RetryEntryStatus = "removed" | "refused" | "failed" | "not_attempted" | "unknown";
+export type RetryEntryStatus = "removed" | "refused" | "failed" | "pending" | "not_attempted" | "unknown";
 
 export interface RetryEntryOutcome {
   item_id: string;
@@ -447,6 +447,8 @@ export function entryOutcomeBadge(entry: RetryEntryOutcome): string {
       return "Refused";
     case "failed":
       return "Failed";
+    case "pending":
+      return "Pending";
     case "not_attempted":
       return "Not attempted";
     case "unknown":
@@ -464,6 +466,9 @@ export function entryOutcomeDetail(entry: RetryEntryOutcome): string | null {
       return entry.failure_code === null
         ? "Windows could not delete this entry."
         : `Windows error code ${entry.failure_code}.`;
+    case "pending":
+      return entry.refusal_reason
+        ?? "Deletion is applied but the name is not confirmed gone yet; scan again to verify.";
     case "not_attempted":
       return "Stopped before this entry.";
     case "unknown":

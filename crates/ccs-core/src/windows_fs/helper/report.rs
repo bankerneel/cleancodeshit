@@ -74,6 +74,10 @@ pub enum EntryStatus {
     Refused { reason: Refusal },
     /// Windows failed the operation with a system error code.
     Failed { code: Option<i32> },
+    /// This helper applied the delete disposition, but the name is not yet
+    /// confirmed gone (another handle still keeps it listed). Nothing is
+    /// counted as freed; a rescan decides the final state.
+    Pending,
     /// The helper finished or stopped before it reached this entry.
     NotAttempted,
     /// The connection broke before the helper reported this entry.

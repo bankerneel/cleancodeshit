@@ -673,6 +673,8 @@ fn collect_statuses(
                             EntryStatus::Removed { .. }
                                 | EntryStatus::Refused { .. }
                                 | EntryStatus::Failed { .. }
+                                | EntryStatus::Pending
+                                | EntryStatus::NotAttempted
                         );
                         if !in_order || !reported || statuses.len() == count {
                             return (statuses, false);

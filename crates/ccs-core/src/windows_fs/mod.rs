@@ -910,6 +910,11 @@ impl Directory {
                 expired: &|| false,
             },
         )?;
+        // The standard clean path keeps its established contract: a disposed
+        // name that is still listed is an error, never a reported removal.
+        if removed.pending {
+            return Err(FsError::DeletePending);
+        }
         Ok(Removed {
             freed_bytes: removed.freed_bytes,
         })
@@ -974,15 +979,32 @@ impl Directory {
         // Close the handle that carried the disposition, then confirm that the
         // name is gone before any byte is called freed.
         drop(handle);
-        let confirmed = if confirm {
-            confirm_gone(&self.pinned, name, exact, freed)?
+        if confirm {
+            match confirm_gone(&self.pinned, name, exact, freed) {
+                Ok(confirmed) => Ok(ElevatedRemoved {
+                    logical_bytes,
+                    freed_bytes: confirmed.freed_bytes,
+                    pending: false,
+                }),
+                // The disposition above was applied by this call, but the name
+                // is still listed because another handle keeps it open. The
+                // entry is disposed yet not confirmed gone: report pending
+                // and free nothing. A pre-existing delete-pending entry never
+                // reaches this point; it is refused earlier instead.
+                Err(FsError::DeletePending) => Ok(ElevatedRemoved {
+                    logical_bytes,
+                    freed_bytes: None,
+                    pending: true,
+                }),
+                Err(error) => Err(error),
+            }
         } else {
-            Removed { freed_bytes: freed }
-        };
-        Ok(ElevatedRemoved {
-            logical_bytes,
-            freed_bytes: confirmed.freed_bytes,
-        })
+            Ok(ElevatedRemoved {
+                logical_bytes,
+                freed_bytes: freed,
+                pending: false,
+            })
+        }
     }
 
     /// A read-only or system entry can report access denied when opened for
@@ -1053,6 +1075,9 @@ pub(crate) struct Removed {
 pub(crate) struct ElevatedRemoved {
     pub logical_bytes: u64,
     pub freed_bytes: Option<u64>,
+    /// The delete disposition was applied but the name is not yet confirmed
+    /// gone, so nothing may be reported as freed or removed.
+    pub pending: bool,
 }
 
 /// A directory opened for removal.
