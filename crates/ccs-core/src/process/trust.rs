@@ -31,6 +31,12 @@
 //!   The private group is read from `/etc/passwd` and `/etc/group` on every
 //!   check: it needs the user's own name, exactly one record in the group
 //!   database, no other member and no other account with it as primary group.
+//!   On Linux the POSIX ACL (`system.posix_acl_access`) of the file and of each
+//!   folder is read too: a named user other than the invoking user (or root),
+//!   or a named group other than the user's private group, whose entry with
+//!   the mask applied includes write refuses the object, because with an ACL
+//!   the group bits show the mask and cannot support the private-group
+//!   exception on their own.
 //!   Files with the setuid or setgid bit are refused on macOS and Linux, and
 //!   on Linux so are files with a `security.capability` extended attribute.
 //! - **Windows.** The file and its parent folder must be owned by the
@@ -38,8 +44,12 @@
 //!   access lists must not grant write, append, delete, change-permission or
 //!   take-ownership rights to any other SID (Everyone, Users and
 //!   Authenticated Users included). Deny entries are ignored, which is
-//!   conservative. Folders higher up are not inspected, because the root of a
-//!   volume normally lets Authenticated Users create folders.
+//!   conservative. For a tool, folders higher up are not inspected, because
+//!   the root of a volume normally lets Authenticated Users create folders.
+//!   The folders above the private scratch base are judged separately, before
+//!   anything is created, by `check_ancestor_chain`: no reparse point, and no
+//!   write, delete, delete-child, change-permission or take-ownership right for
+//!   another principal (adding a sub-folder alone does not count).
 //!
 //! # Accepted residue
 //!

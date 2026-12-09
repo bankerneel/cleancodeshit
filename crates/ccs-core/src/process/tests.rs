@@ -379,6 +379,14 @@ fn main() {
                 thread::sleep(Duration::from_secs(60));
             }
         }
+        if has_force && cfg.get("uv_force_hang").map(String::as_str) == Some("1") {
+            if let Some(flag) = cfg.get("uv_force_flag") {
+                let _ = fs::write(flag, b"forced");
+            }
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
         if has_force && cfg.get("uv_no_force").map(String::as_str) == Some("1") {
             eprintln!("error: unexpected argument '--force'");
             std::process::exit(2);

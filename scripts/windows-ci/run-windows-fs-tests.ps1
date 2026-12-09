@@ -218,6 +218,7 @@ $toolStandardTests = @(
     'tool::tests::planted_node_exe_in_the_home_is_not_executed_by_an_npm_shim'
     'tool::tests::npm_shim_is_refused_when_node_only_resolves_through_an_untrusted_folder'
     'tool::tests::force_flag_parser_matches_bash_rules'
+    'tool::tests::a_uv_retry_cancelled_after_launch_reports_the_remaining_count_as_unknown'
     'tool::tests::shim_parser_accepts_the_stock_npm_and_pnpm_forms'
     'tool::tests::shim_parser_refuses_every_other_form_with_a_reason'
     'tool::tests::shim_parser_does_not_trust_text_that_only_mentions_the_sibling'

@@ -2274,9 +2274,14 @@ fn partial_text(partial: Option<&Partial>) -> (Option<u64>, String) {
     if let Some(bytes) = partial.freed {
         text.push_str(&format!("; {}", estimate_text(bytes)));
     }
-    if let Some(remaining) = remaining_text(partial.post.totals.map_or(0, |totals| totals.entries))
-    {
-        text.push_str(&format!("; {remaining}"));
+    match &partial.post {
+        Some(post) => {
+            if let Some(remaining) = remaining_text(post.totals.map_or(0, |totals| totals.entries))
+            {
+                text.push_str(&format!("; {remaining}"));
+            }
+        }
+        None => text.push_str("; how many entries remain is unknown after the interrupted retry"),
     }
     (partial.freed, text)
 }
@@ -2373,7 +2378,11 @@ impl ToolExecution {
 #[derive(Clone)]
 struct Partial {
     freed: Option<u64>,
-    post: CacheMeasurement,
+    /// The walk after the last attempt that finished, or `None` when a later
+    /// launch started and was interrupted: what that launch left behind was
+    /// never measured, so the earlier walk is not "what remains" any more and
+    /// the count is reported as unknown.
+    post: Option<CacheMeasurement>,
 }
 
 enum ToolExecError {
@@ -2394,8 +2403,23 @@ impl ToolExecError {
     fn after_start(self, partial: Partial) -> Self {
         match self {
             Self::Refused(reason) => Self::Interrupted(reason, Some(Box::new(partial))),
-            Self::Cancelled(_) => Self::Cancelled(Some(Box::new(partial))),
+            Self::Cancelled(None) => Self::Cancelled(Some(Box::new(partial))),
             Self::Interrupted(reason, None) => Self::Interrupted(reason, Some(Box::new(partial))),
+            // A partial that is already there says more (an interrupted
+            // launch made the remaining count unknown), so it is kept.
+            other => other,
+        }
+    }
+
+    /// Marks an error from a launch that started in the retry phase of a `uv`
+    /// run. The earlier attempt's freed figure stays, but its walk is dropped:
+    /// the launch that was interrupted may have changed the cache, and nothing
+    /// measured it, so the remaining count is unknown for that attempt.
+    fn after_launch(self, freed: Option<u64>) -> Self {
+        let unknown = || Box::new(Partial { freed, post: None });
+        match self {
+            Self::Cancelled(None) => Self::Cancelled(Some(unknown())),
+            Self::Interrupted(reason, None) => Self::Interrupted(reason, Some(unknown())),
             other => other,
         }
     }
@@ -2601,7 +2625,7 @@ impl ToolRun<'_> {
         // refused or cancelled, because it did run.
         let partial = (!start_force).then(|| Partial {
             freed,
-            post: latest.clone(),
+            post: Some(latest.clone()),
         });
         match (
             self.uv_second_phase(binary, lock_timeout, start_force, freed, latest),
@@ -2632,7 +2656,10 @@ impl ToolRun<'_> {
             OsString::from("prune"),
             OsString::from("--help"),
         ];
-        let force_supported = match self.launch(binary, help_args, None, true, lock_timeout)? {
+        let force_supported = match self
+            .launch(binary, help_args, None, true, lock_timeout)
+            .map_err(|error| error.after_launch(freed))?
+        {
             ProcessExit::Cancelled => return Err(ToolExecError::Cancelled(None)),
             ProcessExit::Exited {
                 code: Some(0),
@@ -2682,13 +2709,15 @@ impl ToolRun<'_> {
             return Err(ToolExecError::Cancelled(None));
         }
         let force_args = build_clean_args(ToolAction::UvCachePrune, &spec.abs_arg_path, true);
-        let forced = self.attempt(
-            binary,
-            force_args,
-            binding,
-            env.default_timeout,
-            &force_before,
-        )?;
+        let forced = self
+            .attempt(
+                binary,
+                force_args,
+                binding,
+                env.default_timeout,
+                &force_before,
+            )
+            .map_err(|error| error.after_launch(freed))?;
         let total = add_freed(freed, forced.freed);
         match forced.exit {
             ProcessExit::Cancelled => Err(ToolExecError::Cancelled(None)),

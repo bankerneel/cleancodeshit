@@ -1915,6 +1915,67 @@ fn uv_force_retry_rechecks_the_sealed_cache_after_the_lock_wait() {
     assert!(!logged.contains("--force"), "{logged}");
 }
 
+#[test]
+fn a_uv_retry_cancelled_after_launch_reports_the_remaining_count_as_unknown() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache").join("uv");
+    fs::create_dir_all(&cache).unwrap();
+    let forced_flag = setup.dir.path().join("forced.flag");
+    setup.install_fake(
+        "uv",
+        &[
+            ("mode", "uv"),
+            ("uv_lock", "1"),
+            ("uv_force_hang", "1"),
+            ("uv_force_flag", &forced_flag.to_string_lossy()),
+            ("empty_dir", &cache.to_string_lossy()),
+        ],
+    );
+    let env = setup
+        .env()
+        .with_var("UV_CACHE_DIR", cache.as_os_str())
+        .with_var("CLEANCODESHIT_UV_LOCK_TIMEOUT", "1");
+    let target = resolve_tool_target(
+        ToolAction::UvCachePrune,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
+
+    // The plain run waits on the lock and times out. The forced retry then
+    // starts, and the run is cancelled while it is going.
+    let cancel = CancellationToken::default();
+    let canceller = {
+        let (cancel, flag) = (cancel.clone(), forced_flag.clone());
+        std::thread::spawn(move || {
+            for _ in 0..400 {
+                if flag.exists() {
+                    cancel.cancel();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    // Seven entries remain after the first attempt. The cancelled retry never
+    // got a walk of its own, so that figure must not be reported as current.
+    let report = run_tool_cleanup(
+        &spec,
+        &env,
+        &cancel,
+        &mut |_, _| {},
+        || Ok(()),
+        measurements(vec![measured(8192, 7), measured(8192, 7)]),
+    );
+    canceller.join().unwrap();
+    assert_eq!(report.outcome, CleanOutcome::Cancelled, "{report:?}");
+    let detail = report.detail.as_deref().unwrap_or_default();
+    assert!(detail.contains("unknown"), "{detail}");
+    assert!(!detail.contains("7 entries remain"), "{detail}");
+}
+
 #[cfg(unix)]
 #[test]
 fn script_whose_interpreter_is_not_on_the_trusted_path_is_refused() {
