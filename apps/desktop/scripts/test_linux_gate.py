@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -186,6 +187,14 @@ class SummarizeTest(unittest.TestCase):
             self.assertIsNone(data["memory"]["scan_end"]["rss_bytes"])
             self.assertIsNone(data["memory"]["scan_end"]["pss_bytes"])
             self.assertIsNone(data["diagnostic_cpu_raster"])
+
+    def test_summary_rejects_invalid_numeric_measurements(self):
+        summary_data = runpy.run_path(str(HARNESS))["summary_data"]
+        with tempfile.TemporaryDirectory() as logs:
+            for value in (10 ** 400, float("inf"), float("nan"), -1, True):
+                with self.subTest(value=value):
+                    data = summary_data("x11", logs, {"scan_input_ms": value}, {}, {}, [])
+                    self.assertIsNone(data["input_ms"]["scan"])
 
 
 if __name__ == "__main__":

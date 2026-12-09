@@ -189,16 +189,18 @@ def diagnostic_comparison(session, logs):
 
 
 # Machine-readable counterpart to the Markdown summary, written next to it as
-# "<session>-summary.json" (schema "ccs-linux-gate-summary", version 1). Field names
-# carry their units (_ms, _bytes, _seconds, _percent). A measurement that was not
-# recorded, or that is not a finite non-negative number in the source report, is null
-# here, never 0. A memory total is null unless every process in the snapshot reported
-# that metric. PSS is recorded only at the idle-end and scan-end snapshots, so there
-# is no peak sampled PSS value; the peak sampled figure is scan RSS only.
+# "<session>-summary.json" (schema "ccs-linux-gate-summary", version 1). Units appear
+# in field or group names. "available" means the source section is nonempty. Each
+# missing or invalid measurement is null. A memory total is null unless every
+# process in the snapshot reported that metric. PSS is recorded at idle end and
+# scan end. Scan RSS is the only peak sampled memory figure.
 def _measurement(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value if math.isfinite(value) and value >= 0 else None
+    try:
+        return value if math.isfinite(value) and value >= 0 else None
+    except OverflowError:
+        return None
 
 
 def _count(value):
