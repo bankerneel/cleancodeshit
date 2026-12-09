@@ -3,22 +3,43 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # The Windows preview build runs on pull requests that change how it is
+  # built, so CI proves it works before any tag exists.
+  pull_request:
+    paths:
+      - 'packaging/windows/**'
+      - 'scripts/windows-ci/test-installer.ps1'
+      - '.github/workflows/release.yml'
+  # A dry run: builds the Windows preview ZIPs, checksums and installer, tests
+  # them, and uploads them as workflow artifacts only. It never creates a
+  # release. Only a pushed pre-release tag, such as v2.0.0-alpha.1, publishes.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and upload preview artifacts only (never creates a release)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
   group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The 1.x stable jobs below run for stable tags only. A pre-release tag takes
+  # the Windows preview path at the end of this file and publishes nothing else.
   aur-package:
     name: Render Arch release files
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     container: archlinux:base-devel@sha256:a1d4b509c51fc68dcc7ee1f88342fe26b1f65e6775c3aff26f196141e6c76a6f
     timeout-minutes: 10
     steps:
       - run: pacman -Syu --noconfirm --needed git
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Render PKGBUILD and .SRCINFO from the tag archive
@@ -35,7 +56,7 @@ jobs:
           runuser -u builder -- bash -ec 'cd "$1"; makepkg --printsrcinfo' bash "$stage" > "$stage/.SRCINFO"
           mkdir aur-package
           cp "$stage/PKGBUILD" "$stage/.SRCINFO" aur-package/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aur-package
           path: aur-package/
@@ -45,18 +66,19 @@ jobs:
   publish:
     name: Publish release and verify assets
     needs: aur-package
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: aur-package
           path: aur-package
@@ -113,11 +135,11 @@ jobs:
           else
             echo 'Homebrew tap update skipped because HOMEBREW_TAP_TOKEN is unavailable.' >> "$GITHUB_STEP_SUMMARY"
           fi
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.credentials.outputs.available == 'true'
         with:
           persist-credentials: false
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.credentials.outputs.available == 'true'
         with:
           repository: bankerneel/homebrew-tap
@@ -175,11 +197,11 @@ jobs:
           fi
       - if: steps.credentials.outputs.available == 'true'
         run: pacman -Syu --noconfirm --needed git openssh
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.credentials.outputs.available == 'true'
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.credentials.outputs.available == 'true'
         with:
           name: aur-package
@@ -190,3 +212,309 @@ jobs:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         shell: bash
         run: bash packaging/aur/publish.sh "${GITHUB_REF_NAME#v}" "$PWD/aur-package"
+
+  # ---------------------------------------------------------------------------
+  # Windows preview (2.x). Runs for pre-release tags, pull requests that touch
+  # the packaging, and manual dispatch. Only a pre-release tag publishes, and it
+  # never updates the site or a package channel.
+  # ---------------------------------------------------------------------------
+  windows-build:
+    name: Build Windows ${{ matrix.arch }} preview
+    if: github.event_name != 'push' || contains(github.ref_name, '-')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: windows-2025
+            toolchain: '1.100.0'
+            host: x86_64-pc-windows-msvc
+          # Native ARM64, not a cross-compile.
+          - arch: aarch64
+            os: windows-11-arm
+            toolchain: '1.100.0-aarch64-pc-windows-msvc'
+            host: aarch64-pc-windows-msvc
+    env:
+      TOOLCHAIN: ${{ matrix.toolchain }}
+      EXPECTED_HOST: ${{ matrix.host }}
+      ARCH: ${{ matrix.arch }}
+      # Link the C runtime statically, so the program needs no Visual C++
+      # redistributable on the machine that runs it.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Read and check the version
+        id: version
+        shell: bash
+        run: |
+          set -eu
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            # A pre-release tag must name the Cargo version and carry a suffix.
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.]+$ ]]
+            test "$GITHUB_REF_NAME" = "v$version"
+          else
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+            echo "Dry run: the ZIPs are uploaded as workflow artifacts and no release is created." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install pinned Rust via rustup
+        shell: bash
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
+          host=$(rustc +"$TOOLCHAIN" -vV | sed -n 's/^host:[[:space:]]*//p')
+          echo "native host: $host"
+          test "$host" = "$EXPECTED_HOST"
+      - name: Build the release binary from the lock file
+        shell: bash
+        run: cargo +"$TOOLCHAIN" build --release --locked -p cleancodeshit
+      - name: Smoke test the binary
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $exe = Join-Path (Get-Location) 'target\release\cleancodeshit.exe'
+            $line = (& $exe --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "--version exited $LASTEXITCODE" }
+            if ($line -ne "cleancodeshit $env:VERSION") { throw "Unexpected version line: $line" }
+            $help = (& $exe --help | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "--help exited $LASTEXITCODE" }
+            if (-not $help.StartsWith("cleancodeshit $env:VERSION")) { throw "The help does not start with the version line." }
+            $proc = Start-Process -FilePath $exe -ArgumentList '--definitely-not-an-option' -NoNewWindow -Wait -PassThru -RedirectStandardError 'smoke-err.txt' -RedirectStandardOutput 'smoke-out.txt'
+            $badCode = $proc.ExitCode
+            Remove-Item -LiteralPath 'smoke-err.txt', 'smoke-out.txt' -Force -ErrorAction SilentlyContinue
+            if ($badCode -ne 2) { throw "A bad option exited $badCode instead of 2." }
+            Write-Host "Smoke test passed: $line (bad option exited $badCode)"
+            exit 0
+          } catch {
+            Write-Host "Smoke test failed: $($_.Exception.Message)"
+            exit 1
+          }
+      - name: Package the ZIP
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'package'
+          New-Item -ItemType Directory -Path $stage, 'dist' | Out-Null
+          Copy-Item 'target\release\cleancodeshit.exe' $stage
+          Copy-Item 'LICENSE' $stage
+          (Get-Content -Raw 'packaging\windows\README.txt').Replace('@VERSION@', $env:VERSION) | Set-Content -NoNewline -Encoding ascii (Join-Path $stage 'README.txt')
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist\cleancodeshit-$env:VERSION-windows-$env:ARCH.zip"
+      - name: Upload the ZIP
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-zip-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-package:
+    name: Checksums, manifest and installer
+    needs: windows-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download both ZIPs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: windows-zip-*
+          merge-multiple: true
+          path: dist
+      - name: Write SHA256SUMS, the manifest and the stamped installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          cd dist
+          test "$(ls cleancodeshit-*.zip | wc -l)" -eq 2
+          test -f "cleancodeshit-$version-windows-x86_64.zip"
+          test -f "cleancodeshit-$version-windows-aarch64.zip"
+          # The installer for this release has its version filled in.
+          sed "s/^\$StampedVersion = '@VERSION@'\$/\$StampedVersion = '$version'/" ../packaging/windows/install.ps1 > install.ps1
+          test "$(grep -c "^\$StampedVersion = '$version'\$" install.ps1)" -eq 1
+          grep -q -e "-ne '@VERSION@'" install.ps1
+          for zip in cleancodeshit-"$version"-windows-*.zip; do
+            arch=${zip#cleancodeshit-"$version"-windows-}
+            arch=${arch%.zip}
+            jq -n --arg platform windows --arg architecture "$arch" --arg filename "$zip" \
+              --arg sha256 "$(sha256sum "$zip" | cut -d' ' -f1)" \
+              '{platform: $platform, architecture: $architecture, filename: $filename, sha256: $sha256}'
+          done | jq -s --arg version "$version" '{version: $version, prerelease: true, files: .}' > manifest.json
+          sha256sum cleancodeshit-*.zip install.ps1 manifest.json > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          { echo '### Windows preview files'; echo; echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-preview-release
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-installer:
+    name: Installer on ${{ matrix.os }}
+    needs: windows-package
+    runs-on: ${{ matrix.os }}
+    # The installer test starts Windows PowerShell once per case. A start takes
+    # about a second on x64 and about 22 seconds on the ARM64 runner, whatever
+    # the script does, so the ARM64 job needs the longer limit.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            arch: x86_64
+          - os: windows-11-arm
+            arch: aarch64
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Download the release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-preview-release
+          path: dist
+      - name: Test the installer against scratch folders and a scratch PATH key
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $extract = Join-Path $env:RUNNER_TEMP 'extract'
+            Expand-Archive -LiteralPath "dist\cleancodeshit-$version-windows-$env:ARCH.zip" -DestinationPath $extract
+            pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/windows-ci/test-installer.ps1 -InstallScript packaging/windows/install.ps1 -Executable (Join-Path $extract 'cleancodeshit.exe') -Version $version
+            if ($LASTEXITCODE -ne 0) { throw "test-installer.ps1 exited $LASTEXITCODE." }
+            exit 0
+          } catch {
+            Write-Host "Installer test failed: $($_.Exception.Message)"
+            exit 1
+          }
+      - name: Install from the real release files, then uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            # Under the profile, not RUNNER_TEMP: the installer checks every folder
+            # from the drive root down, and the runner's work drive grants broad
+            # access that it would rightly refuse.
+            $dir = Join-Path $env:LOCALAPPDATA 'ccs-ci-install\bin'
+            # The stamped installer from the release, offline, with the user PATH
+            # left alone. Checksums are verified against the real SHA256SUMS.
+            pwsh -NoProfile -ExecutionPolicy Bypass -File .\dist\install.ps1 -Source (Resolve-Path dist).Path -InstallDir $dir -NoPath
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited $LASTEXITCODE." }
+            $line = (& (Join-Path $dir 'cleancodeshit.exe') --version | Out-String).Trim()
+            if ($line -ne "cleancodeshit $version") { throw "Installed version line: $line" }
+            $short = (& (Join-Path $dir 'ccsh.exe') --help | Out-String)
+            if (-not $short.StartsWith("ccsh $version")) { throw 'ccsh does not show its own name.' }
+            # A download made by PowerShell and extracted by the installer has no
+            # internet-zone mark, so there is nothing for SmartScreen to ask about.
+            foreach ($name in 'cleancodeshit.exe', 'ccsh.exe') {
+              $zone = Get-Item -LiteralPath (Join-Path $dir $name) -Stream Zone.Identifier -ErrorAction SilentlyContinue
+              if ($zone) { throw "$name carries a Mark of the Web." }
+            }
+            "No Zone.Identifier stream on the installed files; they ran without a prompt." >> $env:GITHUB_STEP_SUMMARY
+            pwsh -NoProfile -ExecutionPolicy Bypass -File .\dist\install.ps1 -Uninstall -InstallDir $dir -NoPath
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 -Uninstall exited $LASTEXITCODE." }
+            if (Test-Path -LiteralPath $dir) { throw 'Uninstall left the install folder.' }
+            exit 0
+          } catch {
+            Write-Host "Real-files installer check failed: $($_.Exception.Message)"
+            exit 1
+          }
+
+  windows-attest:
+    name: Attest the preview files
+    needs: [windows-package, windows-installer]
+    if: github.event_name == 'push' && contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-preview-release
+          path: dist
+      - name: Attest provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/cleancodeshit-*.zip
+            dist/install.ps1
+            dist/manifest.json
+            dist/SHA256SUMS
+
+  windows-publish:
+    name: Publish the pre-release
+    needs: windows-attest
+    if: github.event_name == 'push' && contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: windows-preview-release
+          path: dist
+      - name: Create the draft, verify what GitHub holds, then publish as a pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          version=${tag#v}
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          Windows preview of the Clean Code Shit $version command line cleaner. This is a pre-release.
+
+          - It is unsigned. Windows SmartScreen may ask before it runs a file you downloaded in a browser.
+          - Check every download against SHA256SUMS before you run it. Optional provenance check: gh attestation verify <file> --repo $GITHUB_REPOSITORY
+          - To install for your user, download install.ps1 from this release, read it, then run it. It verifies the ZIP against SHA256SUMS, installs to your local app data, and adds that folder to your user PATH only.
+          - To remove it, run install.ps1 -Uninstall.
+
+          macOS and Linux keep the Bash cleaner.
+          NOTES
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease \
+              --title "Clean Code Shit $version (Windows preview)" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [[ "$draft" != true ]]; then
+            echo "The release for $tag is already published. This job only fills a draft." >&2
+            exit 1
+          fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber dist/cleancodeshit-*.zip dist/install.ps1 dist/manifest.json dist/SHA256SUMS
+          assets=$(mktemp -d)
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$assets" \
+            -p 'cleancodeshit-*.zip' -p install.ps1 -p manifest.json -p SHA256SUMS
+          for file in dist/*; do cmp "$file" "$assets/$(basename "$file")"; done
+          (cd "$assets" && sha256sum -c SHA256SUMS)
+          for zip in "$assets"/cleancodeshit-*.zip; do
+            gh attestation verify "$zip" --repo "$GITHUB_REPOSITORY"
+          done
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease

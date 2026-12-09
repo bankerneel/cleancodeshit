@@ -1,7 +1,12 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [string] $TestExecutable
+    [string] $TestExecutable,
+    # The built CLI end-to-end test executable and the CLI it drives.
+    [Parameter(Mandatory)]
+    [string] $CliTestExecutable,
+    [Parameter(Mandatory)]
+    [string] $CliExecutable
 )
 
 Set-StrictMode -Version Latest
@@ -234,12 +239,27 @@ $toolStandardTests = @(
     'tool::tests::e2e_windows_unsafe_batch_arg_and_access_denied_map_correctly'
     'tool::tests::e2e_env_overrides_and_npm_config_discovery'
 )
+# The CLI end-to-end cases. The first runs as the runner's elevated token and
+# proves the CLI refuses it. The others run as the disposable standard account,
+# against that account's own profile, which this script deletes afterwards.
+$cliElevatedTest = 'windows_e2e::cli_refuses_an_elevated_terminal'
+$cliTests = @(
+    'windows_e2e::list_dry_run_and_json_change_nothing_in_the_account_profile'
+    'windows_e2e::select_yes_cleans_a_fixture_item_and_logs_ids_and_bytes_only'
+    'windows_e2e::denied_entries_are_reported_as_needing_admin_and_left_in_place'
+    'windows_e2e::bad_input_and_missing_terminals_exit_2_before_anything_is_cleaned'
+)
 $helperServer = 'windows_fs::helper::tests::hosted_server'
 $helperClient = 'windows_fs::helper::tests::hosted_client'
 $source = (Resolve-Path -LiteralPath $TestExecutable).Path
 $stage = Join-Path $env:ProgramData ('ccs-windows-fs-' + [guid]::NewGuid().ToString('N'))
 $executable = Join-Path $stage 'ccs-core-tests.exe'
 $fakeExe = Join-Path $stage 'fake_tool.exe'
+$cliTestStaged = Join-Path $stage 'ccs-cli-tests.exe'
+$cliStaged = Join-Path $stage 'cleancodeshit.exe'
+# The CLI tests refuse to clean unless this file names the account whose
+# profile they would clean.
+$cliMarker = Join-Path $stage 'ccs-disposable-account.txt'
 $accountSid = Join-Path $stage 'account.sid'
 $links = Join-Path $stage 'ccs-ci-links'
 $target = Join-Path $links 'target.txt'
@@ -262,6 +282,10 @@ try {
     Invoke-LibTest -Executable $source -Arguments @('--ignored', '--exact', $elevatedTest) -ExpectedTest $elevatedTest
     Invoke-LibTest -Executable $source -Arguments @('--ignored', '--exact', $processElevatedTest) -ExpectedTest $processElevatedTest -FixtureEnvironment @{ CCS_TEST_FAKE_BINARY_OUT = $fakeExe }
 
+    Copy-Item -LiteralPath (Resolve-Path -LiteralPath $CliTestExecutable).Path -Destination $cliTestStaged
+    Copy-Item -LiteralPath (Resolve-Path -LiteralPath $CliExecutable).Path -Destination $cliStaged
+    Invoke-LibTest -Executable $cliTestStaged -Arguments @('--ignored', '--exact', $cliElevatedTest) -ExpectedTest $cliElevatedTest
+
     $account = New-LocalUser -Name $name -Password $password
     $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
     if (-not (Get-LocalGroupMember -SID $users | Where-Object SID -eq $account.SID)) {
@@ -270,6 +294,7 @@ try {
     $credential = [pscredential]::new($name, $password)
     Copy-Item -LiteralPath $source -Destination $executable
     Set-Content -LiteralPath $accountSid -Value $account.SID.Value -Encoding ascii
+    Set-Content -LiteralPath $cliMarker -Value $name -Encoding ascii
     New-Item -ItemType Directory -Path $links | Out-Null
     Set-Content -LiteralPath $target -Value 'symlink target'
     New-Item -ItemType SymbolicLink -Path $link -Target $target | Out-Null
@@ -296,6 +321,10 @@ try {
     }
 
     Invoke-LibTest -Executable $executable -Arguments @('windows_fs::', '--include-ignored', '--skip', $elevatedTest, '--skip', 'windows_fs::helper::tests::hosted_') -ExpectedTest $standardTests -Credential $credential
+
+    # End-to-end: the built CLI cleans fixture items in the account's own
+    # profile, and its list and dry run change nothing.
+    Invoke-LibTest -Executable $cliTestStaged -Arguments @('windows_e2e::', '--include-ignored', '--skip', $cliElevatedTest) -ExpectedTest $cliTests -Credential $credential
 
     # Exercise the real pipe authentication and NTFS deletion with a different
     # standard-user SID. The hosted session cannot display the UAC consent UI.
@@ -385,6 +414,9 @@ finally {
                 [System.IO.File]::Delete($fakeExe)
             }
             [System.IO.File]::Delete($accountSid)
+            [System.IO.File]::Delete($cliMarker)
+            [System.IO.File]::Delete($cliStaged)
+            [System.IO.File]::Delete($cliTestStaged)
             [System.IO.File]::Delete($executable)
             [System.IO.Directory]::Delete($stage)
         }

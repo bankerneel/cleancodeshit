@@ -236,9 +236,57 @@ Docker items go through the Docker CLI rather than filesystem paths. `dk_custom`
 
 **Which Docker endpoint does it use?** The scan uses your configured Docker context or host and carries that selection into cleanup.
 
-## Windows next
+## Windows (preview)
 
-Version 1.4.0 supports macOS and Linux. Windows support is next, including Windows cache paths, file safety checks, and a native installer.
+A preview of the Clean Code Shit 2.0 Rust CLI (`cleancodeshit.exe` and `ccsh.exe`) is available for Windows 11 (x64 and ARM64) on the [GitHub releases page](https://github.com/bankerneel/cleancodeshit/releases). macOS and Linux keep the Bash cleaner; on those platforms, the Rust CLI refuses cleaning runs and points to the Bash CLI.
+
+### Install on Windows (preview)
+
+Download `install.ps1` from a Windows preview pre-release, read it, and run it in PowerShell as your normal user:
+
+```powershell
+.\install.ps1
+```
+
+The installer verifies the release ZIP against `SHA256SUMS` inside a private staging folder, extracts only the expected files, moves them to `%LOCALAPPDATA%\Programs\cleancodeshit\bin`, installs `ccsh.exe` unless another `ccsh` command already exists, and adds that folder to your user `PATH` only (never the machine `PATH`).
+
+It keeps one install record, `%LOCALAPPDATA%\cleancodeshit\install-record.json`, listing every file it created with its SHA-256, the folders it created, the exact `PATH` segment it added, and a random install id. Only the record establishes ownership. Each change is written into the record as pending before it is made and marked done afterwards. The record is written to a new file with a random name next to it, protected, flushed, and moved over the old one with replace and write-through, so a file or link planted at a fixed name is never followed, and an interrupted run is finished by running the installer or `.\install.ps1 -Uninstall` again. The installer never overwrites a file it did not create (an existing `cleancodeshit.exe` that is not recorded stops the install). Every folder it creates gets a small `.ccs-owner` marker file holding the install id. A folder another account made first is never claimed, and a recorded folder is removed only when it belongs to you and holds the marker with the record's id. `-Uninstall` removes only recorded files whose SHA-256 still matches, the one `PATH` segment it added, and folders it created that are now empty. Anything it cannot remove yet, such as a program that is running or a folder Windows refuses to remove, stays in the record until a later run removes it. Add `-RemoveLogs` to also remove run logs under `%LOCALAPPDATA%\cleancodeshit\logs`. The program writes the install id at the end of the first line of every run log, and only plain files in the checked log folder whose first line carries the record's id are removed. Any other file in that folder is listed and left.
+
+The `PATH` is changed by exactly one segment. Every other segment, empty and quoted ones included, and the value type (`REG_SZ` or `REG_EXPAND_SZ`) stay as they were. The installer reads the value the way Windows does: quotes are removed, and `%VARIABLES%` are expanded only in a `REG_EXPAND_SZ` value. It will not push the value past 32767 characters, and it warns past 2047. Uninstall removes the recorded segment only when exactly one segment matches it exactly; otherwise it leaves `PATH` alone, keeps the entry in the record and says what to remove. Names and segments are compared exactly, so an invisible character such as a soft hyphen makes a different segment. If the last segment has a double quote that is never closed, the installer does not edit `PATH` at all, because appending would change that segment, and prints how to add the folder by hand.
+
+The installer and the run log check every folder from the drive root down to the folders they use before they write or delete anything. They refuse a link, junction or other reparse point, a folder owned by an account other than you, SYSTEM, Administrators or TrustedInstaller, and a folder whose access list lets any other account delete it, delete what it holds, change its permissions or take ownership. The folders they write into must also not let another account add files. (A drive root that only lets signed-in accounts add folders cannot replace anything, so that entry is allowed, and entries that only pass down to what a folder holds do not apply to the folder itself.) New folders get a protected access list for you, SYSTEM and Administrators only, and the record is trusted only when it is yours, protected and not writable by anyone else. Because no other account can then swap a folder, nothing has to be held open. If your profile or temp folders grant another account change rights, the installer stops and names the folder and the account, and the run log is skipped with a warning while cleaning goes on. A program already running as you is outside this threat model, because it has your rights already; the checks defend against other accounts and planted links.
+
+#### Trusting other local accounts
+
+The checks are strict by default. On a machine where your profile grants rights to another local account or group that you control, for example the group a coding agent sandbox runs under, you can say so and have it count like you in every folder and access check, in the installer and in the run log:
+
+```powershell
+[Environment]::SetEnvironmentVariable('CLEANCODESHIT_TRUSTED_ACCOUNTS', 'MACHINE\CodexSandboxUsers', 'User')
+.\install.ps1 -TrustAccount 'MACHINE\CodexSandboxUsers'
+ccsh --trust-account 'MACHINE\CodexSandboxUsers'
+```
+
+The variable holds names or SID strings separated by semicolons. `-TrustAccount` takes one or more, and `--trust-account` can be repeated. Only a local account or group of this computer can be trusted. Everyone, Users, Authenticated Users, Interactive, Guests, Anonymous, any domain account or group, any app capability SID (`S-1-15-*`) and any other well-known principal are refused with a message that names the entry. A SID that no account has a name for, such as a deleted sandbox account, is fine when it is local. Whenever a list is in use the installer and the CLI print `Trusting local accounts: ...`, and every refusal names the account and its SID and says how to trust it.
+
+For a manual ZIP install, download the ZIP for your architecture (`x86_64` or `aarch64`) and `SHA256SUMS` from the pre-release, then verify the checksum first:
+
+```powershell
+(Get-FileHash .\cleancodeshit-<version>-windows-<arch>.zip -Algorithm SHA256).Hash
+```
+
+Optional provenance check with the GitHub CLI:
+
+```powershell
+gh attestation verify .\cleancodeshit-<version>-windows-<arch>.zip --repo bankerneel/cleancodeshit
+```
+
+Preview builds are unsigned. A ZIP downloaded in a browser carries an internet-zone mark. After the checksum matches, run `Unblock-File .\cleancodeshit-<version>-windows-<arch>.zip` before extracting, or choose "More info" then "Run anyway" in Windows SmartScreen. Never unblock or run an archive before its checksum matches.
+
+### Usage and safety on Windows
+
+The Windows CLI follows the Bash cleaner flow (scan, review table, selection, confirm, clean, freed summary) with `--list`, `--dry-run`, `--select safe|all|IDS`, `--yes` (refuses danger items; danger items require typing `yes`), `--json`, `--no-color`, `--ascii`, `--help`, and `--version`. `--version` always prints `cleancodeshit X.Y.Z`, while `--help` shows the invoked command name (`ccsh` when invoked as `ccsh.exe`).
+
+The preview refuses to run in an elevated (administrator) terminal and never requests elevation. Entries Windows denies access to are reported as `needs admin` with `at least` or `an unknown size` wording and left in place. Ctrl+C cancels cleanly and prints the exact partial result. Private run logs are written under `%LOCALAPPDATA%\cleancodeshit\logs` with item IDs, outcomes, and byte counts only.
 
 ## Links
 

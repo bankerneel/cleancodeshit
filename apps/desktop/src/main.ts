@@ -1020,7 +1020,7 @@ function showAbout(show: boolean): void {
   byId(show ? "about-title" : "about-open").focus();
 }
 
-byId("about-open").addEventListener("click", () => showAbout(byId("about").hidden));
+byId("about-open").addEventListener("click", () => showAbout(Boolean(byId("about").hidden)));
 byId("about-back").addEventListener("click", () => showAbout(false));
 const creatorSite = byId<HTMLButtonElement>("creator-site");
 creatorSite.addEventListener("click", async () => {
