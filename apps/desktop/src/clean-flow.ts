@@ -197,7 +197,7 @@ export function summarize(report: CleanReport): ResultSummary {
   const none = report.freed_bytes === 0;
   const lead = none
     ? (cancelled ? "Cancelled. Nothing was freed" : "Nothing was freed")
-    : `${cancelled ? "Cancelled. " : ""}Freed${report.freed_exact ? (report.freed_estimated ? " about" : "") : " at least"}`;
+    : `${cancelled ? "Cancelled. " : ""}Freed${report.freed_estimated ? " about" : report.freed_exact ? "" : " at least"}`;
   const figure = none ? null : freedText;
   const headline = figure === null ? lead : `${lead} ${figure}`;
   const heldBytes = admin.reduce((sum, row) => sum + row.heldBytes, 0);

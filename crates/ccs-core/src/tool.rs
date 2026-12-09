@@ -32,10 +32,19 @@
 //!   a reason; a later candidate is never used in its place. The policy is
 //!   re-checked immediately before every spawn, including the `uv` help and
 //!   `--force` launches.
-//! - **Private working directory.** Every child starts in a fresh, empty,
-//!   private temporary directory, never in the home or the current directory,
-//!   so no project file (`package.json`, `.npmrc`, a planted `node.exe`) is
-//!   found there.
+//! - **Private working directory.** Every child starts in a fresh, empty
+//!   directory made under a verified private base, `cleancodeshit/tmp` below
+//!   `$XDG_CACHE_HOME` or `~/.cache` on Unix and `%LOCALAPPDATA%` on Windows,
+//!   never in the shared system temp folder, the home or the current
+//!   directory, so no project file (`package.json`, `.npmrc`, a planted
+//!   `node.exe`) is found there. npm's private logs directory lives in the
+//!   same base. See `process::scratch` for how the base is created, verified
+//!   and cleaned up.
+//! - **No Corepack.** A `pnpm` that is a Corepack shim (under a Corepack
+//!   folder, or a shim that mentions Corepack) is blocked at scan with "pnpm
+//!   through Corepack is not supported yet" and is never launched, because
+//!   Corepack fetches and runs package manager versions the cleaner never
+//!   verified.
 //! - **Filtered `PATH`.** The child gets exactly the filtered `PATH` the
 //!   resolver searched, in the same order, so `env` shebang lookup and the
 //!   `cmd.exe` search see the folders the resolver saw. On Windows a `.cmd`
@@ -1820,8 +1829,9 @@ pub(crate) fn run_tool_cleanup(
         env,
         cancel,
         verify_pre_run: &verify_pre_run,
+        measure: &measure,
     };
-    let execution = match run.execute(&current_tool) {
+    let execution = match run.execute(&current_tool, before) {
         Ok(execution) => execution,
         Err(ToolExecError::Cancelled) => {
             return ItemReport {
@@ -1847,22 +1857,12 @@ pub(crate) fn run_tool_cleanup(
         }
     };
 
-    // Use a non-cancelled token for post-run measurement unless the user
-    // cancelled during execution (cancelled already returned above).
-    let post = measure(&CancellationToken::default());
-    let freed_bytes = match (before.totals, post.totals) {
-        (Some(was), Some(now)) => {
-            let (was, now) = if was.allocated_bytes.is_some() && now.allocated_bytes.is_some() {
-                (measured_size(was), measured_size(now))
-            } else {
-                (was.logical_bytes, now.logical_bytes)
-            };
-            Some(was.saturating_sub(now))
-        }
-        _ => None,
-    };
-
+    // Every mutating attempt measured its own baseline and its own result, so
+    // the figure here is the sum of those differences and is an estimate.
+    let freed_bytes = execution.freed_bytes;
+    let post = &execution.post;
     let remaining_bytes = post.totals.map_or(post.blocked_bytes, measured_size);
+    let remaining_entries = post.totals.map_or(0, |totals| totals.entries);
     let tool_name = spec.action.binary_name();
 
     if post.permission_denied {
@@ -1874,7 +1874,7 @@ pub(crate) fn run_tool_cleanup(
         let paths = if post.blocked_paths.is_empty() {
             vec![spec.cache_display.clone()]
         } else {
-            post.blocked_paths
+            post.blocked_paths.clone()
         };
         let mut detail = format!(
             "{}; access denied ({held_bytes} bytes still held)",
@@ -1896,11 +1896,16 @@ pub(crate) fn run_tool_cleanup(
         };
     }
 
-    if let Some(timeout_msg) = execution.timeout_message {
+    if let Some(timeout_msg) = execution.timeout_message.clone() {
+        let mut detail = timeout_msg;
+        if let Some(remaining) = remaining_text(remaining_entries) {
+            detail.push_str("; ");
+            detail.push_str(&remaining);
+        }
         return ItemReport {
             outcome: CleanOutcome::Failed,
             freed_bytes,
-            detail: Some(timeout_msg),
+            detail: Some(detail),
             freed_estimated: freed_bytes.is_some(),
             elevation: None,
         };
@@ -1909,12 +1914,12 @@ pub(crate) fn run_tool_cleanup(
     match execution.exit_code {
         Some(0) => {
             let mut parts = vec![format!("{tool_name} exited 0")];
-            if let Some(uv_note) = execution.uv_note {
+            if let Some(uv_note) = execution.uv_note.clone() {
                 parts.push(uv_note);
             }
             if let Some(bytes) = freed_bytes {
                 parts.push(estimate_text(bytes));
-            } else if let Some(err) = post.walk_error {
+            } else if let Some(err) = post.walk_error.clone() {
                 parts.push(format!("size change not verified: {err}"));
             }
             if spec.action == ToolAction::BrewCleanup {
@@ -1931,10 +1936,17 @@ pub(crate) fn run_tool_cleanup(
             }
         }
         _ => {
+            // A failed tool with entries still under the sealed root is a
+            // plain failure. The number says how much is left. It is not an
+            // elevation claim, which needs the walk's own evidence above.
             let mut detail = execution.exit_summary(tool_name);
-            if let Some(uv_note) = execution.uv_note {
+            if let Some(uv_note) = execution.uv_note.clone() {
                 detail.push_str("; ");
                 detail.push_str(&uv_note);
+            }
+            if let Some(remaining) = remaining_text(remaining_entries) {
+                detail.push_str("; ");
+                detail.push_str(&remaining);
             }
             ItemReport {
                 outcome: CleanOutcome::Failed,
@@ -1957,6 +1969,15 @@ fn describe_timeout(timeout: Duration) -> String {
 
 fn estimate_text(bytes: u64) -> String {
     format!("about {bytes} bytes freed (estimate)")
+}
+
+/// How many entries are left under the sealed root, as a fixed phrase.
+fn remaining_text(entries: u64) -> Option<String> {
+    match entries {
+        0 => None,
+        1 => Some("1 entry remains under the cache".to_owned()),
+        many => Some(format!("{many} entries remain under the cache")),
+    }
 }
 
 /// Resolves the tool again and requires it to be the one the scan saw. Run
@@ -1985,12 +2006,17 @@ fn revalidate_tool(
     Ok(current)
 }
 
-/// What a finished launch reports, with no raw tool output in it.
+/// What a finished run reports, with no raw tool output in it.
 struct ToolExecution {
     exit_code: Option<i32>,
     signal: Option<i32>,
     timeout_message: Option<String>,
     uv_note: Option<String>,
+    /// The sum of the before-and-after differences of every attempt that
+    /// changed the cache, or `None` when any of them could not be measured.
+    freed_bytes: Option<u64>,
+    /// The walk after the last attempt, which carries the elevation evidence.
+    post: CacheMeasurement,
 }
 
 impl ToolExecution {
@@ -2011,7 +2037,31 @@ enum ToolExecError {
     UvConfig(String),
 }
 
-/// One cleanup launch (or, for `uv`, up to three) and the checks that must
+/// One mutating attempt: how it ended, the estimated bytes it freed, and the
+/// walk taken right after it.
+struct Attempt {
+    exit: ProcessExit,
+    freed: Option<u64>,
+    after: CacheMeasurement,
+}
+
+/// The difference between two walks, in the same unit.
+fn freed_between(before: &CacheMeasurement, after: &CacheMeasurement) -> Option<u64> {
+    let (was, now) = (before.totals?, after.totals?);
+    let (was, now) = if was.allocated_bytes.is_some() && now.allocated_bytes.is_some() {
+        (measured_size(was), measured_size(now))
+    } else {
+        (was.logical_bytes, now.logical_bytes)
+    };
+    Some(was.saturating_sub(now))
+}
+
+/// Adds the figure of one more attempt, keeping "unknown" contagious.
+fn add_freed(total: Option<u64>, more: Option<u64>) -> Option<u64> {
+    Some(total?.saturating_add(more?))
+}
+
+/// One cleanup run (for `uv`, up to three launches) and the checks that must
 /// pass immediately before each of them.
 struct ToolRun<'a> {
     spec: &'a ToolEvidenceSpec,
@@ -2019,26 +2069,33 @@ struct ToolRun<'a> {
     env: &'a ToolEnv,
     cancel: &'a CancellationToken,
     verify_pre_run: &'a dyn Fn() -> Result<(), PreRunStop>,
+    measure: &'a dyn Fn(&CancellationToken) -> CacheMeasurement,
 }
 
 impl ToolRun<'_> {
-    fn execute(&self, binary: &ResolvedBinary) -> Result<ToolExecution, ToolExecError> {
+    fn execute(
+        &self,
+        binary: &ResolvedBinary,
+        first_before: CacheMeasurement,
+    ) -> Result<ToolExecution, ToolExecError> {
         if self.spec.action == ToolAction::UvCachePrune {
-            return self.execute_uv(binary);
+            return self.execute_uv(binary, first_before);
         }
-        let outcome = self.launch(
+        let attempt = self.attempt(
             binary,
             build_clean_args(self.spec.action, &self.spec.abs_arg_path, false),
             Some((self.spec.action, &self.spec.abs_arg_path)),
-            false,
             self.env.default_timeout,
+            &first_before,
         )?;
-        Ok(match outcome {
+        Ok(match attempt.exit {
             ProcessExit::Exited { code, signal, .. } => ToolExecution {
                 exit_code: code,
                 signal,
                 timeout_message: None,
                 uv_note: None,
+                freed_bytes: attempt.freed,
+                post: attempt.after,
             },
             ProcessExit::TimedOut => ToolExecution {
                 exit_code: None,
@@ -2049,9 +2106,34 @@ impl ToolRun<'_> {
                     describe_timeout(self.env.default_timeout)
                 )),
                 uv_note: None,
+                freed_bytes: attempt.freed,
+                post: attempt.after,
             },
             ProcessExit::Cancelled => return Err(ToolExecError::Cancelled),
         })
+    }
+
+    /// One launch that can change the cache, measured on its own: the walk
+    /// the caller took right before it is the baseline, and a new walk right
+    /// after it gives the result. Nothing from an earlier attempt or from the
+    /// scan carries over.
+    fn attempt(
+        &self,
+        binary: &ResolvedBinary,
+        args: Vec<OsString>,
+        binding: Option<(ToolAction, &Path)>,
+        timeout: Duration,
+        before: &CacheMeasurement,
+    ) -> Result<Attempt, ToolExecError> {
+        let exit = self.launch(binary, args, binding, false, timeout)?;
+        if matches!(exit, ProcessExit::Cancelled) {
+            return Err(ToolExecError::Cancelled);
+        }
+        // A fresh token: a cancel that arrives now must not blank the walk
+        // that says what the tool left behind.
+        let after = (self.measure)(&CancellationToken::default());
+        let freed = freed_between(before, &after);
+        Ok(Attempt { exit, freed, after })
     }
 
     /// Revalidates the executable (and, when asked, the sealed cache folders),
@@ -2116,7 +2198,11 @@ impl ToolRun<'_> {
         }
     }
 
-    fn execute_uv(&self, binary: &ResolvedBinary) -> Result<ToolExecution, ToolExecError> {
+    fn execute_uv(
+        &self,
+        binary: &ResolvedBinary,
+        first_before: CacheMeasurement,
+    ) -> Result<ToolExecution, ToolExecError> {
         let spec = self.spec;
         let env = self.env;
         let lock_timeout = env
@@ -2125,9 +2211,16 @@ impl ToolRun<'_> {
         let start_force = env.uv_force();
         let binding = Some((ToolAction::UvCachePrune, spec.abs_arg_path.as_path()));
 
+        // What the attempts so far freed and the latest walk. With no attempt
+        // yet there is nothing to report as freed and the baseline stands in
+        // for the walk after.
+        let mut freed = Some(0);
+        let mut latest = first_before.clone();
+
         if !start_force {
             let args = build_clean_args(ToolAction::UvCachePrune, &spec.abs_arg_path, false);
-            match self.launch(binary, args, binding, false, lock_timeout)? {
+            let first = self.attempt(binary, args, binding, lock_timeout, &first_before)?;
+            match first.exit {
                 ProcessExit::Cancelled => return Err(ToolExecError::Cancelled),
                 ProcessExit::Exited { code, signal, .. } => {
                     return Ok(ToolExecution {
@@ -2135,15 +2228,21 @@ impl ToolRun<'_> {
                         signal,
                         timeout_message: None,
                         uv_note: None,
+                        freed_bytes: first.freed,
+                        post: first.after,
                     });
                 }
                 ProcessExit::TimedOut => {
-                    // Fall through to check `--force` support and retry once.
+                    // It may have removed some entries before the lock wait
+                    // ended, so keep what it freed and go on to `--force`.
+                    freed = add_freed(freed, first.freed);
+                    latest = first.after;
                 }
             }
         }
 
         // Check `uv cache prune --help` with the lock timeout before forcing.
+        // It does not touch the cache, so it is not measured.
         let help_args = vec![
             OsString::from("cache"),
             OsString::from("prune"),
@@ -2176,6 +2275,8 @@ impl ToolRun<'_> {
                 signal: None,
                 timeout_message: Some(msg),
                 uv_note: None,
+                freed_bytes: freed,
+                post: latest,
             });
         }
 
@@ -2188,16 +2289,32 @@ impl ToolRun<'_> {
             )
         };
         // The lock wait can be long. Confirm the sealed cache folders are
-        // still the ones the scan bound before forcing the prune.
+        // still the ones the scan bound before forcing the prune, then take a
+        // fresh baseline for this attempt: the cache may have changed while
+        // the first attempt waited, and that change is not the retry's.
         self.recheck_cache()?;
+        let force_before = (self.measure)(self.cancel);
+        if self.cancel.is_cancelled() {
+            return Err(ToolExecError::Cancelled);
+        }
         let force_args = build_clean_args(ToolAction::UvCachePrune, &spec.abs_arg_path, true);
-        match self.launch(binary, force_args, binding, false, env.default_timeout)? {
+        let forced = self.attempt(
+            binary,
+            force_args,
+            binding,
+            env.default_timeout,
+            &force_before,
+        )?;
+        let total = add_freed(freed, forced.freed);
+        match forced.exit {
             ProcessExit::Cancelled => Err(ToolExecError::Cancelled),
             ProcessExit::Exited { code, signal, .. } => Ok(ToolExecution {
                 exit_code: code,
                 signal,
                 timeout_message: None,
                 uv_note: Some(uv_note),
+                freed_bytes: total,
+                post: forced.after,
             }),
             ProcessExit::TimedOut => Ok(ToolExecution {
                 exit_code: None,
@@ -2207,6 +2324,8 @@ impl ToolRun<'_> {
                     describe_timeout(env.default_timeout)
                 )),
                 uv_note: Some(uv_note),
+                freed_bytes: total,
+                post: forced.after,
             }),
         }
     }

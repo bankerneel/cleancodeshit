@@ -198,6 +198,8 @@ $toolStandardTests = @(
     'tool::tests::pnpm_under_a_corepack_folder_is_blocked_and_never_launched'
     'tool::tests::pnpm_script_that_references_corepack_is_blocked_and_never_launched'
     'tool::tests::an_ordinary_pnpm_is_not_mistaken_for_a_corepack_shim'
+    'tool::tests::each_uv_attempt_gets_its_own_baseline_and_the_figures_add_up'
+    'tool::tests::a_failed_tool_reports_how_many_entries_remain_without_claiming_elevation'
     'tool::tests::child_runs_in_an_empty_private_directory_not_in_the_home_itself'
     'tool::tests::npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone'
     'tool::tests::uv_binary_swapped_during_the_lock_wait_is_refused_before_help_and_force'

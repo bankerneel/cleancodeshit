@@ -10,7 +10,8 @@
 //! Containment rules, applied to every launch:
 //!
 //! - The child never inherits the caller's working directory. It starts in a
-//!   fresh, empty, private directory that is removed afterwards.
+//!   fresh, empty directory made under a verified private base (see
+//!   [`scratch`]) and removed afterwards through the handle that made it.
 //! - The executable must pass [`trust`] immediately before it is spawned: no
 //!   other account can write to it or to the folders above it, and it carries
 //!   no setuid, setgid or file-capability privilege.

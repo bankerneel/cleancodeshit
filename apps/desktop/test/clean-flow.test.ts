@@ -254,9 +254,12 @@ test("a figure measured before and after a tool ran is labelled an estimate", ()
   const exact = summarize(report([item("bun", { freed_bytes: 2 * MiB })]));
   assert.equal(exact.headline, "Freed 2 MiB");
   assert.equal(exact.freedEstimated, false);
-  // An unsized removal still reads "at least", whether or not part of it is an estimate.
+  // A total that includes any estimate keeps the approximate wording, even when
+  // another item could not be sized. "At least" is only for a plain lower bound.
   const both = summarize(report([item("npm", { freed_bytes: 2 * MiB })], { freed_exact: false, freed_estimated: true }));
-  assert.equal(both.headline, "Freed at least 2 MiB");
+  assert.equal(both.headline, "Freed about 2 MiB");
+  const lowerBound = summarize(report([item("bun", { freed_bytes: 2 * MiB })], { freed_exact: false }));
+  assert.equal(lowerBound.headline, "Freed at least 2 MiB");
 });
 
 test("needs admin items are listed with the bytes still held and are not counted as freed", () => {

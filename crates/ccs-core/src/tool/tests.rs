@@ -323,11 +323,18 @@ fn uv_lock_timeout_triggers_single_force_retry_and_respects_older_uv_and_nonzero
     )
     .unwrap();
     let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
+    // The locked first attempt removes nothing. The forced retry takes its
+    // own baseline and then empties the cache.
     let report = run_with(
         &spec,
         &env,
         || Ok(()),
-        measurements(vec![measured(16384, 2), measured(0, 0)]),
+        measurements(vec![
+            measured(16384, 2),
+            measured(16384, 2),
+            measured(16384, 2),
+            measured(0, 0),
+        ]),
     );
     assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
     assert_eq!(report.freed_bytes, Some(16384));
@@ -590,7 +597,10 @@ fn tool_failures_report_structured_diagnostics_only() {
         measurements(vec![measured(4096, 1), measured(4096, 1)]),
     );
     assert_eq!(report.outcome, CleanOutcome::Failed);
-    assert_eq!(report.detail.as_deref(), Some("npm failed (exit 3)"));
+    assert_eq!(
+        report.detail.as_deref(),
+        Some("npm failed (exit 3); 1 entry remains under the cache")
+    );
 }
 
 #[test]
@@ -617,7 +627,10 @@ fn tool_timeout_reports_a_fixed_category() {
         measurements(vec![measured(4096, 1), measured(4096, 1)]),
     );
     assert_eq!(report.outcome, CleanOutcome::Failed, "{report:?}");
-    assert_eq!(report.detail.as_deref(), Some("go timed out after 500ms"));
+    assert_eq!(
+        report.detail.as_deref(),
+        Some("go timed out after 500ms; 1 entry remains under the cache")
+    );
 }
 
 #[test]
@@ -2219,4 +2232,83 @@ fn pnpm_store_root(setup: &FakeToolSetup) -> PathBuf {
     } else {
         sub(&setup.home, &[".local", "share", "pnpm", "store"])
     }
+}
+
+#[test]
+fn each_uv_attempt_gets_its_own_baseline_and_the_figures_add_up() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache").join("uv");
+    fs::create_dir_all(&cache).unwrap();
+    setup.install_fake(
+        "uv",
+        &[
+            ("mode", "uv"),
+            ("uv_lock", "1"),
+            ("empty_dir", &cache.to_string_lossy()),
+        ],
+    );
+    let env = setup
+        .env()
+        .with_var("UV_CACHE_DIR", cache.as_os_str())
+        .with_var("CLEANCODESHIT_UV_LOCK_TIMEOUT", "1");
+    let target = resolve_tool_target(
+        ToolAction::UvCachePrune,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
+
+    // Walks, in order: baseline of attempt one, after attempt one, baseline of
+    // the forced retry, after it. The cache grows by 10000 bytes while the
+    // lock wait runs. With a single baseline of 20000 and a final 25000 the
+    // total would read as nothing freed. Per attempt it is 2000 and 5000.
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![
+            measured(20000, 4),
+            measured(18000, 3),
+            measured(30000, 5),
+            measured(25000, 4),
+        ]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    assert_eq!(report.freed_bytes, Some(7000));
+    assert!(report.freed_estimated);
+    let detail = report.detail.unwrap();
+    assert!(
+        detail.contains("about 7000 bytes freed (estimate)"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn a_failed_tool_reports_how_many_entries_remain_without_claiming_elevation() {
+    let setup = FakeToolSetup::new();
+    let (env, spec, _) = npm_fixture(&setup, &[("mode", "npm"), ("exit", "1")]);
+    let run = |entries: u64| {
+        run_with(
+            &spec,
+            &env,
+            || Ok(()),
+            measurements(vec![measured(8192, 4), measured(4096, entries)]),
+        )
+    };
+    let report = run(3);
+    assert_eq!(report.outcome, CleanOutcome::Failed, "{report:?}");
+    assert!(report.elevation.is_none());
+    assert_eq!(
+        report.detail.as_deref(),
+        Some("npm failed (exit 1); 3 entries remain under the cache")
+    );
+    let report = run(1);
+    assert_eq!(
+        report.detail.as_deref(),
+        Some("npm failed (exit 1); 1 entry remains under the cache")
+    );
+    let report = run(0);
+    assert_eq!(report.detail.as_deref(), Some("npm failed (exit 1)"));
 }
