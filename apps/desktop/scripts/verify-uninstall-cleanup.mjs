@@ -513,19 +513,35 @@ function verifyFixture(installer) {
   function withPerUserHiveLoaded(fn) {
     // The disposable hive is loaded only while a credentialed process runs,
     // and unloads when it exits. Load NTUSER.DAT directly so the runner can
-    // query what the installer persisted, then unload it again.
+    // query what the installer persisted, then unload it again. Shortly
+    // after a credentialed process exits the hive may still be unloading
+    // (reg load fails) or still loaded (reg load fails differently), so
+    // probe for an already-loaded hive and retry the load briefly.
     const ntuser = join(perUserProfile, "NTUSER.DAT");
     if (!perUserSid || !existsSync(ntuser)) return undefined;
-    const loaded = spawnSync("reg.exe", ["load", `HKU\\${perUserSid}`, ntuser], {
-      encoding: "utf8",
-      windowsHide: true,
-    });
-    if (loaded.status !== 0) return undefined;
-    try {
-      return fn();
-    } finally {
-      spawnSync("reg.exe", ["unload", `HKU\\${perUserSid}`], { encoding: "utf8", windowsHide: true });
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const loaded = spawnSync("reg.exe", ["load", `HKU\\${perUserSid}`, ntuser], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      if (loaded.status === 0) {
+        try {
+          return fn();
+        } finally {
+          spawnSync("reg.exe", ["unload", `HKU\\${perUserSid}`], { encoding: "utf8", windowsHide: true });
+        }
+      }
+      const probe = spawnSync("reg.exe", ["query", `HKU\\${perUserSid}`], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      if (probe.status === 0) return fn();
+      spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Milliseconds 250"], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
     }
+    return undefined;
   }
   function regExistsPerUser() {
     const found = withPerUserHiveLoaded(
