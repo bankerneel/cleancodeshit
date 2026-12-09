@@ -113,6 +113,16 @@ export function diskShares(total: number, used: number, reclaimable: number): Di
   return { system: (usedClamped - junk) / total, reclaimable: junk / total };
 }
 
+// Announce scan progress at decile boundaries only, so a long scan stays calm for screen readers.
+export function scanProgressAnnouncement(
+  scanned: number, total: number, lastDecile: number,
+): { text: string; decile: number } | null {
+  if (total <= 0 || scanned <= 0 || scanned >= total) return null;
+  const decile = Math.floor((scanned / total) * 10);
+  if (decile === 0 || decile <= lastDecile) return null;
+  return { text: `${scanned} of ${total} checked`, decile };
+}
+
 export function fit(text: string, width: number): string {
   return text.length > width ? `${text.slice(0, Math.max(0, width - 1))}...` : text;
 }

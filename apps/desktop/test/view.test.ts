@@ -4,7 +4,7 @@ import type { ItemInfo } from "../src/events.ts";
 import { isPresetItem } from "../src/mock.ts";
 import { Packer, unitHash } from "../src/pack.ts";
 import {
-  byteScale, diskShares, fit, formatBytes, kindOf, padEnd, pathFor, rankPile, summarizePlan,
+  byteScale, diskShares, fit, formatBytes, kindOf, padEnd, pathFor, rankPile, scanProgressAnnouncement, summarizePlan,
 } from "../src/view.ts";
 import type { Kind, PileSource } from "../src/view.ts";
 
@@ -125,6 +125,16 @@ test("packed chips stay inside the band, never overlap and report what did not f
   }
   assert.equal(unitHash("same"), unitHash("same"));
   assert(unitHash("a") >= 0 && unitHash("a") < 1);
+});
+
+test("scan progress announcements fire once per decile and stay silent at the ends", () => {
+  assert.equal(scanProgressAnnouncement(0, 100, -1), null);
+  assert.equal(scanProgressAnnouncement(5, 100, -1), null);
+  assert.deepEqual(scanProgressAnnouncement(10, 100, -1), { text: "10 of 100 checked", decile: 1 });
+  assert.equal(scanProgressAnnouncement(19, 100, 1), null);
+  assert.deepEqual(scanProgressAnnouncement(95, 100, 1), { text: "95 of 100 checked", decile: 9 });
+  assert.equal(scanProgressAnnouncement(100, 100, 9), null);
+  assert.equal(scanProgressAnnouncement(3, 0, -1), null);
 });
 
 test("shrinking reclaimable and used space updates disk shares monotonically", () => {

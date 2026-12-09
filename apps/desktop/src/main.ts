@@ -10,7 +10,7 @@ import { Terminal } from "./terminal.ts";
 import type { LineClass } from "./terminal.ts";
 import { VirtualList } from "./virtual-list.ts";
 import {
-  diskShares, fit, formatBytes, isPileItem, kindOf, kinds, measured, padEnd, pathFor, rankPile, summarizePlan,
+  diskShares, fit, formatBytes, isPileItem, kindOf, kinds, measured, padEnd, pathFor, rankPile, scanProgressAnnouncement, summarizePlan,
 } from "./view.ts";
 import type { Kind } from "./view.ts";
 import "./styles.css";
@@ -131,6 +131,7 @@ export class Desktop {
   private cleanBaseFree = sampleDiskFree;
   private lineCredit = lineBudget;
   private lineOverflow = 0;
+  private scanAnnouncedDecile = -1;
 
   // The native scan and the gate fixture share one row layout and one size accounting path.
   private readonly detailed: boolean;
@@ -286,6 +287,9 @@ export class Desktop {
   }
 
   private setDetails(open: boolean): void {
+    if (!open && this.list.viewport.contains(document.activeElement)) {
+      this.detailsToggle.focus({ preventScroll: true });
+    }
     this.detailsOpen = open;
     this.detailsToggle.setAttribute("aria-expanded", String(open));
     this.syncViewport();
@@ -489,7 +493,15 @@ export class Desktop {
       : this.items.size ? plural(this.measuredCount(), "item") + " found" : "0 items");
     setText(byId("stat-largest"), this.largest
       ? `Largest ${this.largest.info.label} ${formatBytes(measured(this.largest.totals))}`
-      : scanning ? "Measuring..." : "No scan yet");
+      : scanning ? "Measuring..." : ready ? "Nothing found" : "No scan yet");
+    for (const chip of this.chips.values()) chip.disabled = !ready;
+    if (scanning) {
+      const announcement = scanProgressAnnouncement(this.scanned, this.items.size, this.scanAnnouncedDecile);
+      if (announcement) {
+        this.scanAnnouncedDecile = announcement.decile;
+        setText(byId("announcer"), announcement.text);
+      }
+    }
     setText(byId("safe-sub"), ready ? formatBytes(this.safePlan.bytes) : scanning ? "Scanning" : "Scan first");
     setText(byId("all-sub"), ready ? formatBytes(this.allPlan.bytes) : scanning ? "Scanning" : "Scan first");
     this.safeButton.title = ready ? plural(this.safePlan.count, "item") : "";
@@ -676,6 +688,8 @@ export class Desktop {
     this.typedNeeded = false;
     this.danger.value = "";
     this.scanned = 0;
+    this.scanAnnouncedDecile = -1;
+    byId("empty-state").hidden = true;
     this.scanBytes = 0;
     this.missing = 0;
     this.hover = null;
@@ -704,12 +718,14 @@ export class Desktop {
       for (const item of this.items.values()) item.info.selectable = cleanable.has(item.info.id);
     }
     if (terminal?.type === "done") {
+      this.setDetails(true);
       this.setPhase("review", sample ? "Review sample items" : "Review scan results",
         sample ? "All selects available safe and caution items. Select danger items individually."
           : "Sizes cover measured entries in the supported locations.");
       this.list.setRows(this.reviewRows());
       this.endRun(sample ? "Preview cleanup" : "Scan again");
       this.recount();
+      byId("empty-state").hidden = this.measuredCount() > 0;
       this.refreshPile();
       if (!sample) void this.loadDisk();
       if (sample) this.preset("safe");
@@ -759,6 +775,7 @@ export class Desktop {
     byId("confirmation").hidden = this.phase !== "review" || !this.typedNeeded;
     this.updateConfirmation();
     setText(byId("stat-selected"), `${plural(plan.count, "item")} selected, ${formatBytes(plan.bytes)}`);
+    setText(byId("announcer"), `${plural(plan.count, "item")} selected, ${formatBytes(plan.bytes)} estimated`);
     this.applyMark();
     this.live?.setSelection([...this.selected].map(item => ({
       id: item.info.id, label: item.info.label, group: item.info.group,
@@ -844,6 +861,9 @@ export class Desktop {
     name.append(label, status);
     const value = document.createElement("div");
     value.className = "value";
+    status.id = `item-status-${this.rowSerial}`;
+    value.id = `item-value-${this.rowSerial}`;
+    check.setAttribute("aria-describedby", `${status.id} ${value.id}`);
     const logical = document.createElement("div");
     const allocated = document.createElement("small");
     value.append(logical, allocated);
@@ -1023,6 +1043,9 @@ async function start(): Promise<void> {
     }
   } catch {
     byId("subtitle").textContent = "Could not start the desktop preview.";
+    const error = byId("error");
+    error.textContent = "Could not start the desktop preview. Restart the app to try again.";
+    error.hidden = false;
   }
 }
 

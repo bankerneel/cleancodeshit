@@ -104,6 +104,8 @@ export class VirtualList<T> {
       case "ArrowUp": index = Math.max(0, current - 1); break;
       case "Home": index = 0; break;
       case "End": index = last; break;
+      case "PageDown": index = Math.min(last, current + Math.max(1, Math.floor(this.viewport.clientHeight / rowHeight))); break;
+      case "PageUp": index = Math.max(0, current - Math.max(1, Math.floor(this.viewport.clientHeight / rowHeight))); break;
       default: return;
     }
     event.preventDefault();
