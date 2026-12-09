@@ -151,6 +151,16 @@ impl Backend {
                     for part in rel {
                         path.push(part);
                     }
+                    // The `_npx` root must be a real directory. A regular
+                    // file, a link (even to a directory) or anything else at
+                    // the resolved path leaves the item unavailable with
+                    // nothing bound, rather than a partial walk.
+                    if let Ok(meta) =
+                        std::fs::symlink_metadata(self.home.path().join(&path))
+                        && !meta.file_type().is_dir()
+                    {
+                        return Probe::unavailable("npx cache location is not a directory");
+                    }
                     vec![path]
                 }
                 Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),

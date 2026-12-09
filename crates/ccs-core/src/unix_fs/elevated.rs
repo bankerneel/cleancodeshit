@@ -236,14 +236,14 @@ const SCOPES: &[Scope] = &[
         base: &[".npm", "_cacache"],
         shape: Shape::AtOrBelow,
     },
-    Scope {
-        item_id: "npx",
-        action: ActionId::RemoveEntries,
-        root: RootKey::NpmCache,
-        catalog_path: "_npx",
-        base: &[".npm", "_npx"],
-        shape: Shape::AtOrBelow,
-    },
+    // No `npx` scope, on purpose. The scan resolves the `_npx` root from the
+    // npm cache it discovered, which may be a custom folder, while these
+    // scopes approve only the default paths. Collecting from the default
+    // `~/.npm/_npx` would seal candidates for a root the scan may not have
+    // measured, and authorizing them would let an elevated retry act on
+    // `npx` entries the user never confirmed. So `npx` is excluded from
+    // elevated collection and authorization alike: no scope, no candidates,
+    // no consent, no elevated run.
 ];
 
 /// Names that no cleanup removes: `.git` and disk images.

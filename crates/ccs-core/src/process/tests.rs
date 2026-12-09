@@ -351,8 +351,28 @@ fn main() {
         }
         let discovery = args.iter().any(|a| a == "config") && args.iter().any(|a| a == "get");
         if discovery {
+            if cfg.get("discovery_nonutf8").map(String::as_str) == Some("1") {
+                let cache = cfg.get("npm_config_cache").cloned().unwrap_or_default();
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(cache.as_bytes());
+                let _ = out.write_all(&[0xff, b'\n']);
+                return;
+            }
             if let Some(cache) = cfg.get("npm_config_cache") {
-                println!("{cache}");
+                let lines: usize = cfg
+                    .get("discovery_lines")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let suffix = cfg.get("discovery_suffix").map(String::as_str).unwrap_or("");
+                for index in 0..lines {
+                    if index + 1 == lines
+                        && cfg.get("discovery_no_newline").map(String::as_str) == Some("1")
+                    {
+                        print!("{cache}{suffix}");
+                    } else {
+                        println!("{cache}{suffix}");
+                    }
+                }
             }
             return;
         }

@@ -519,6 +519,46 @@ fn consent_is_granted_only_from_a_fresh_sealed_scan_with_an_explicit_answer() {
 }
 
 #[test]
+fn npx_is_excluded_from_elevated_collection_and_authorization() {
+    let (_space, home_path, home) = fixture_home();
+    // Even the default root, fully present, yields no candidates: the scan
+    // resolves `_npx` from a discovered npm cache that may be custom, and
+    // elevated scopes approve only default paths.
+    fs::create_dir_all(home_path.join(".npm/_npx/hash")).unwrap();
+    fs::write(home_path.join(".npm/_npx/hash/tool.js"), b"tool").unwrap();
+    assert!(
+        collect_with(
+            &home,
+            "npx",
+            &CancellationToken::default(),
+            standing_in_for_root(),
+            Limits::PRODUCTION,
+        )
+        .is_none()
+    );
+    // And a forged manifest naming `npx` is refused at authorization, before
+    // any filesystem access.
+    let manifest = sample_manifest(
+        1000,
+        "/home/fixture",
+        vec![sample_entry(
+            "npx",
+            &[".npm", "_npx", "hash"],
+            EntryKind::Directory,
+        )],
+    );
+    assert!(matches!(
+        validate(&manifest),
+        Err(HelperError::Refused(_))
+    ));
+    // A sealed scan therefore offers no elevated work for `npx` to consent to.
+    assert!(matches!(
+        Consent::grant(&sealed_snapshot(), &Confirmation::Confirmed, &["npx"]),
+        Err(HelperError::Refused(_))
+    ));
+}
+
+#[test]
 fn an_item_that_is_too_large_says_which_limit_it_went_over() {
     let reason = |item: &str| match evidence().targets_for(&[item]) {
         Err(HelperError::Refused(reason)) => reason,

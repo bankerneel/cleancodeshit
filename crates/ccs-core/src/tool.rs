@@ -452,10 +452,20 @@ fn resolve_simple_target(
     })
 }
 
-/// Why `npx` stays disabled: no npm cache location could be resolved, by
-/// override or by discovery, so guessing one would name the wrong folder when
-/// a user setting (for example `cache` in `.npmrc`) moves the cache.
+/// Why `npx` stays disabled on Linux and macOS: no npm cache location could
+/// be resolved, by override or by discovery, so guessing one would name the
+/// wrong folder when a user setting (for example `cache` in `.npmrc`) moves
+/// the cache. Windows keeps its reviewed fixed default (see the Windows
+/// scan), so this reason is Unix-only.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const NPM_CACHE_UNKNOWN_REASON: &str = "npm cache location unknown";
+
+/// Why `npx` stays disabled on Linux and macOS when npm is pointed at a
+/// custom config file: the cleaner cannot honour that file with the same
+/// validation it gives `npm_config_cache`, so it fails closed rather than
+/// resolving a cache the user's own terminal npm would not use.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const NPM_CUSTOM_CONFIG_REASON: &str = "npm uses a custom config file";
 
 /// The npm cache root (home-relative components) resolved for this scan: the
 /// `npm_config_cache` override when set, else the cache npm itself reports.
@@ -466,6 +476,19 @@ pub(crate) fn resolve_npm_cache_rel(
     platform: Platform,
     env: &ToolEnv,
     cancel: &CancellationToken,
+) -> Result<Option<Vec<OsString>>, TargetError> {
+    resolve_npm_cache_rel_inner(platform, env, cancel, false)
+}
+
+/// [`resolve_npm_cache_rel`] with a strict discovery parse when `strict`:
+/// exactly one complete cache path, valid UTF-8, no trimming beyond a single
+/// trailing newline. Only the Unix `npx` derivation uses the strict form;
+/// the `npm` item keeps its recorded first-line behaviour.
+fn resolve_npm_cache_rel_inner(
+    platform: Platform,
+    env: &ToolEnv,
+    cancel: &CancellationToken,
+    strict: bool,
 ) -> Result<Option<Vec<OsString>>, TargetError> {
     if cancel.is_cancelled() {
         return Err(TargetError::Cancelled);
@@ -485,22 +508,69 @@ pub(crate) fn resolve_npm_cache_rel(
     let Ok(binary) = search.resolve("npm", env) else {
         return Ok(None);
     };
-    match discover_npm_cache(&binary, env, &search, cancel)? {
+    match discover_npm_cache(&binary, env, &search, cancel, strict)? {
         Some(raw) => validate_in_home_override(&raw, env.home()).map(Some),
         None => Ok(None),
     }
 }
 
-/// The `npx` root: `_npx` below the npm cache resolved by
-/// [`resolve_npm_cache_rel`], the same discovery the `npm` tool item uses.
-/// Only a resolved cache enables `npx`; anything else leaves it disabled with
-/// [`NPM_CACHE_UNKNOWN_REASON`]. Cancellation is kept distinct.
+/// Whether npm is pointed at a custom user or global config file, through
+/// the environment in either case. Such a file can move the cache in ways
+/// this derivation does not honour, so `npx` fails closed on it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn has_custom_npm_config(env: &ToolEnv) -> bool {
+    [
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_userconfig",
+        "NPM_CONFIG_GLOBALCONFIG",
+        "npm_config_globalconfig",
+    ]
+    .iter()
+    .any(|name| env.nonempty_var(name).is_some())
+}
+
+/// Whether any ancestor of the discovery working directory holds a project
+/// `.npmrc`. Discovery runs in a fresh private dir under the scratch base,
+/// `$XDG_CACHE_HOME/cleancodeshit/tmp` or `~/.cache/cleancodeshit/tmp`
+/// inside the home (see `process::scratch`): npm walking up from there
+/// would meet a `.npmrc` in any folder between the working dir and the
+/// home, or above the home, as a project config, which can move the cache
+/// away from what a terminal run in an empty folder would use. The home's
+/// own `.npmrc` is the user config every terminal npm also reads, so it is
+/// allowed. Any other `.npmrc` on that chain fails closed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn has_project_npmrc_above_scratch(env: &ToolEnv) -> bool {
+    let scratch = env.scratch_base().path();
+    scratch
+        .ancestors()
+        .any(|dir| dir != env.home() && fs::symlink_metadata(dir.join(".npmrc")).is_ok())
+}
+
+/// The `npx` root on Linux and macOS: `_npx` below the npm cache resolved by
+/// the same discovery the `npm` tool item uses, in its strict form. Only a
+/// resolved cache enables `npx`; anything else leaves it disabled with
+/// [`NPM_CACHE_UNKNOWN_REASON`], or with [`NPM_CUSTOM_CONFIG_REASON`] when
+/// npm is pointed at a custom config file. Cancellation is kept distinct.
+/// Windows does not use this: its scan keeps the reviewed fixed default.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn resolve_npx_rel(
     platform: Platform,
     env: &ToolEnv,
     cancel: &CancellationToken,
 ) -> Result<Vec<OsString>, TargetError> {
-    match resolve_npm_cache_rel(platform, env, cancel) {
+    if has_custom_npm_config(env) {
+        return Err(TargetError::Unavailable(
+            NPM_CUSTOM_CONFIG_REASON.to_owned(),
+        ));
+    }
+    let has_override = env.nonempty_var("npm_config_cache").is_some()
+        || env.nonempty_var("NPM_CONFIG_CACHE").is_some();
+    if !has_override && has_project_npmrc_above_scratch(env) {
+        return Err(TargetError::Unavailable(
+            NPM_CACHE_UNKNOWN_REASON.to_owned(),
+        ));
+    }
+    match resolve_npm_cache_rel_inner(platform, env, cancel, true) {
         Ok(Some(mut cache_rel)) => {
             cache_rel.push(OsString::from("_npx"));
             Ok(cache_rel)
@@ -558,6 +628,7 @@ fn discover_npm_cache(
     env: &ToolEnv,
     search: &SearchPath,
     cancel: &CancellationToken,
+    strict: bool,
 ) -> Result<Option<OsString>, TargetError> {
     // npm prunes old files in its logs directory on every start, so give it a
     // fresh private one. The scan then cannot delete the user's real logs.
@@ -593,11 +664,30 @@ fn discover_npm_cache(
             code: Some(0),
             stdout,
             ..
-        }) => Ok(first_nonempty_line(&stdout)),
+        }) => Ok(if strict {
+            parse_discovery_cache_strict(&stdout.bytes)
+        } else {
+            first_nonempty_line(&stdout)
+        }),
         Ok(_) | Err(_) => Ok(None),
     };
     drop(logs_dir);
     result
+}
+
+/// The strict discovery parse for `npx`: exactly one complete cache path.
+/// The output must be valid UTF-8 (lossy decoding is refused), hold a single
+/// line with no trimming beyond one trailing newline (a CRLF pair counts as
+/// that newline), and carry no leading or trailing whitespace. Anything else
+/// resolves no cache.
+fn parse_discovery_cache_strict(bytes: &[u8]) -> Option<OsString> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    if text.is_empty() || text.contains(['\n', '\r']) || text.trim() != text {
+        return None;
+    }
+    Some(OsString::from(text))
 }
 
 /// The `--logs-dir` argument that points npm at a private logs directory.

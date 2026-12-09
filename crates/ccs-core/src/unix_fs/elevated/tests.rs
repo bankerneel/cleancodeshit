@@ -232,8 +232,6 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         ),
         sample_entry("npm", &[".npm", "_cacache"], EntryKind::Directory),
         sample_entry("npm", &[".npm", "_cacache", "content"], EntryKind::File),
-        sample_entry("npx", &[".npm", "_npx"], EntryKind::Directory),
-        sample_entry("npx", &[".npm", "_npx", "hash"], EntryKind::Directory),
     ];
     for target in valid_targets {
         let manifest = sample_manifest(uid, home, vec![target]);
@@ -315,6 +313,10 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
             EntryKind::File,
         ),
         ("npm", &[".npm", "_cacache"], EntryKind::File),
+        // `npx` has no elevated scope at all (see SCOPES), so even a
+        // well-formed default-root entry is refused.
+        ("npx", &[".npm", "_npx"], EntryKind::Directory),
+        ("npx", &[".npm", "_npx", "hash"], EntryKind::Directory),
         ("npx", &[".npm", "_npx"], EntryKind::File),
         (
             "bun",
