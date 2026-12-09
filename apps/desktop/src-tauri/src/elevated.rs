@@ -33,24 +33,30 @@ pub(crate) struct ElevatedTargetEntry {
     pub estimated_bytes: u64,
 }
 
-/// Whether a path must be kept out of the copied manual list because it
-/// contains a control character, a Unicode line/paragraph separator or
-/// next-line char, or a bidi/invisible formatting control. Such a path
-/// needs manual handling in File Explorer instead.
+/// Whether a path must be kept out of the copied manual list because any
+/// code point is in Unicode general category Cc, Cf, Zl, or Zp (controls,
+/// format/invisible/bidi characters, line and paragraph separators). Such
+/// a path needs manual handling in File Explorer instead. The desktop
+/// binary is only built with the desktop-runtime feature on Windows, where
+/// the checked list is produced; other builds have no manual list to copy.
+#[cfg(any(windows, test))]
 fn manual_path_is_ambiguous(path: &str) -> bool {
+    use unicode_properties::UnicodeGeneralCategory;
+    use unicode_properties::general_category::GeneralCategory;
     path.chars().any(|ch| {
         matches!(
-            ch,
-            '\u{0000}'..='\u{001F}'
-                | '\u{007F}'..='\u{009F}'
-                | '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
+            ch.general_category(),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
         )
     })
+}
+
+#[cfg(not(any(windows, test)))]
+fn manual_path_is_ambiguous(_path: &str) -> bool {
+    false
 }
 
 /// Plain exact paths for manual inspection. Deliberately carries no delete

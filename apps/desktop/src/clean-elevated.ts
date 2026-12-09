@@ -30,25 +30,12 @@ export interface ManualElevatedList {
 export const MANUAL_INSTALL_NOTE =
   "Install Clean Code Shit for all users to enable one-click administrator retry.";
 
-// A path with control, line-separator, or bidi/invisible formatting
-// characters must not be copied as if it were the text it appears to be.
+// A path with any code point in Unicode general category Cc, Cf, Zl, or Zp
+// (controls, format/invisible/bidi characters, line and paragraph
+// separators) must not be copied as if it were the text it appears to be.
+// Matches the Rust-side check in elevated.rs.
 export function isAmbiguousManualPath(path: string): boolean {
-  for (const ch of path) {
-    const cp = ch.codePointAt(0) ?? 0;
-    if (
-      cp <= 0x1F
-      || (cp >= 0x7F && cp <= 0x9F)
-      || cp === 0x061C
-      || (cp >= 0x200B && cp <= 0x200F)
-      || (cp >= 0x2028 && cp <= 0x202E)
-      || (cp >= 0x2060 && cp <= 0x2064)
-      || (cp >= 0x2066 && cp <= 0x2069)
-      || cp === 0xFEFF
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(path);
 }
 
 export const AMBIGUOUS_PATH_NOTE =

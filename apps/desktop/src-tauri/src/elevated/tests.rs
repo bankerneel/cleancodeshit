@@ -610,13 +610,22 @@ fn manual_list_excludes_ambiguous_paths() {
         list.paths,
         [r"C:\Users\alice\.bun\install\cache\blocked.bin"]
     );
+    // Fixed cross-language sample: Cc, Cf, Zl, Zp representatives must be
+    // ambiguous in both implementations; ordinary letters and symbols not.
     for ch in [
-        '\u{0001}', '\u{007F}', '\u{0085}', '\u{061C}', '\u{200F}', '\u{2028}', '\u{2069}',
-        '\u{FEFF}',
+        '\u{0001}', '\u{007F}', '\u{0085}', '\u{00AD}', '\u{061C}', '\u{200B}', '\u{2060}',
+        '\u{FEFF}', '\u{2028}', '\u{2029}',
     ] {
         assert!(
             manual_path_is_ambiguous(&format!("a{ch}b")),
             "U+{:04X} must be ambiguous",
+            ch as u32
+        );
+    }
+    for ch in ['a', '\u{00E9}', '\u{4E2D}', '\u{1F600}'] {
+        assert!(
+            !manual_path_is_ambiguous(&format!("a{ch}b")),
+            "U+{:04X} must be clean",
             ch as u32
         );
     }

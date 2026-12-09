@@ -932,9 +932,15 @@ test("cross-account refusal renders shared non-expired manual fallback list and 
 });
 
 test("ambiguous manual paths are detected and excluded from the copied list", async () => {
-  for (const cp of [0x01, 0x1F, 0x7F, 0x85, 0x9F, 0x061C, 0x200B, 0x200F, 0x2028, 0x2029, 0x202A, 0x202E, 0x2060, 0x2064, 0x2066, 0x2069, 0xFEFF]) {
+  // Fixed cross-language sample (mirrors the Rust elevated tests): Cc, Cf,
+  // Zl, Zp representatives are ambiguous; ordinary letters/symbols are not.
+  for (const cp of [0x01, 0x7F, 0x85, 0x00AD, 0x061C, 0x200B, 0x2060, 0xFEFF, 0x2028, 0x2029]) {
     const path = `C:\\Users\\alice\\bad${String.fromCodePoint(cp)}name.bin`;
     assert.equal(isAmbiguousManualPath(path), true, `U+${cp.toString(16)} must be ambiguous`);
+  }
+  for (const cp of [0x61, 0x00E9, 0x4E2D, 0x1F600]) {
+    const path = `C:\\Users\\alice\\bad${String.fromCodePoint(cp)}name.bin`;
+    assert.equal(isAmbiguousManualPath(path), false, `U+${cp.toString(16)} must be clean`);
   }
   assert.equal(isAmbiguousManualPath("C:\\Users\\alice\\café-文件.bin"), false);
   assert.equal(isAmbiguousManualPath("C:\\Users\\alice\\plain-name_1.dat"), false);
