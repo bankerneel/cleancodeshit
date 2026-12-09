@@ -21,7 +21,9 @@ use super::{
 use crate::Catalog;
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::run::CancellationToken;
-use crate::unix_fs::{Directory, DirectoryEntry, EntryKind, EntryMetadata, FileIdentity, UnixHome};
+use crate::unix_fs::{
+    Directory, DirectoryEntry, EntryKind, EntryMetadata, FileIdentity, FsError, UnixHome,
+};
 
 /// Entries that one scope's walk looks at before it gives up. A cache that is
 /// only the user's, with nothing for root to remove, can be large.
@@ -50,6 +52,9 @@ pub(crate) enum Candidates {
     Listed(Vec<SelectedEntry>),
     /// More entries than one elevated run takes, so none are offered.
     TooMany,
+    /// More entries than the scan will look through for elevated work, so
+    /// none are offered. This is a separate limit from [`Self::TooMany`].
+    TooLarge,
 }
 
 /// The sealed Unix scan evidence, keyed by catalog item ID.
@@ -83,6 +88,11 @@ impl UnixEvidence {
                 Some(Candidates::TooMany) => {
                     return Err(HelperError::Refused(
                         "this item has more entries than one elevated run takes",
+                    ));
+                }
+                Some(Candidates::TooLarge) => {
+                    return Err(HelperError::Refused(
+                        "this item has too many entries to look through for elevated work",
                     ));
                 }
                 None => {
@@ -172,8 +182,9 @@ pub(super) fn collect_with(
     let result = walk.directory(&base, &mut components, &mut parents);
     match result {
         Ok(true) => {
-            // The base directory itself goes when everything in it is listed
-            // and its own parent is a directory that only root controls.
+            // The base directory itself goes when everything in it is listed,
+            // root owns it and its own parent is a directory that only root
+            // controls.
             let parent = above.as_ref().unwrap_or(home.root());
             let last = components.last()?;
             let owner = authority.parent_owner?;
@@ -181,14 +192,20 @@ pub(super) fn collect_with(
                 .pinned
                 .verify_root_controlled_parent(authority.principal, owner)
                 .is_ok();
-            if elevated {
+            if elevated && parent.owner_of(OsStr::new(last)).ok()? == owner {
                 let described = parent.describe(OsStr::new(last)).ok()?;
-                walk.list(&components, &parents, described).ok()?;
+                match walk.list(&components, &parents, described) {
+                    Ok(_) => {}
+                    Err(Stop::TooMany) => return Some(Candidates::TooMany),
+                    Err(Stop::TooLarge) => return Some(Candidates::TooLarge),
+                    Err(Stop::Incomplete) => return None,
+                }
             }
             Some(Candidates::Listed(walk.entries))
         }
         Ok(false) => Some(Candidates::Listed(walk.entries)),
         Err(Stop::TooMany) => Some(Candidates::TooMany),
+        Err(Stop::TooLarge) => Some(Candidates::TooLarge),
         Err(Stop::Incomplete) => None,
     }
 }
@@ -196,7 +213,10 @@ pub(super) fn collect_with(
 enum Stop {
     /// The walk could not finish, so it says nothing about the item.
     Incomplete,
+    /// More entries to list than one run takes.
     TooMany,
+    /// More entries to look at than the walk allows.
+    TooLarge,
 }
 
 struct Walk<'a> {
@@ -230,13 +250,19 @@ impl Walk<'_> {
             .pinned
             .verify_root_controlled_parent(self.authority.principal, owner)
             .is_ok();
-        let listing = directory.entries().map_err(|_| Stop::Incomplete)?;
+        let listing = match directory.entries() {
+            Ok(listing) => listing,
+            // A directory that the user cannot list holds entries that the scan
+            // cannot name, so it stays.
+            Err(FsError::NeedsElevation) => return Ok(false),
+            Err(_) => return Err(Stop::Incomplete),
+        };
         let mut everything = true;
         for entry in listing {
             let entry = entry.map_err(|_| Stop::Incomplete)?;
             self.visited += 1;
             if self.visited > self.limits.visits {
-                return Err(Stop::TooMany);
+                return Err(Stop::TooLarge);
             }
             let Some(name) = entry.name.to_str() else {
                 everything = false;
@@ -265,12 +291,24 @@ impl Walk<'_> {
         let depth = components.len() - self.scope.base.len();
         let mut clean = true;
         if entry.metadata.kind == EntryKind::Directory && self.descends(depth) {
-            let child = directory
-                .open_dir(&entry.name)
-                .map_err(|_| Stop::Incomplete)?;
+            let child = match directory.open_dir(&entry.name) {
+                Ok(child) => child,
+                // The same for a directory that the user cannot open: it stays.
+                Err(FsError::NeedsElevation) => return Ok(false),
+                Err(_) => return Err(Stop::Incomplete),
+            };
             clean = self.directory(&child, components, parents)?;
         }
         if !elevated || !clean {
+            return Ok(false);
+        }
+        // Root removes what root owns. An entry that another account owns stays,
+        // and so does the directory around it.
+        let owner = self.authority.parent_owner.ok_or(Stop::Incomplete)?;
+        let holder = directory
+            .owner_of(&entry.name)
+            .map_err(|_| Stop::Incomplete)?;
+        if holder != owner {
             return Ok(false);
         }
         let described = directory

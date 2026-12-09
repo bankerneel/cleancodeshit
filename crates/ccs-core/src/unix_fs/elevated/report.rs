@@ -23,6 +23,8 @@ pub enum Refusal {
     NotElevatedWork,
     /// A directory below the first root-owned one is not owned by root.
     ParentNotRootControlled,
+    /// The entry belongs to an account other than root.
+    OwnedByAnotherAccount,
     /// A directory in the chain can be written by someone other than root.
     SharedWritable,
     /// The entry or a directory above it no longer matches what was approved.
@@ -46,6 +48,7 @@ impl Refusal {
             Self::ParentNotRootControlled => {
                 "a directory below the first root-owned one is not owned by root"
             }
+            Self::OwnedByAnotherAccount => "owned by another account",
             Self::SharedWritable => "a directory in the target chain is shared writable",
             Self::Changed => "the entry no longer matches its recorded identity or type",
             Self::MountBoundary => "the entry crosses a mount boundary",

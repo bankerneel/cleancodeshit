@@ -50,6 +50,9 @@ pub enum FsError {
     /// A directory from the first root-owned one down to the entry's parent
     /// is not owned by root. Someone other than root could change names there.
     NotRootControlled,
+    /// Privileged removal takes only entries that root owns. This one belongs to
+    /// another account, which might be a service account or the user.
+    OwnedByAnotherAccount,
     Io(io::Error),
 }
 
@@ -68,6 +71,7 @@ impl fmt::Display for FsError {
             Self::NeedsElevation => "Unix permissions prohibit the filesystem operation",
             Self::Busy => "another cleanup is already running for this home",
             Self::NoElevationNeeded => "not elevated work: your account can remove this itself",
+            Self::OwnedByAnotherAccount => "owned by another account",
             Self::NotRootControlled => {
                 "a directory below the first root-owned one is not owned by root"
             }
@@ -506,6 +510,15 @@ impl Directory {
         self.inspect_component(&name, false)
     }
 
+    /// The account that owns one entry, without following links.
+    pub(crate) fn owner_of(&self, name: &OsStr) -> Result<u32> {
+        let name = component(name)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        let (stat, _) = sys::inspect(&self.pinned.fd, &name, false)?;
+        Ok(stat.st_uid)
+    }
+
     /// Describe one entry for an approval, including the creation time when
     /// the filesystem records one.
     pub(crate) fn describe(&self, name: &OsStr) -> Result<EntryMetadata> {
@@ -578,6 +591,12 @@ impl Directory {
         if let Some(owner) = authority.parent_owner {
             self.pinned
                 .verify_root_controlled_parent(authority.principal, owner)?;
+            // Root removes what root owns. An entry that belongs to another
+            // account, such as a service account's file restored into a
+            // root-owned cache, is not the cache's own and stays.
+            if stat.st_uid != owner {
+                return Err(FsError::OwnedByAnotherAccount);
+            }
         }
         Ok(Verified {
             kind: actual.kind,

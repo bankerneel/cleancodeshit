@@ -49,7 +49,8 @@
 //!   by no one else (group and other write bits, which include a POSIX ACL
 //!   mask on Linux) and free of ACL entries on macOS. A sticky bit excuses
 //!   nothing. These checks run on the pinned descriptors right before
-//!   `unlinkat`, after the identity check.
+//!   `unlinkat`, after the identity check. The entry must be root's own as well,
+//!   so a file that another account owns inside a root-owned cache stays.
 //! * That closes the two races that a user-writable parent would leave. The
 //!   user cannot create, rename or replace a name inside a directory they
 //!   cannot write, so the verified leaf cannot be swapped between the last check
@@ -411,6 +412,7 @@ fn refusal_of(error: &FsError) -> Refusal {
     match error {
         FsError::NoElevationNeeded => Refusal::NotElevatedWork,
         FsError::NotRootControlled => Refusal::ParentNotRootControlled,
+        FsError::OwnedByAnotherAccount => Refusal::OwnedByAnotherAccount,
         FsError::SharedWritableDirectory => Refusal::SharedWritable,
         FsError::Busy => Refusal::Busy,
         FsError::Changed => Refusal::Changed,
@@ -588,7 +590,7 @@ fn admit(bytes: &[u8], digest: &str, peer_uid: u32) -> HelperResult<Accepted> {
     // Under the locks, so a refusal for a busy home leaves the record unused,
     // and before anything is checked against the filesystem, so a replay is
     // refused as a replay.
-    nonce::claim(&manifest.consent.nonce)?;
+    nonce::claim(&manifest.consent.nonce, peer_uid)?;
     preflight(&home, &manifest, production_authority(peer_uid))?;
     Ok(Accepted {
         home,

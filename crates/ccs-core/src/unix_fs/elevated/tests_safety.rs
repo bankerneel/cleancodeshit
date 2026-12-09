@@ -405,6 +405,7 @@ fn scan_items() -> Vec<ScannedItem> {
         scanned("npm", ItemStatus::Complete),
         scanned("cargo", ItemStatus::Complete),
         scanned("npx", ItemStatus::Complete),
+        scanned("pip", ItemStatus::Complete),
         scanned("uv", ItemStatus::Incomplete),
     ]
 }
@@ -423,6 +424,7 @@ fn evidence() -> UnixEvidence {
         ),
         ("npm", Candidates::Listed(Vec::new())),
         ("cargo", Candidates::TooMany),
+        ("pip", Candidates::TooLarge),
     ])
 }
 
@@ -473,7 +475,13 @@ fn consent_is_granted_only_from_a_fresh_sealed_scan_with_an_explicit_answer() {
     }
     // An item with nothing for root to remove, with too much for one run or
     // with no listing has no elevated work to consent to.
-    for ids in [&["npm"][..], &["cargo"], &["npx"], &["bun", "npm"]] {
+    for ids in [
+        &["npm"][..],
+        &["cargo"],
+        &["pip"],
+        &["npx"],
+        &["bun", "npm"],
+    ] {
         assert!(
             matches!(
                 Consent::grant(&sealed, &Confirmation::Confirmed, ids),
@@ -504,6 +512,23 @@ fn consent_is_granted_only_from_a_fresh_sealed_scan_with_an_explicit_answer() {
         let (consent, _) = Consent::grant(&aged, &Confirmation::Confirmed, &["bun"]).unwrap();
         assert!(consent.scanned_at + 590 <= consent.confirmed_at);
     }
+}
+
+#[test]
+fn an_item_that_is_too_large_says_which_limit_it_went_over() {
+    let reason = |item: &str| match evidence().targets_for(&[item]) {
+        Err(HelperError::Refused(reason)) => reason,
+        other => panic!("expected a refusal for {item}, got {other:?}"),
+    };
+    assert_eq!(
+        reason("cargo"),
+        "this item has more entries than one elevated run takes"
+    );
+    assert_eq!(
+        reason("pip"),
+        "this item has too many entries to look through for elevated work"
+    );
+    assert_ne!(reason("cargo"), reason("npx"));
 }
 
 #[test]
@@ -682,6 +707,21 @@ fn a_lock_file_that_others_can_open_or_that_is_a_link_is_refused() {
 // Single-use consent
 // ---------------------------------------------------------------------------
 
+fn nonce_n(index: usize) -> String {
+    format!("{index:032x}")
+}
+
+/// Make a record look like it was written `seconds` ago.
+fn age_record(path: &Path, seconds: u64) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds))
+        .unwrap();
+}
+
+fn user_directory(space: &Path, uid: u32) -> PathBuf {
+    space.join("ccs-elevated-nonces").join(format!("uid-{uid}"))
+}
+
 #[test]
 fn a_consent_record_is_good_for_one_helper_run() {
     let space = tempfile::tempdir().unwrap();
@@ -691,16 +731,16 @@ fn a_consent_record_is_good_for_one_helper_run() {
     let first = "0123456789abcdef0123456789abcdef";
     let second = "fedcba9876543210fedcba9876543210";
 
-    nonce::claim_in(&directory, first, uid, now).unwrap();
+    nonce::claim_in(&directory, first, uid, uid, now).unwrap();
     // The same record again is a replay, whatever else changed.
     for _ in 0..2 {
         assert!(matches!(
-            nonce::claim_in(&directory, first, uid, now),
-            Err(HelperError::Consent("this consent was already used"))
+            nonce::claim_in(&directory, first, uid, uid, now),
+            Err(HelperError::Consent(consent::REPLAYED))
         ));
     }
     // Another record is another run.
-    nonce::claim_in(&directory, second, uid, now).unwrap();
+    nonce::claim_in(&directory, second, uid, uid, now).unwrap();
     // A nonce is never used as a path.
     for bad in [
         "",
@@ -710,7 +750,7 @@ fn a_consent_record_is_good_for_one_helper_run() {
     ] {
         assert!(
             matches!(
-                nonce::claim_in(&directory, bad, uid, now),
+                nonce::claim_in(&directory, bad, uid, uid, now),
                 Err(HelperError::Consent(_))
             ),
             "{bad}"
@@ -719,34 +759,64 @@ fn a_consent_record_is_good_for_one_helper_run() {
 }
 
 #[test]
-fn a_record_is_remembered_for_the_snapshot_window_and_then_forgotten() {
+fn a_record_is_forgotten_after_the_snapshot_window_when_the_store_is_swept() {
     let space = tempfile::tempdir().unwrap();
     let directory = directory_fd(space.path());
     let uid = getuid().as_raw();
     let now = unix_now().unwrap();
-    let old = "00000000000000000000000000000001";
-    let recent = "00000000000000000000000000000002";
-    nonce::claim_in(&directory, old, uid, now).unwrap();
-    nonce::claim_in(&directory, recent, uid, now).unwrap();
+    let old = nonce_n(1);
+    let recent = nonce_n(2);
+    nonce::claim_in(&directory, &old, uid, uid, now).unwrap();
+    nonce::claim_in(&directory, &recent, uid, uid, now).unwrap();
 
-    // The record from before the window is gone the next time any record is
-    // claimed, and by then no consent could carry it past its expiry.
-    let aged = fs::OpenOptions::new()
-        .write(true)
-        .open(space.path().join("ccs-elevated-nonces").join(old))
-        .unwrap();
-    aged.set_modified(
-        std::time::SystemTime::now() - Duration::from_secs(MAX_SNAPSHOT_AGE.as_secs() + 10 * 60),
-    )
-    .unwrap();
-    drop(aged);
-    nonce::claim_in(&directory, "00000000000000000000000000000003", uid, now).unwrap();
-    assert!(!space.path().join("ccs-elevated-nonces").join(old).exists());
+    let user = user_directory(space.path(), uid);
+    let swept = space.path().join("ccs-elevated-nonces").join(".swept");
+    age_record(&user.join(&old), MAX_SNAPSHOT_AGE.as_secs() + 10 * 60);
+    // The store was swept a moment ago, so this claim leaves the old record.
+    nonce::claim_in(&directory, &nonce_n(3), uid, uid, now).unwrap();
+    assert!(user.join(&old).exists());
+    // Once a minute has passed, the next claim sweeps. No consent can still
+    // carry the old nonce past its own expiry.
+    age_record(&swept, 2 * 60);
+    nonce::claim_in(&directory, &nonce_n(4), uid, uid, now).unwrap();
+    assert!(!user.join(&old).exists());
     // A record inside the window is still refused as a replay.
     assert!(matches!(
-        nonce::claim_in(&directory, recent, uid, now),
-        Err(HelperError::Consent(_))
+        nonce::claim_in(&directory, &recent, uid, uid, now),
+        Err(HelperError::Consent(consent::REPLAYED))
     ));
+}
+
+#[test]
+fn a_user_may_have_only_so_many_live_records_and_others_are_not_affected() {
+    let space = tempfile::tempdir().unwrap();
+    let directory = directory_fd(space.path());
+    let uid = getuid().as_raw();
+    let now = unix_now().unwrap();
+    for index in 0..nonce::QUOTA {
+        nonce::claim_in(&directory, &nonce_n(index), uid, uid, now).unwrap();
+    }
+    // The next one is refused, and a replay is still a replay.
+    assert!(matches!(
+        nonce::claim_in(&directory, &nonce_n(1000), uid, uid, now),
+        Err(HelperError::Consent(reason)) if reason != consent::REPLAYED
+    ));
+    assert!(matches!(
+        nonce::claim_in(&directory, &nonce_n(0), uid, uid, now),
+        Err(HelperError::Consent(consent::REPLAYED))
+    ));
+    // Another account has its own quota.
+    nonce::claim_in(&directory, &nonce_n(1001), uid + 1, uid, now).unwrap();
+    // Records that have expired make room, without waiting for a sweep.
+    let user = user_directory(space.path(), uid);
+    for index in 0..nonce::QUOTA {
+        age_record(
+            &user.join(nonce_n(index)),
+            MAX_SNAPSHOT_AGE.as_secs() + 10 * 60,
+        );
+    }
+    nonce::claim_in(&directory, &nonce_n(1000), uid, uid, now).unwrap();
+    assert!(!user.join(nonce_n(0)).exists());
 }
 
 #[test]
@@ -760,19 +830,27 @@ fn a_record_store_that_others_can_open_or_that_belongs_to_someone_else_is_refuse
     fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
     let nonce = "0123456789abcdef0123456789abcdef";
     assert!(matches!(
-        nonce::claim_in(&directory, nonce, uid, now),
+        nonce::claim_in(&directory, nonce, uid, uid, now),
         Err(HelperError::Refused(_))
     ));
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(matches!(
-        nonce::claim_in(&directory, nonce, uid + 1, now),
+        nonce::claim_in(&directory, nonce, uid, uid + 1, now),
         Err(HelperError::Refused(_))
     ));
-    nonce::claim_in(&directory, nonce, uid, now).unwrap();
+    nonce::claim_in(&directory, nonce, uid, uid, now).unwrap();
+    // A user's directory that others can open is refused too.
+    let user = user_directory(space.path(), uid);
+    fs::set_permissions(&user, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        nonce::claim_in(&directory, &nonce_n(9), uid, uid, now),
+        Err(HelperError::Refused(_))
+    ));
+    fs::set_permissions(&user, fs::Permissions::from_mode(0o700)).unwrap();
     // A store that is a link is not followed.
     fs::remove_dir_all(&store).unwrap();
     symlink(space.path(), &store).unwrap();
-    assert!(nonce::claim_in(&directory, nonce, uid, now).is_err());
+    assert!(nonce::claim_in(&directory, nonce, uid, uid, now).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -928,7 +1006,27 @@ fn a_scan_gives_up_on_a_scope_that_is_too_large_or_outside_the_approved_ones() {
         ),
         Some(Candidates::TooMany)
     ));
-    // Too many entries to look at.
+    // The base directory itself is the entry that goes over the limit.
+    assert!(matches!(
+        with(
+            "bun",
+            Limits {
+                entries: 3,
+                visits: 100
+            }
+        ),
+        Some(Candidates::TooMany)
+    ));
+    with(
+        "bun",
+        Limits {
+            entries: 4,
+            visits: 100,
+        },
+    )
+    .map(|found| assert_eq!(paths_of(&found).len(), 4))
+    .unwrap();
+    // Too many entries to look at is its own reason.
     assert!(matches!(
         with(
             "bun",
@@ -937,7 +1035,7 @@ fn a_scan_gives_up_on_a_scope_that_is_too_large_or_outside_the_approved_ones() {
                 visits: 2
             }
         ),
-        Some(Candidates::TooMany)
+        Some(Candidates::TooLarge)
     ));
     // An item outside the approved scopes, or whose directory is missing.
     assert!(with("brew", Limits::PRODUCTION).is_none());
@@ -1248,6 +1346,22 @@ fn refusals_become_typed_errors_for_the_launcher() {
         Refusal::ParentNotRootControlled
     );
     assert_eq!(
+        refusal_for(&HelperError::Filesystem(FsError::OwnedByAnotherAccount)),
+        Refusal::OwnedByAnotherAccount
+    );
+    assert_eq!(
+        Refusal::OwnedByAnotherAccount.describe(),
+        "owned by another account"
+    );
+    // An entry that another account owns is a refusal of that entry, not a
+    // failure, when it is found at removal time.
+    assert_eq!(
+        status_of(Err(RemoveError::Refused(FsError::OwnedByAnotherAccount))),
+        EntryStatus::Refused {
+            reason: Refusal::OwnedByAnotherAccount
+        }
+    );
+    assert_eq!(
         refusal_for(&HelperError::Refused("anything")),
         Refusal::Request
     );
@@ -1376,6 +1490,7 @@ pub(super) fn hosted(hosted: &Hosted, name: &str) -> bool {
         "user-owned-below-anchor" => user_owned_below_anchor(hosted),
         "consent-refusals" => consent_refusals(hosted),
         "consent-replay" => consent_replay(hosted),
+        "foreign-owner" => foreign_owner(hosted),
         "home-flock-busy" => home_flock_busy(hosted),
         "lock-path" => lock_path(),
         "second-helper-busy" => second_helper_busy(hosted),
@@ -1610,6 +1725,79 @@ fn consent_replay(hosted: &Hosted) {
     let cache = hosted.home.join(".bun/install/cache");
     assert!(!cache.join("top.bin").exists());
     assert_eq!(read(&hosted.home.join("outside-sentinel.txt")), PAYLOAD);
+}
+
+/// A file and a directory that another account owns sit in a root-owned cache,
+/// as a service account's files do when they are restored with their owners
+/// kept. Root removes what root owns, so the scan does not list them, a request
+/// that names them is refused with the typed reason, and a normal run leaves
+/// them in place.
+fn foreign_owner(hosted: &Hosted) {
+    let home = UnixHome::open_current().unwrap();
+    let cache = hosted.home.join(".bun/install/cache");
+    for name in ["svc.bin", "svc-dir"] {
+        assert_eq!(
+            fs::metadata(cache.join(name)).unwrap().uid(),
+            hosted.other_uid
+        );
+    }
+
+    let snapshot = scan_home(&["bun"]);
+    let (_, listed) = Consent::grant(&snapshot, &Confirmation::Confirmed, &["bun"]).unwrap();
+    let names: Vec<String> = listed
+        .iter()
+        .map(|entry| entry.components[3..].join("/"))
+        .collect();
+    assert!(names.iter().any(|name| name == "top.bin"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name.starts_with("svc")),
+        "{names:?}"
+    );
+
+    let describe = |leaf: &str| {
+        SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", leaf]).unwrap()
+    };
+    for leaf in ["svc.bin", "svc-dir"] {
+        // The user-side check refuses it.
+        let result = launch_real(hosted, vec![describe(leaf)]);
+        assert!(
+            matches!(
+                result,
+                Err(HelperError::Filesystem(FsError::OwnedByAnotherAccount))
+            ),
+            "{leaf}: {result:?}"
+        );
+        // So does the helper, on its own, and it says why.
+        let result = launch_forged(hosted, &manifest_for(hosted, vec![describe(leaf)]));
+        assert!(
+            matches!(&result, Err(HelperError::Refused(reason))
+                if *reason == Refusal::OwnedByAnotherAccount.describe()),
+            "{leaf}: {result:?}"
+        );
+    }
+    // One such entry among entries that root owns refuses the whole request.
+    let mut mixed = listed.clone();
+    mixed.push(describe("svc.bin"));
+    let result = launch_forged(hosted, &manifest_for(hosted, mixed));
+    assert!(
+        matches!(&result, Err(HelperError::Refused(reason))
+            if *reason == Refusal::OwnedByAnotherAccount.describe()),
+        "{result:?}"
+    );
+    assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
+
+    // A normal run removes what root owns and leaves the other account's
+    // entries alone.
+    let report = launch_scanned(hosted, &snapshot, &["bun"]).unwrap();
+    assert!(report.all_removed(), "{report:?}");
+    assert!(!cache.join("top.bin").exists());
+    assert!(!cache.join("pkg").exists());
+    assert_eq!(read(&cache.join("svc.bin")), PAYLOAD);
+    assert!(cache.join("svc-dir").is_dir());
+    assert_eq!(
+        fs::metadata(cache.join("svc.bin")).unwrap().uid(),
+        hosted.other_uid
+    );
 }
 
 /// A standard cleanup holds the home directory's flock, as the standard path

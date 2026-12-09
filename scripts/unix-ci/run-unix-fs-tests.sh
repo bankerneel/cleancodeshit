@@ -532,6 +532,19 @@ assert_absent "$cache/top.bin"
 assert_absent "$cache/pkg"
 assert_payload "$home/outside-sentinel.txt"
 
+# A file and a directory that another account owns, here the second disposable
+# user, sit in a root-owned cache. Root removes what root owns, so the scan does
+# not list them, a request that names them is refused with the typed reason and
+# a normal run leaves them in place.
+fx_standard
+sudo -n install -o "$other_uid" -g "$other_gid" -m 0644 "$payload" "$cache/svc.bin"
+sudo -n install -d -o "$other_uid" -g "$other_gid" -m 0755 "$cache/svc-dir"
+run_scenario foreign-owner "$disposable_user" "$disposable_uid" "$disposable_home"
+assert_payload "$cache/svc.bin"
+assert_present "$cache/svc-dir"
+assert_absent "$cache/top.bin"
+assert_absent "$cache/pkg"
+
 # A standard cleanup that holds the home directory's flock makes the helper
 # return Busy, and the helper proceeds once the holder lets go.
 fx_standard
