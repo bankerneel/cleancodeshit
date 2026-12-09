@@ -1,25 +1,8 @@
 name: Desktop preview
 
+# Benchmark only (ci/dev-drive-benchmark): manual dispatch only, with no
+# automatic push or pull-request triggers on this temporary branch.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'apps/desktop/**'
-      - 'assets/brand/**'
-      - 'site/assets/fonts/**'
-      - 'scripts/windows-ci/**'
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/desktop-preview.yml'
-  pull_request:
-    branches: [main]
-    paths:
-      - 'apps/desktop/**'
-      - 'assets/brand/**'
-      - 'site/assets/fonts/**'
-      - 'scripts/windows-ci/**'
-      - '.github/workflows/desktop-preview.yml'
   workflow_dispatch:
 
 permissions:
@@ -37,6 +20,7 @@ concurrency:
 
 jobs:
   preview:
+    if: github.event_name == 'workflow_dispatch' && matrix.label == 'windows-x64'
     name: Package ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -94,7 +78,7 @@ jobs:
           workspaces: '.'
           cache-directories: ${{ matrix.os == 'windows-2025' && env.DEV_DRIVE != '' && format('{0}/target', env.DEV_DRIVE) || '' }}
           cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ci/dev-drive-benchmark' }}
       - name: Resolve bundle paths
         id: bundle-paths
         shell: bash
