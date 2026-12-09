@@ -576,3 +576,49 @@ fn expired_or_cancelled_terminal_never_reports_complete() {
         RetryOutcomeKind::OutcomeUnknown
     );
 }
+
+#[test]
+fn manual_list_excludes_ambiguous_paths() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let mut runner = FakeRunner::new("scan-1", "clean-ambig", Ok(complete_report()));
+    {
+        let preview = runner.preview.as_mut().unwrap();
+        preview.entries.push(ElevatedTargetEntry {
+            item_id: "bun".to_owned(),
+            path: "bad".to_owned(),
+            full_path: "C:\\Users\\alice\\bad\u{202E}gnikca.bin".to_owned(),
+            kind: "file",
+            logical_bytes: 1,
+            estimated_bytes: 1,
+        });
+        preview.entries.push(ElevatedTargetEntry {
+            item_id: "bun".to_owned(),
+            path: "bad2".to_owned(),
+            full_path: "C:\\Users\\alice\\bad\u{200B}name.bin".to_owned(),
+            kind: "file",
+            logical_bytes: 1,
+            estimated_bytes: 1,
+        });
+    }
+    store.store_runner("clean-ambig", runner);
+    let list = build_manual_list(&scans, &store, "clean-ambig").unwrap();
+    assert_eq!(
+        list.paths,
+        [r"C:\Users\alice\.bun\install\cache\blocked.bin"]
+    );
+    for ch in [
+        '\u{0001}', '\u{007F}', '\u{0085}', '\u{061C}', '\u{200F}', '\u{2028}', '\u{2069}',
+        '\u{FEFF}',
+    ] {
+        assert!(
+            manual_path_is_ambiguous(&format!("a{ch}b")),
+            "U+{:04X} must be ambiguous",
+            ch as u32
+        );
+    }
+    assert!(!manual_path_is_ambiguous(r"C:\Users\alice\café-文件.bin"));
+}

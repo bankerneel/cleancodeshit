@@ -1232,6 +1232,26 @@ fn is_disk_image(name: &[u16]) -> bool {
     crate::protected::is_shared_disk_image_wide(name)
 }
 
+/// Whether one UTF-16 unit makes a path visually ambiguous: a control
+/// character, a Unicode line/paragraph separator or next-line char, or a
+/// bidi/invisible formatting control (Arabic letter mark, zero-width and
+/// directional formatting ranges, word joiner range, byte order mark).
+/// Such names are never listed for manual copying, because the rendered
+/// path need not be the path it appears to be.
+fn is_ambiguous_name_unit(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x0000..=0x001F
+            | 0x007F..=0x009F
+            | 0x061C
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x2069
+            | 0xFEFF
+    )
+}
+
 fn validate_name(name: &[u16]) -> Result<()> {
     if is_disk_image(name) {
         return Err(FsError::UnsafeEntry);
@@ -1243,6 +1263,7 @@ fn validate_name(name: &[u16]) -> Result<()> {
         || name.iter().any(|&unit| {
             unit < SPACE || u8::try_from(unit).is_ok_and(|byte| b"\"*/:<>?\\|".contains(&byte))
         })
+        || name.iter().any(|&unit| is_ambiguous_name_unit(unit))
         || is_dos_device(name)
     {
         return Err(FsError::InvalidName);

@@ -14,6 +14,7 @@ import {
   entryOutcomeDetail,
   formatEntrySize,
   initialElevatedState,
+  isAmbiguousManualPath,
   mergeElevatedIntoResult,
   openElevatedConfirm,
   renderElevatedPanel,
@@ -926,6 +927,101 @@ test("cross-account refusal renders shared non-expired manual fallback list and 
       });
     }
   } finally {
+    (globalThis as { document?: unknown }).document = prevDocument;
+  }
+});
+
+test("ambiguous manual paths are detected and excluded from the copied list", async () => {
+  for (const cp of [0x01, 0x1F, 0x7F, 0x85, 0x9F, 0x061C, 0x200B, 0x200F, 0x2028, 0x2029, 0x202A, 0x202E, 0x2060, 0x2064, 0x2066, 0x2069, 0xFEFF]) {
+    const path = `C:\\Users\\alice\\bad${String.fromCodePoint(cp)}name.bin`;
+    assert.equal(isAmbiguousManualPath(path), true, `U+${cp.toString(16)} must be ambiguous`);
+  }
+  assert.equal(isAmbiguousManualPath("C:\\Users\\alice\\café-文件.bin"), false);
+  assert.equal(isAmbiguousManualPath("C:\\Users\\alice\\plain-name_1.dat"), false);
+
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = {
+    createElement: (tag: string) => createMockElement(tag),
+  };
+  const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+  const clipboardWrites: string[] = [];
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async (text: string) => {
+          clipboardWrites.push(text);
+        },
+      },
+    },
+  });
+
+  try {
+    const container = createMockElement("div");
+    const ambiguous = preview({
+      retry_enabled: false,
+      entries: [
+        {
+          item_id: "cargo",
+          path: "C:\\Users\\alice\\.cargo\\registry\\locked.dat",
+          full_path: "C:\\Users\\alice\\.cargo\\registry\\locked.dat",
+          kind: "file",
+          logical_bytes: 4 * KiB,
+          estimated_bytes: 4 * KiB,
+        },
+        {
+          item_id: "cargo",
+          path: "bad",
+          full_path: "C:\\Users\\alice\\.cargo\\registry\\bad\u202Egnikca.bin",
+          kind: "file",
+          logical_bytes: KiB,
+          estimated_bytes: KiB,
+        },
+      ],
+    });
+    renderElevatedPanel(container as unknown as HTMLElement, summarize(cleanReportWithElevated()), initialElevatedState(ambiguous), {
+      onOpenConfirm: () => {},
+      onCancelConfirm: () => {},
+      onTypeConfirm: () => {},
+      onSubmitConfirm: () => {},
+      onCancelRun: () => {},
+    });
+    const text = collectText(container);
+    assert.match(text, /This path has unusual characters\. Open the folder in File Explorer to remove it\./);
+    const copyBtn = findByText(container, "Copy list");
+    assert(copyBtn);
+    assert.equal((copyBtn as unknown as MockElement).disabled, false);
+    (copyBtn as unknown as MockElement).click();
+    await flush();
+    assert.deepEqual(clipboardWrites, ["C:\\Users\\alice\\.cargo\\registry\\locked.dat"]);
+
+    // With no clean paths, Copy list is disabled.
+    const allAmbiguous = preview({
+      retry_enabled: false,
+      entries: [{
+        item_id: "cargo",
+        path: "bad",
+        full_path: "C:\\Users\\alice\\bad\u200Bname.bin",
+        kind: "file",
+        logical_bytes: KiB,
+        estimated_bytes: KiB,
+      }],
+    });
+    renderElevatedPanel(container as unknown as HTMLElement, summarize(cleanReportWithElevated()), initialElevatedState(allAmbiguous), {
+      onOpenConfirm: () => {},
+      onCancelConfirm: () => {},
+      onTypeConfirm: () => {},
+      onSubmitConfirm: () => {},
+      onCancelRun: () => {},
+    });
+    const disabledBtn = findByText(container, "Copy list");
+    assert(disabledBtn);
+    assert.equal((disabledBtn as unknown as MockElement).disabled, true);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: prevNavigator,
+    });
     (globalThis as { document?: unknown }).document = prevDocument;
   }
 });

@@ -30,6 +30,30 @@ export interface ManualElevatedList {
 export const MANUAL_INSTALL_NOTE =
   "Install Clean Code Shit for all users to enable one-click administrator retry.";
 
+// A path with control, line-separator, or bidi/invisible formatting
+// characters must not be copied as if it were the text it appears to be.
+export function isAmbiguousManualPath(path: string): boolean {
+  for (const ch of path) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (
+      cp <= 0x1F
+      || (cp >= 0x7F && cp <= 0x9F)
+      || cp === 0x061C
+      || (cp >= 0x200B && cp <= 0x200F)
+      || (cp >= 0x2028 && cp <= 0x202E)
+      || (cp >= 0x2060 && cp <= 0x2064)
+      || (cp >= 0x2066 && cp <= 0x2069)
+      || cp === 0xFEFF
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export const AMBIGUOUS_PATH_NOTE =
+  "This path has unusual characters. Open the folder in File Explorer to remove it.";
+
 export interface ElevatedRetryPreview {
   scan_id: string;
   clean_run_id: string;
@@ -532,10 +556,10 @@ function renderEntryPreviewList(entries: readonly ElevatedTargetEntry[], ariaLab
   for (const entry of entries) {
     const item = makeEl("li", "sheet-row");
     const name = makeEl("span", "sheet-name");
-    name.append(
-      makeEl("span", "sheet-label", entry.full_path || entry.path),
-      makeEl("small", "", entry.kind),
-    );
+    name.append(makeEl("span", "sheet-label", entry.full_path || entry.path), makeEl("small", "", entry.kind));
+    if (isAmbiguousManualPath(entry.full_path || entry.path)) {
+      name.append(makeEl("small", "", AMBIGUOUS_PATH_NOTE));
+    }
     item.append(name, makeEl("span", "sheet-size", formatEntrySize(entry)));
     list.append(item);
   }
@@ -571,6 +595,8 @@ function appendManualFallbackNodes(
 
   if (paths.length === 0) return;
 
+  const cleanPaths = paths.filter(path => !isAmbiguousManualPath(path));
+
   const box = makeEl("div", "sheet-admin-command");
   box.append(
     makeEl("p", "sheet-hint", MANUAL_INSTALL_NOTE),
@@ -587,11 +613,12 @@ function appendManualFallbackNodes(
   copyStatus.setAttribute("aria-live", "polite");
   const copyBtn = makeEl("button", "sheet-copy-ps", "Copy list");
   copyBtn.type = "button";
+  copyBtn.disabled = cleanPaths.length === 0;
   copyBtn.addEventListener("click", () => {
     copyBtn.disabled = true;
     void (async () => {
       try {
-        let toCopy = paths.join("\n");
+        let toCopy = cleanPaths.join("\n");
         if (actions.onCopyList) {
           const result = await actions.onCopyList();
           if (result === null) {
@@ -599,7 +626,11 @@ function appendManualFallbackNodes(
             return;
           }
           if (typeof result === "string") {
-            toCopy = result;
+            toCopy = result.split("\n").filter(line => !isAmbiguousManualPath(line)).join("\n");
+            if (toCopy === "") {
+              copyStatus.textContent = "No clean paths to copy.";
+              return;
+            }
           } else {
             copyStatus.textContent = "Copied list to clipboard.";
             return;

@@ -4,7 +4,8 @@ import type { RunEvent } from "./events.ts";
 import {
   applyElevatedFailure, applyElevatedReport, applyManualList, cancelElevatedConfirm,
   elevatedConfirmReady, elevatedErrorFrom, elevatedNeedsDangerWord, expireElevatedPreview,
-  initialElevatedState, markElevatedCancelling, mergeElevatedIntoResult, openElevatedConfirm,
+  initialElevatedState, isAmbiguousManualPath, markElevatedCancelling, mergeElevatedIntoResult,
+  openElevatedConfirm,
   startElevatedRetry, typeElevatedConsent,
 } from "./clean-elevated.ts";
 import type {
@@ -306,7 +307,8 @@ export class CleanController {
         elevated: applyManualList(current.elevated, fresh),
       });
       this.armExpiryTimer();
-      return fresh.paths.length > 0 ? fresh.paths.join("\n") : null;
+      const cleanPaths = fresh.paths.filter(path => !isAmbiguousManualPath(path));
+      return cleanPaths.length > 0 ? cleanPaths.join("\n") : null;
     } catch (error) {
       const current = this.state;
       if (current.phase !== "result" || !current.elevated) return null;

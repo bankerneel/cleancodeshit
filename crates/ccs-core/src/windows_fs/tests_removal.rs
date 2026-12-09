@@ -619,3 +619,28 @@ fn applied_disposition_with_name_still_listed_is_pending_not_removed() {
     drop(reader);
     assert!(!held_path.exists(), "the name goes once the reader closes");
 }
+
+#[test]
+fn ambiguous_name_units_are_refused_but_ordinary_unicode_is_accepted() {
+    for ch in [
+        '\u{0001}', '\u{001F}', '\u{007F}', '\u{0085}', '\u{009F}', '\u{061C}', '\u{200B}',
+        '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202E}', '\u{2060}', '\u{2064}',
+        '\u{2066}', '\u{2069}', '\u{FEFF}',
+    ] {
+        let name = format!("bad{ch}name.bin");
+        assert!(
+            matches!(
+                super::validate_name(&name.encode_utf16().collect::<Vec<_>>()),
+                Err(FsError::InvalidName)
+            ),
+            "U+{:04X} must be refused",
+            ch as u32
+        );
+    }
+    for good in ["café.bin", "文件.txt", "emoji-😀.log", "plain-name_1.dat"] {
+        assert!(
+            super::validate_name(&good.encode_utf16().collect::<Vec<_>>()).is_ok(),
+            "{good} must be accepted"
+        );
+    }
+}

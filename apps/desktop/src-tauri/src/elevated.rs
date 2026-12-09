@@ -33,6 +33,26 @@ pub(crate) struct ElevatedTargetEntry {
     pub estimated_bytes: u64,
 }
 
+/// Whether a path must be kept out of the copied manual list because it
+/// contains a control character, a Unicode line/paragraph separator or
+/// next-line char, or a bidi/invisible formatting control. Such a path
+/// needs manual handling in File Explorer instead.
+fn manual_path_is_ambiguous(path: &str) -> bool {
+    path.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{0000}'..='\u{001F}'
+                | '\u{007F}'..='\u{009F}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+    })
+}
+
 /// Plain exact paths for manual inspection. Deliberately carries no delete
 /// command: a path-based command could delete outside the reviewed list if
 /// a parent were replaced after the preview.
@@ -666,6 +686,7 @@ fn build_manual_list<S: Scanned, R: ElevateRunner>(
             .entries
             .iter()
             .map(|entry| entry.full_path.clone())
+            .filter(|path| !manual_path_is_ambiguous(path))
             .collect(),
         remaining_secs: preview.remaining_secs,
     })
