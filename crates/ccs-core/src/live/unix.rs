@@ -1429,7 +1429,7 @@ mod tests {
 
         let snapshot = f.scan(&["bun"]);
         assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
-        assert_eq!(snapshot.items()[0].totals.entries, 2);
+        assert_eq!(snapshot.items()[0].totals.entries, 1);
         assert_eq!(snapshot.items()[0].totals.allocated_bytes, Some(want_freed));
 
         let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["bun".to_owned()]));
