@@ -274,8 +274,8 @@ function verifyStatic() {
   const fixtureSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
   need(fixtureSource.includes("function runInstaller"), "fixture must run the installer through the wrapper helper");
   need(
-    fixtureSource.includes("/trustlevel:0x20000"),
-    "fixture must launch per-user scenarios with a basic token",
+    fixtureSource.includes("runAsPerUser") && fixtureSource.includes("-Credential"),
+    "fixture must launch per-user scenarios as a disposable standard user",
   );
   need(
     fixtureSource.includes("elevated: /CurrentUser refused"),
@@ -362,35 +362,12 @@ function runInstaller(installer, args, label, timeout = 180000) {
   return result;
 }
 
-// Launches with a basic (unelevated) token for the same user. The hosted
-// runner's own token is elevated, and the installer refuses CurrentUser
-// mode while elevated, so per-user scenarios must start unelevated. The
-// fresh AllUsers install also starts basic-token to exercise the elevated
-// relaunch inside the installer. runas needs the program as one command
-// string and does not propagate the child exit code, so an inner PowerShell
-// records the exit code in a marker file for the fixture to check. Fixture
-// and installer paths contain no spaces or single quotes (asserted where
-// the fixture paths are built), so single-quoting them here is lossless.
-function runBasicToken(program, args, label, timeout = 180000) {
-  const markerDir = process.env.RUNNER_TEMP || process.env.TEMP;
-  need(markerDir, `${label}: RUNNER_TEMP or TEMP is required for the basic-token marker`);
-  const marker = join(markerDir, "ccs-basic-token-exit.txt");
-  try { unlinkSync(marker); } catch { /* absent is fine */ }
-  const script = `$p = Start-Process -FilePath '${program}' -ArgumentList '${args.join(" ")}' -Wait -PassThru; [System.IO.File]::WriteAllText('${marker}', [string]$p.ExitCode)`;
-  const command = `powershell.exe -NoProfile -NonInteractive -Command "${script}"`;
-  const result = spawnSync("runas.exe", ["/trustlevel:0x20000", command], {
-    encoding: "utf8",
-    timeout,
-    windowsHide: true,
-  });
-  need(
-    existsSync(marker),
-    `${label}: basic-token launch left no exit marker (runas status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}): ${result.stdout ?? ""}${result.stderr ?? ""}`,
-  );
-  const code = Number.parseInt(readFileSync(marker, "utf8").trim(), 10);
-  need(code === 0, `${label} failed with exit code ${code} under a basic token`);
-  return { status: code };
-}
+// Per-user scenarios run under a disposable standard account created inside
+// this fixture (see setupPerUser in verifyFixture). The hosted runner's own
+// token is elevated, and the installer refuses CurrentUser mode while
+// elevated, so per-user installs must start with a standard token. The
+// fresh AllUsers install also starts as the standard user to exercise the
+// elevated relaunch inside the installer.
 
 function regExists(key) {
   const result = spawnSync("reg.exe", ["query", key], { encoding: "utf8", windowsHide: true });
@@ -497,31 +474,79 @@ function verifyFixture(installer) {
   const skipped = [];
   const created = [];
 
-  function seed(name, { targetIsJunction = false } = {}) {
+  // Disposable standard account for per-user scenarios. Created and removed
+  // inside this fixture run only (the runner is disposable).
+  const perUserName = `ccs-ci-${globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`;
+  const perUserPassword = `Cc1!${globalThis.crypto.randomUUID().replaceAll("-", "")}`;
+  let perUserSid = "";
+  let perUserProfile = "";
+  let perUserOwned = owned;
+  let perUserSibling = sibling;
+  let perUserRoaming = ownedRoaming;
+
+  function perUserRegKey() {
+    return `HKU\\${perUserSid}\\Software\\cleancodeshit\\Clean Code Shit`;
+  }
+  function regExistsPerUser() {
+    const result = spawnSync("reg.exe", ["query", perUserRegKey()], { encoding: "utf8", windowsHide: true });
+    return result.status === 0;
+  }
+  function runAsPerUser(program, args, label, timeout = 180000) {
+    const script = `$pw = ConvertTo-SecureString '${perUserPassword}' -AsPlainText -Force; $cred = [pscredential]::new('${perUserName}', $pw); $p = Start-Process -FilePath '${program}' -ArgumentList '${args.join(" ")}' -Credential $cred -Wait -PassThru; exit $p.ExitCode`;
+    run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], label, timeout);
+  }
+  function setupPerUser() {
+    const createScript = `$pw = ConvertTo-SecureString '${perUserPassword}' -AsPlainText -Force; $u = New-LocalUser -Name '${perUserName}' -Password $pw -PasswordNeverExpires -AccountNeverExpires; $u.SID.Value`;
+    const createdUser = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", createScript], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    need(createdUser.status === 0, `per-user: could not create the disposable account: ${createdUser.stdout ?? ""}${createdUser.stderr ?? ""}`);
+    perUserSid = (createdUser.stdout ?? "").trim().split(/\r?\n/).filter(Boolean).pop() ?? "";
+    need(/^S-1-/.test(perUserSid), `per-user: could not read the disposable account SID`);
+    run("icacls.exe", [base, "/grant", `*${perUserSid}:(OI)(CI)(M)`], "per-user: grant fixture base access");
+    // First credentialed launch creates the profile and loads its hive.
+    runAsPerUser("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], "per-user: create profile");
+    perUserProfile = `C:\\Users\\${perUserName}`;
+    if (!probe(perUserProfile)) mkdirSync(perUserProfile, { recursive: true });
+    run("icacls.exe", [perUserProfile, "/grant", `*${perUserSid}:(OI)(CI)(F)`], "per-user: grant profile access");
+    perUserOwned = join(perUserProfile, "AppData", "Local", OWNED);
+    perUserSibling = join(perUserProfile, "AppData", "Local", `${OWNED}.keep`);
+    perUserRoaming = join(perUserProfile, "AppData", "Roaming", OWNED);
+    for (const path of [perUserOwned, perUserSibling, perUserRoaming]) {
+      need(!probe(path), `per-user: ${path} already exists in the disposable profile`);
+    }
+    need(!regExistsPerUser(), "per-user: disposable account registry key already exists");
+  }
+
+  function seed(name, { targetIsJunction = false } = {}, paths = {}) {
+    const ownedPath = paths.owned ?? owned;
+    const siblingPath = paths.sibling ?? sibling;
+    const roamingPath = paths.roaming ?? ownedRoaming;
     const outside = join(base, `outside-${name}`);
     put(join(outside, "sentinel.txt"), "outside sentinel");
     put(join(outside, "deep", "sentinel2.txt"), "outside deep sentinel");
     created.push(outside);
-    put(join(sibling, "sentinel.txt"), "sibling sentinel");
-    put(join(ownedRoaming, "sentinel.txt"), "roaming sentinel");
-    created.push(sibling, ownedRoaming);
+    put(join(siblingPath, "sentinel.txt"), "sibling sentinel");
+    put(join(roamingPath, "sentinel.txt"), "roaming sentinel");
+    created.push(siblingPath, roamingPath);
     if (targetIsJunction) {
-      symlinkSync(outside, owned, "junction");
+      symlinkSync(outside, ownedPath, "junction");
       return outside;
     }
-    put(join(owned, "EBWebView", "Default", "Cache", "data.bin"), "cache");
-    put(join(owned, "EBWebView", "Default", "readonly.bin"), "readonly");
-    chmodSync(join(owned, "EBWebView", "Default", "readonly.bin"), 0o444);
-    put(join(owned, "top.txt"), "top");
-    symlinkSync(outside, join(owned, "EBWebView", "junction-out"), "junction");
-    symlinkSync(join(outside, "deep"), join(owned, "EBWebView", "Default", "junction-deep"), "junction");
+    put(join(ownedPath, "EBWebView", "Default", "Cache", "data.bin"), "cache");
+    put(join(ownedPath, "EBWebView", "Default", "readonly.bin"), "readonly");
+    chmodSync(join(ownedPath, "EBWebView", "Default", "readonly.bin"), 0o444);
+    put(join(ownedPath, "top.txt"), "top");
+    symlinkSync(outside, join(ownedPath, "EBWebView", "junction-out"), "junction");
+    symlinkSync(join(outside, "deep"), join(ownedPath, "EBWebView", "Default", "junction-deep"), "junction");
     const gone = join(base, `gone-${name}`);
     mkdirSync(gone);
-    symlinkSync(gone, join(owned, "dangling"), "junction");
+    symlinkSync(gone, join(ownedPath, "dangling"), "junction");
     removeTree(gone);
     for (const [target, link, type] of [
-      [outside, join(owned, "symlink-dir"), "dir"],
-      [join(outside, "sentinel.txt"), join(owned, "symlink-file"), "file"],
+      [outside, join(ownedPath, "symlink-dir"), "dir"],
+      [join(outside, "sentinel.txt"), join(ownedPath, "symlink-file"), "file"],
     ]) {
       try { symlinkSync(target, link, type); } catch (error) { skipped.push(`${type} symlink (${error.code})`); }
     }
@@ -533,53 +558,56 @@ function verifyFixture(installer) {
     need(readFileSync(join(outside, "deep", "sentinel2.txt"), "utf8") === "outside deep sentinel", "Outside nested sentinel was changed or removed");
   }
 
-  function untouchedNeighbours() {
-    need(readFileSync(join(sibling, "sentinel.txt"), "utf8") === "sibling sentinel", "Sibling folder with a longer name was touched");
-    need(readFileSync(join(ownedRoaming, "sentinel.txt"), "utf8") === "roaming sentinel", "Roaming folder was touched");
+  function untouchedNeighbours(paths = {}) {
+    const siblingPath = paths.sibling ?? sibling;
+    const roamingPath = paths.roaming ?? ownedRoaming;
+    need(readFileSync(join(siblingPath, "sentinel.txt"), "utf8") === "sibling sentinel", "Sibling folder with a longer name was touched");
+    need(readFileSync(join(roamingPath, "sentinel.txt"), "utf8") === "roaming sentinel", "Roaming folder was touched");
   }
 
   function scenario(name, flags, { seedOptions, expectRegistryKept = true, checkRetryDisabled = false } = {}) {
+    const paths = { owned: perUserOwned, sibling: perUserSibling, roaming: perUserRoaming };
     removeTree(installDir);
-    runBasicToken(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], `${name}: install`);
+    runAsPerUser(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], `${name}: install`);
     const exe = join(installDir, "cleancodeshit-desktop.exe");
     const elevateExe = join(installDir, "ccs-elevate.exe");
     need(existsSync(exe) && existsSync(elevateExe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install all binaries`);
-    need(regExists(REG_KEY), `${name}: installer did not write ${REG_KEY}`);
+    need(regExistsPerUser(), `${name}: installer did not write ${perUserRegKey()}`);
     need(!regExists(HKLM_REG_KEY), `${name}: per-user installer unexpectedly wrote ${HKLM_REG_KEY}`);
     if (checkRetryDisabled) {
       verifyCheckAdminRetry(exe, false, `${name}: per-user`);
     }
     const absent = Boolean(seedOptions?.absent);
     const targetIsJunction = Boolean(seedOptions?.targetIsJunction);
-    const outside = absent ? null : seed(name, seedOptions);
+    const outside = absent ? null : seed(name, seedOptions, paths);
     const optionalLinks = absent || targetIsJunction ? [] : ["symlink-dir", "symlink-file"]
-      .filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
-    runBasicToken(join(installDir, "uninstall.exe"), [...flags, "/CurrentUser", `_?=${installDir}`], `${name}: uninstall`);
+      .filter((entry) => probe(join(perUserOwned, entry))?.isSymbolicLink());
+    runAsPerUser(join(installDir, "uninstall.exe"), [...flags, "/CurrentUser", `_?=${installDir}`], `${name}: uninstall`);
     need(!existsSync(exe) && !existsSync(elevateExe), `${name}: the uninstaller did not run to its end`);
     need(
-      regExists(REG_KEY) === expectRegistryKept,
-      `${name}: expected ${REG_KEY} to be ${expectRegistryKept ? "kept" : "removed"}`,
+      regExistsPerUser() === expectRegistryKept,
+      `${name}: expected ${perUserRegKey()} to be ${expectRegistryKept ? "kept" : "removed"}`,
     );
     if (absent) {
-      need(!probe(owned), `${name}: ${owned} should stay absent`);
+      need(!probe(perUserOwned), `${name}: ${perUserOwned} should stay absent`);
     } else if (targetIsJunction) {
-      need(probe(owned)?.isSymbolicLink(), `${name}: target junction ${owned} was removed or replaced`);
+      need(probe(perUserOwned)?.isSymbolicLink(), `${name}: target junction ${perUserOwned} was removed or replaced`);
     } else {
-      need(readFileSync(join(owned, "EBWebView", "Default", "Cache", "data.bin"), "utf8") === "cache", `${name}: cache was changed or removed`);
-      need(readFileSync(join(owned, "EBWebView", "Default", "readonly.bin"), "utf8") === "readonly", `${name}: readonly cache file was changed or removed`);
-      need(readFileSync(join(owned, "top.txt"), "utf8") === "top", `${name}: top.txt was changed or removed`);
-      need(probe(join(owned, "EBWebView", "junction-out"))?.isSymbolicLink(), `${name}: junction-out was removed`);
-      need(probe(join(owned, "EBWebView", "Default", "junction-deep"))?.isSymbolicLink(), `${name}: junction-deep was removed`);
-      need(probe(join(owned, "dangling"))?.isSymbolicLink(), `${name}: dangling junction was removed`);
+      need(readFileSync(join(perUserOwned, "EBWebView", "Default", "Cache", "data.bin"), "utf8") === "cache", `${name}: cache was changed or removed`);
+      need(readFileSync(join(perUserOwned, "EBWebView", "Default", "readonly.bin"), "utf8") === "readonly", `${name}: readonly cache file was changed or removed`);
+      need(readFileSync(join(perUserOwned, "top.txt"), "utf8") === "top", `${name}: top.txt was changed or removed`);
+      need(probe(join(perUserOwned, "EBWebView", "junction-out"))?.isSymbolicLink(), `${name}: junction-out was removed`);
+      need(probe(join(perUserOwned, "EBWebView", "Default", "junction-deep"))?.isSymbolicLink(), `${name}: junction-deep was removed`);
+      need(probe(join(perUserOwned, "dangling"))?.isSymbolicLink(), `${name}: dangling junction was removed`);
       for (const entry of optionalLinks) {
-        need(probe(join(owned, entry))?.isSymbolicLink(), `${name}: ${entry} was removed`);
+        need(probe(join(perUserOwned, entry))?.isSymbolicLink(), `${name}: ${entry} was removed`);
       }
     }
     if (outside) outsideIntact(outside);
-    if (!absent) untouchedNeighbours();
+    if (!absent) untouchedNeighbours(paths);
     console.log(`ok ${name} (${flags.join(" ")})`);
     // Start at each fixture root so removeTree can check it before descending.
-    for (const path of [owned, ...created, installDir]) removeTree(path);
+    for (const path of [perUserOwned, ...created, installDir]) removeTree(path);
     created.length = 0;
   }
 
@@ -626,6 +654,8 @@ function verifyFixture(installer) {
     spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
     console.log("ok elevated-currentuser-refused (/CurrentUser)");
 
+    setupPerUser();
+
     scenario("silent", ["/S"], { expectRegistryKept: true, checkRetryDisabled: true });
     scenario("silent-deleteappdata", ["/S", "/DELETEAPPDATA"], { expectRegistryKept: false });
     scenario("passive", ["/P"], { expectRegistryKept: true });
@@ -658,9 +688,9 @@ function verifyFixture(installer) {
     removeTree(perMachineDir);
     removeTree(junctionSink);
 
-    // Fresh per-machine install in Program Files. Starts with a basic token
-    // so the installer must restart itself elevated for AllUsers mode.
-    runBasicToken(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh install");
+    // Fresh per-machine install in Program Files. Starts as the disposable
+    // standard user so the installer must restart itself elevated.
+    runAsPerUser(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh install");
     const pmExe = join(perMachineDir, "cleancodeshit-desktop.exe");
     const pmElevateExe = join(perMachineDir, "ccs-elevate.exe");
     const pmUninstallExe = join(perMachineDir, "uninstall.exe");
@@ -771,6 +801,14 @@ function verifyFixture(installer) {
     spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
     spawnSync("reg.exe", ["delete", HKLM_REG_KEY, "/f"], { windowsHide: true });
     spawnSync("reg.exe", ["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit", "/f"], { windowsHide: true });
+    if (perUserSid) {
+      const cleanupScript = `try { $p = Get-CimInstance Win32_UserProfile -Filter "SID='${perUserSid}'"; if ($p) { Remove-CimInstance -InputObject $p } } catch {}; try { Remove-LocalUser -SID '${perUserSid}' } catch {}`;
+      const cleanup = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cleanupScript], { encoding: "utf8", windowsHide: true });
+      if (cleanup.status !== 0) console.log(`per-user cleanup failed: ${cleanup.stderr ?? ""}`);
+      if (perUserProfile) {
+        try { removeTree(perUserProfile); } catch (error) { console.log(`cleanup of ${perUserProfile} failed: ${error.message}`); }
+      }
+    }
     for (const path of [owned, sibling, ownedRoaming, ...created, installDir, perMachineDir, base]) {
       try { removeTree(path); } catch (error) { console.log(`cleanup of ${path} failed: ${error.message}`); }
     }
