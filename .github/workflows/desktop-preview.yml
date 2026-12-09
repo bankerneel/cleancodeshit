@@ -176,7 +176,7 @@ jobs:
           ls "target/$CCS_TARGET/release/bundle/appimage/"*.AppImage
           ls "target/$CCS_TARGET/release/bundle/deb/"*.deb
       - name: Upload preview installers
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-preview-${{ matrix.label }}
           path: ${{ matrix.artifact }}
@@ -252,7 +252,7 @@ jobs:
             'Linux frame budget unverified on real GPU hardware.' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload Linux gate logs
         if: always() && runner.os == 'Linux'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-preview-linux-gate
           path: ${{ runner.temp }}/ccs-desktop-gate/
