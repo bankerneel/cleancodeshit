@@ -34,94 +34,191 @@
 Var CCSDeleteRegistryRequested
 
 !macro CCS_ASSERT_LOCAL_ATTR TARGET_PATH EXPECT_DIR
-  StrCpy $R0 "${TARGET_PATH}"
-  System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
-  ${If} $0 = -1
-    Abort "Missing expected installation path during per-machine hardening."
+!macroend
+
+!define CCS_DIR_SDDL "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)(A;OICI;FRFX;;;AC)(A;OICI;FRFX;;;S-1-15-2-2)"
+!define CCS_FILE_SDDL "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)(A;;FRFX;;;AC)(A;;FRFX;;;S-1-15-2-2)"
+
+!macro CCS_CLOSE_HANDLE HANDLE_REG
+  ${If} ${HANDLE_REG} <> 0
+  ${AndIf} ${HANDLE_REG} <> -1
+    System::Call "kernel32::CloseHandle(p ${HANDLE_REG})"
   ${EndIf}
-  IntOp $1 $0 & 0x0400
-  ${If} $1 <> 0
-    Abort "Refusing reparse point inside per-machine installation path."
-  ${EndIf}
-  IntOp $1 $0 & 0x0010
-  !if "${EXPECT_DIR}" == "1"
-    ${If} $1 = 0
-      Abort "Expected directory inside per-machine installation path."
+  StrCpy ${HANDLE_REG} 0
+!macroend
+
+!macro CCS_FAIL FAIL_MODE MSG
+  !insertmacro CCS_CLOSE_HANDLE $R1
+  !if "${FAIL_MODE}" == "page"
+    DetailPrint "${MSG}"
+    ${If} $PassiveMode <> 1
+    ${AndIfNot} ${Silent}
+      MessageBox MB_ICONSTOP "${MSG}"
     ${EndIf}
+    SetErrorLevel 5
+    Quit
   !else
-    ${If} $1 <> 0
-      Abort "Expected file inside per-machine installation path."
-    ${EndIf}
+    Abort "${MSG}"
   !endif
 !macroend
 
-!macro CCS_CHECK_TRUSTED_SID SID_REG LABEL
+!macro CCS_CHECK_TRUSTED_SID SID_REG LABEL FAIL_MODE
   ${If} ${SID_REG} != "S-1-5-18"
   ${AndIf} ${SID_REG} != "S-1-5-32-544"
   ${AndIf} ${SID_REG} != "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
-    System::Call "kernel32::LocalFree(p R3)"
-    Abort "Untrusted ${LABEL} SID during AllUsers install."
+    System::Call "kernel32::LocalFree(p R4)"
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Untrusted ${LABEL} SID during AllUsers install."
   ${EndIf}
 !macroend
 
-!macro CCS_ASSERT_TRUSTED_ACL TARGET_PATH ALLOW_ROOT_APPEND REQUIRE_PROTECTED
+!macro CCS_CHECK_ALLOWED_PER_MACHINE_SID SID_REG FAIL_MODE
+  ${If} ${SID_REG} != "S-1-5-18"
+  ${AndIf} ${SID_REG} != "S-1-5-32-544"
+  ${AndIf} ${SID_REG} != "S-1-5-32-545"
+  ${AndIf} ${SID_REG} != "S-1-15-2-1"
+  ${AndIf} ${SID_REG} != "S-1-15-2-2"
+    System::Call "kernel32::LocalFree(p R4)"
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Unexpected explicit ACE SID on AllUsers target."
+  ${EndIf}
+!macroend
+
+; Opens `TARGET_PATH` with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`,
+; verifies file vs dir kind, `nNumberOfLinks == 1` for files, zero reparse points,
+; and exact normalized `GetFinalPathNameByHandleW` equality before returning the
+; live open handle in `$R1`.
+!macro CCS_OPEN_HANDLE_AT TARGET_PATH DESIRED_ACCESS EXPECT_DIR FAIL_MODE
   StrCpy $R0 "${TARGET_PATH}"
   StrCpy $R1 0
-  StrCpy $R2 0
-  StrCpy $R3 0
-  System::Call "advapi32::GetNamedSecurityInfoW(w R0, i 1, i 5, *p .R1, p 0, *p .R2, p 0, *p .R3) i .r0"
-  ${If} $0 <> 0
-  ${OrIf} $R1 = 0
-  ${OrIf} $R2 = 0
-  ${OrIf} $R3 = 0
-    ${If} $R3 <> 0
-      System::Call "kernel32::LocalFree(p R3)"
-    ${EndIf}
-    Abort "Failed reading owner or DACL for per-machine path."
+  System::Call "kernel32::CreateFileW(w R0, i ${DESIRED_ACCESS}, i 7, p 0, i 3, i 0x02200000, p 0) p .R1"
+  ${If} $R1 = 0
+  ${OrIf} $R1 = -1
+    StrCpy $R1 0
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Missing or inaccessible AllUsers path."
   ${EndIf}
 
-  !if "${REQUIRE_PROTECTED}" == "1"
-    System::Call "*(i 0) p .R4"
-    ${If} $R4 = 0
-      System::Call "kernel32::LocalFree(p R3)"
-      Abort "Out of memory reading DACL control flags."
+  System::Alloc 52
+  Pop $R5
+  ${If} $R5 = 0
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory inspecting AllUsers handle."
+  ${EndIf}
+  System::Call "kernel32::GetFileInformationByHandle(p R1, p R5) i .r0"
+  ${If} $0 <> 0
+    System::Call "*$R5(i .r1, i, i, i, i, i, i, i, i, i, i .r2)"
+  ${EndIf}
+  System::Free $R5
+  ${If} $0 = 0
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Failed reading handle metadata for AllUsers path."
+  ${EndIf}
+
+  IntOp $3 $1 & 0x0400
+  ${If} $3 <> 0
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing reparse point during AllUsers install."
+  ${EndIf}
+
+  IntOp $3 $1 & 0x0010
+  !if "${EXPECT_DIR}" == "1"
+    ${If} $3 = 0
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Expected directory at AllUsers path."
     ${EndIf}
-    System::Call "advapi32::GetSecurityDescriptorControl(p R3, p R4, *i .r0) i .r1"
-    System::Call "*$R4(&i2 .r2)"
-    System::Free $R4
-    ${If} $1 = 0
-      System::Call "kernel32::LocalFree(p R3)"
-      Abort "GetSecurityDescriptorControl failed for per-machine path."
+  !else
+    ${If} $3 <> 0
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Expected regular file at AllUsers path."
     ${EndIf}
-    IntOp $2 $2 & 0x1000
-    ${If} $2 <> 0x1000
-      System::Call "kernel32::LocalFree(p R3)"
-      Abort "Refusing unprotected DACL on per-machine path."
+    ${If} $2 <> 1
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing multiply hardlinked target in AllUsers path."
     ${EndIf}
   !endif
 
-  StrCpy $R4 0
-  System::Call "advapi32::ConvertSidToStringSidW(p R1, *p .R4) i .r0"
-  ${If} $0 = 0
-  ${OrIf} $R4 = 0
-    System::Call "kernel32::LocalFree(p R3)"
-    Abort "Could not decode owner SID for per-machine path."
+  System::Alloc 2048
+  Pop $R5
+  ${If} $R5 = 0
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory verifying final path."
   ${EndIf}
-  System::Call "*$R4(&w128 .R5)"
-  System::Call "kernel32::LocalFree(p R4)"
-  !insertmacro CCS_CHECK_TRUSTED_SID $R5 "owner"
+  System::Call "kernel32::GetFinalPathNameByHandleW(p R1, p R5, i 1024, i 0) i .r0"
+  ${If} $0 > 0
+  ${AndIf} $0 < 1024
+    System::Call "*$R5(&w1024 .r2)"
+  ${Else}
+    StrCpy $2 ""
+  ${EndIf}
+  System::Free $R5
+  ${If} $2 == ""
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Failed verifying normalized path on AllUsers handle."
+  ${EndIf}
+  StrCpy $3 $2 4
+  ${If} $3 == "\\?\"
+    StrCpy $2 $2 "" 4
+  ${EndIf}
+  ${If} $2 != "$R0"
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing redirected or renamed AllUsers path."
+  ${EndIf}
+!macroend
 
-  System::Call "*(i 0, i 0, i 0) p .R4"
-  ${If} $R4 = 0
-    System::Call "kernel32::LocalFree(p R3)"
-    Abort "Out of memory reading DACL size information."
+; Inspects owner and DACL strictly through the open verified handle `$R1`
+; (never by pathname). Keep `$R4` reserved for the `LocalFree`-managed SD.
+!macro CCS_ASSERT_HANDLE_SECURITY CHECK_OWNER REQUIRE_PROTECTED ALLOW_ROOT_APPEND CHECK_STRICT_SIDS FAIL_MODE
+  StrCpy $R2 0
+  StrCpy $R3 0
+  StrCpy $R4 0
+  System::Call "advapi32::GetSecurityInfo(p R1, i 1, i 5, *p .R2, p 0, *p .R3, p 0, *p .R4) i .r0"
+  ${If} $0 <> 0
+  ${OrIf} $R2 = 0
+  ${OrIf} $R3 = 0
+  ${OrIf} $R4 = 0
+    ${If} $R4 <> 0
+      System::Call "kernel32::LocalFree(p R4)"
+    ${EndIf}
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Failed reading owner or DACL from verified AllUsers handle."
   ${EndIf}
-  System::Call "advapi32::GetAclInformation(p R2, p R4, i 12, i 2) i .r0"
-  System::Call "*$R4(i .r8, i, i)"
-  System::Free $R4
+
+  !if "${REQUIRE_PROTECTED}" == "1"
+    System::Alloc 4
+    Pop $R5
+    ${If} $R5 = 0
+      System::Call "kernel32::LocalFree(p R4)"
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory reading DACL control flags."
+    ${EndIf}
+    System::Call "advapi32::GetSecurityDescriptorControl(p R4, p R5, *i .r0) i .r1"
+    System::Call "*$R5(&i2 .r2)"
+    System::Free $R5
+    ${If} $1 = 0
+      System::Call "kernel32::LocalFree(p R4)"
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "GetSecurityDescriptorControl failed on verified handle."
+    ${EndIf}
+    IntOp $2 $2 & 0x1000
+    ${If} $2 <> 0x1000
+      System::Call "kernel32::LocalFree(p R4)"
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unprotected DACL on AllUsers target."
+    ${EndIf}
+  !endif
+
+  !if "${CHECK_OWNER}" == "1"
+    StrCpy $R5 0
+    System::Call "advapi32::ConvertSidToStringSidW(p R2, *p .R5) i .r0"
+    ${If} $0 = 0
+    ${OrIf} $R5 = 0
+      System::Call "kernel32::LocalFree(p R4)"
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Could not decode owner SID from verified handle."
+    ${EndIf}
+    System::Call "*$R5(&w128 .r6)"
+    System::Call "kernel32::LocalFree(p R5)"
+    !insertmacro CCS_CHECK_TRUSTED_SID $6 "owner" "${FAIL_MODE}"
+  !endif
+
+  System::Alloc 12
+  Pop $R5
+  ${If} $R5 = 0
+    System::Call "kernel32::LocalFree(p R4)"
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory reading ACL size information."
+  ${EndIf}
+  System::Call "advapi32::GetAclInformation(p R3, p R5, i 12, i 2) i .r0"
+  ${If} $0 <> 0
+    System::Call "*$R5(i .r8, i, i)"
+  ${EndIf}
+  System::Free $R5
   ${If} $0 = 0
-    System::Call "kernel32::LocalFree(p R3)"
-    Abort "GetAclInformation failed for per-machine path."
+    System::Call "kernel32::LocalFree(p R4)"
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "GetAclInformation failed on verified handle."
   ${EndIf}
 
   !if "${ALLOW_ROOT_APPEND}" == "1"
@@ -132,111 +229,87 @@ Var CCSDeleteRegistryRequested
 
   StrCpy $7 0
   ${While} $7 < $8
-    StrCpy $R4 0
-    System::Call "advapi32::GetAce(p R2, i r7, *p .R4) i .r0"
+    StrCpy $R5 0
+    System::Call "advapi32::GetAce(p R3, i r7, *p .R5) i .r0"
     ${If} $0 = 0
-    ${OrIf} $R4 = 0
-      System::Call "kernel32::LocalFree(p R3)"
-      Abort "GetAce failed for per-machine path."
+    ${OrIf} $R5 = 0
+      System::Call "kernel32::LocalFree(p R4)"
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "GetAce failed on verified handle."
     ${EndIf}
-    System::Call "*$R4(&i1 .r1, &i1 .r2, &i2 .r3, i .r4)"
+    System::Call "*$R5(&i1 .r1, &i1 .r2, &i2 .r3, i .r4)"
     IntOp $3 $3 & 0xFFFF
     IntOp $5 $2 & 0x08
     ${If} $5 = 0
       ${If} $1 = 1
         ; Access-denied ACEs never grant write permissions.
       ${ElseIf} $1 <> 0
-        System::Call "kernel32::LocalFree(p R3)"
-        Abort "Refusing unexpected ACE type on per-machine path."
+        System::Call "kernel32::LocalFree(p R4)"
+        !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unexpected ACE type on AllUsers target."
       ${Else}
-        IntOp $5 $4 & $R6
-        ${If} $5 <> 0
-          ${If} $3 < 12
-            System::Call "kernel32::LocalFree(p R3)"
-            Abort "Refusing truncated ACE on per-machine path."
-          ${EndIf}
-          IntOp $5 $R4 + 8
-          System::Call "advapi32::IsValidSid(p r5) i .r0"
-          ${If} $0 = 0
-            System::Call "kernel32::LocalFree(p R3)"
-            Abort "Refusing invalid ACE SID on per-machine path."
-          ${EndIf}
+        ${If} $3 < 12
+          System::Call "kernel32::LocalFree(p R4)"
+          !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing truncated ACE on AllUsers target."
+        ${EndIf}
+        IntOp $5 $R5 + 8
+        System::Call "advapi32::IsValidSid(p r5) i .r0"
+        ${If} $0 = 0
+          System::Call "kernel32::LocalFree(p R4)"
+          !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing invalid ACE SID on AllUsers target."
+        ${EndIf}
+        !if "${CHECK_STRICT_SIDS}" == "1"
           StrCpy $3 0
           System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
           ${If} $0 = 0
           ${OrIf} $3 = 0
-            System::Call "kernel32::LocalFree(p R3)"
-            Abort "Could not decode writable ACE SID on per-machine path."
+            System::Call "kernel32::LocalFree(p R4)"
+            !insertmacro CCS_FAIL "${FAIL_MODE}" "Could not decode ACE SID on verified handle."
           ${EndIf}
-          System::Call "*$3(&w128 .R5)"
+          System::Call "*$3(&w128 .r6)"
           System::Call "kernel32::LocalFree(p r3)"
-          !insertmacro CCS_CHECK_TRUSTED_SID $R5 "writable ACE"
-        ${EndIf}
+          IntOp $0 $4 & $R6
+          ${If} $0 <> 0
+            !insertmacro CCS_CHECK_TRUSTED_SID $6 "writable ACE" "${FAIL_MODE}"
+          ${EndIf}
+          !insertmacro CCS_CHECK_ALLOWED_PER_MACHINE_SID $6 "${FAIL_MODE}"
+        !else
+          IntOp $0 $4 & $R6
+          ${If} $0 <> 0
+            StrCpy $3 0
+            System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
+            ${If} $0 = 0
+            ${OrIf} $3 = 0
+              System::Call "kernel32::LocalFree(p R4)"
+              !insertmacro CCS_FAIL "${FAIL_MODE}" "Could not decode ACE SID on verified handle."
+            ${EndIf}
+            System::Call "*$3(&w128 .r6)"
+            System::Call "kernel32::LocalFree(p r3)"
+            !insertmacro CCS_CHECK_TRUSTED_SID $6 "writable ACE" "${FAIL_MODE}"
+          ${EndIf}
+        !endif
       ${EndIf}
     ${EndIf}
     IntOp $7 $7 + 1
   ${EndWhile}
 
-  System::Call "kernel32::LocalFree(p R3)"
+  System::Call "kernel32::LocalFree(p R4)"
 !macroend
 
-!macro CCS_HARDEN_PER_MACHINE_DIR DIR_PATH
-  !insertmacro CCS_ASSERT_LOCAL_ATTR "${DIR_PATH}" 1
-  ; Strip any leftover explicit ACEs cleanly from inherited defaults, then lock
-  ; inheritance and apply protected DACL + Administrators group ownership.
-  nsExec::ExecToStack '"$SYSDIR\icacls.exe" "${DIR_PATH}" /reset'
-  Pop $0
-  Pop $1
-  ${If} $0 != "0"
-    Abort "Could not reset preexisting ACEs on per-machine directory."
-  ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\icacls.exe" "${DIR_PATH}" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*S-1-5-32-545:(OI)(CI)(RX)" "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)"'
-  Pop $0
-  Pop $1
-  ${If} $0 != "0"
-    Abort "Could not lock per-machine DACL on install directory."
-  ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\icacls.exe" "${DIR_PATH}" /setowner "*S-1-5-32-544"'
-  Pop $0
-  Pop $1
-  ${If} $0 != "0"
-    Abort "Could not assign Administrators owner on install directory."
-  ${EndIf}
+!macro CCS_VALIDATE_ROOT_AND_ANCESTORS FAIL_MODE
+  StrCpy $R9 "$PROGRAMFILES64" 3
+  !insertmacro CCS_OPEN_HANDLE_AT "$R9" 0x00020080 1 "${FAIL_MODE}"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}"
+  !insertmacro CCS_CLOSE_HANDLE $R1
+
+  !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64" 0x00020080 1 "${FAIL_MODE}"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
+  !insertmacro CCS_CLOSE_HANDLE $R1
 !macroend
 
-!macro CCS_HARDEN_PER_MACHINE_FILE FILE_PATH
-  !insertmacro CCS_ASSERT_LOCAL_ATTR "${FILE_PATH}" 0
-  nsExec::ExecToStack '"$SYSDIR\icacls.exe" "${FILE_PATH}" /reset'
-  Pop $0
-  Pop $1
-  ${If} $0 != "0"
-    Abort "Could not reset preexisting ACEs on installed file."
-  ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\icacls.exe" "${FILE_PATH}" /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" "*S-1-5-32-545:(RX)" "*S-1-15-2-1:(RX)" "*S-1-15-2-2:(RX)"'
-  Pop $0
-  Pop $1
-  ${If} $0 != "0"
-    Abort "Could not lock per-machine DACL on installed file."
-  ${EndIf}
-  nsExec::ExecToStack '"$SYSDIR\icacls.exe" "${FILE_PATH}" /setowner "*S-1-5-32-544"'
-  Pop $0
-  Pop $1
-  ${If} $0 != "0"
-    Abort "Could not assign Administrators owner on installed file."
-  ${EndIf}
-!macroend
-
-!macro CCS_HARDEN_IF_PRESENT FILE_PATH
-  StrCpy $R0 "${FILE_PATH}"
-  System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
-  ${If} $0 <> -1
-    !insertmacro CCS_HARDEN_PER_MACHINE_FILE "${FILE_PATH}"
-  ${EndIf}
-!macroend
-
-!macro CCS_VALIDATE_PREEXISTING_SUBTREE ROOT_DIR RECURSE_LICENSES
+!macro CCS_VALIDATE_PREEXISTING_SUBTREE ROOT_DIR RECURSE_LICENSES FAIL_MODE
+  ClearErrors
   FindFirst $R7 $R8 "${ROOT_DIR}\*.*"
-  ${If} $R7 != ""
+  ${IfNot} ${Errors}
+  ${AndIf} $R7 != ""
     ${Do}
       ${If} $R8 == ""
         ${ExitDo}
@@ -247,28 +320,34 @@ Var CCSDeleteRegistryRequested
         System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
         ${If} $0 = -1
           FindClose $R7
-          Abort "Inaccessible preexisting entry in per-machine install path."
-        ${EndIf}
-        IntOp $1 $0 & 0x0400
-        ${If} $1 <> 0
-          FindClose $R7
-          Abort "Refusing preexisting reparse point in per-machine install path."
+          !insertmacro CCS_FAIL "${FAIL_MODE}" "Inaccessible preexisting entry in AllUsers target."
         ${EndIf}
         IntOp $1 $0 & 0x0010
         !if "${RECURSE_LICENSES}" == "1"
-          ${If} $R8 == "cleancodeshit-desktop.exe"
-          ${OrIf} $R8 == "ccs-elevate.exe"
-          ${OrIf} $R8 == "uninstall.exe"
-            ${If} $1 <> 0
+          ${If} $R8 == "licenses"
+            ${If} $1 = 0
               FindClose $R7
-              Abort "Unexpected directory blocking per-machine executable path."
+              !insertmacro CCS_FAIL "${FAIL_MODE}" "Unexpected non-directory licenses entry in AllUsers target."
             ${EndIf}
+            !insertmacro CCS_OPEN_HANDLE_AT "${ROOT_DIR}\$R8" 0x00020080 1 "${FAIL_MODE}"
+            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+            !insertmacro CCS_CLOSE_HANDLE $R1
+          ${ElseIf} $1 <> 0
+            FindClose $R7
+            !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing untrusted subdirectory in AllUsers target."
+          ${Else}
+            !insertmacro CCS_OPEN_HANDLE_AT "${ROOT_DIR}\$R8" 0x00020080 0 "${FAIL_MODE}"
+            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+            !insertmacro CCS_CLOSE_HANDLE $R1
           ${EndIf}
         !else
           ${If} $1 <> 0
             FindClose $R7
-            Abort "Unexpected subdirectory inside per-machine licenses directory."
+            !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unexpected subdirectory in AllUsers licenses."
           ${EndIf}
+          !insertmacro CCS_OPEN_HANDLE_AT "${ROOT_DIR}\$R8" 0x00020080 0 "${FAIL_MODE}"
+          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+          !insertmacro CCS_CLOSE_HANDLE $R1
         !endif
       ${EndIf}
       FindNext $R7 $R8
@@ -277,17 +356,168 @@ Var CCSDeleteRegistryRequested
   ${EndIf}
 !macroend
 
-; Runs before Tauri extracts any files or writes uninstall.exe. Validates
-; trusted root/ancestors and preexisting target entries, creates or validates
-; $INSTDIR safely, strips any prior explicit ACEs, and locks $INSTDIR first.
+; Verifies that an existing AllUsers target tree is already fully trusted
+; (never runs ACL resets or elevated migrations on an untrusted existing tree).
+!macro CCS_VALIDATE_EXISTING_TREE FAIL_MODE
+  !insertmacro CCS_OPEN_HANDLE_AT "$INSTDIR" 0x00020080 1 "${FAIL_MODE}"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+  !insertmacro CCS_CLOSE_HANDLE $R1
+
+  !insertmacro CCS_VALIDATE_PREEXISTING_SUBTREE "$INSTDIR" 1 "${FAIL_MODE}"
+  StrCpy $R0 "$INSTDIR\licenses"
+  System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+  ${If} $0 <> -1
+    !insertmacro CCS_VALIDATE_PREEXISTING_SUBTREE "$INSTDIR\licenses" 0 "${FAIL_MODE}"
+  ${EndIf}
+!macroend
+
+; Creates `DIR_PATH` atomically with Administrators ownership and protected DACL
+; (zero writable intermediate window), then verifies via opened handle.
+!macro CCS_CREATE_PROTECTED_DIR DIR_PATH
+  StrCpy $R0 "${DIR_PATH}"
+  StrCpy $R2 0
+  System::Call "advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w '${CCS_DIR_SDDL}', i 1, *p .R2, p 0) i .r0"
+  ${If} $0 = 0
+  ${OrIf} $R2 = 0
+    Abort "Failed creating AllUsers security descriptor."
+  ${EndIf}
+  System::Call "*(i 12, p R2, i 0) p .R3"
+  ${If} $R3 = 0
+    System::Call "kernel32::LocalFree(p R2)"
+    Abort "Failed allocating SECURITY_ATTRIBUTES for AllUsers directory."
+  ${EndIf}
+  System::Call "kernel32::CreateDirectoryW(w R0, p R3) i .r0"
+  System::Free $R3
+  System::Call "kernel32::LocalFree(p R2)"
+  ${If} $0 = 0
+    Abort "Could not create protected AllUsers install directory."
+  ${EndIf}
+
+  !insertmacro CCS_OPEN_HANDLE_AT "${DIR_PATH}" 0x00020080 1 "section"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section"
+  !insertmacro CCS_CLOSE_HANDLE $R1
+!macroend
+
+; Opens `TARGET_PATH` directly by handle (`!reparse`, `nlink == 1`, exact
+; normalized final path), verifies no unsafe/non-admin writable ACE exists, and
+; atomically applies `O:BAD:P(...)` via `SetSecurityInfo` before re-verifying.
+!macro CCS_HARDEN_VERIFIED_HANDLE TARGET_PATH EXPECT_DIR
+  !insertmacro CCS_OPEN_HANDLE_AT "${TARGET_PATH}" 0x000E0080 ${EXPECT_DIR} "section"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 0 0 0 1 "section"
+
+  StrCpy $R2 0
+  !if "${EXPECT_DIR}" == "1"
+    System::Call "advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w '${CCS_DIR_SDDL}', i 1, *p .R2, p 0) i .r0"
+  !else
+    System::Call "advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w '${CCS_FILE_SDDL}', i 1, *p .R2, p 0) i .r0"
+  !endif
+  ${If} $0 = 0
+  ${OrIf} $R2 = 0
+    !insertmacro CCS_FAIL "section" "Failed preparing final AllUsers security descriptor."
+  ${EndIf}
+
+  StrCpy $R3 0
+  StrCpy $R5 0
+  StrCpy $4 0
+  System::Call "advapi32::GetSecurityDescriptorOwner(p R2, *p .R3, *i .r1) i .r0"
+  ${If} $0 <> 0
+    System::Call "advapi32::GetSecurityDescriptorDacl(p R2, *i .r4, *p .R5, *i .r1) i .r0"
+  ${EndIf}
+  ${If} $0 = 0
+  ${OrIf} $4 = 0
+  ${OrIf} $R3 = 0
+  ${OrIf} $R5 = 0
+    System::Call "kernel32::LocalFree(p R2)"
+    !insertmacro CCS_FAIL "section" "Invalid final AllUsers security descriptor."
+  ${EndIf}
+
+  IntOp $0 0x80000000 | 5
+  System::Call "advapi32::SetSecurityInfo(p R1, i 1, i r0, p R3, p 0, p R5, p 0) i .r1"
+  System::Call "kernel32::LocalFree(p R2)"
+  ${If} $1 <> 0
+    !insertmacro CCS_FAIL "section" "SetSecurityInfo failed locking AllUsers handle."
+  ${EndIf}
+
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section"
+  !insertmacro CCS_CLOSE_HANDLE $R1
+!macroend
+
+!macro CCS_ENSURE_AND_HARDEN_DIR DIR_PATH
+  StrCpy $R0 "${DIR_PATH}"
+  System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+  ${If} $0 = -1
+    !insertmacro CCS_CREATE_PROTECTED_DIR "${DIR_PATH}"
+  ${Else}
+    !insertmacro CCS_HARDEN_VERIFIED_HANDLE "${DIR_PATH}" 1
+  ${EndIf}
+!macroend
+
+!macro CCS_HARDEN_IF_PRESENT FILE_PATH
+  StrCpy $R0 "${FILE_PATH}"
+  System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+  ${If} $0 <> -1
+    !insertmacro CCS_HARDEN_VERIFIED_HANDLE "${FILE_PATH}" 0
+  ${EndIf}
+!macroend
+
+; Runs inside `Page custom CCS_PageReinstall CCS_PageLeaveReinstall` BEFORE stock
+; maintenance can display or run `ExecWait '$UninstallCommand'` / `Delete` / `RMDir`.
+!macro NSIS_HOOK_PREMAINTENANCE
+  ${If} $MultiUser.InstallMode == "AllUsers"
+    ${If} $WixSearchResult != ""
+      !insertmacro CCS_FAIL "page" "Refusing unverified prior WiX uninstaller execution in AllUsers mode."
+    ${EndIf}
+
+    ReadRegStr $ExistingUninstallKeyValue SHCTX "${UNINSTKEY}" ""
+    ReadRegStr $ExistingUninstallString SHCTX "${UNINSTKEY}" "UninstallString"
+    ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
+
+    StrCpy $R0 "$PROGRAMFILES64\${PRODUCTNAME}"
+    System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+
+    ${If} "$ExistingUninstallKeyValue$ExistingUninstallString$PreviousInstallDir" != ""
+    ${OrIf} $0 <> -1
+      ${If} $INSTDIR != "$PROGRAMFILES64\${PRODUCTNAME}"
+        !insertmacro CCS_FAIL "page" "Refusing AllUsers maintenance outside Program Files."
+      ${EndIf}
+      ${If} $PreviousInstallDir != ""
+      ${AndIf} $PreviousInstallDir != "$PROGRAMFILES64\${PRODUCTNAME}"
+        !insertmacro CCS_FAIL "page" "Refusing tampered prior AllUsers install location."
+      ${EndIf}
+      ${If} $ExistingUninstallString != ""
+      ${AndIf} $ExistingUninstallString != "$\"$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe$\""
+      ${AndIf} $ExistingUninstallString != "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe"
+        !insertmacro CCS_FAIL "page" "Refusing untrusted prior AllUsers uninstaller command."
+      ${EndIf}
+
+      !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "page"
+      ${If} $ExistingUninstallString != ""
+        !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" 0x00020080 0 "page"
+        !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "page"
+        !insertmacro CCS_CLOSE_HANDLE $R1
+      ${EndIf}
+      StrCpy $R0 "$INSTDIR"
+      System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
+      ${If} $0 <> -1
+        !insertmacro CCS_VALIDATE_EXISTING_TREE "page"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Runs BEFORE `SetOutPath $INSTDIR`, `File`, and `WriteUninstaller` via custom
+; `windows/installer.nsi`. Validates destination and trusted ancestors, creates
+; absent `$INSTDIR` atomically with final protected security descriptor, or fails
+; closed on any untrusted preexisting directory/file without ACL resets.
 !macro NSIS_HOOK_PREINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"
     ${If} $INSTDIR == "$PROGRAMFILES64\${PRODUCTNAME}"
-      StrCpy $R9 "$PROGRAMFILES64" 3
-      !insertmacro CCS_ASSERT_LOCAL_ATTR "$R9" 1
-      !insertmacro CCS_ASSERT_TRUSTED_ACL "$R9" 1 0
-      !insertmacro CCS_ASSERT_LOCAL_ATTR "$PROGRAMFILES64" 1
-      !insertmacro CCS_ASSERT_TRUSTED_ACL "$PROGRAMFILES64" 0 0
+      ReadRegStr $R0 SHCTX "${UNINSTKEY}" "MainBinaryName"
+      ${If} $R0 != ""
+      ${AndIf} $R0 != "${MAINBINARYNAME}.exe"
+        Abort "Refusing unexpected prior MainBinaryName in AllUsers registry."
+      ${EndIf}
+      !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "section"
 
       StrCpy $R0 "$INSTDIR"
       System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
@@ -296,63 +526,43 @@ Var CCSDeleteRegistryRequested
         ${If} $0 <> 2
           Abort "Refusing inaccessible AllUsers install target."
         ${EndIf}
-        ClearErrors
-        CreateDirectory "$INSTDIR"
-        ${If} ${Errors}
-          Abort "Could not create AllUsers install directory."
-        ${EndIf}
-        !insertmacro CCS_ASSERT_LOCAL_ATTR "$INSTDIR" 1
+        !insertmacro CCS_CREATE_PROTECTED_DIR "$INSTDIR"
       ${Else}
-        !insertmacro CCS_ASSERT_LOCAL_ATTR "$INSTDIR" 1
-        !insertmacro CCS_VALIDATE_PREEXISTING_SUBTREE "$INSTDIR" 1
-        StrCpy $R0 "$INSTDIR\licenses"
-        System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
-        ${If} $0 <> -1
-          !insertmacro CCS_ASSERT_LOCAL_ATTR "$INSTDIR\licenses" 1
-          !insertmacro CCS_VALIDATE_PREEXISTING_SUBTREE "$INSTDIR\licenses" 0
-          !insertmacro CCS_HARDEN_PER_MACHINE_DIR "$INSTDIR\licenses"
-        ${EndIf}
+        !insertmacro CCS_VALIDATE_EXISTING_TREE "section"
       ${EndIf}
 
-      !insertmacro CCS_HARDEN_PER_MACHINE_DIR "$INSTDIR"
-      !insertmacro CCS_HARDEN_IF_PRESENT "$INSTDIR\ccs-elevate.exe"
-      !insertmacro CCS_HARDEN_IF_PRESENT "$INSTDIR\cleancodeshit-desktop.exe"
-      !insertmacro CCS_HARDEN_IF_PRESENT "$INSTDIR\uninstall.exe"
-      !insertmacro CCS_ASSERT_TRUSTED_ACL "$INSTDIR" 0 1
-      DetailPrint "Validated and pre-locked per-machine target $INSTDIR"
+      DetailPrint "Validated trusted AllUsers destination $INSTDIR before writes"
     ${Else}
       Abort "Refusing AllUsers install outside $PROGRAMFILES64\${PRODUCTNAME}."
     ${EndIf}
   ${EndIf}
 !macroend
 
-; Runs after Tauri copies files into $INSTDIR and writes uninstall.exe.
-; Hardens every installed file, strips any inherited or prior explicit ACEs, and
-; verifies actual owner, protected DACL, and runtime helper trust before exit.
+; Runs after files are written inside protected `$INSTDIR`. Applies final owner
+; (`S-1-5-32-544`) and protected DACL atomically via handle `SetSecurityInfo`
+; after verifying handle integrity and executes `--check-admin-retry`.
 !macro NSIS_HOOK_POSTINSTALL
   ${If} $MultiUser.InstallMode == "AllUsers"
     ${If} $INSTDIR == "$PROGRAMFILES64\${PRODUCTNAME}"
-      StrCpy $R9 "$PROGRAMFILES64" 3
-      !insertmacro CCS_ASSERT_LOCAL_ATTR "$R9" 1
-      !insertmacro CCS_ASSERT_LOCAL_ATTR "$PROGRAMFILES64" 1
-      !insertmacro CCS_HARDEN_PER_MACHINE_DIR "$INSTDIR"
-      !insertmacro CCS_HARDEN_PER_MACHINE_FILE "$INSTDIR\ccs-elevate.exe"
-      !insertmacro CCS_HARDEN_PER_MACHINE_FILE "$INSTDIR\cleancodeshit-desktop.exe"
-      !insertmacro CCS_HARDEN_PER_MACHINE_FILE "$INSTDIR\uninstall.exe"
+      ReadRegStr $R0 SHCTX "${UNINSTKEY}" "MainBinaryName"
+      ${If} $R0 != ""
+      ${AndIf} $R0 != "${MAINBINARYNAME}.exe"
+        Abort "Refusing unexpected prior MainBinaryName in AllUsers registry."
+      ${EndIf}
+      !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "section"
+      !insertmacro CCS_HARDEN_VERIFIED_HANDLE "$INSTDIR" 1
+      !insertmacro CCS_HARDEN_VERIFIED_HANDLE "$INSTDIR\ccs-elevate.exe" 0
+      !insertmacro CCS_HARDEN_VERIFIED_HANDLE "$INSTDIR\cleancodeshit-desktop.exe" 0
+      !insertmacro CCS_HARDEN_VERIFIED_HANDLE "$INSTDIR\uninstall.exe" 0
 
       StrCpy $R0 "$INSTDIR\licenses"
       System::Call "kernel32::GetFileAttributesW(w R0) i .r0"
       ${If} $0 <> -1
-        !insertmacro CCS_HARDEN_PER_MACHINE_DIR "$INSTDIR\licenses"
+        !insertmacro CCS_ENSURE_AND_HARDEN_DIR "$INSTDIR\licenses"
         !insertmacro CCS_HARDEN_IF_PRESENT "$INSTDIR\licenses\cleancodeshit.txt"
         !insertmacro CCS_HARDEN_IF_PRESENT "$INSTDIR\licenses\archivo-black.txt"
         !insertmacro CCS_HARDEN_IF_PRESENT "$INSTDIR\licenses\ibm-plex-mono.txt"
       ${EndIf}
-
-      !insertmacro CCS_ASSERT_TRUSTED_ACL "$INSTDIR" 0 1
-      !insertmacro CCS_ASSERT_TRUSTED_ACL "$INSTDIR\ccs-elevate.exe" 0 1
-      !insertmacro CCS_ASSERT_TRUSTED_ACL "$INSTDIR\cleancodeshit-desktop.exe" 0 1
-      !insertmacro CCS_ASSERT_TRUSTED_ACL "$INSTDIR\uninstall.exe" 0 1
 
       nsExec::ExecToStack '"$INSTDIR\cleancodeshit-desktop.exe" --check-admin-retry'
       Pop $0
@@ -360,7 +570,7 @@ Var CCSDeleteRegistryRequested
       ${If} $0 != "0"
         Abort "Installed AllUsers binaries failed runtime helper trust verification."
       ${EndIf}
-      DetailPrint "Verified per-machine Administrators ownership, protected DACL, and helper trust in $INSTDIR"
+      DetailPrint "Verified handle-hardened AllUsers install and helper trust in $INSTDIR"
     ${Else}
       Abort "Refusing AllUsers hardening outside $PROGRAMFILES64\${PRODUCTNAME}."
     ${EndIf}

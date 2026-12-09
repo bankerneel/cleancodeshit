@@ -73,7 +73,7 @@ function verifyStatic() {
     nsis.customLanguageFiles?.English === "./windows/english.nsh",
     "bundle.windows.nsis.customLanguageFiles.English is not ./windows/english.nsh",
   );
-  need(!("template" in nsis), "A custom NSIS template would bypass the hooks check; use the bundled one");
+  need(nsis.template === "./windows/installer.nsi", "bundle.windows.nsis.template must be ./windows/installer.nsi");
 
   const hooksPath = join(tauriDir, "windows/hooks.nsh");
   need(existsSync(hooksPath), "windows/hooks.nsh is missing");
@@ -109,11 +109,46 @@ function verifyStatic() {
   };
   need(code.includes(`!define CCS_DATA_DIR "${OWNED}"`), "CCS_DATA_DIR is not the bundle identifier");
 
+  const templatePath = join(tauriDir, "windows/installer.nsi");
+  need(existsSync(templatePath), "windows/installer.nsi template is missing");
+  const templateSource = readFileSync(templatePath, "utf8");
+  need(/^[\x09\x0a\x0d\x20-\x7e]*$/.test(templateSource), "installer.nsi must be plain ASCII");
+  const templateCode = templateSource
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith(";"))
+    .join("\n");
+  need(templateCode.includes('!include "{{installer_hooks}}"'), "installer.nsi must include installer_hooks");
+  const pageCustomIdx = templateCode.indexOf("Page custom CCS_PageReinstall CCS_PageLeaveReinstall");
+  need(pageCustomIdx >= 0, "installer.nsi must guard maintenance page with CCS_PageReinstall");
+  need(
+    templateCode.includes("!insertmacro NSIS_HOOK_PREMAINTENANCE"),
+    "installer.nsi must invoke NSIS_HOOK_PREMAINTENANCE before PageReinstall and PageLeaveReinstall",
+  );
+  const preInstallMacroCallIdx = templateCode.indexOf("!insertmacro NSIS_HOOK_PREINSTALL");
+  const setOutPathIdx = templateCode.indexOf("SetOutPath $INSTDIR");
+  need(
+    preInstallMacroCallIdx >= 0 && setOutPathIdx > preInstallMacroCallIdx,
+    "installer.nsi must run NSIS_HOOK_PREINSTALL before SetOutPath $INSTDIR",
+  );
+  need(templateCode.includes("!insertmacro NSIS_HOOK_POSTINSTALL"), "installer.nsi must invoke NSIS_HOOK_POSTINSTALL");
+  const preUninstIdx = templateCode.indexOf("!insertmacro NSIS_HOOK_PREUNINSTALL");
+  const firstUninstDeleteIdx = templateCode.indexOf('Delete "$INSTDIR\\${MAINBINARYNAME}.exe"');
+  need(
+    preUninstIdx >= 0 && firstUninstDeleteIdx > preUninstIdx,
+    "installer.nsi must invoke NSIS_HOOK_PREUNINSTALL before Section Uninstall deletes files",
+  );
+  need(
+    templateCode.includes("!insertmacro NSIS_HOOK_POSTUNINSTALL"),
+    "installer.nsi must invoke NSIS_HOOK_POSTUNINSTALL",
+  );
+
   const installStart = at("!macro CCS_ASSERT_LOCAL_ATTR");
-  const preInstallIdx = at("!macro NSIS_HOOK_PREINSTALL", installStart);
+  const preMaintIdx = at("!macro NSIS_HOOK_PREMAINTENANCE", installStart);
+  const preInstallIdx = at("!macro NSIS_HOOK_PREINSTALL", preMaintIdx);
   const postInstallMacroIdx = at("!macro NSIS_HOOK_POSTINSTALL", preInstallIdx);
   need(preInstallIdx < postInstallMacroIdx, "hooks.nsh must define NSIS_HOOK_PREINSTALL before NSIS_HOOK_POSTINSTALL");
   const installBody = code.slice(installStart, preIdx);
+  const preMaintBody = code.slice(preMaintIdx, preInstallIdx);
   const preInstallBody = code.slice(preInstallIdx, postInstallMacroIdx);
   const postInstallBody = code.slice(postInstallMacroIdx, preIdx);
   for (const [pattern, why] of [
@@ -122,27 +157,42 @@ function verifyStatic() {
     [/\bSetFileAttributes/i, "SetFileAttributes"],
     [/\bRemoveDirectory/i, "RemoveDirectory"],
     [/\bDeleteFile/i, "DeleteFile"],
+    [/\bicacls\b/i, "icacls pathname hardening"],
+    [/\/reset\b/i, "ACL /reset"],
     [/\bcmd(\.exe)?\b|powershell|pwsh|\brd\s|\brmdir\b|\bdel\s/i, "shell commands"],
     [/\$APPDATA\b|\$LOCALAPPDATA\b|\$PROFILE\b|\$DOCUMENTS\b|\$DESKTOP\b|\$TEMP\b/i, "a user folder variable"],
     [/\/T\b/i, "recursive /T"],
   ]) need(!pattern.test(installBody), `hooks.nsh install hooks use ${why}`);
-  need(installBody.includes('"$SYSDIR\\icacls.exe"') && installBody.includes("/reset"), "install hardening must run icacls /reset to strip unsafe explicit ACEs");
-  need(installBody.includes('"*S-1-5-32-544"'), "install hardening must assign Administrators ownership via System32 icacls");
-  need(installBody.includes("GetFileAttributesW") && installBody.includes("0x0400"), "install hooks must check reparse points");
-  need(installBody.includes("GetNamedSecurityInfoW") && installBody.includes("CCS_CHECK_TRUSTED_SID"), "install hooks must verify owner and ACLs via Win32 security descriptors");
+  need(
+    installBody.includes("CreateFileW")
+      && installBody.includes("GetFileInformationByHandle")
+      && installBody.includes("GetFinalPathNameByHandleW")
+      && installBody.includes("SetSecurityInfo")
+      && installBody.includes("GetSecurityInfo"),
+    "install hardening must verify handles and apply SetSecurityInfo atomically",
+  );
+  need(
+    installBody.includes("CreateDirectoryW")
+      && installBody.includes("ConvertStringSecurityDescriptorToSecurityDescriptorW"),
+    "install hardening must create absent target directories atomically with SDDL security attributes",
+  );
+  need(preMaintBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "PREMAINTENANCE must require AllUsers mode");
+  need(
+    preMaintBody.includes("UninstallString") && preMaintBody.includes("CCS_VALIDATE_EXISTING_TREE"),
+    "PREMAINTENANCE must verify registered uninstall command and prior tree before execution",
+  );
   need(preInstallBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "PREINSTALL must require AllUsers mode");
   need(preInstallBody.includes('${If} $INSTDIR == "$PROGRAMFILES64\\${PRODUCTNAME}"'), "PREINSTALL must validate exact Program Files root");
   need(
-    installBody.includes("FindFirst") && preInstallBody.includes("CCS_VALIDATE_PREEXISTING_SUBTREE"),
-    "PREINSTALL must validate ancestors and preexisting entries before writes",
-  );
-  need(
-    preInstallBody.includes("CCS_ASSERT_TRUSTED_ACL"),
-    "PREINSTALL must validate root and ancestor ACLs before writes",
+    installBody.includes("FindFirst") && preInstallBody.includes("CCS_VALIDATE_EXISTING_TREE"),
+    "PREINSTALL must validate ancestors and preexisting entries without migrating untrusted trees",
   );
   need(postInstallBody.includes('${If} $MultiUser.InstallMode == "AllUsers"'), "POSTINSTALL must require AllUsers mode");
   need(postInstallBody.includes('${If} $INSTDIR == "$PROGRAMFILES64\\${PRODUCTNAME}"'), "POSTINSTALL must validate exact Program Files root");
-  need(postInstallBody.includes('"$INSTDIR\\ccs-elevate.exe"') && postInstallBody.includes('"$INSTDIR\\uninstall.exe"'), "POSTINSTALL must harden and verify ccs-elevate.exe and uninstall.exe");
+  need(
+    postInstallBody.includes('"$INSTDIR\\ccs-elevate.exe"') && postInstallBody.includes('"$INSTDIR\\uninstall.exe"'),
+    "POSTINSTALL must verify and lock ccs-elevate.exe and uninstall.exe handles",
+  );
   need(postInstallBody.includes('"$INSTDIR\\cleancodeshit-desktop.exe" --check-admin-retry'), "POSTINSTALL must verify helper trust after writes");
 
   // Hooks: switch off Tauri's bundled delete block for all modes and guard registry cleanup by UpdateMode.
@@ -456,23 +506,80 @@ function verifyFixture(installer) {
     verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS fresh");
 
     // Seed explicit unsafe ACEs onto the installed Program Files directory and
-    // elevated helper, verify runtime check fails closed, then upgrade over it
-    // and assert all unsafe ACEs are stripped cleanly.
+    // elevated helper. Verify runtime check fails closed AND verify both silent
+    // (/S) and passive (/P) installers refuse the untrusted existing tree
+    // without executing uninstallers or migrating/resetting permissions.
     run(
       "icacls.exe",
       [perMachineDir, "/grant", "*S-1-1-0:(M)", "*S-1-5-32-545:(W)"],
-      "per-machine: seed unsafe explicit dir ACEs for upgrade test",
+      "per-machine: seed unsafe explicit dir ACEs",
     );
     run(
       "icacls.exe",
       [pmElevateExe, "/grant", "*S-1-1-0:(M)", "*S-1-5-32-545:(W)"],
-      "per-machine: seed unsafe explicit exe ACEs for upgrade test",
+      "per-machine: seed unsafe explicit exe ACEs",
     );
-    verifyCheckAdminRetry(pmExe, false, "per-machine pre-upgrade unsafe ACL must refuse retry");
+    verifyCheckAdminRetry(pmExe, false, "per-machine unsafe ACL refuses retry");
 
-    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: upgrade over unsafe explicit ACEs");
+    const refusedSilent = spawnSync(installer, ["/S", "/NS", "/AllUsers"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    need(
+      refusedSilent.status !== 0,
+      `per-machine: silent installer migrated/accepted untrusted tree (${refusedSilent.status})`,
+    );
+    const refusedPassive = spawnSync(installer, ["/P", "/NS", "/AllUsers"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    need(
+      refusedPassive.status !== 0,
+      `per-machine: passive installer executed/accepted untrusted tree (${refusedPassive.status})`,
+    );
+    verifyCheckAdminRetry(pmExe, false, "per-machine untrusted tree remained untouched after refusal");
+
+    // Re-establish clean fresh per-machine installation, verify spoofed
+    // UninstallString refusal on passive maintenance (/P), then exercise real
+    // trusted passive reinstall (/P) and trusted silent upgrade (/S).
+    removeTree(perMachineDir);
+    spawnSync("reg.exe", ["delete", HKLM_REG_KEY, "/f"], { windowsHide: true });
+    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh reinstall after untrusted refusal");
     verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
-    verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS upgrade");
+
+    const hklmUninstallKey = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
+    const originalUninst = spawnSync("reg.exe", ["query", hklmUninstallKey, "/v", "UninstallString"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    need(originalUninst.status === 0, "per-machine: expected HKLM UninstallString");
+    const decoyMarker = join(base, "spoofed-uninstaller-ran.txt");
+    run(
+      "reg.exe",
+      ["add", hklmUninstallKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `cmd.exe /c echo pwned>"${decoyMarker}"`, "/f"],
+      "per-machine: poison UninstallString for maintenance refusal test",
+    );
+    const refusedSpoofedPassive = spawnSync(installer, ["/P", "/NS", "/AllUsers"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    need(
+      refusedSpoofedPassive.status !== 0 && !existsSync(decoyMarker),
+      "per-machine: passive maintenance executed spoofed UninstallString",
+    );
+    run(
+      "reg.exe",
+      ["add", hklmUninstallKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `"${pmUninstallExe}"`, "/f"],
+      "per-machine: restore genuine UninstallString",
+    );
+
+    run(installer, ["/P", "/NS", "/AllUsers"], "per-machine: trusted passive maintenance reinstall (/P)");
+    verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
+    verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS after passive maintenance");
+
+    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: trusted silent upgrade (/S)");
+    verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
+    verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS after silent upgrade");
 
     const pmOutside = seed("per-machine");
     const pmLinks = ["symlink-dir", "symlink-file"].filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
