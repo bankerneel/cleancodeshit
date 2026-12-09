@@ -522,12 +522,15 @@ Var CCSInstallerElevated
   ${EndIf}
 !macroend
 
-; Relaunches the installer elevated with the original parameters plus the
-; /CCSReloaded marker, waits for it to finish, then quits this (unelevated)
-; parent. APPEND_D=1 also re-appends /D=$INSTDIR last (the /D= value NSIS
-; took from the original command line is not part of $CMDLINE). On success
-; this never returns (Quit); on failure it falls through with ${Errors} set
-; and the window brought back, for the caller to report and Abort.
+; Relaunch choice (interactive only; silent never relaunches): launch the
+; elevated copy without waiting and quit this parent with exit 0 right
+; after a successful launch, letting the elevated child own the result.
+; NSIS cannot reliably return the waited child exit code, so no
+; exit-code propagation is attempted from the parent. APPEND_D=1 also
+; re-appends /D=$INSTDIR last (the /D= value NSIS took from the original
+; command line is not part of $CMDLINE). On launch failure this falls
+; through with ${Errors} set and the window brought back, for the caller
+; to report and Abort.
 !macro CCS_RELAUNCH_ELEVATED APPEND_D
   ${GetParameters} $R8
   StrCpy $R8 "$R8 /AllUsers /CCSReloaded"
@@ -538,7 +541,7 @@ Var CCSInstallerElevated
   !endif
   HideWindow
   ClearErrors
-  ExecShellWait "runas" "$EXEPATH" "$R8" SW_SHOW
+  ExecShell "runas" "$EXEPATH" "$R8" SW_SHOW
   ${If} ${Errors}
     BringToFront
   ${Else}
@@ -640,6 +643,12 @@ Var CCSInstallerElevated
       ${EndIf}
     ${EndIf}
     ${If} $R9 == "1"
+      ; Silent runs never relaunch: an unelevated silent AllUsers install
+      ; exits 740 (ERROR_ELEVATION_REQUIRED) having written nothing.
+      ${If} ${Silent}
+        !insertmacro WriteErrorToConsole "Silent all-users installs need an elevated caller. Run the installer from an elevated prompt, or use an interactive install.$\n"
+        System::Call "kernel32::ExitProcess(i 740)"
+      ${EndIf}
       ClearErrors
       ${GetOptions} $CMDLINE "/CCSReloaded" $R0
       ${IfNot} ${Errors}
@@ -766,7 +775,7 @@ Var CCSInstallerElevated
       !insertmacro CCS_LOG_STAGE "stage unoninit: restarting installed uninstaller with administrator rights for AllUsers uninstall"
       HideWindow
       ClearErrors
-      ExecShellWait "runas" "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" "$R8" SW_SHOW
+      ExecShell "runas" "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" "$R8" SW_SHOW
       ${If} ${Errors}
         BringToFront
       ${Else}

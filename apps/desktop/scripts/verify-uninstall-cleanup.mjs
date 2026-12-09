@@ -268,7 +268,9 @@ function verifyStatic() {
     code.includes("showing install-mode page to a standard token"),
     "standard tokens must be offered the install-mode page",
   );
-  need(code.includes('ExecShellWait "runas"'), "AllUsers relaunch must restart elevated via runas");
+  need(code.includes('ExecShell "runas"'), "AllUsers relaunch must restart elevated via runas");
+  need(!code.includes("ExecShellWait") && !templateCode.includes("ExecShellWait"), "relaunches must not wait for the child exit code");
+  need(code.includes("ExitProcess(i 740)"), "silent AllUsers runs must exit 740 instead of relaunching");
   need(code.includes("/CCSReloaded"), "elevated relaunch must carry the single-relaunch marker");
   need(
     templateCode.includes("!define MULTIUSER_EXECUTIONLEVEL User"),
@@ -298,7 +300,7 @@ function verifyStatic() {
     "uninstaller elevation refusal must direct users to Settings, Apps",
   );
   need(
-    unMacro.includes('ExecShellWait "runas" "$PROGRAMFILES64\\${PRODUCTNAME}\\uninstall.exe"'),
+    unMacro.includes('ExecShell "runas" "$PROGRAMFILES64\\${PRODUCTNAME}\\uninstall.exe"'),
     "uninstaller elevation must relaunch only the installed Program Files uninstaller",
   );
   need(

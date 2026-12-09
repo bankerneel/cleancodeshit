@@ -290,7 +290,7 @@ Function CCS_ModePageLeave
     DetailPrint "stage modepage: restarting installer with administrator rights for AllUsers install"
     HideWindow
     ClearErrors
-    ExecShellWait "runas" "$EXEPATH" "$R8" SW_SHOW
+    ExecShell "runas" "$EXEPATH" "$R8" SW_SHOW
     ${If} ${Errors}
       BringToFront
       MessageBox MB_ICONSTOP "Administrator approval was declined or could not be started, so the all-users install cannot continue.$\r$\nChoose the current-user install, or try again and approve the prompt."
