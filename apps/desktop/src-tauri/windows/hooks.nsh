@@ -577,6 +577,13 @@ Var CCSInstallerElevated
     ${IfNot} ${Errors}
       StrCpy $R9 "1"
     ${EndIf}
+    ClearErrors
+    ${GetOptions} $CMDLINE "/CurrentUser" $R0
+    ${IfNot} ${Errors}
+      ; An explicit per-user choice always wins: never relaunch a
+      ; /CurrentUser run as AllUsers.
+      StrCpy $R9 "current"
+    ${EndIf}
     ${If} $R9 = "0"
       ${If} ${Silent}
         StrCpy $R9 "auto"
@@ -651,6 +658,13 @@ Var CCSInstallerElevated
     ${GetOptions} $CMDLINE "/AllUsers" $R0
     ${IfNot} ${Errors}
       StrCpy $R9 "1"
+    ${EndIf}
+    ClearErrors
+    ${GetOptions} $CMDLINE "/CurrentUser" $R0
+    ${IfNot} ${Errors}
+      ; An explicit per-user choice always wins: never relaunch a
+      ; /CurrentUser run as AllUsers.
+      StrCpy $R9 "current"
     ${EndIf}
     ${If} $R9 = "0"
       ReadRegStr $R8 HKLM "${UNINSTKEY}" "AllUsers"
