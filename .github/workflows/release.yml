@@ -353,7 +353,7 @@ jobs:
             exit 1
           fi
           cat "$log"
-          pouring=$(grep -F "Pouring cleancodeshit--$VERSION.all.bottle" "$log")
+          pouring=$(grep -E "Pouring cleancodeshit--?$VERSION[.]all[.]bottle" "$log")
           echo "$pouring" >> "$GITHUB_STEP_SUMMARY"
           test "$("$(brew --prefix)/bin/cleancodeshit" --version)" = "cleancodeshit $VERSION"
           test "$("$(brew --prefix)/bin/ccsh" --version)" = "cleancodeshit $VERSION"
