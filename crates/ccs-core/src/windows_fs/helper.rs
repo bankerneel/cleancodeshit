@@ -240,7 +240,6 @@ fn admit(
     let local_app_data = local_app_data_components(&home, Some(&principal.token));
     validate_manifest(&manifest, local_app_data.as_deref())?;
     manifest.consent.check(now, &manifest.targets)?;
-    preflight(&home, &manifest, true)?;
     let lock = home
         .lock_cleanup_elevated(&principal.sid, None)
         .map_err(|error| match error {
@@ -250,6 +249,7 @@ fn admit(
     if claim_nonce {
         nonce::claim(&manifest.consent.nonce, &principal.sid)?;
     }
+    preflight(&home, &manifest, true)?;
     Ok(Accepted {
         home,
         manifest,
