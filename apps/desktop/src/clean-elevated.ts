@@ -25,6 +25,9 @@ export interface ElevatedRetryPreview {
   entries: ElevatedTargetEntry[];
   too_many: boolean;
   expired: boolean;
+  retry_enabled: boolean;
+  retry_disabled_reason: string | null;
+  manual_powershell_command: string;
 }
 
 export interface RetryElevatedRequest {
@@ -108,6 +111,7 @@ export function elevatedRetryAvailable(state: ElevatedRetryState): boolean {
   return (
     state.stage === "ready"
     && state.preview !== null
+    && state.preview.retry_enabled
     && !state.preview.too_many
     && !state.preview.expired
     && state.preview.entries.length > 0
@@ -118,6 +122,7 @@ export function elevatedConfirmReady(state: ElevatedRetryState, hasDanger: boole
   return (
     state.stage === "confirm"
     && state.preview !== null
+    && state.preview.retry_enabled
     && !state.preview.too_many
     && !state.preview.expired
     && state.preview.entries.length > 0
@@ -409,6 +414,7 @@ export interface ElevatedDomActions {
   onTypeConfirm: (value: string) => void;
   onSubmitConfirm: () => void;
   onCancelRun: () => void;
+  onCopyCommand?: (command: string) => Promise<void> | void;
 }
 
 export interface ElevatedMount {
@@ -466,16 +472,86 @@ export function renderElevatedPanel(
     const notice = state.notice ? makeEl("p", "sheet-notice sheet-admin-notice", state.notice) : null;
     if (notice) notice.setAttribute("role", "status");
 
-    const list = renderEntryPreviewList(preview.entries, "Entries eligible for administrator retry");
+    const list = renderEntryPreviewList(
+      preview.entries,
+      preview.retry_enabled
+        ? "Entries eligible for administrator retry"
+        : "Entries requiring administrator rights",
+    );
     const total = makeEl(
       "p",
       "sheet-total",
-      `Total eligible: ${pluralCount(preview.entries.length, "entry", "entries")}, ${formatSize(preview.total_bytes)}.`,
+      preview.retry_enabled
+        ? `Total eligible: ${pluralCount(preview.entries.length, "entry", "entries")}, ${formatSize(preview.total_bytes)}.`
+        : `Total remaining: ${pluralCount(preview.entries.length, "entry", "entries")}, ${formatSize(preview.total_bytes)}.`,
     );
 
     const nodes: HTMLElement[] = [];
     if (notice) nodes.push(notice);
     nodes.push(list, total);
+
+    if (!preview.retry_enabled) {
+      const installNote = makeEl(
+        "p",
+        "sheet-hint",
+        "One-click administrator retry is disabled for per-user installs. Installing Clean Code Shit for all users enables one-click retry.",
+      );
+      nodes.push(installNote);
+
+      if (preview.too_many) {
+        nodes.push(
+          makeEl(
+            "p",
+            "sheet-hint",
+            `Only the first ${preview.entries.length} of ${preview.total_entries} denied entries are listed here.`,
+          ),
+        );
+      }
+
+      if (preview.manual_powershell_command) {
+        const cmdBox = makeEl("div", "sheet-admin-command");
+        const cmdHeading = makeEl(
+          "p",
+          "sheet-hint",
+          "Run these exact commands in an Administrator PowerShell window:",
+        );
+        const pre = makeEl("pre", "sheet-powershell");
+        pre.tabIndex = 0;
+        pre.setAttribute("aria-label", "Administrator PowerShell commands");
+        const code = makeEl("code", "", preview.manual_powershell_command);
+        pre.append(code);
+
+        const copyRow = makeEl("div", "sheet-admin-actions");
+        const copyStatus = makeEl("span", "sheet-hint sheet-copy-status", "");
+        copyStatus.setAttribute("role", "status");
+        copyStatus.setAttribute("aria-live", "polite");
+        const copyBtn = makeEl("button", "sheet-copy-ps", "Copy PowerShell command");
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", () => {
+          void (async () => {
+            try {
+              if (actions.onCopyCommand) {
+                await actions.onCopyCommand(preview.manual_powershell_command);
+              } else if (globalThis.navigator?.clipboard?.writeText) {
+                await globalThis.navigator.clipboard.writeText(preview.manual_powershell_command);
+              } else {
+                copyStatus.textContent = "Clipboard unavailable; copy the command above manually.";
+                return;
+              }
+              copyStatus.textContent = "Copied command to clipboard.";
+            } catch {
+              copyStatus.textContent = "Could not access clipboard; copy the command above manually.";
+            }
+          })();
+        });
+        copyRow.append(copyStatus, copyBtn);
+        cmdBox.append(cmdHeading, pre, copyRow);
+        nodes.push(cmdBox);
+      }
+
+      container.replaceChildren(...nodes);
+      return { dangerInput: null, submitButton: null, noticeElement: notice, focusTarget: null };
+    }
 
     let focusTarget: HTMLElement | null = null;
     const actionRow = makeEl("div", "sheet-admin-actions");

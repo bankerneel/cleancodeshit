@@ -199,6 +199,13 @@ pub(crate) trait LiveBackend: Sized {
     /// human-readable reason otherwise.
     fn binding_blocker(evidence: &Self::Evidence, item_id: &str) -> Option<String>;
 
+    /// Profile directory anchored during scan, used only on Windows to format
+    /// copyable manual cleanup commands from sealed scan evidence.
+    #[cfg(windows)]
+    fn elevated_profile(&self) -> std::path::PathBuf {
+        std::path::PathBuf::new()
+    }
+
     /// Remove one item's bound roots. The backend rechecks identity and
     /// containment for every entry, honors cancellation and never mutates
     /// anything outside the bound roots.
@@ -771,6 +778,7 @@ fn execute<B: LiveBackend>(
         Some(crate::windows_fs::helper::SealedElevation {
             scan_id: _scan_id.to_owned(),
             scanned_at: scan_created,
+            profile: backend.elevated_profile(),
             targets: elevated_targets,
             too_many: elevated_too_many,
         })

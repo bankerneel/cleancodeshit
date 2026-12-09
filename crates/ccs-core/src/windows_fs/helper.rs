@@ -24,7 +24,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::OwnedHandle;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -64,12 +64,23 @@ pub(crate) struct SelectedEntry {
 
 /// Sealed evidence attached to a [`CleanResult`] when a live Windows clean
 /// encountered access-denied entries.
-#[derive(Debug)]
 pub(crate) struct SealedElevation {
     pub scan_id: String,
     pub scanned_at: Instant,
+    pub profile: PathBuf,
     pub targets: Vec<SelectedEntry>,
     pub too_many: bool,
+}
+
+impl std::fmt::Debug for SealedElevation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SealedElevation")
+            .field("scan_id", &self.scan_id)
+            .field("targets", &self.targets.len())
+            .field("too_many", &self.too_many)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Read-only view of one sealed entry offered for administrator retry.
@@ -77,6 +88,7 @@ pub(crate) struct SealedElevation {
 pub struct ElevatedTargetSummary {
     pub item_id: String,
     pub path: String,
+    pub full_path: String,
     pub kind: EntryKind,
     pub logical_bytes: u64,
     pub estimated_bytes: u64,
@@ -101,9 +113,20 @@ impl SealedElevation {
             .iter()
             .map(|target| {
                 let estimated_bytes = target.allocated_bytes.unwrap_or(target.logical_bytes);
+                let path = target.components.join("\\");
+                let full_path = if self.profile.as_os_str().is_empty() {
+                    path.clone()
+                } else {
+                    let mut joined = self.profile.clone();
+                    for component in &target.components {
+                        joined.push(component);
+                    }
+                    joined.to_string_lossy().into_owned()
+                };
                 ElevatedTargetSummary {
                     item_id: target.item_id.clone(),
-                    path: target.components.join("\\"),
+                    path,
+                    full_path,
                     kind: target.entry.kind,
                     logical_bytes: target.logical_bytes,
                     estimated_bytes,

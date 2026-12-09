@@ -58,6 +58,10 @@ function preview(patch: Partial<ElevatedRetryPreview> = {}): ElevatedRetryPrevie
     ],
     too_many: false,
     expired: false,
+    retry_enabled: true,
+    retry_disabled_reason: null,
+    manual_powershell_command:
+      "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked.dat'\nRemove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\dir-denied'",
     ...patch,
   };
 }
@@ -484,7 +488,7 @@ test("elevated errors separate retryable busy/run_in_progress from fatal/expired
   assert.equal(h.controller.elevatedState?.failure?.kind, "expired");
 });
 
-test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UAC decline, and outcomes", () => {
+test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UAC decline, and outcomes", async () => {
   interface MockElement {
     tagName: string;
     className: string;
@@ -622,6 +626,33 @@ test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UA
     renderElevatedPanel(container as unknown as HTMLElement, summary, declinedState, actions);
     assert.match(collectText(container), /Administrator approval was declined at the Windows prompt/);
     assert(findByText(container, "Retry with administrator rights"));
+
+    let copied = "";
+    const perUserPreview = preview({
+      retry_enabled: false,
+      retry_disabled_reason: "administrator retry requires a per-machine install in an administrator-owned directory",
+    });
+    const perUserMount = renderElevatedPanel(
+      container as unknown as HTMLElement,
+      summary,
+      initialElevatedState(perUserPreview),
+      {
+        ...actions,
+        onCopyCommand: text => { copied = text; },
+      },
+    );
+    assert.equal(perUserMount.submitButton, null);
+    assert.equal(findByText(container, "Retry with administrator rights"), null);
+    const perUserText = collectText(container);
+    assert.match(perUserText, /locked\.dat/);
+    assert.match(perUserText, /Installing Clean Code Shit for all users enables one-click retry/);
+    assert.match(perUserText, /Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked\.dat'/);
+    const copyButton = findByText(container, "Copy PowerShell command");
+    assert(copyButton);
+    copyButton.click();
+    await flush();
+    assert.equal(copied, perUserPreview.manual_powershell_command);
+    assert.equal(elevatedRetryAvailable(initialElevatedState(perUserPreview)), false);
   } finally {
     (globalThis as { document?: unknown }).document = prevDocument;
   }

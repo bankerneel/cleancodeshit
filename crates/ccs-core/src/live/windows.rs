@@ -293,6 +293,10 @@ impl LiveBackend for Windows {
         Some("the scan did not bind verified target identities".to_owned())
     }
 
+    fn elevated_profile(&self) -> PathBuf {
+        self.home.profile().to_path_buf()
+    }
+
     fn clean_item(
         &self,
         evidence: &Evidence,

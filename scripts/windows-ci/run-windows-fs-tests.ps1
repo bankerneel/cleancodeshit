@@ -314,31 +314,75 @@ try {
         Add-LocalGroupMember -SID $users -Member $account
     }
     $credential = [pscredential]::new($name, $password)
-    # Lock the staging directory BEFORE copying or creating children so every
-    # staged binary and fixture inherits strict Administrators/SYSTEM/standard-RX
-    # permissions. Owner assignment must be a separate icacls invocation.
-    & icacls.exe $stage /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' "*$($account.SID):(OI)(CI)(RX)"
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Could not set the ACL on the disposable test staging directory.'
+    Copy-Item -LiteralPath $source -Destination $executable
+    if ($elevateSource) {
+        Copy-Item -LiteralPath $elevateSource -Destination $elevateStaged
     }
+
+    # Stamp an exact protected DACL (Administrators/SYSTEM FullControl + disposable
+    # account ReadAndExecute) before creating fixture children so no stray CREATOR OWNER
+    # or inherited C:\ ACE remains on either the stage directory or staged binaries.
+    $adminSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $inheritAll = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+        [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $noProp = [System.Security.AccessControl.PropagationFlags]::None
+    $allowType = [System.Security.AccessControl.AccessControlType]::Allow
+
+    $stageAcl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $stageAcl.SetAccessRuleProtection($true, $false)
+    foreach ($pair in @(
+        @($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl),
+        @($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl),
+        @($account.SID, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute)
+    )) {
+        $stageAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $pair[0], $pair[1], $inheritAll, $noProp, $allowType
+        ))
+    }
+    Set-Acl -LiteralPath $stage -AclObject $stageAcl
+
+    $fileAcl = [System.Security.AccessControl.FileSecurity]::new()
+    $fileAcl.SetAccessRuleProtection($true, $false)
+    foreach ($pair in @(
+        @($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl),
+        @($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl),
+        @($account.SID, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute)
+    )) {
+        $fileAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $pair[0], $pair[1], $allowType
+        ))
+    }
+    Set-Acl -LiteralPath $executable -AclObject $fileAcl
+    if ($elevateSource) {
+        Set-Acl -LiteralPath $elevateStaged -AclObject $fileAcl
+    }
+
+    # Owner assignment must be a standalone checked icacls invocation.
     & icacls.exe $stage /setowner '*S-1-5-32-544'
     if ($LASTEXITCODE -ne 0) {
         throw 'Could not set owner on the disposable test staging directory.'
     }
-
-    Copy-Item -LiteralPath $source -Destination $executable
     & icacls.exe $executable /setowner '*S-1-5-32-544'
     if ($LASTEXITCODE -ne 0) {
         throw 'Could not set owner on staged ccs-core-tests.exe.'
     }
     if ($elevateSource) {
-        Copy-Item -LiteralPath $elevateSource -Destination $elevateStaged
         & icacls.exe $elevateStaged /setowner '*S-1-5-32-544'
         if ($LASTEXITCODE -ne 0) {
             throw 'Could not set owner on staged ccs-elevate.exe.'
         }
     }
 
+    $denyWriteMask = [int64](
+        0x40000000L -bor
+        0x10000000L -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::Write -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::Delete -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership
+    )
     foreach ($aclTarget in @($stage, $executable) + $(if ($elevateSource) { @($elevateStaged) } else { @() })) {
         $acl = Get-Acl -LiteralPath $aclTarget
         $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
@@ -348,23 +392,18 @@ try {
         if (-not $acl.AreAccessRulesProtected) {
             throw "Expected protected DACL on $aclTarget."
         }
-        $denyWriteMask = [int64](
-            0x40000000L -bor
-            0x10000000L -bor
-            [int64][System.Security.AccessControl.FileSystemRights]::Write -bor
-            [int64][System.Security.AccessControl.FileSystemRights]::Delete -bor
-            [int64][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
-            [int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
-            [int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership
-        )
-        $nonAdminWrite = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+        $badRule = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
             $sidVal = $_.IdentityReference.Value
-            $sidVal -notin @('S-1-5-32-544', 'S-1-5-18') -and
-            $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
-            (([int64]$_.FileSystemRights -band $denyWriteMask) -ne 0)
-        }
-        if ($nonAdminWrite) {
-            throw "Unexpected non-admin write/delete/ACL permission on $aclTarget."
+            $sidVal -notin @('S-1-5-32-544', 'S-1-5-18', $account.SID.Value) -or (
+                $sidVal -eq $account.SID.Value -and
+                $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+                (([int64]$_.FileSystemRights -band $denyWriteMask) -ne 0)
+            )
+        } | Select-Object -First 1
+        if ($badRule) {
+            $badSid = $badRule.IdentityReference.Value
+            $badMask = '0x{0:X}' -f ([int64]$badRule.FileSystemRights -band 0xFFFFFFFFL)
+            throw "Unexpected ACE on ${aclTarget}: sid=$badSid type=$($badRule.AccessControlType) rights=$badMask inherited=$($badRule.IsInherited)"
         }
     }
 

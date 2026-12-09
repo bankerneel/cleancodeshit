@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::consent::{Consent, REPLAYED, canonical_targets_bytes, targets_digest, unix_now};
@@ -258,9 +258,16 @@ fn consent_enforces_confirmation_expiry_future_skew_and_exact_list() {
     let elevation = SealedElevation {
         scan_id: "scan-1".into(),
         scanned_at: Instant::now(),
+        profile: PathBuf::from(r"C:\Users\alice"),
         targets: vec![target.clone()],
         too_many: false,
     };
+    let preview = elevation.preview();
+    assert_eq!(
+        preview.entries[0].full_path,
+        r"C:\Users\alice\.bun\install\cache\a.bin"
+    );
+    assert!(!format!("{elevation:?}").contains("alice"));
 
     assert!(matches!(
         Consent::grant(&elevation, &Confirmation::Unconfirmed),
@@ -303,6 +310,7 @@ fn consent_enforces_confirmation_expiry_future_skew_and_exact_list() {
     let stale = SealedElevation {
         scan_id: "scan-old".into(),
         scanned_at: Instant::now() - std::time::Duration::from_secs(cap + 10),
+        profile: PathBuf::from(r"C:\Users\alice"),
         targets: vec![target],
         too_many: false,
     };

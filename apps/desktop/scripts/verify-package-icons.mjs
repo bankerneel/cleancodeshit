@@ -104,7 +104,7 @@ function verifyAssets() {
   }
   const nsis = conf.bundle.windows.nsis;
   need(nsis.installerIcon === "icons/icon.ico" && nsis.headerImage === "icons/nsis-header.bmp" && nsis.sidebarImage === "icons/nsis-sidebar.bmp", "NSIS branding paths are wrong");
-  need(nsis.installMode === "currentUser", "NSIS install mode is not currentUser");
+  need(nsis.installMode === "both", "NSIS install mode is not both");
   const dmg = conf.bundle.macOS.dmg;
   need(dmg.background === "icons/dmg-background.png" && dmg.windowSize.width === 660 && dmg.windowSize.height === 400, "DMG background or window size is wrong");
   console.log(`Assets ok: ICO ${[...ico.keys()].join(", ")}; ICNS ${icns.join(", ")}; NSIS 150x57 and 164x314; DMG 660x400`);

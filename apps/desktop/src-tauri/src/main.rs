@@ -272,6 +272,22 @@ async fn open_creator_website() -> Result<(), PreviewError> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-admin-retry")
+    {
+        let status = elevated::admin_retry_trust();
+        let json = serde_json::to_string(&status).unwrap_or_else(|_| {
+            r#"{"retry_enabled":false,"reason":"serialize failed"}"#.to_owned()
+        });
+        println!("{json}");
+        let _ = io::stdout().flush();
+        return if status.retry_enabled {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+    }
     // The no-scroll diagnostic is reachable only inside the Linux gate. It has
     // no effect on live or demo launches, and the harness sets it only for the
     // extra diagnostic run.

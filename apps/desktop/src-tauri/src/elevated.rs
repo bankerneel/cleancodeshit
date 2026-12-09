@@ -42,6 +42,56 @@ pub(crate) struct ElevatedRetryPreview {
     pub entries: Vec<ElevatedTargetEntry>,
     pub too_many: bool,
     pub expired: bool,
+    pub retry_enabled: bool,
+    pub retry_disabled_reason: Option<String>,
+    pub manual_powershell_command: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct AdminRetryStatus {
+    pub retry_enabled: bool,
+    pub reason: Option<String>,
+}
+
+pub(crate) fn admin_retry_trust() -> AdminRetryStatus {
+    #[cfg(windows)]
+    {
+        match ccs_core::elevated_delete::windows_helper_trust() {
+            Ok(()) => AdminRetryStatus {
+                retry_enabled: true,
+                reason: None,
+            },
+            Err(error) => AdminRetryStatus {
+                retry_enabled: false,
+                reason: Some(error.to_string()),
+            },
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        AdminRetryStatus {
+            retry_enabled: false,
+            reason: Some("Administrator retry is only supported on Windows.".to_owned()),
+        }
+    }
+}
+
+pub(crate) fn quote_powershell_literal(path: &str) -> Option<String> {
+    if path.is_empty() || path.chars().any(char::is_control) {
+        return None;
+    }
+    let escaped = path.replace('\'', "''");
+    Some(format!("Remove-Item -LiteralPath '{escaped}'"))
+}
+
+pub(crate) fn format_powershell_remove_commands<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> String {
+    paths
+        .into_iter()
+        .filter_map(quote_powershell_literal)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,6 +183,10 @@ impl ElevateRunner for CoreElevateRunner {
     #[cfg(windows)]
     fn preview(&self, clean_run_id: &str) -> Option<ElevatedRetryPreview> {
         let preview = self.result.elevated_preview()?;
+        let trust = admin_retry_trust();
+        let manual_powershell_command = format_powershell_remove_commands(
+            preview.entries.iter().map(|entry| entry.full_path.as_str()),
+        );
         let entries = preview
             .entries
             .into_iter()
@@ -155,6 +209,9 @@ impl ElevateRunner for CoreElevateRunner {
             entries,
             too_many: preview.too_many,
             expired: preview.expired,
+            retry_enabled: trust.retry_enabled,
+            retry_disabled_reason: trust.reason,
+            manual_powershell_command,
         })
     }
 
@@ -170,6 +227,9 @@ impl ElevateRunner for CoreElevateRunner {
         confirmation: &Confirmation,
         cancel: &CancellationToken,
     ) -> Result<RetryElevatedReport, ElevatedError> {
+        if let Err(error) = ccs_core::elevated_delete::windows_helper_trust() {
+            return map_helper_error(error);
+        }
         match launch_windows(&self.result, confirmation, cancel) {
             Ok(report) => Ok(map_windows_report(&report)),
             Err(error) => map_helper_error(error),
@@ -470,6 +530,13 @@ fn prepare_retry<S: Scanned, R: ElevateRunner>(
     if preview.expired {
         held.retired = true;
         return Err(ElevatedError::Expired);
+    }
+    if !preview.retry_enabled {
+        return Err(ElevatedError::Refused {
+            message: preview.retry_disabled_reason.unwrap_or_else(|| {
+                "Administrator retry requires installing Clean Code Shit for all users.".to_owned()
+            }),
+        });
     }
     if preview.too_many {
         return Err(ElevatedError::Refused {

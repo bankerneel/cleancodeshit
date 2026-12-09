@@ -104,7 +104,22 @@ dialog.sheet[data-phase="running"] { border-color: var(--yellow); }
 .sheet-admin-entries .sheet-label { overflow-wrap: anywhere; }
 .sheet-admin-confirm, .sheet-admin-running, .sheet-admin-done { display: flex; flex-direction: column; gap: 10px; }
 .sheet-admin-notice { border-color: var(--yellow); background: var(--ink2); color: var(--paper); }
-.sheet-admin-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+.sheet-admin-command { display: flex; flex-direction: column; gap: 6px; }
+.sheet-powershell {
+  margin: 0;
+  padding: 10px 12px;
+  background: var(--ink);
+  color: var(--paper);
+  border: 1px solid var(--line2);
+  border-radius: 4px;
+  font: 12px / 1.45 ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 140px;
+  overflow: auto;
+}
+.sheet-powershell:focus-visible { outline: 2px solid var(--yellow); outline-offset: 2px; }
+.sheet-admin-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }
 .sheet-paths { margin-top: 4px; font-size: 11px; color: var(--soft); }
 .sheet-paths ul { margin: 4px 0 0; padding-left: 16px; max-height: 140px; overflow: auto; overflow-wrap: anywhere; }
 

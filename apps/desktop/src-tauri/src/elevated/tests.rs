@@ -61,6 +61,11 @@ impl FakeRunner {
                 }],
                 too_many: false,
                 expired: false,
+                retry_enabled: true,
+                retry_disabled_reason: None,
+                manual_powershell_command:
+                    r"Remove-Item -LiteralPath 'C:\Users\alice\.bun\install\cache\blocked.bin'"
+                        .to_owned(),
             }),
             launches: Mutex::new(Vec::new()),
             outcome: Arc::new(Mutex::new(outcome)),
@@ -294,4 +299,61 @@ fn busy_keeps_retryable_while_unknown_and_expired_retire() {
         ),
         Err(ElevatedError::AlreadyRetired)
     );
+}
+
+#[test]
+fn per_user_install_refuses_retry_and_formats_quoted_powershell_commands() {
+    let command = format_powershell_remove_commands([
+        r"C:\Users\alice\AppData\Local\temp's\locked.dat",
+        r"C:\Users\alice\.cargo\registry\[cache]\crate.crate",
+        "bad\nline",
+        "",
+    ]);
+    assert_eq!(
+        command,
+        concat!(
+            "Remove-Item -LiteralPath 'C:\\Users\\alice\\AppData\\Local\\temp''s\\locked.dat'\n",
+            "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\[cache]\\crate.crate'"
+        )
+    );
+    assert!(!command.contains('*'));
+    assert!(!command.contains('?'));
+
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let mut runner = FakeRunner::new("scan-1", "clean-per-user", Ok(complete_report()));
+    let preview = runner.preview.as_mut().unwrap();
+    preview.retry_enabled = false;
+    preview.retry_disabled_reason = Some(
+        "administrator retry requires a per-machine install in an administrator-owned directory"
+            .to_owned(),
+    );
+    store.store_runner("clean-per-user", runner);
+
+    let err = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-per-user".to_owned(),
+            confirmed: true,
+            typed_confirmation: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ElevatedError::Refused { .. }), "{err:?}");
+    let launches_empty = store
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .runner
+        .launches
+        .lock()
+        .unwrap()
+        .is_empty();
+    assert!(launches_empty);
 }

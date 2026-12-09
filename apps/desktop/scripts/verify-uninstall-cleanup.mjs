@@ -22,6 +22,7 @@ const tauriDir = join(root, "apps/desktop/src-tauri");
 const conf = JSON.parse(readFileSync(join(tauriDir, "tauri.conf.json"), "utf8"));
 const OWNED = "app.cleancodeshit.desktop";
 const REG_KEY = "HKCU\\Software\\cleancodeshit\\Clean Code Shit";
+const HKLM_REG_KEY = "HKLM\\Software\\cleancodeshit\\Clean Code Shit";
 
 const REQUIRED_LANG_STRINGS = [
   "addOrReinstall",
@@ -62,7 +63,7 @@ function verifyStatic() {
   need(conf.identifier === OWNED, `Bundle identifier is ${conf.identifier}, expected ${OWNED}`);
   const nsis = conf.bundle?.windows?.nsis;
   need(nsis, "bundle.windows.nsis is missing");
-  need(nsis.installMode === "currentUser", "NSIS install mode is not currentUser");
+  need(nsis.installMode === "both", "NSIS install mode is not both");
   need(nsis.installerHooks === "./windows/hooks.nsh", "bundle.windows.nsis.installerHooks is not ./windows/hooks.nsh");
   need(
     Array.isArray(nsis.languages) && nsis.languages.length === 1 && nsis.languages[0] === "English",
@@ -172,6 +173,73 @@ function regExists(key) {
   return result.status === 0;
 }
 
+function quotePs(value) {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+function runUninstallerUnquoted(program, argString, label, timeout = 180000) {
+  const script = `$p = Start-Process -FilePath ${quotePs(program)} -ArgumentList ${quotePs(argString)} -Wait -PassThru; exit $p.ExitCode`;
+  run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], label, timeout);
+}
+
+function verifyCheckAdminRetry(exe, expectedEnabled, label) {
+  const result = spawnSync(exe, ["--check-admin-retry"], {
+    encoding: "utf8",
+    timeout: 30000,
+    windowsHide: true,
+  });
+  const expectedExit = expectedEnabled ? 0 : 3;
+  need(
+    result.status === expectedExit,
+    `${label}: --check-admin-retry exited ${result.status}, expected ${expectedExit}: ${result.stdout ?? ""}${result.stderr ?? ""}`,
+  );
+  const payload = JSON.parse((result.stdout ?? "").trim());
+  need(
+    payload.retry_enabled === expectedEnabled,
+    `${label}: expected retry_enabled=${expectedEnabled}, got ${JSON.stringify(payload)}`,
+  );
+  if (!expectedEnabled) {
+    need(
+      typeof payload.reason === "string" && payload.reason.length > 0,
+      `${label}: expected non-empty disable reason in ${JSON.stringify(payload)}`,
+    );
+  }
+}
+
+function verifyPerMachineInstallAcls(installRoot, exePath, elevatePath) {
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $denyMask = [int64](
+      0x40000000L -bor
+      0x10000000L -bor
+      [int64][System.Security.AccessControl.FileSystemRights]::Write -bor
+      [int64][System.Security.AccessControl.FileSystemRights]::Delete -bor
+      [int64][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+      [int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+      [int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership
+    )
+    foreach ($item in @(${quotePs(installRoot)}, ${quotePs(exePath)}, ${quotePs(elevatePath)})) {
+      $acl = Get-Acl -LiteralPath $item
+      $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+      if ($owner -notin $trusted) {
+        throw "Untrusted owner on $($item): $owner"
+      }
+      foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $inheritOnly = ([int]$rule.PropagationFlags -band [int][System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0
+        if ($inheritOnly) { continue }
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+        $sid = $rule.IdentityReference.Value
+        if ($sid -notin $trusted -and (([int64]$rule.FileSystemRights -band $denyMask) -ne 0)) {
+          $maskHex = '0x{0:X}' -f ([int64]$rule.FileSystemRights -band 0xFFFFFFFFL)
+          throw "Non-admin writable/control ACE on $($item): sid=$sid rights=$maskHex"
+        }
+      }
+    }
+  `;
+  run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], "per-machine: verify ACLs");
+}
+
 function verifyFixture(installer) {
   // Never touch a developer machine. This must be a GitHub-hosted Windows runner.
   need(
@@ -185,11 +253,14 @@ function verifyFixture(installer) {
   const base = join(temp, "ccs-uninstall-fixture");
   const installDir = join(base, "install");
   need(![base, installDir].some((path) => /\s/.test(path)), "Fixture paths must not contain spaces because /D= and _?= are unquoted");
+  const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+  const perMachineDir = join(programFiles, "Clean Code Shit");
   const owned = join(local, OWNED);
   const sibling = join(local, `${OWNED}.keep`);
   const ownedRoaming = join(roaming, OWNED);
-  for (const path of [base, owned, sibling, ownedRoaming]) need(!probe(path), `${path} already exists on this runner`);
+  for (const path of [base, perMachineDir, owned, sibling, ownedRoaming]) need(!probe(path), `${path} already exists on this runner`);
   need(!regExists(REG_KEY), `${REG_KEY} already exists on this runner`);
+  need(!regExists(HKLM_REG_KEY), `${HKLM_REG_KEY} already exists on this runner`);
   mkdirSync(base);
 
   const skipped = [];
@@ -236,13 +307,16 @@ function verifyFixture(installer) {
     need(readFileSync(join(ownedRoaming, "sentinel.txt"), "utf8") === "roaming sentinel", "Roaming folder was touched");
   }
 
-  function scenario(name, flags, { seedOptions, expectRegistryKept = true } = {}) {
+  function scenario(name, flags, { seedOptions, expectRegistryKept = true, checkRetryDisabled = false } = {}) {
     removeTree(installDir);
     run(installer, ["/S", "/NS", `/D=${installDir}`], `${name}: install`);
     const exe = join(installDir, "cleancodeshit-desktop.exe");
     const elevateExe = join(installDir, "ccs-elevate.exe");
     need(existsSync(exe) && existsSync(elevateExe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install all binaries`);
     need(regExists(REG_KEY), `${name}: installer did not write ${REG_KEY}`);
+    if (checkRetryDisabled) {
+      verifyCheckAdminRetry(exe, false, `${name}: per-user`);
+    }
     const absent = Boolean(seedOptions?.absent);
     const targetIsJunction = Boolean(seedOptions?.targetIsJunction);
     const outside = absent ? null : seed(name, seedOptions);
@@ -278,7 +352,7 @@ function verifyFixture(installer) {
   }
 
   try {
-    scenario("silent", ["/S"], { expectRegistryKept: true });
+    scenario("silent", ["/S"], { expectRegistryKept: true, checkRetryDisabled: true });
     scenario("silent-deleteappdata", ["/S", "/DELETEAPPDATA"], { expectRegistryKept: false });
     scenario("passive", ["/P"], { expectRegistryKept: true });
     scenario("passive-deleteappdata", ["/P", "/DELETEAPPDATA"], { expectRegistryKept: false });
@@ -286,10 +360,53 @@ function verifyFixture(installer) {
     scenario("update-deleteappdata", ["/S", "/UPDATE", "/DELETEAPPDATA"], { expectRegistryKept: true });
     scenario("target-is-junction", ["/S"], { seedOptions: { targetIsJunction: true }, expectRegistryKept: true });
     scenario("target-absent", ["/S"], { seedOptions: { absent: true }, expectRegistryKept: true });
+
+    // Clear per-user installer registry state before installing in per-machine mode.
+    spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
+    run(installer, ["/S", "/NS", "/ALLUSERS"], "per-machine: install");
+    const pmExe = join(perMachineDir, "cleancodeshit-desktop.exe");
+    const pmElevateExe = join(perMachineDir, "ccs-elevate.exe");
+    const pmUninstallExe = join(perMachineDir, "uninstall.exe");
+    need(
+      existsSync(pmExe) && existsSync(pmElevateExe) && existsSync(pmUninstallExe),
+      "per-machine: installer did not install all binaries into Program Files",
+    );
+    need(regExists(HKLM_REG_KEY), `per-machine: installer did not write ${HKLM_REG_KEY}`);
+    need(!regExists(REG_KEY), `per-machine: installer unexpectedly wrote ${REG_KEY}`);
+    verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe);
+    run(
+      process.execPath,
+      [join(dirname(fileURLToPath(import.meta.url)), "verify-elevate-pe.mjs"), "--forbid-ci-autoconfirm", pmElevateExe],
+      "per-machine: verify installed ccs-elevate PE",
+    );
+    verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS");
+
+    const pmOutside = seed("per-machine");
+    const pmLinks = ["symlink-dir", "symlink-file"].filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
+    runUninstallerUnquoted(
+      pmUninstallExe,
+      `/S /DELETEAPPDATA _?=${perMachineDir}`,
+      "per-machine: uninstall",
+    );
+    need(!existsSync(pmExe) && !existsSync(pmElevateExe), "per-machine: uninstaller left binaries behind");
+    need(!regExists(HKLM_REG_KEY), `per-machine: expected ${HKLM_REG_KEY} to be removed`);
+    need(readFileSync(join(owned, "EBWebView", "Default", "Cache", "data.bin"), "utf8") === "cache", "per-machine: cache was changed or removed");
+    need(readFileSync(join(owned, "top.txt"), "utf8") === "top", "per-machine: top.txt was changed or removed");
+    need(probe(join(owned, "EBWebView", "junction-out"))?.isSymbolicLink(), "per-machine: junction-out was removed");
+    for (const entry of pmLinks) {
+      need(probe(join(owned, entry))?.isSymbolicLink(), `per-machine: ${entry} was removed`);
+    }
+    outsideIntact(pmOutside);
+    untouchedNeighbours();
+    for (const path of [owned, ...created]) removeTree(path);
+    created.length = 0;
+    removeTree(perMachineDir);
+    console.log("ok per-machine-allusers (/ALLUSERS)");
     console.log(`Uninstall safety fixture ok${skipped.length ? `; skipped ${[...new Set(skipped)].join(", ")}` : ""}`);
   } finally {
     spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
-    for (const path of [owned, sibling, ownedRoaming, ...created, installDir, base]) {
+    spawnSync("reg.exe", ["delete", HKLM_REG_KEY, "/f"], { windowsHide: true });
+    for (const path of [owned, sibling, ownedRoaming, ...created, installDir, perMachineDir, base]) {
       try { removeTree(path); } catch (error) { console.log(`cleanup of ${path} failed: ${error.message}`); }
     }
   }
