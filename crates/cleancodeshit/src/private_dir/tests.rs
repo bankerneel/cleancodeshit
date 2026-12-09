@@ -122,10 +122,8 @@ fn is_protected(handle: &OwnedHandle) -> bool {
     let mut control = 0_u16;
     let mut revision = 0_u32;
     // SAFETY: the descriptor is live and both outputs are live integers.
-    assert_ne!(
-        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) },
-        0
-    );
+    let read = unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+    assert_ne!(read, 0);
     control & SE_DACL_PROTECTED != 0
 }
 

@@ -942,8 +942,10 @@ fn parse_records(buffer: &[u8], found: &mut Vec<Entry>) -> io::Result<()> {
             .get(start..start.checked_add(length).ok_or_else(corrupt)?)
             .ok_or_else(corrupt)?;
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         let name = OsString::from_wide(&units);
         if let Some(name) = name.to_str().filter(|name| *name != "." && *name != "..") {
