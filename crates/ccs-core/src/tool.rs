@@ -1359,38 +1359,50 @@ fn find_in_dir(dir: &Path, binary: &str, search: &SearchPath) -> Lookup {
 
 /// What a recognised npm or pnpm `.cmd` shim starts.
 #[cfg(any(windows, test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ShimLaunch {
     /// It runs the `node.exe` beside itself, when that file exists.
     sibling: bool,
     /// It runs `node`, which `cmd.exe` looks up (working directory, then the
     /// `PATH` of the child, in `PATHEXT` order).
     fallback: bool,
+    /// The target script path relative to the shim folder, with the
+    /// `%dp0%\` or `%~dp0\` prefix removed.
+    target: String,
 }
 
 /// The largest shim read. The stock shims are well under 1 KiB.
 #[cfg(windows)]
 const MAX_SHIM_BYTES: usize = 16 * 1024;
 
-/// Parses the exact stock `.cmd` shim templates npm's `cmd-shim` package
-/// writes for `npm`, `npx` and `pnpm` (old, current, and the variant pnpm
-/// installs), and refuses everything else as "unrecognised command shim".
+/// Parses the exact `.cmd` templates the real generators write for a
+/// no-argument `node` shebang: npm's `cmd-shim` in its current form, in
+/// the 4.1.0 form and in the 2.0.0 form, and pnpm's `@pnpm/cmd-shim`
+/// (published as `@zkochan/cmd-shim`), each with and without a configured
+/// `NODE_PATH` where the generator supports one. Anything else is refused
+/// as "unrecognised command shim".
 ///
 /// The comparison is line by line against the templates below, after
-/// normalising only line endings and the target script path (the quoted
-/// `%dp0%\...` or `%~dp0%\...` argument handed to node). Any extra,
-/// missing, reordered or edited line is refused, so the text of the file
-/// cannot hide a second program, an unconditional launch or a different
-/// `node`: the stock control flow (`IF EXIST` the sibling `node.exe`, else
-/// `node` from `PATH`) is the only flow an accepted shim can have.
+/// normalising only line endings. The quoted target script argument
+/// (`{SCRIPT}`) and a configured `NODE_PATH` value (`{NODE_PATH}`) are the
+/// parts that differ between installations: every `{SCRIPT}` capture in
+/// one shim must be byte-equal, and every `{NODE_PATH}` capture must be
+/// byte-equal, or the shim is refused. Any extra, missing, reordered or
+/// edited line is refused, so the text of the file cannot hide a second
+/// program, an unconditional launch or a different `node`: the stock
+/// control flow (`IF EXIST` the sibling `node.exe`, else `node` from
+/// `PATH`) is the only flow an accepted shim can have. The committed
+/// fixtures under `tests/fixtures/cmd-shim/` are the generated outputs
+/// these templates were ported from, and a unit test holds the parser to
+/// them.
 #[cfg(any(windows, test))]
 fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
-    // `{SCRIPT}` stands for the quoted target script path, the one part of
-    // a stock shim that differs between npm, npx and pnpm installations.
     const SCRIPT: &str = "{SCRIPT}";
-    // The current cmd-shim form: `find_dp0` subroutine, `_prog` chosen by
+    const NODE_PATH: &str = "{NODE_PATH}";
+
+    // npm cmd-shim current form, without NODE_PATH: `_prog` chosen by
     // `IF EXIST "%dp0%\node.exe"`, `PATHEXT` trimmed on the launch line.
-    const MODERN_CURRENT: &[&str] = &[
+    const NPM_CURRENT: &[&str] = &[
         "@ECHO off",
         "GOTO start",
         ":find_dp0",
@@ -1408,9 +1420,30 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         "",
         "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\"  {SCRIPT} %*",
     ];
-    // The cmd-shim form before it: `PATHEXT` trimmed inside the `ELSE`
-    // branch instead of on the launch line.
-    const MODERN_PATHEXT_IN_ELSE: &[&str] = &[
+    // The same generator with a NODE_PATH shebang variable: one
+    // `@SET NODE_PATH=...` line after `CALL :find_dp0`.
+    const NPM_CURRENT_NODE_PATH: &[&str] = &[
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        "@SET NODE_PATH={NODE_PATH}",
+        "",
+        "IF EXIST \"%dp0%\\node.exe\" (",
+        "  SET \"_prog=%dp0%\\node.exe\"",
+        ") ELSE (",
+        "  SET \"_prog=node\"",
+        ")",
+        "",
+        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\"  {SCRIPT} %*",
+    ];
+    // npm cmd-shim 4.1.0 form: `PATHEXT` trimmed inside the `ELSE`
+    // branch and a plain launch line.
+    const NPM_4_1_0: &[&str] = &[
         "@ECHO off",
         "GOTO start",
         ":find_dp0",
@@ -1429,9 +1462,30 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         "",
         "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  {SCRIPT} %*",
     ];
-    // The form older npm bundled: the sibling is launched directly in the
-    // `IF EXIST` branch and bare `node` in the `ELSE` branch.
-    const NPM6: &[&str] = &[
+    const NPM_4_1_0_NODE_PATH: &[&str] = &[
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        "@SET NODE_PATH={NODE_PATH}",
+        "",
+        "IF EXIST \"%dp0%\\node.exe\" (",
+        "  SET \"_prog=%dp0%\\node.exe\"",
+        ") ELSE (",
+        "  SET \"_prog=node\"",
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+        ")",
+        "",
+        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  {SCRIPT} %*",
+    ];
+    // npm cmd-shim 2.0.0 form: the sibling is launched directly in the
+    // `IF EXIST` branch and bare `node` in the `ELSE` branch, with no
+    // trailing newline after the last line in the generated file.
+    const NPM_2_0_0: &[&str] = &[
         "@IF EXIST \"%~dp0\\node.exe\" (",
         "  \"%~dp0\\node.exe\"  {SCRIPT} %*",
         ") ELSE (",
@@ -1440,25 +1494,43 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         "  node  {SCRIPT} %*",
         ")",
     ];
-    // The variant pnpm installs: a `NODE_PATH` prologue, then `_prog`
-    // chosen by `IF EXIST`, then one `"%_prog%"` launch line.
-    const PNPM_VARIANT: &[&str] = &[
+    // @pnpm/cmd-shim form without a configured NODE_PATH: both branches
+    // launch the same target directly.
+    const PNPM_PLAIN: &[&str] = &[
+        "@SETLOCAL",
+        "@IF EXIST \"%~dp0\\node.exe\" (",
+        "  \"%~dp0\\node.exe\"  {SCRIPT} %*",
+        ") ELSE (",
+        "  @SET PATHEXT=%PATHEXT:;.JS;=;%",
+        "  node  {SCRIPT} %*",
+        ")",
+    ];
+    // The same generator with a configured NODE_PATH: the configured
+    // value is used in both assignments, the second appending
+    // `;%NODE_PATH%`.
+    const PNPM_NODE_PATH: &[&str] = &[
         "@SETLOCAL",
         "@IF NOT DEFINED NODE_PATH (",
-        "  @SET \"NODE_PATH=%~dp0\\node_modules\\pnpm\\bin\\node_modules;%~dp0\\node_modules\"",
+        "  @SET \"NODE_PATH={NODE_PATH}\"",
         ") ELSE (",
-        "  @SET \"NODE_PATH=%~dp0\\node_modules;%NODE_PATH%\"",
+        "  @SET \"NODE_PATH={NODE_PATH};%NODE_PATH%\"",
         ")",
         "@IF EXIST \"%~dp0\\node.exe\" (",
-        "  @SET \"_prog=%~dp0\\node.exe\"",
+        "  \"%~dp0\\node.exe\"  {SCRIPT} %*",
         ") ELSE (",
-        "  @SET _prog=node",
         "  @SET PATHEXT=%PATHEXT:;.JS;=;%",
+        "  node  {SCRIPT} %*",
         ")",
-        "",
-        "@\"%_prog%\" {SCRIPT} %*",
     ];
-    const TEMPLATES: &[&[&str]] = &[MODERN_CURRENT, MODERN_PATHEXT_IN_ELSE, NPM6, PNPM_VARIANT];
+    const TEMPLATES: &[&[&str]] = &[
+        NPM_CURRENT,
+        NPM_CURRENT_NODE_PATH,
+        NPM_4_1_0,
+        NPM_4_1_0_NODE_PATH,
+        NPM_2_0_0,
+        PNPM_PLAIN,
+        PNPM_NODE_PATH,
+    ];
 
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<&str> = normalized.split('\n').collect();
@@ -1467,38 +1539,88 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         lines.pop();
     }
 
-    let is_script_argument = |value: &str| -> bool {
-        let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
-            return false;
-        };
-        let Some(rest) = inner
+    // The rest of the script argument after its `%dp0%\` or `%~dp0\`
+    // prefix, or `None` when the value is not such a quoted argument or
+    // carries a command separator.
+    fn script_rest(value: &str) -> Option<&str> {
+        let inner = value.strip_prefix('"')?.strip_suffix('"')?;
+        let rest = inner
             .strip_prefix("%dp0%\\")
-            .or_else(|| inner.strip_prefix("%~dp0\\"))
-        else {
-            return false;
-        };
-        !rest.is_empty() && !rest.contains(['"', '&', '|', '<', '>', '^', '%', '!'])
+            .or_else(|| inner.strip_prefix("%~dp0\\"))?;
+        (!rest.is_empty() && !rest.contains(['"', '&', '|', '<', '>', '^', '%', '!']))
+            .then_some(rest)
+    }
+    let is_node_path_value = |value: &str| -> bool {
+        !value.is_empty()
+            && value.trim() == value
+            && !value.contains(['"', '&', '|', '<', '>', '^', '!'])
     };
 
-    if TEMPLATES.iter().any(|template| {
-        template.len() == lines.len()
-            && template.iter().zip(&lines).all(|(expected, actual)| {
-                let Some(at) = expected.find(SCRIPT) else {
-                    return actual == expected;
+    for template in TEMPLATES {
+        if template.len() != lines.len() {
+            continue;
+        }
+        let mut script: Option<&str> = None;
+        let mut script_rest_value: Option<&str> = None;
+        let mut node_path: Option<&str> = None;
+        let mut matched = true;
+        for (expected, actual) in template.iter().zip(&lines) {
+            let placeholder = if expected.contains(SCRIPT) {
+                Some((SCRIPT, true))
+            } else if expected.contains(NODE_PATH) {
+                Some((NODE_PATH, false))
+            } else {
+                None
+            };
+            let Some((marker, is_script)) = placeholder else {
+                if actual != expected {
+                    matched = false;
+                    break;
+                }
+                continue;
+            };
+            let at = expected.find(marker).unwrap_or(0);
+            let (prefix, suffix) = (&expected[..at], &expected[at + marker.len()..]);
+            let Some(value) = actual
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+            else {
+                matched = false;
+                break;
+            };
+            if is_script {
+                let Some(rest) = script_rest(value) else {
+                    matched = false;
+                    break;
                 };
-                let (prefix, suffix) = (&expected[..at], &expected[at + SCRIPT.len()..]);
-                actual
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_suffix(suffix))
-                    .is_some_and(is_script_argument)
-            })
-    }) {
-        // Every stock template tests for the sibling `node.exe` first and
-        // falls back to `node` on `PATH`.
-        return Ok(ShimLaunch {
-            sibling: true,
-            fallback: true,
-        });
+                if script.is_some_and(|seen| seen != value) {
+                    matched = false;
+                    break;
+                }
+                script = Some(value);
+                script_rest_value = Some(rest);
+            } else {
+                if !is_node_path_value(value) {
+                    matched = false;
+                    break;
+                }
+                if node_path.is_some_and(|seen| seen != value) {
+                    matched = false;
+                    break;
+                }
+                node_path = Some(value);
+            }
+        }
+        if matched && let Some(rest) = script_rest_value {
+            // Every stock template tests for the sibling `node.exe` first
+            // and falls back to `node` on `PATH`, and every launch branch
+            // names the same target script.
+            return Ok(ShimLaunch {
+                sibling: true,
+                fallback: true,
+                target: rest.to_owned(),
+            });
+        }
     }
     Err("unrecognised command shim")
 }
@@ -1515,7 +1637,14 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
 ///   which is an empty private folder, and then along `PATH` in `PATHEXT`
 ///   order. Both are the effective values this launch built and passes to the
 ///   child, so the first match there is what runs. It must exist and pass the
-///   policy, or the shim is refused.
+///   policy, or the shim is refused. The match must also be a native
+///   executable (`node.exe`, or `node.com` when `PATHEXT` lists `.com`
+///   before `.exe`): a batch wrapper is refused rather than followed,
+///   because what it starts was never checked.
+///
+/// The script the shim hands to `node` is code the launch will run, so it
+/// must pass the same trust policy as an executable: the file itself and
+/// every ancestor folder, with no reparse point on the way.
 ///
 /// Anything that is not a `.cmd` or `.bat` shim of `npm` or `pnpm` passes.
 #[cfg(windows)]
@@ -1552,6 +1681,27 @@ fn check_shim_interpreter(
     }
     let launch = parse_cmd_shim(&String::from_utf8_lossy(&head))
         .map_err(|why| format!("{name} was refused: its form is not supported ({why})"))?;
+    // The script the shim hands to node runs with this launch, so it is
+    // judged like an executable before any interpreter is accepted.
+    if let Some(shim_dir) = binary.path.parent() {
+        let script = shim_dir.join(&launch.target);
+        let script_name = script.file_name().map_or_else(
+            || launch.target.clone(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        if !script.is_file() {
+            return Err(format!(
+                "{name} was refused: the script it starts ({script_name}) does not exist"
+            ));
+        }
+        let refused = |reason: String| {
+            format!("the script {script_name} that {name} starts was refused: {reason}")
+        };
+        trust::check_executable(&script).map_err(refused)?;
+        if let Some(parent) = script.parent() {
+            trust::check_ancestor_chain(parent).map_err(refused)?;
+        }
+    }
     if launch.sibling
         && let Some(shim_dir) = binary.path.parent()
     {
@@ -1566,10 +1716,38 @@ fn check_shim_interpreter(
             "{name} was refused: it needs the node.exe next to it, which is missing"
         ));
     }
-    search
+    let resolved = search
         .resolve("node", env)
-        .map(|_| ())
-        .map_err(|reason| format!("{name} needs node, but {reason}"))
+        .map_err(|reason| format!("{name} needs node, but {reason}"))?;
+    // A batch wrapper would start a second, unchecked program, so the
+    // first match must be a native executable: `node.exe`, or `node.com`
+    // when the effective PATHEXT lists `.com` before `.exe`.
+    let extension = resolved
+        .path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    let pathext = windows_allowed_pathext(env);
+    let position = |ext: &str| {
+        pathext
+            .iter()
+            .position(|item| item.eq_ignore_ascii_case(ext))
+    };
+    let native = match extension.as_deref() {
+        Some("exe") => true,
+        Some("com") => match (position(".com"), position(".exe")) {
+            (Some(com), Some(exe)) => com < exe,
+            (Some(_), None) => true,
+            _ => false,
+        },
+        _ => false,
+    };
+    if !native {
+        return Err(format!(
+            "{name} needs node, but node must be a native executable (the first match is {})",
+            resolved.path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Checks the interpreter a resolved program starts, so privilege or a swap

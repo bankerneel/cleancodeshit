@@ -756,6 +756,17 @@ fn populate_cache_file(dir: &Path, rel_file: &str, len: usize) -> PathBuf {
 #[cfg(windows)]
 const MODERN_CMD_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\SCRIPT\" %*\r\n";
 
+/// Writes the `npm-cli.js` a manually written stock npm shim points at,
+/// so the script-target trust check has a trusted file to judge.
+#[cfg(windows)]
+fn write_stock_npm_script(setup: &FakeToolSetup) -> PathBuf {
+    let dir = setup.bin.join("node_modules").join("npm").join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("npm-cli.js");
+    fs::write(&script, "// fake cli\n").unwrap();
+    script
+}
+
 #[cfg(windows)]
 fn install_fake_cmd_shim(setup: &FakeToolSetup, name: &str, cfg_lines: &[(&str, &str)]) -> PathBuf {
     // The shim is the stock form: it runs the `node.exe` beside it with a
@@ -771,6 +782,9 @@ fn install_fake_cmd_shim(setup: &FakeToolSetup, name: &str, cfg_lines: &[(&str, 
         cfg.push_str(&format!("{k}={v}\n"));
     }
     fs::write(script_dir.join(format!("{name}-cli.cfg")), cfg).unwrap();
+    // The script the shim hands to node must exist and pass trust, like a
+    // real installation's npm-cli.js.
+    fs::write(script_dir.join(format!("{name}-cli.js")), "// fake cli\n").unwrap();
     let script = format!("node_modules\\{name}\\bin\\{name}-cli.js");
     let shim = setup.bin.join(format!("{name}.cmd"));
     fs::write(&shim, MODERN_CMD_SHIM.replace("SCRIPT", &script)).unwrap();
@@ -2048,6 +2062,7 @@ fn planted_node_exe_in_the_home_is_not_executed_by_an_npm_shim() {
         "node",
         &[("log", &planted_log.to_string_lossy())],
     );
+    write_stock_npm_script(&setup);
     fs::write(
         setup.bin.join("npm.cmd"),
         MODERN_CMD_SHIM.replace("SCRIPT", r"node_modules\npm\bin\npm-cli.js"),
@@ -2087,6 +2102,7 @@ fn npm_shim_is_refused_when_node_only_resolves_through_an_untrusted_folder() {
     // A stock shim with no `node.exe` beside it: the fallback is `node` on
     // the search path, which here is only reachable through the untrusted
     // folder.
+    write_stock_npm_script(&setup);
     fs::write(
         setup.bin.join("npm.cmd"),
         MODERN_CMD_SHIM.replace("SCRIPT", r"node_modules\npm\bin\npm-cli.js"),
@@ -2647,6 +2663,7 @@ fn interpreter_lookup_uses_the_same_search_path_as_the_child() {
 fn a_shim_that_names_its_sibling_node_uses_the_sibling_and_checks_it() {
     let setup = FakeToolSetup::new();
     let sibling = setup.install_fake("node", &[]);
+    write_stock_npm_script(&setup);
     fs::write(
         setup.bin.join("npm.cmd"),
         MODERN_CMD_SHIM.replace("SCRIPT", r"node_modules\npm\bin\npm-cli.js"),
@@ -2678,6 +2695,7 @@ fn a_shim_whose_sibling_is_missing_gets_the_first_node_on_the_search_path() {
     // A stock shim tests for the `node.exe` beside itself first. With none
     // beside it, cmd.exe takes the first `node` along PATH, which is the
     // other one installed below.
+    write_stock_npm_script(&setup);
     fs::write(
         setup.bin.join("npm.cmd"),
         MODERN_CMD_SHIM.replace("SCRIPT", r"node_modules\npm\bin\npm-cli.js"),
@@ -2705,9 +2723,128 @@ fn a_shim_whose_sibling_is_missing_gets_the_first_node_on_the_search_path() {
     assert!(reason.contains("refused"), "{reason}");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_shim_whose_script_target_is_untrusted_is_refused_and_names_the_file() {
+    fn resolve_npm(setup: &FakeToolSetup) -> Result<crate::tool::ResolvedBinary, String> {
+        let env = ToolEnv::for_test(setup.home.clone())
+            .with_var("PATH", path_of(&[&setup.bin]))
+            .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+        resolve_tool_target(
+            ToolAction::NpmCacheClean,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .resolved_tool
+    }
+    fn install(setup: &FakeToolSetup) -> PathBuf {
+        setup.install_fake("node", &[]);
+        let script = write_stock_npm_script(setup);
+        fs::write(
+            setup.bin.join("npm.cmd"),
+            MODERN_CMD_SHIM.replace("SCRIPT", r"node_modules\npm\bin\npm-cli.js"),
+        )
+        .unwrap();
+        assert!(resolve_npm(setup).is_ok());
+        script
+    }
+
+    // The script file itself writable by another account.
+    let setup = FakeToolSetup::new();
+    let script = install(&setup);
+    make_file_untrusted(&script);
+    let reason = resolve_npm(&setup).unwrap_err();
+    assert!(reason.contains("npm-cli.js"), "{reason}");
+    assert!(reason.contains("script"), "{reason}");
+    assert!(reason.contains("refused"), "{reason}");
+
+    // A folder above the script writable by another account.
+    let setup = FakeToolSetup::new();
+    let script = install(&setup);
+    let parent = script.parent().unwrap().to_path_buf();
+    make_untrusted_dir(&parent);
+    let reason = resolve_npm(&setup).unwrap_err();
+    assert!(reason.contains("npm-cli.js"), "{reason}");
+    assert!(reason.contains("script"), "{reason}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_batch_wrapper_as_first_node_is_refused_as_not_native() {
+    let setup = FakeToolSetup::new();
+    write_stock_npm_script(&setup);
+    fs::write(
+        setup.bin.join("npm.cmd"),
+        MODERN_CMD_SHIM.replace("SCRIPT", r"node_modules\npm\bin\npm-cli.js"),
+    )
+    .unwrap();
+    // No node.exe beside the shim. The first node on PATH is a batch
+    // wrapper, with a real node.exe beside it that PATHEXT would not
+    // reach first.
+    let wrapper = setup.dir.path().join("wrapper");
+    fs::create_dir_all(&wrapper).unwrap();
+    fs::write(wrapper.join("node.cmd"), "@echo off\r\n").unwrap();
+    setup.install_fake_in(&wrapper, "node", &[]);
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&wrapper, &setup.bin]))
+        .with_var("PATHEXT", ".CMD;.EXE")
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(
+        reason.contains("node must be a native executable"),
+        "{reason}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn node_com_is_accepted_only_when_pathext_lists_it_before_exe() {
+    let setup = FakeToolSetup::new();
+    write_stock_npm_script(&setup);
+    fs::write(
+        setup.bin.join("npm.cmd"),
+        MODERN_CMD_SHIM.replace("SCRIPT", r"node_modules\npm\bin\npm-cli.js"),
+    )
+    .unwrap();
+    let com_dir = setup.dir.path().join("com-first");
+    let node_exe = setup.install_fake_in(&com_dir, "node", &[]);
+    fs::rename(&node_exe, com_dir.join("node.com")).unwrap();
+    let resolve = |pathext: &str| {
+        let env = ToolEnv::for_test(setup.home.clone())
+            .with_var("PATH", path_of(&[&com_dir, &setup.bin]))
+            .with_var("PATHEXT", pathext)
+            .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+        resolve_tool_target(
+            ToolAction::NpmCacheClean,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .resolved_tool
+    };
+    assert!(resolve(".COM;.EXE;.CMD").is_ok(), "{:?}", resolve(".COM;.EXE;.CMD"));
+    let reason = resolve(".EXE;.COM;.CMD").unwrap_err();
+    assert!(
+        reason.contains("node must be a native executable"),
+        "{reason}"
+    );
+}
+
 const NPM6_CMD_SHIM: &str = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n) ELSE (\r\n  @SETLOCAL\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n)";
 
-const PNPM_CMD_SHIM: &str = "@SETLOCAL\r\n@IF NOT DEFINED NODE_PATH (\r\n  @SET \"NODE_PATH=%~dp0\\node_modules\\pnpm\\bin\\node_modules;%~dp0\\node_modules\"\r\n) ELSE (\r\n  @SET \"NODE_PATH=%~dp0\\node_modules;%NODE_PATH%\"\r\n)\r\n@IF EXIST \"%~dp0\\node.exe\" (\r\n  @SET \"_prog=%~dp0\\node.exe\"\r\n) ELSE (\r\n  @SET _prog=node\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n@\"%_prog%\" \"%~dp0\\node_modules\\pnpm\\bin\\pnpm.cjs\" %*\r\n";
+const PNPM_CMD_SHIM: &str = "@SETLOCAL\r\n@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\..\\node_modules\\pnpm\\bin\\pnpm.cjs\" %*\r\n) ELSE (\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  \"%~dp0\\..\\node_modules\\pnpm\\bin\\pnpm.cjs\" %*\r\n)\r\n";
+
+const PNPM_NODE_PATH_CMD_SHIM: &str = "@SETLOCAL\r\n@IF NOT DEFINED NODE_PATH (\r\n  @SET \"NODE_PATH=%~dp0\\node_modules\\pnpm\\bin\\node_modules;%~dp0\\node_modules\"\r\n) ELSE (\r\n  @SET \"NODE_PATH=%~dp0\\node_modules\\pnpm\\bin\\node_modules;%~dp0\\node_modules;%NODE_PATH%\"\r\n)\r\n@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\..\\node_modules\\pnpm\\bin\\pnpm.cjs\" %*\r\n) ELSE (\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  \"%~dp0\\..\\node_modules\\pnpm\\bin\\pnpm.cjs\" %*\r\n)\r\n";
 
 const MODERN_SHIM_TEXT: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n";
 
@@ -2715,45 +2852,148 @@ const MODERN_CURRENT_SHIM_TEXT: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\n
 
 #[test]
 fn shim_parser_accepts_the_stock_npm_and_pnpm_forms() {
-    let both = ShimLaunch {
+    let expected = |target: &str| ShimLaunch {
         sibling: true,
         fallback: true,
+        target: target.to_owned(),
     };
-    assert_eq!(parse_cmd_shim(MODERN_SHIM_TEXT), Ok(both));
-    assert_eq!(
-        parse_cmd_shim(NPM6_CMD_SHIM),
-        Ok(ShimLaunch {
-            sibling: true,
-            fallback: true
-        })
-    );
-    assert_eq!(
-        parse_cmd_shim(PNPM_CMD_SHIM),
-        Ok(ShimLaunch {
-            sibling: true,
-            fallback: true
-        })
-    );
-    assert_eq!(parse_cmd_shim(MODERN_CURRENT_SHIM_TEXT), Ok(both));
+    let npm_target = expected(r"node_modules\npm\bin\npm-cli.js");
+    assert_eq!(parse_cmd_shim(MODERN_SHIM_TEXT), Ok(npm_target.clone()));
+    assert_eq!(parse_cmd_shim(NPM6_CMD_SHIM), Ok(npm_target.clone()));
+    assert_eq!(parse_cmd_shim(MODERN_CURRENT_SHIM_TEXT), Ok(npm_target));
+    let pnpm_target = expected(r"..\node_modules\pnpm\bin\pnpm.cjs");
+    assert_eq!(parse_cmd_shim(PNPM_CMD_SHIM), Ok(pnpm_target.clone()));
+    assert_eq!(parse_cmd_shim(PNPM_NODE_PATH_CMD_SHIM), Ok(pnpm_target));
+    // The NODE_PATH forms of the npm generators carry one extra
+    // `@SET NODE_PATH=...` line right after `CALL :find_dp0`.
+    for text in [MODERN_SHIM_TEXT, MODERN_CURRENT_SHIM_TEXT] {
+        let with_node_path = text.replace(
+            "CALL :find_dp0\r\n",
+            "CALL :find_dp0\r\n@SET NODE_PATH=%~dp0\\node_modules\\npm\\bin\\node_modules;%~dp0\\node_modules\r\n",
+        );
+        assert_eq!(
+            parse_cmd_shim(&with_node_path),
+            Ok(expected(r"node_modules\npm\bin\npm-cli.js"))
+        );
+    }
     // The target script path is the one part that differs between the
     // stock shims for npm, npx and pnpm.
+    let npx_target = expected(r"node_modules\npm\bin\npx-cli.js");
     assert_eq!(
         parse_cmd_shim(&MODERN_SHIM_TEXT.replace("npm-cli.js", "npx-cli.js")),
-        Ok(both)
+        Ok(npx_target.clone())
     );
     assert_eq!(
         parse_cmd_shim(&MODERN_CURRENT_SHIM_TEXT.replace("npm-cli.js", "npx-cli.js")),
-        Ok(both)
+        Ok(npx_target)
     );
     // Line endings alone may differ.
     assert_eq!(
         parse_cmd_shim(&MODERN_SHIM_TEXT.replace("\r\n", "\n")),
-        Ok(both)
+        Ok(expected(r"node_modules\npm\bin\npm-cli.js"))
     );
     assert_eq!(
         parse_cmd_shim("@echo off\r\nnode %*\r\n"),
         Err("unrecognised command shim")
     );
+}
+
+#[test]
+fn shim_parser_requires_the_same_target_and_node_path_in_every_branch() {
+    // Both launch branches of a two-branch template must name the
+    // identical target script.
+    let different = PNPM_CMD_SHIM.replace(
+        r#"node  "%~dp0\..\node_modules\pnpm\bin\pnpm.cjs""#,
+        r#"node  "%~dp0\..\other\tool.js""#,
+    );
+    assert_ne!(different, PNPM_CMD_SHIM);
+    assert_eq!(parse_cmd_shim(&different), Err("unrecognised command shim"));
+    let different_npm6 = NPM6_CMD_SHIM.replace(
+        r#"node  "%~dp0\node_modules\npm\bin\npm-cli.js""#,
+        r#"node  "%~dp0\other.js""#,
+    );
+    assert_ne!(different_npm6, NPM6_CMD_SHIM);
+    assert_eq!(
+        parse_cmd_shim(&different_npm6),
+        Err("unrecognised command shim")
+    );
+    // Both NODE_PATH assignments of the pnpm form must use the one
+    // configured value.
+    let different_node_path = PNPM_NODE_PATH_CMD_SHIM.replace(
+        "%~dp0\\node_modules;%NODE_PATH%",
+        "%~dp0\\node_modules\\other;%NODE_PATH%",
+    );
+    assert_ne!(different_node_path, PNPM_NODE_PATH_CMD_SHIM);
+    assert_eq!(
+        parse_cmd_shim(&different_node_path),
+        Err("unrecognised command shim")
+    );
+}
+
+#[test]
+fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_edits() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cmd-shim");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".cmd"))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names.join(","),
+        "cmd-shim-2.0.0.cmd,cmd-shim-4.1.0-node-path.cmd,cmd-shim-4.1.0.cmd,\
+         cmd-shim-9.0.2-node-path.cmd,cmd-shim-9.0.2.cmd,\
+         pnpm-cmd-shim-9.0.8-node-path.cmd,pnpm-cmd-shim-9.0.8.cmd"
+            .replace(" ", "")
+    );
+    for name in &names {
+        let text = fs::read_to_string(dir.join(name)).unwrap();
+        let accepted = parse_cmd_shim(&text).unwrap_or_else(|why| panic!("{name}: {why}"));
+        assert_eq!(
+            accepted.target, r"..\node_modules\tool\bin\tool.js",
+            "{name}"
+        );
+        assert!(accepted.sibling && accepted.fallback, "{name}");
+
+        let normalized = text.replace("\r\n", "\n");
+        let mut lines: Vec<&str> = normalized.split('\n').collect();
+        if lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        for index in 0..lines.len() {
+            let mut edited: Vec<&str> = lines.clone();
+            edited[index] = "REM edited line";
+            assert_eq!(
+                parse_cmd_shim(&edited.join("\r\n")),
+                Err("unrecognised command shim"),
+                "{name} line {} edited",
+                index + 1
+            );
+            let mut removed: Vec<&str> = lines.clone();
+            removed.remove(index);
+            // Removing the one `@SET NODE_PATH=...` line from an npm
+            // NODE_PATH fixture leaves the plain form of the same
+            // generator, which is a stock shim in its own right.
+            let becomes_plain = name.starts_with("cmd-shim-")
+                && name.contains("node-path")
+                && lines[index].starts_with("@SET NODE_PATH=");
+            if becomes_plain {
+                assert!(
+                    parse_cmd_shim(&removed.join("\r\n")).is_ok(),
+                    "{name} line {} removed should leave the plain form",
+                    index + 1
+                );
+            } else {
+                assert_eq!(
+                    parse_cmd_shim(&removed.join("\r\n")),
+                    Err("unrecognised command shim"),
+                    "{name} line {} removed",
+                    index + 1
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2773,7 +3013,7 @@ fn shim_parser_refuses_a_second_unconditional_launch_a_reordering_and_an_extra_l
     let reordered =
         MODERN_SHIM_TEXT.replace("SETLOCAL\r\nCALL :find_dp0", "CALL :find_dp0\r\nSETLOCAL");
     assert_eq!(parse_cmd_shim(&reordered), Err("unrecognised command shim"));
-    let pnpm_reordered = PNPM_CMD_SHIM.replace("@SET _prog=node", "@SET PATHEXT=%PATHEXT:;.JS;=;%");
+    let pnpm_reordered = PNPM_CMD_SHIM.replace("  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n", "");
     assert_eq!(
         parse_cmd_shim(&pnpm_reordered),
         Err("unrecognised command shim")
