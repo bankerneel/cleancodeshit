@@ -598,12 +598,13 @@ Function .onInstSuccess
 FunctionEnd
 
 Function un.onInit
-  ; Restart elevated for AllUsers uninstalls before MULTIUSER_UNINIT runs.
+  !insertmacro SetContext
+
+  ; Scope/elevation gate runs after SetContext so the registration lookup
+  ; reads the 64-bit view, and before MULTIUSER_UNINIT or any deletion.
   !ifmacrodef NSIS_HOOK_UNONINIT_ELEVATION
     !insertmacro NSIS_HOOK_UNONINIT_ELEVATION
   !endif
-
-  !insertmacro SetContext
 
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_UNINIT
@@ -673,14 +674,6 @@ Section Uninstall
   {{/each}}
 
 
-  ; Delete uninstaller
-  Delete "$INSTDIR\uninstall.exe"
-
-  {{#each resources_ancestors}}
-  RMDir /REBOOTOK "$INSTDIR\\{{this}}"
-  {{/each}}
-  RMDir "$INSTDIR"
-
   ; Remove shortcuts if not updating
   ${If} $UpdateMode <> 1
     !insertmacro DeleteAppUserModelId
@@ -748,6 +741,15 @@ Section Uninstall
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL
     !insertmacro NSIS_HOOK_POSTUNINSTALL
   !endif
+
+  ; Self-removal last, after everything else: an elevated in-place run
+  ; (_?=) deletes its own executable and the install directory here with
+  ; REBOOTOK, never by copying itself to TEMP.
+  {{#each resources_ancestors}}
+  RMDir /REBOOTOK "$INSTDIR\\{{this}}"
+  {{/each}}
+  Delete /REBOOTOK "$INSTDIR\uninstall.exe"
+  RMDir /REBOOTOK "$INSTDIR"
 
   ; Auto close if passive mode or updating
   ${If} $PassiveMode = 1

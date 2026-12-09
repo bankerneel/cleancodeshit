@@ -300,12 +300,36 @@ function verifyStatic() {
     "uninstaller elevation refusal must direct users to Settings, Apps",
   );
   need(
-    unMacro.includes('ExecShell "runas" "$PROGRAMFILES64\\${PRODUCTNAME}\\uninstall.exe"'),
-    "uninstaller elevation must relaunch only the installed Program Files uninstaller",
+    unMacro.includes('ExecShell "runas" "$CCSMachineUninstallPath"'),
+    "uninstaller elevation must relaunch only the verified installed uninstaller",
   );
   need(
-    !unMacro.includes('"$EXEPATH"'),
+    !unMacro.includes('ExecShell "runas" "$EXEPATH"'),
     "uninstaller elevation must never relaunch this executable by path",
+  );
+  need(
+    unMacro.includes("CCS_VALIDATE_ANCESTOR_CHAIN"),
+    "uninstaller elevation must validate every ancestor of the machine install directory",
+  );
+  need(
+    unMacro.includes("ExitProcess(i 740)"),
+    "silent machine uninstalls must exit 740 instead of relaunching",
+  );
+  const unOnInitIdx = templateCode.indexOf("Function un.onInit");
+  const unSetContextIdx = templateCode.indexOf("!insertmacro SetContext", unOnInitIdx);
+  const unHookIdx = templateCode.indexOf("NSIS_HOOK_UNONINIT_ELEVATION", unOnInitIdx);
+  const unUninitIdx = templateCode.indexOf("MULTIUSER_UNINIT", unOnInitIdx);
+  need(
+    unSetContextIdx > unOnInitIdx && unHookIdx > unSetContextIdx && unUninitIdx > unHookIdx,
+    "un.onInit must set the registry view before the elevation gate, which runs before MULTIUSER_UNINIT",
+  );
+  need(
+    templateCode.includes('Delete /REBOOTOK "$INSTDIR\\uninstall.exe"'),
+    "uninstall section must self-remove with Delete /REBOOTOK at the end",
+  );
+  need(
+    !templateCode.includes('Delete "$INSTDIR\\uninstall.exe"'),
+    "uninstall section must not delete the uninstaller mid-section",
   );
   const fixtureSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
   need(fixtureSource.includes("function runInstaller"), "fixture must run the installer through the wrapper helper");
@@ -947,6 +971,35 @@ function verifyFixture(installer) {
     unlinkSync(outsideUninstallCopy);
     console.log("ok uninstaller-copy-refused (outside Program Files)");
 
+    // Both installs present: install per-user alongside the machine copy,
+    // then prove each uninstaller removes only its own install and
+    // registration while the other survives.
+    removeTree(installDir);
+    runAsPerUser(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], "coexist: per-user install");
+    need(existsSync(join(installDir, "cleancodeshit-desktop.exe")), "coexist: per-user install missing");
+    need(existsSync(pmExe), "coexist: machine install missing after per-user install");
+    need(regExistsPerUser(), "coexist: per-user registration missing");
+    need(regExists(HKLM_REG_KEY), "coexist: machine registration missing");
+
+    // Nested registered path: an untrusted intermediate ancestor must stop
+    // the elevation gate before anything is relaunched or removed.
+    const nestedDir = join(perMachineDir, "sub", "deep");
+    mkdirSync(nestedDir, { recursive: true });
+    copyFileSync(pmUninstallExe, join(nestedDir, "uninstall.exe"));
+    run("icacls.exe", [join(perMachineDir, "sub"), "/grant", "*S-1-5-32-545:(M)"], "nested: grant Users modify on intermediate ancestor");
+    run("reg.exe", ["add", HKLM_REG_KEY, "/ve", "/t", "REG_SZ", "/d", nestedDir, "/f"], "nested: register deep install dir");
+    const nestedScript = perUserLaunchScript(join(nestedDir, "uninstall.exe"), ["/P", `_?=${nestedDir}`]);
+    const nestedResult = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", nestedScript], {
+      encoding: "utf8",
+      timeout: 180000,
+      windowsHide: true,
+    });
+    need(nestedResult.status !== 0, "nested: uninstaller under an untrusted ancestor unexpectedly proceeded");
+    need(existsSync(pmExe) && existsSync(join(nestedDir, "uninstall.exe")), "nested: refused run removed installed files");
+    run("reg.exe", ["add", HKLM_REG_KEY, "/ve", "/t", "REG_SZ", "/d", perMachineDir, "/f"], "nested: restore machine install dir registration");
+    removeTree(join(perMachineDir, "sub"));
+    console.log("ok nested-ancestor-refused (untrusted intermediate)");
+
     const pmOutside = seed("per-machine");
     const pmLinks = ["symlink-dir", "symlink-file"].filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
     runUninstallerUnquoted(
@@ -956,6 +1009,11 @@ function verifyFixture(installer) {
     );
     need(!existsSync(pmExe) && !existsSync(pmElevateExe), "per-machine: uninstaller left binaries behind");
     need(!regExists(HKLM_REG_KEY), `per-machine: expected ${HKLM_REG_KEY} to be removed`);
+    need(
+      existsSync(join(installDir, "cleancodeshit-desktop.exe")),
+      "coexist: machine uninstall removed the per-user install",
+    );
+    need(regExistsPerUser(), "coexist: machine uninstall removed the per-user registration");
     need(readFileSync(join(owned, "EBWebView", "Default", "Cache", "data.bin"), "utf8") === "cache", "per-machine: cache was changed or removed");
     need(readFileSync(join(owned, "top.txt"), "utf8") === "top", "per-machine: top.txt was changed or removed");
     need(probe(join(owned, "EBWebView", "junction-out"))?.isSymbolicLink(), "per-machine: junction-out was removed");
@@ -964,6 +1022,14 @@ function verifyFixture(installer) {
     }
     outsideIntact(pmOutside);
     untouchedNeighbours();
+    runAsPerUser(join(installDir, "uninstall.exe"), ["/S", "/CurrentUser", `_?=${installDir}`], "coexist: per-user uninstall");
+    need(
+      !existsSync(join(installDir, "cleancodeshit-desktop.exe")),
+      "coexist: per-user uninstaller did not run to its end",
+    );
+    need(!regExistsPerUser(), "coexist: per-user uninstall left its registration behind");
+    removeTree(installDir);
+    console.log("ok coexist-uninstalls (/CurrentUser + /AllUsers)");
     for (const path of [owned, ...created]) removeTree(path);
     created.length = 0;
     removeTree(perMachineDir);

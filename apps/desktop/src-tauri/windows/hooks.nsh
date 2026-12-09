@@ -38,6 +38,25 @@ Var CCSDeleteRegistryRequested
 ; .onInit / un.onInit before any page, maintenance or extraction.
 Var CCSInstallerElevated
 
+; Uninstaller scope state (named vars, because the validation macros use
+; the $R registers freely).
+Var CCSMachineDir
+Var CCSMachineDirLower
+Var CCSExeDirLower
+Var CCSPfProduct
+Var CCSIsMachineScope
+Var CCSMachineUninstallPath
+Var CCSOrigInstDir
+Var CCSFlagUpdate
+Var CCSFlagDeleteAppData
+Var CCSFlagHasUnderscoreEquals
+Var CCSChainPath
+Var CCSChainPrefix
+Var CCSChainIndex
+Var CCSChainLen
+Var CCSChainChar
+Var CCSChainRoot
+
 !macro CCS_ASSERT_LOCAL_ATTR TARGET_PATH EXPECT_DIR
 !macroend
 
@@ -580,6 +599,8 @@ Var CCSInstallerElevated
 !macroend
 
 !macro NSIS_HOOK_ONINIT_EARLY
+  ; Correct registry view (64-bit on x64/arm64) before any HKLM read below.
+  !insertmacro SetContext
   !insertmacro CCS_REQUIRE_WEBVIEW2_RUNTIME
   !insertmacro CCS_DETECT_ELEVATION
   ${If} $CCSInstallerElevated == "1"
@@ -674,11 +695,14 @@ Var CCSInstallerElevated
   ${EndIf}
 !macroend
 
-; Runs at the top of un.onInit, before MULTIUSER_UNINIT or any deletion: an
-; AllUsers uninstaller starting unelevated restarts the verified installed
-; uninstaller from Program Files elevated (a per-machine install cannot be
-; removed with a medium token). This executable is never relaunched by
-; path: copies outside Program Files are refused instead.
+; Runs at the top of un.onInit after SetContext (so the 64-bit registry view
+; is active for x86_64/arm64 before any HKLM read) and before
+; MULTIUSER_UNINIT or any deletion. Scope comes from this executable's own
+; location compared with the registered machine install directory: running
+; from there means machine scope, anything else is per-user scope, and no
+; flag alone selects machine scope. Machine scope relaunches only the
+; verified installed uninstaller elevated; per-user scope never touches
+; the machine copy or its registration.
 !macro NSIS_HOOK_UNONINIT_ELEVATION
   !insertmacro CCS_DETECT_ELEVATION
   ClearErrors
@@ -686,45 +710,99 @@ Var CCSInstallerElevated
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
   ${EndIf}
-  ${If} $CCSInstallerElevated != "1"
-    StrCpy $R9 "0"
-    ClearErrors
-    ${GetOptions} $CMDLINE "/AllUsers" $R0
-    ${IfNot} ${Errors}
-      StrCpy $R9 "1"
-    ${EndIf}
-    ClearErrors
-    ${GetOptions} $CMDLINE "/CurrentUser" $R0
-    ${IfNot} ${Errors}
-      ; An explicit per-user choice always wins: never relaunch a
-      ; /CurrentUser run as AllUsers.
-      StrCpy $R9 "current"
-    ${EndIf}
-    ${If} $R9 == "0"
-      ReadRegStr $R8 HKLM "${UNINSTKEY}" "AllUsers"
-      ${If} $R8 == "1"
-        StrCpy $R9 "1"
+  StrCpy $CCSOrigInstDir $INSTDIR
+  ; Recognized flags from the original command line, kept across rebuilds.
+  StrCpy $CCSFlagUpdate "0"
+  ClearErrors
+  ${GetOptions} $CMDLINE "/UPDATE" $R0
+  ${IfNot} ${Errors}
+    StrCpy $CCSFlagUpdate "1"
+  ${EndIf}
+  StrCpy $CCSFlagDeleteAppData "0"
+  ClearErrors
+  ${GetOptions} $CMDLINE "/DELETEAPPDATA" $R0
+  ${IfNot} ${Errors}
+    StrCpy $CCSFlagDeleteAppData "1"
+  ${EndIf}
+  StrCpy $CCSFlagHasUnderscoreEquals "0"
+  ${StrStr} $R0 $CMDLINE "_?="
+  ${If} $R0 != ""
+    StrCpy $CCSFlagHasUnderscoreEquals "1"
+  ${EndIf}
+
+  ; Scope determination: own directory against the registered machine
+  ; install directory (HKLM manufacturer/product default value), read in
+  ; the 64-bit view. Machine scope additionally requires the registered
+  ; directory to be the Program Files product directory or nested in it.
+  ReadRegStr $CCSMachineDir HKLM "${MANUPRODUCTKEY}" ""
+  StrCpy $CCSIsMachineScope "0"
+  ${If} $CCSMachineDir != ""
+    StrCpy $CCSMachineDirLower $CCSMachineDir
+    ${StrCase} $CCSMachineDirLower $CCSMachineDirLower "L"
+    StrCpy $CCSExeDirLower $EXEDIR
+    ${StrCase} $CCSExeDirLower $CCSExeDirLower "L"
+    ${If} $CCSExeDirLower == $CCSMachineDirLower
+      StrCpy $CCSPfProduct "$PROGRAMFILES64\${PRODUCTNAME}"
+      ${StrCase} $CCSPfProduct $CCSPfProduct "L"
+      StrLen $R0 $CCSPfProduct
+      StrCpy $R1 $CCSMachineDirLower $R0
+      ${If} $R1 == $CCSPfProduct
+        StrCpy $R2 $CCSMachineDirLower 1 $R0
+        StrLen $R3 $CCSMachineDirLower
+        ${If} $R3 == $R0
+        ${OrIf} $R2 == "\\"
+          StrCpy $CCSIsMachineScope "1"
+        ${EndIf}
       ${EndIf}
     ${EndIf}
-    ${If} $R9 == "1"
+  ${EndIf}
+
+  ${If} $CCSIsMachineScope == "1"
+    ; Machine scope: normalize the command line to the AllUsers form so
+    ; MULTIUSER_UNINIT selects it regardless of the flags actually passed.
+    StrCpy $R8 ""
+    ${If} ${Silent}
+      StrCpy $R8 "$R8 /S"
+    ${EndIf}
+    ${If} $PassiveMode = 1
+      StrCpy $R8 "$R8 /P"
+    ${EndIf}
+    ${If} $CCSFlagUpdate == "1"
+      StrCpy $R8 "$R8 /UPDATE"
+    ${EndIf}
+    ${If} $CCSFlagDeleteAppData == "1"
+      StrCpy $R8 "$R8 /DELETEAPPDATA"
+    ${EndIf}
+    StrCpy $R8 "$R8 /AllUsers"
+    ${If} $CCSFlagHasUnderscoreEquals == "1"
+      StrCpy $R8 "$R8 _?=$CCSMachineDir"
+    ${EndIf}
+    StrCpy $CMDLINE "\"$EXEPATH\"$R8"
+
+    ${If} $CCSInstallerElevated != "1"
+      ; Silent machine uninstalls never relaunch: exit 740, no writes.
+      ${If} ${Silent}
+        !insertmacro WriteErrorToConsole "Silent all-users uninstalls need an elevated caller. Run the uninstaller from Settings, Apps.$\n"
+        System::Call "kernel32::ExitProcess(i 740)"
+      ${EndIf}
       ClearErrors
       ${GetOptions} $CMDLINE "/CCSReloaded" $R0
       ${IfNot} ${Errors}
         !insertmacro CCS_LOG_STAGE "stage unoninit: relaunched uninstaller is still not elevated, refusing AllUsers uninstall"
-        ${If} ${Silent}
-        ${OrIf} $PassiveMode = 1
+        ${If} $PassiveMode = 1
           !insertmacro WriteErrorToConsole "Run the uninstaller from Settings, Apps.$\n"
         ${Else}
           MessageBox MB_ICONSTOP "Run the uninstaller from Settings, Apps."
         ${EndIf}
         Abort
       ${EndIf}
-      ; Only ever relaunch the installed uninstaller from the verified
-      ; machine install directory, never this executable by path: a copy
-      ; outside Program Files must not gain elevation. The target must
-      ; exist as a plain file and the tree must pass the same trust checks
-      ; as an install target before elevation is requested.
-      !insertmacro CCS_GET_FILE_ATTRS "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe"
+      ; Only the verified installed uninstaller under the registered
+      ; machine directory may be relaunched elevated, never this
+      ; executable by path. It must exist as a plain file, every ancestor
+      ; from the drive root down must pass the admin-only trust check,
+      ; and the tree must pass install-target validation.
+      StrCpy $CCSMachineUninstallPath "$CCSMachineDir\uninstall.exe"
+      !insertmacro CCS_GET_FILE_ATTRS "$CCSMachineUninstallPath"
       StrCpy $R8 "0"
       ${If} $0 <> -1
         IntOp $1 $0 & 0x0400
@@ -736,60 +814,106 @@ Var CCSInstallerElevated
       ${EndIf}
       ${If} $R8 == "0"
         !insertmacro CCS_LOG_STAGE "stage unoninit: installed uninstaller missing or not a plain file, refusing elevation"
-        ${If} ${Silent}
-        ${OrIf} $PassiveMode = 1
+        ${If} $PassiveMode = 1
           !insertmacro WriteErrorToConsole "Run the uninstaller from Settings, Apps.$\n"
         ${Else}
           MessageBox MB_ICONSTOP "Run the uninstaller from Settings, Apps."
         ${EndIf}
         Abort
       ${EndIf}
-      StrCpy $INSTDIR "$PROGRAMFILES64\${PRODUCTNAME}"
-      !insertmacro CCS_VALIDATE_ROOT_AND_ANCESTORS "section"
-      !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" 0x00020080 0 "section"
+      StrCpy $INSTDIR $CCSMachineDir
+      !insertmacro CCS_VALIDATE_ANCESTOR_CHAIN "$CCSMachineDir" "section"
+      !insertmacro CCS_OPEN_HANDLE_AT "$CCSMachineUninstallPath" 0x00020080 0 "section"
       !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section"
       !insertmacro CCS_CLOSE_HANDLE $R1
       !insertmacro CCS_VALIDATE_EXISTING_TREE "section"
-      ; Rebuild uninstaller parameters from scratch: _?= must stay last and
-      ; the uninstaller takes no /D=. Start from the recognized flags.
+      ; Rebuild parameters: _?= stays last and points at the machine dir.
       StrCpy $R8 "/AllUsers"
-      ${If} ${Silent}
-        StrCpy $R8 "$R8 /S"
-      ${EndIf}
-      ClearErrors
-      ${GetOptions} $CMDLINE "/P" $R0
-      ${IfNot} ${Errors}
+      ${If} $PassiveMode = 1
         StrCpy $R8 "$R8 /P"
       ${EndIf}
-      ClearErrors
-      ${GetOptions} $CMDLINE "/UPDATE" $R0
-      ${IfNot} ${Errors}
+      ${If} $CCSFlagUpdate == "1"
         StrCpy $R8 "$R8 /UPDATE"
       ${EndIf}
-      ClearErrors
-      ${GetOptions} $CMDLINE "/DELETEAPPDATA" $R0
-      ${IfNot} ${Errors}
+      ${If} $CCSFlagDeleteAppData == "1"
         StrCpy $R8 "$R8 /DELETEAPPDATA"
       ${EndIf}
-      StrCpy $R8 "$R8 /CCSReloaded _?=$INSTDIR"
+      StrCpy $R8 "$R8 /CCSReloaded _?=$CCSMachineDir"
       !insertmacro CCS_LOG_STAGE "stage unoninit: restarting installed uninstaller with administrator rights for AllUsers uninstall"
       HideWindow
       ClearErrors
-      ExecShell "runas" "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" "$R8" SW_SHOW
+      ExecShell "runas" "$CCSMachineUninstallPath" "$R8" SW_SHOW
       ${If} ${Errors}
         BringToFront
       ${Else}
         Quit
       ${EndIf}
-      ${If} ${Silent}
-      ${OrIf} $PassiveMode = 1
+      ${If} $PassiveMode = 1
         !insertmacro WriteErrorToConsole "Administrator approval was declined or could not be started, so the all-users uninstall cannot continue.$\n"
       ${Else}
         MessageBox MB_ICONSTOP "Administrator approval was declined or could not be started, so the all-users uninstall cannot continue."
       ${EndIf}
       Abort
     ${EndIf}
+  ${Else}
+    ; Per-user scope: this executable is not the registered machine
+    ; uninstaller, so it can never touch the machine copy or its
+    ; registration. Force the CurrentUser form for MULTIUSER_UNINIT
+    ; whatever flags were passed.
+    StrCpy $R8 ""
+    ${If} ${Silent}
+      StrCpy $R8 "$R8 /S"
+    ${EndIf}
+    ${If} $PassiveMode = 1
+      StrCpy $R8 "$R8 /P"
+    ${EndIf}
+    ${If} $CCSFlagUpdate == "1"
+      StrCpy $R8 "$R8 /UPDATE"
+    ${EndIf}
+    ${If} $CCSFlagDeleteAppData == "1"
+      StrCpy $R8 "$R8 /DELETEAPPDATA"
+    ${EndIf}
+    StrCpy $R8 "$R8 /CurrentUser"
+    ${If} $CCSFlagHasUnderscoreEquals == "1"
+      StrCpy $R8 "$R8 _?=$CCSOrigInstDir"
+    ${EndIf}
+    StrCpy $CMDLINE "\"$EXEPATH\"$R8"
+    StrCpy $MultiUser.InstallMode "CurrentUser"
   ${EndIf}
+!macroend
+
+
+; Validates every ancestor of DIR_PATH from the drive root down: each
+; prefix is opened by handle (no reparse points, exact final path) and must
+; have a trusted owner with no non-admin writable ACE. The drive root uses
+; the root-append allowance; deeper ancestors use the strict write mask.
+!macro CCS_VALIDATE_ANCESTOR_CHAIN DIR_PATH FAIL_MODE
+  StrCpy $CCSChainPath "${DIR_PATH}"
+  StrCpy $CCSChainPrefix ""
+  StrCpy $CCSChainRoot "1"
+  StrLen $CCSChainLen $CCSChainPath
+  IntOp $CCSChainIndex 0
+  ${While} $CCSChainIndex <= $CCSChainLen
+    StrCpy $CCSChainChar $CCSChainPath 1 $CCSChainIndex
+    ${If} $CCSChainChar == "\\"
+    ${OrIf} $CCSChainChar == ""
+      ${If} $CCSChainPrefix != ""
+        ${If} $CCSChainRoot == "1"
+          !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix\" 0x00020080 1 "${FAIL_MODE}"
+          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}"
+          !insertmacro CCS_CLOSE_HANDLE $R1
+          StrCpy $CCSChainRoot "0"
+          StrCpy $CCSChainPrefix "$CCSChainPrefix\"
+        ${Else}
+          !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
+          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
+          !insertmacro CCS_CLOSE_HANDLE $R1
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
+    IntOp $CCSChainIndex $CCSChainIndex + 1
+  ${EndWhile}
 !macroend
 
 ; Validates a preexisting AllUsers install before anything may touch the
