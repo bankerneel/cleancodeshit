@@ -70,6 +70,8 @@ pub enum FsError {
     Cancelled,
     /// Another cleanup already holds this profile.
     Busy,
+    /// The invoking standard account can already delete this entry.
+    NoElevationNeeded,
     /// Windows refused the delete disposition, for example for a mapped image.
     CannotDelete,
     /// A handle elsewhere keeps an earlier deletion pending.
@@ -94,6 +96,7 @@ impl fmt::Display for FsError {
             Self::SystemEntry => "the entry has the system attribute",
             Self::Cancelled => "the operation was cancelled before the entry was disposed",
             Self::Busy => "another cleanup is already running for this profile",
+            Self::NoElevationNeeded => "not elevated work: your account can remove this itself",
             Self::CannotDelete => "Windows refused to delete the entry while it is in use",
             Self::DeletePending => "the entry is already pending deletion",
             Self::Io(error) => return error.fmt(formatter),
@@ -122,6 +125,16 @@ impl From<io::Error> for FsError {
 pub struct FileIdentity {
     volume: u64,
     id: [u8; 16],
+}
+
+impl FileIdentity {
+    pub(crate) fn volume(self) -> u64 {
+        self.volume
+    }
+
+    pub(crate) fn id_bytes(self) -> [u8; 16] {
+        self.id
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +256,10 @@ impl WindowsHome {
         Self::pin(path.to_path_buf())
     }
 
+    pub(crate) fn pin_elevated(profile: PathBuf) -> Result<Self> {
+        Self::pin(profile)
+    }
+
     fn pin(profile: PathBuf) -> Result<Self> {
         let path: Vec<_> = profile.as_os_str().encode_wide().collect();
         let [drive, COLON, BACKSLASH, remaining @ ..] = path.as_slice() else {
@@ -283,6 +300,10 @@ impl WindowsHome {
 
     pub(crate) fn app_data(&self, roaming: bool) -> Result<PathBuf> {
         self.relative_path(&PathBuf::from(sys::app_data(roaming)?))
+    }
+
+    pub(crate) fn app_data_for_token(&self, token: &OwnedHandle, roaming: bool) -> Result<PathBuf> {
+        self.relative_path(&PathBuf::from(sys::app_data_for_token(token, roaming)?))
     }
 
     pub(crate) fn relative_path(&self, path: &Path) -> Result<PathBuf> {
@@ -328,14 +349,74 @@ impl WindowsHome {
     /// reaches the same profile contends for the same lock, and it is held
     /// until the guard drops. [`FsError::Busy`] means another run holds it.
     pub(crate) fn lock_cleanup(&self) -> Result<CleanLock> {
+        let sid = sys::user_sid()?;
+        let name = self.cleanup_lock_name();
+        sys::try_lock_for_sid(&name, Some(&sid))?
+            .map(CleanLock)
+            .ok_or(FsError::Busy)
+    }
+
+    /// Take both the cross-elevation per-home semaphore and the admin-only
+    /// lock file for `client_sid`.
+    pub(crate) fn lock_cleanup_elevated(
+        &self,
+        client_sid: &[u8],
+        locks_root: Option<&Path>,
+    ) -> Result<ElevatedCleanLock> {
+        let name = self.cleanup_lock_name();
+        let semaphore = sys::try_lock_for_sid(&name, Some(client_sid))?
+            .map(CleanLock)
+            .ok_or(FsError::Busy)?;
+        let locks_handle = match locks_root {
+            Some(path) => {
+                let pinned = Self::pin_elevated(path.to_path_buf())?;
+                pinned.root.pinned.open_self_directory()?
+            }
+            None => program_data_admin_dir(&["locks"])?,
+        };
         let identity = self.root.identity();
         let id: String = identity
             .id
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let name = format!("Global\\ccs-clean-{:016x}-{id}", identity.volume);
-        sys::try_lock(&name)?.map(CleanLock).ok_or(FsError::Busy)
+        let lock_file = filename(OsStr::new(&format!(
+            "ccs-elevated-home-{:016x}-{id}.lock",
+            identity.volume
+        )))?;
+        let file = match sys::create_exclusive_file_relative(
+            &locks_handle,
+            &lock_file,
+            locks_root.is_none(),
+            true,
+            true,
+            true,
+        ) {
+            Ok(handle) => handle,
+            Err(FsError::Io(ref err))
+                if matches!(
+                    err.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+                ) =>
+            {
+                return Err(FsError::Busy);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(ElevatedCleanLock {
+            _semaphore: semaphore,
+            _file: file,
+        })
+    }
+
+    fn cleanup_lock_name(&self) -> String {
+        let identity = self.root.identity();
+        let id: String = identity
+            .id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("Global\\ccs-clean-{:016x}-{id}", identity.volume)
     }
 
     pub fn root_mut(&mut self) -> &mut Directory {
@@ -350,6 +431,27 @@ impl Drop for CleanLock {
     fn drop(&mut self) {
         sys::unlock(&self.0);
     }
+}
+
+/// Cross-elevation per-home lock held by the elevated helper.
+pub(crate) struct ElevatedCleanLock {
+    _semaphore: CleanLock,
+    _file: OwnedHandle,
+}
+
+/// Pin `ProgramData\cleancodeshit\<sub>...`, creating missing directories with
+/// a `SYSTEM` + `Administrators`-only DACL and failing if any existing node
+/// permits access to any other principal.
+pub(crate) fn program_data_admin_dir(sub: &[&str]) -> Result<OwnedHandle> {
+    let base = PathBuf::from(sys::program_data()?);
+    let pinned = WindowsHome::pin_elevated(base)?;
+    let first = filename(OsStr::new("cleancodeshit"))?;
+    let mut current = sys::open_or_create_dir_relative(&pinned.root.pinned.handle, &first, true)?;
+    for component in sub {
+        let wide = filename(OsStr::new(component))?;
+        current = sys::open_or_create_dir_relative(&current, &wide, true)?;
+    }
+    Ok(current)
 }
 
 struct PinnedDirectory {
@@ -420,6 +522,38 @@ impl PinnedDirectory {
             directory = &parent.directory;
         }
     }
+
+    fn open_self_security(&self) -> Result<OwnedHandle> {
+        let Some(parent) = &self.parent else {
+            return Err(FsError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot verify security of a bare volume root",
+            )));
+        };
+        let actual = read_metadata_on_volume(&self.handle, self.identity.volume)?;
+        parent.directory.open_verified(
+            &parent.child_name,
+            sys::Open::Security,
+            actual,
+            parent.exact,
+        )
+    }
+
+    fn open_self_directory(&self) -> Result<OwnedHandle> {
+        let Some(parent) = &self.parent else {
+            return Err(FsError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot open bare volume root",
+            )));
+        };
+        let actual = read_metadata_on_volume(&self.handle, self.identity.volume)?;
+        parent.directory.open_verified(
+            &parent.child_name,
+            sys::Open::Directory,
+            actual,
+            parent.exact,
+        )
+    }
 }
 
 /// A directory handle which keeps its ancestors open without delete sharing.
@@ -483,8 +617,67 @@ impl Directory {
         self.delete_component(&name, expected, None)
     }
 
-    /// Delete one entry through a handle opened here, for the scoped elevated
-    /// helper. The caller binds the identity, the kind and the stored name.
+    /// Verify that neither this directory nor `child_handle` inside it can be
+    /// overwritten by any principal other than `trusted_user_sid`, SYSTEM,
+    /// Administrators or TrustedInstaller.
+    pub(crate) fn verify_dir_and_child_no_external_write(
+        &self,
+        child_handle: &OwnedHandle,
+        trusted_user_sid: Option<&[u8]>,
+    ) -> Result<()> {
+        let dir_sec = self.pinned.open_self_security()?;
+        sys::verify_handle_acl(
+            &dir_sec,
+            sys::AclPolicy::NoExternalWrite { trusted_user_sid },
+        )?;
+        sys::verify_handle_acl(
+            child_handle,
+            sys::AclPolicy::NoExternalWrite { trusted_user_sid },
+        )
+    }
+
+    /// Delete one entry through a handle opened here, verifying it is not
+    /// protected, still matches its sealed identity and kind, and cannot be
+    /// removed by `client_token` without elevation.
+    pub(crate) fn delete_component_elevated(
+        &self,
+        name: &[u16],
+        expected: FileIdentity,
+        kind: EntryKind,
+        client_token: &OwnedHandle,
+    ) -> Result<ElevatedRemoved> {
+        self.pinned.verify_chain()?;
+        let preflight = self.pinned.lookup(name, true)?;
+        if preflight.identity != expected || preflight.kind != kind {
+            return Err(FsError::Changed);
+        }
+        let sec_handle = self
+            .pinned
+            .open_verified(name, sys::Open::Security, preflight, true)
+            .map_err(|error| self.explain_refusal(name, preflight, true, error))?;
+        if sys::identity(&sec_handle)? != expected {
+            return Err(FsError::Changed);
+        }
+        let attributes = checked_attributes(&sec_handle)?;
+        refuse_protected(attributes)?;
+        let parent_sec = self.pinned.open_self_security()?;
+        if sys::can_client_delete(
+            &self.pinned.handle,
+            name,
+            true,
+            &sec_handle,
+            &parent_sec,
+            client_token,
+        )? {
+            return Err(FsError::NoElevationNeeded);
+        }
+        drop(parent_sec);
+        drop(sec_handle);
+        self.dispose_entry_with_sizes(name, expected, Some(kind), true, true, &|| false)
+    }
+
+    /// Delete one entry through a handle opened here, for tests.
+    #[cfg(test)]
     pub(crate) fn delete_component(
         &self,
         name: &[u16],
@@ -634,6 +827,21 @@ impl Directory {
         confirm: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Removed> {
+        let removed = self.dispose_entry_with_sizes(name, expected, kind, exact, confirm, stop)?;
+        Ok(Removed {
+            freed_bytes: removed.freed_bytes,
+        })
+    }
+
+    fn dispose_entry_with_sizes(
+        &self,
+        name: &[u16],
+        expected: FileIdentity,
+        kind: Option<EntryKind>,
+        exact: bool,
+        confirm: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<ElevatedRemoved> {
         self.pinned.verify_chain()?;
         let preflight = self.pinned.lookup(name, exact)?;
         if preflight.identity != expected || kind.is_some_and(|kind| kind != preflight.kind) {
@@ -655,6 +863,10 @@ impl Directory {
         // Size the entry on the verified handle. Another hard link keeps the
         // data alive, so deleting one name then releases nothing.
         let standard = sys::standard_info(&handle)?;
+        let logical_bytes = match preflight.kind {
+            EntryKind::Directory => 0,
+            EntryKind::File => standard.logical_bytes,
+        };
         let freed = match preflight.kind {
             EntryKind::Directory => Some(0),
             EntryKind::File if standard.links > 1 => Some(0),
@@ -674,11 +886,15 @@ impl Directory {
         // Close the handle that carried the disposition, then confirm that the
         // name is gone before any byte is called freed.
         drop(handle);
-        if confirm {
-            confirm_gone(&self.pinned, name, exact, freed)
+        let confirmed = if confirm {
+            confirm_gone(&self.pinned, name, exact, freed)?
         } else {
-            Ok(Removed { freed_bytes: freed })
-        }
+            Removed { freed_bytes: freed }
+        };
+        Ok(ElevatedRemoved {
+            logical_bytes,
+            freed_bytes: confirmed.freed_bytes,
+        })
     }
 
     /// A read-only or system entry can report access denied when opened for
@@ -741,6 +957,13 @@ pub(crate) struct Removed {
     /// Allocation read from the handle that was disposed. It is zero while
     /// another hard link keeps the data alive and `None` when Windows gave no
     /// usable size.
+    pub freed_bytes: Option<u64>,
+}
+
+/// Logical size and estimated reclaimed bytes from an elevated deletion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ElevatedRemoved {
+    pub logical_bytes: u64,
     pub freed_bytes: Option<u64>,
 }
 

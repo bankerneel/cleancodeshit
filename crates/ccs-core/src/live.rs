@@ -85,7 +85,7 @@ const MAX_DETAIL_CHARS: usize = 400;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Windows direct-deletion items whose catalog root is removed whole-root.
-const WHOLE_ROOT_WINDOWS: &[&str] = &[
+pub(crate) const WHOLE_ROOT_WINDOWS: &[&str] = &[
     "bun",
     "cargo",
     "codex_logs",
@@ -163,6 +163,11 @@ impl<E> Sealed<E> {
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.created)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn created_at_instant(&self) -> Instant {
+        self.created
     }
 
     fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
@@ -249,6 +254,10 @@ pub(crate) struct ItemReport {
     pub freed_estimated: bool,
     pub detail: Option<String>,
     pub elevation: Option<Elevation>,
+    #[cfg(windows)]
+    pub elevated_targets: Vec<crate::windows_fs::helper::SelectedEntry>,
+    #[cfg(windows)]
+    pub elevated_too_many: bool,
 }
 
 impl ItemReport {
@@ -259,6 +268,10 @@ impl ItemReport {
             freed_estimated: false,
             detail: Some(reason.into()),
             elevation: None,
+            #[cfg(windows)]
+            elevated_targets: Vec::new(),
+            #[cfg(windows)]
+            elevated_too_many: false,
         }
     }
 }
@@ -643,18 +656,35 @@ pub(crate) fn run<B: LiveBackend>(
     })?;
     cancel.check()?;
     let backend = open(evidence)?;
-    execute(&backend, evidence, steps, &request.run_id, events, cancel)
+    execute(
+        &backend,
+        evidence,
+        steps,
+        &request.run_id,
+        request.snapshot.run_id(),
+        #[cfg(windows)]
+        sealed.created_at_instant(),
+        events,
+        cancel,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute<B: LiveBackend>(
     backend: &B,
     evidence: &B::Evidence,
     steps: Vec<Step<'_>>,
     run_id: &str,
+    _scan_id: &str,
+    #[cfg(windows)] scan_created: Instant,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<CleanResult, RunError> {
     let mut items = Vec::with_capacity(steps.len());
+    #[cfg(windows)]
+    let mut elevated_targets = Vec::new();
+    #[cfg(windows)]
+    let mut elevated_too_many = false;
     let mut steps = steps.into_iter();
     while let Some(step) = steps.next() {
         if cancel.is_cancelled() {
@@ -685,7 +715,22 @@ fn execute<B: LiveBackend>(
             freed_estimated,
             detail,
             elevation,
+            #[cfg(windows)]
+                elevated_targets: item_targets,
+            #[cfg(windows)]
+                elevated_too_many: item_too_many,
         } = report;
+        #[cfg(windows)]
+        {
+            elevated_too_many |= item_too_many;
+            for target in item_targets {
+                if elevated_targets.len() >= crate::windows_fs::helper::MAX_TARGETS {
+                    elevated_too_many = true;
+                    break;
+                }
+                elevated_targets.push(target);
+            }
+        }
         if let Some(Elevation {
             paths,
             bytes,
@@ -719,10 +764,23 @@ fn execute<B: LiveBackend>(
         }
     }
     cancel.check()?;
+    #[cfg(windows)]
+    let elevated = if elevated_targets.is_empty() && !elevated_too_many {
+        None
+    } else {
+        Some(crate::windows_fs::helper::SealedElevation {
+            scan_id: _scan_id.to_owned(),
+            scanned_at: scan_created,
+            targets: elevated_targets,
+            too_many: elevated_too_many,
+        })
+    };
     Ok(CleanResult {
         items,
         disk_free_before: None,
         disk_free_after: None,
+        #[cfg(windows)]
+        elevated,
     })
 }
 
@@ -822,6 +880,10 @@ mod tests {
             freed_estimated: false,
             detail: Some("removed".to_owned()),
             elevation: None,
+            #[cfg(windows)]
+            elevated_targets: Vec::new(),
+            #[cfg(windows)]
+            elevated_too_many: false,
         }
     }
 
@@ -1340,6 +1402,10 @@ mod tests {
                     bytes: 4096,
                     bytes_exact: false,
                 }),
+                #[cfg(windows)]
+                elevated_targets: Vec::new(),
+                #[cfg(windows)]
+                elevated_too_many: false,
             }
         }
         let outcome = live(
@@ -1413,6 +1479,10 @@ mod tests {
                     freed_estimated: false,
                     detail: Some("cancelled after removing 3 entries".to_owned()),
                     elevation: None,
+                    #[cfg(windows)]
+                    elevated_targets: Vec::new(),
+                    #[cfg(windows)]
+                    elevated_too_many: false,
                 };
             }
             cleaned(id, control)

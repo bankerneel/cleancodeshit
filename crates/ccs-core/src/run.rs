@@ -255,6 +255,22 @@ pub struct CleanResult {
     pub items: Vec<CleanedItem>,
     pub disk_free_before: Option<u64>,
     pub disk_free_after: Option<u64>,
+    #[cfg(windows)]
+    pub(crate) elevated: Option<crate::windows_fs::helper::SealedElevation>,
+}
+
+impl CleanResult {
+    /// Read-only view of sealed `needs admin` entries from this Windows clean,
+    /// or `None` when nothing requires administrator rights.
+    #[cfg(windows)]
+    pub fn elevated_preview(&self) -> Option<crate::windows_fs::helper::ElevatedPreview> {
+        self.elevated.as_ref().map(|evidence| evidence.preview())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn elevated_evidence(&self) -> Option<&crate::windows_fs::helper::SealedElevation> {
+        self.elevated.as_ref()
+    }
 }
 
 const BUSY_MESSAGE: &str = "another cleanup is already running for this home; nothing was cleaned";
@@ -366,6 +382,8 @@ fn preview_clean(
         items,
         disk_free_before: None,
         disk_free_after: None,
+        #[cfg(windows)]
+        elevated: None,
     })
 }
 

@@ -847,6 +847,21 @@ fn acl_denied_entries_are_reported_as_needing_admin_and_never_counted_as_freed()
     assert!(freed >= 2 * 8192, "{freed}");
     assert_eq!(freed + held, total);
 
+    let clean_result = run.result.unwrap();
+    let preview = clean_result
+        .elevated_preview()
+        .expect("sealed needs-admin preview is present");
+    assert!(!preview.too_many);
+    assert!(!preview.expired);
+    assert_eq!(preview.entries.len(), 1);
+    assert_eq!(preview.entries[0].item_id, "bun");
+    assert_eq!(
+        preview.entries[0].path,
+        r".bun\install\cache\locked\denied.bin"
+    );
+    assert_eq!(preview.entries[0].logical_bytes, 8192);
+    assert_eq!(preview.total_bytes, held);
+
     f.assert_gone(".bun/install/cache/a.bin");
     f.assert_gone(".bun/install/cache/nested");
     f.assert_intact(".bun/install/cache/locked/denied.bin", &[3; 8192]);

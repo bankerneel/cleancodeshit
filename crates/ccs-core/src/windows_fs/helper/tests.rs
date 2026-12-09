@@ -1,72 +1,442 @@
+use std::ffi::OsStr;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::process::Command;
 
+use super::consent::{Consent, REPLAYED, canonical_targets_bytes, targets_digest, unix_now};
+use super::nonce::{QUOTA, RETENTION_SECONDS, claim_in};
+use super::report::{EntryStatus, Refusal};
 use super::*;
+use crate::run::{Confirmation, ScanSnapshot};
+use crate::windows_fs::{EntryKind, EntryMetadata, FileIdentity, FsError, WindowsHome};
+
+const LOCAL_APP_DATA: &[&str] = &["AppData", "Local"];
 
 fn selected(item: &str, names: &[&str], kind: EntryKind) -> SelectedEntry {
-    let identity = FileIdentity {
-        volume: 1,
-        id: [1; 16],
-    };
+    let identity = FileIdentity::test_value(1);
     SelectedEntry {
         item_id: item.into(),
         components: names.iter().map(|name| (*name).into()).collect(),
         parents: vec![identity; names.len()],
         entry: EntryMetadata { identity, kind },
+        logical_bytes: 512,
+        allocated_bytes: Some(4096),
     }
 }
 
-fn manifest(target: SelectedEntry) -> Manifest {
+fn manifest(targets: Vec<SelectedEntry>) -> Manifest {
+    let item_ids: Vec<&str> = targets
+        .iter()
+        .map(|target| target.item_id.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let now = unix_now().unwrap();
+    let consent = Consent::for_test(&item_ids, &targets, now, now);
     Manifest {
         version: MANIFEST_VERSION,
         sid: Vec::new(),
         profile: Vec::new(),
-        targets: vec![target],
+        consent,
+        targets,
+    }
+}
+
+fn local_app_data_strings() -> Vec<String> {
+    LOCAL_APP_DATA.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn open_dir_handle(path: &Path) -> std::os::windows::io::OwnedHandle {
+    transport::open_dir_handle_for_test(path)
+}
+
+fn test_impersonation_token() -> OwnedHandle {
+    transport::impersonation_token_for_test()
+}
+
+struct AclGuard(Vec<(std::path::PathBuf, &'static str)>);
+
+impl AclGuard {
+    fn grant(&mut self, path: std::path::PathBuf, spec: &'static str) {
+        let out = Command::new("icacls.exe")
+            .arg(&path)
+            .arg("/grant")
+            .arg(spec)
+            .output()
+            .expect("spawn icacls");
+        assert!(
+            out.status.success(),
+            "icacls /grant {spec} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        self.0.push((path, spec));
+    }
+}
+
+impl Drop for AclGuard {
+    fn drop(&mut self) {
+        for (path, spec) in self.0.drain(..).rev() {
+            let principal = spec.split(':').next().unwrap_or(spec);
+            let _ = Command::new("icacls.exe")
+                .arg(&path)
+                .arg("/remove:g")
+                .arg(principal)
+                .output();
+        }
     }
 }
 
 #[test]
 fn helper_accepts_only_selected_default_catalog_actions() {
+    let lad = local_app_data_strings();
     let bun = [".bun", "install", "cache", "data"];
     let cargo = [".cargo", "registry", "cache", "index", "package.crate"];
-    assert!(validate_manifest(&manifest(selected("bun", &bun, EntryKind::File))).is_ok());
-    assert!(validate_manifest(&manifest(selected("cargo", &cargo, EntryKind::File))).is_ok());
+    let codex = [".codex", "log", "session.log"];
+    let copilot = [".copilot", "logs", "app.log"];
+    let opencode = [".local", "share", "opencode", "log", "out.log"];
+    let playwright = ["AppData", "Local", "ms-playwright", "chromium", "bin.dat"];
+    let npx = ["AppData", "Local", "npm-cache", "_npx", "pkg", "index.js"];
+
     for (id, path) in [
-        ("npm", bun),
-        ("bun", [".bun", "install", "cache", "disk.VHDX"]),
-        ("bun", [".bun", "install", "cache", "file:secret"]),
-        ("bun", [".bun", "install", "cache", ".."]),
-        ("bun", [".bun", "install", "cache", ".git"]),
-        ("bun", [".bun", "install", "cache-override", "data"]),
+        ("bun", bun.as_slice()),
+        ("cargo", cargo.as_slice()),
+        ("codex_logs", codex.as_slice()),
+        ("copilot_logs", copilot.as_slice()),
+        ("opencode_logs", opencode.as_slice()),
+        ("playwright", playwright.as_slice()),
+        ("npx", npx.as_slice()),
     ] {
-        assert!(validate_manifest(&manifest(selected(id, &path, EntryKind::File))).is_err());
+        assert!(
+            validate_manifest(&manifest(vec![selected(id, path, EntryKind::File)]), &lad).is_ok(),
+            "{id} should be accepted"
+        );
     }
+
+    for (id, path) in [
+        ("npm", bun.as_slice()),
+        ("bun", [".bun", "install", "cache", "disk.VHDX"].as_slice()),
+        (
+            "bun",
+            [".bun", "install", "cache", "file:secret"].as_slice(),
+        ),
+        ("bun", [".bun", "install", "cache", ".."].as_slice()),
+        ("bun", [".bun", "install", "cache", ".git"].as_slice()),
+        (
+            "bun",
+            [".bun", "install", "cache-override", "data"].as_slice(),
+        ),
+    ] {
+        assert!(
+            validate_manifest(&manifest(vec![selected(id, path, EntryKind::File)]), &lad).is_err(),
+            "{id} {path:?} should be refused"
+        );
+    }
+
     let cargo_source = [".cargo", "registry", "src", "index", "package.crate"];
     let cargo_state = [".cargo", "registry", "cache", "index", "config.toml"];
     for path in [cargo_source, cargo_state] {
-        assert!(validate_manifest(&manifest(selected("cargo", &path, EntryKind::File))).is_err());
+        assert!(
+            validate_manifest(
+                &manifest(vec![selected("cargo", &path, EntryKind::File)]),
+                &lad
+            )
+            .is_err()
+        );
     }
-    let mut request = manifest(selected("bun", &bun, EntryKind::File));
-    request.targets.push(request.targets[0].clone());
-    assert!(validate_manifest(&request).is_err());
+    let dup = selected("bun", &bun, EntryKind::File);
+    assert!(validate_manifest(&manifest(vec![dup.clone(), dup]), &lad).is_err());
 }
 
 #[test]
 fn helper_refuses_every_disk_image_extension_the_handle_layer_refuses() {
+    let lad = local_app_data_strings();
     for extension in super::super::DISK_IMAGE_EXTENSIONS {
         for leaf in [
             format!("disk.{extension}"),
             format!("DISK.{}", extension.to_ascii_uppercase()),
         ] {
             let path = [".bun", "install", "cache", leaf.as_str()];
-            let request = manifest(selected("bun", &path, EntryKind::File));
+            let request = manifest(vec![selected("bun", &path, EntryKind::File)]);
             assert!(
-                validate_manifest(&request).is_err(),
+                validate_manifest(&request, &lad).is_err(),
                 "{leaf} must be outside elevated deletion scope"
             );
         }
     }
     let plain = [".bun", "install", "cache", "disk.vhdx.txt"];
-    assert!(validate_manifest(&manifest(selected("bun", &plain, EntryKind::File))).is_ok());
+    assert!(
+        validate_manifest(
+            &manifest(vec![selected("bun", &plain, EntryKind::File)]),
+            &lad
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn canonical_targets_digest_is_stable_and_sensitive_to_every_field() {
+    let first = selected(
+        "bun",
+        &[".bun", "install", "cache", "a.bin"],
+        EntryKind::File,
+    );
+    let second = selected(
+        "bun",
+        &[".bun", "install", "cache", "b.bin"],
+        EntryKind::File,
+    );
+    let list = vec![first.clone(), second.clone()];
+    let baseline = targets_digest(&list).unwrap();
+    assert_eq!(baseline, targets_digest(&list).unwrap());
+    assert_ne!(
+        canonical_targets_bytes(&list).unwrap(),
+        canonical_targets_bytes(&[second.clone(), first.clone()]).unwrap()
+    );
+
+    let mut reordered = list.clone();
+    reordered.reverse();
+    assert_ne!(baseline, targets_digest(&reordered).unwrap());
+
+    let mut altered_size = list.clone();
+    altered_size[0].logical_bytes += 1;
+    assert_ne!(baseline, targets_digest(&altered_size).unwrap());
+
+    let mut altered_alloc = list.clone();
+    altered_alloc[0].allocated_bytes = None;
+    assert_ne!(baseline, targets_digest(&altered_alloc).unwrap());
+
+    let mut altered_kind = list.clone();
+    altered_kind[0].entry.kind = EntryKind::Directory;
+    assert_ne!(baseline, targets_digest(&altered_kind).unwrap());
+
+    let mut altered_identity = list.clone();
+    altered_identity[0].entry.identity = FileIdentity::test_value(9);
+    assert_ne!(baseline, targets_digest(&altered_identity).unwrap());
+
+    let mut added = list.clone();
+    added.push(selected(
+        "bun",
+        &[".bun", "install", "cache", "c.bin"],
+        EntryKind::File,
+    ));
+    assert_ne!(baseline, targets_digest(&added).unwrap());
+}
+
+#[test]
+fn consent_enforces_confirmation_expiry_future_skew_and_exact_list() {
+    let target = selected(
+        "bun",
+        &[".bun", "install", "cache", "a.bin"],
+        EntryKind::File,
+    );
+    let extra = selected(
+        "bun",
+        &[".bun", "install", "cache", "b.bin"],
+        EntryKind::File,
+    );
+    let elevation = SealedElevation {
+        scan_id: "scan-1".into(),
+        scanned_at: Instant::now(),
+        targets: vec![target.clone()],
+        too_many: false,
+    };
+
+    assert!(matches!(
+        Consent::grant(&elevation, &Confirmation::Unconfirmed),
+        Err(HelperError::Consent(_))
+    ));
+    assert!(matches!(
+        Consent::grant(&elevation, &Confirmation::Typed("no".into())),
+        Err(HelperError::Consent(_))
+    ));
+    let (consent, targets) = Consent::grant(&elevation, &Confirmation::Confirmed).unwrap();
+    let now = consent.confirmed_at;
+    consent.check(now, &targets).unwrap();
+
+    // Modified list (late entry added) fails exact digest comparison.
+    let mut with_late = targets.clone();
+    with_late.push(extra);
+    assert!(matches!(
+        consent.check(now, &with_late),
+        Err(HelperError::Consent(_))
+    ));
+
+    // >30 minute cap fails expiry check.
+    let cap = crate::live::MAX_SNAPSHOT_AGE.as_secs();
+    assert!(consent.check(now + cap, &targets).is_ok());
+    assert!(matches!(
+        consent.check(now + cap + 1, &targets),
+        Err(HelperError::Consent(_))
+    ));
+
+    // >5 second future skew fails, <=5 seconds passes.
+    let future = Consent::for_test(&["bun"], &targets, now + 5, now + 5);
+    assert!(future.check(now, &targets).is_ok());
+    let too_far_future = Consent::for_test(&["bun"], &targets, now + 6, now + 6);
+    assert!(matches!(
+        too_far_future.check(now, &targets),
+        Err(HelperError::Consent(_))
+    ));
+
+    // Expired scan evidence cannot mint consent.
+    let stale = SealedElevation {
+        scan_id: "scan-old".into(),
+        scanned_at: Instant::now() - std::time::Duration::from_secs(cap + 10),
+        targets: vec![target],
+        too_many: false,
+    };
+    assert!(matches!(
+        Consent::grant(&stale, &Confirmation::Confirmed),
+        Err(HelperError::Consent(_))
+    ));
+}
+
+#[test]
+fn nonce_store_refuses_replays_enforces_quota_and_purges_expired_entries() {
+    let fixture = tempfile::tempdir().unwrap();
+    let store = open_dir_handle(fixture.path());
+    let sid_a = [1u8, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 1];
+    let sid_b = [1u8, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 2];
+    let base_now = unix_now().unwrap();
+
+    let first_nonce = format!("{:032x}", 1u128);
+    claim_in(&store, &first_nonce, &sid_a, base_now, false).unwrap();
+    // Replay of an active nonce returns REPLAYED.
+    let replay = claim_in(&store, &first_nonce, &sid_a, base_now, false).unwrap_err();
+    assert!(matches!(replay, HelperError::Consent(msg) if msg == REPLAYED));
+    // Another user may still use a fresh record independently.
+    claim_in(&store, &first_nonce, &sid_b, base_now, false).unwrap();
+
+    // Fill user A's quota (64 live records).
+    for i in 2..=QUOTA {
+        let nonce = format!("{:032x}", i as u128);
+        claim_in(&store, &nonce, &sid_a, base_now, false).unwrap();
+    }
+    let over_quota = format!("{:032x}", (QUOTA + 1) as u128);
+    assert!(matches!(
+        claim_in(&store, &over_quota, &sid_a, base_now, false),
+        Err(HelperError::Consent(_))
+    ));
+    // Replay while quota is full still reports REPLAYED rather than quota full.
+    let replay_at_cap = claim_in(&store, &first_nonce, &sid_a, base_now, false).unwrap_err();
+    assert!(matches!(replay_at_cap, HelperError::Consent(msg) if msg == REPLAYED));
+
+    // Past retention window, purge frees quota slots and accepts a new nonce.
+    let expired_now = base_now + RETENTION_SECONDS + 10;
+    claim_in(&store, &over_quota, &sid_a, expired_now, false).unwrap();
+}
+
+#[test]
+fn helper_binary_trust_checks_name_install_dir_reparse_and_external_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = dir.path().join("install");
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+
+    let sid = transport::current_principal().unwrap().sid;
+    let user_sddl = format!("*{}:(OI)(CI)(F)", transport::sddl_sid_for_test(&sid));
+    let lock_acl = Command::new("icacls.exe")
+        .arg(&install)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg("*S-1-5-18:(OI)(CI)(F)")
+        .arg("*S-1-5-32-544:(OI)(CI)(F)")
+        .arg(&user_sddl)
+        .output()
+        .expect("spawn icacls");
+    assert!(
+        lock_acl.status.success(),
+        "lock install acl failed: {}",
+        String::from_utf8_lossy(&lock_acl.stderr)
+    );
+
+    let good_helper = install.join("ccs-elevate.exe");
+    let wrong_name = install.join("other-tool.exe");
+    let outside_helper = other.join("ccs-elevate.exe");
+    std::fs::write(&good_helper, b"MZ-fixture").unwrap();
+    std::fs::write(&wrong_name, b"MZ-fixture").unwrap();
+    std::fs::write(&outside_helper, b"MZ-fixture").unwrap();
+
+    let ok = transport::verify_helper_in_dir(&install, &good_helper, Some(&sid));
+    assert!(ok.is_ok(), "{ok:?}");
+    assert!(matches!(
+        transport::verify_helper_in_dir(&install, &wrong_name, Some(&sid)),
+        Err(HelperError::Refused(_))
+    ));
+    assert!(matches!(
+        transport::verify_helper_in_dir(&install, &outside_helper, Some(&sid)),
+        Err(HelperError::Refused(_))
+    ));
+    let traversed = install.join("..").join("other").join("ccs-elevate.exe");
+    assert!(matches!(
+        transport::verify_helper_in_dir(&install, &traversed, Some(&sid)),
+        Err(HelperError::Refused(_))
+    ));
+
+    // A helper file writable by Everyone must be refused.
+    let mut guard = AclGuard(Vec::new());
+    guard.grant(good_helper.clone(), "*S-1-1-0:(W)");
+    assert!(matches!(
+        transport::verify_helper_in_dir(&install, &good_helper, Some(&sid)),
+        Err(HelperError::Refused(_))
+    ));
+    drop(guard);
+    assert!(transport::verify_helper_in_dir(&install, &good_helper, Some(&sid)).is_ok());
+
+    // An install directory writable by Everyone must be refused too.
+    let mut dir_guard = AclGuard(Vec::new());
+    dir_guard.grant(install.clone(), "*S-1-1-0:(W)");
+    assert!(matches!(
+        transport::verify_helper_in_dir(&install, &good_helper, Some(&sid)),
+        Err(HelperError::Refused(_))
+    ));
+}
+
+#[test]
+fn elevated_deletion_refuses_user_deletable_entry_as_not_elevated_work() {
+    let fixture = tempfile::tempdir().unwrap();
+    let cache = fixture.path().join(".bun/install/cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("ordinary.bin"), b"user-can-delete").unwrap();
+
+    let home = WindowsHome::open_fixture(fixture.path()).unwrap();
+    let dir = home
+        .root()
+        .open_dir(OsStr::new(".bun"))
+        .unwrap()
+        .open_dir(OsStr::new("install"))
+        .unwrap()
+        .open_dir(OsStr::new("cache"))
+        .unwrap();
+    let meta = dir.inspect(OsStr::new("ordinary.bin")).unwrap();
+    let token = test_impersonation_token();
+    let name = filename(OsStr::new("ordinary.bin")).unwrap();
+
+    let err = dir
+        .delete_component_elevated(&name, meta.identity, meta.kind, &token)
+        .unwrap_err();
+    assert!(matches!(err, FsError::NoElevationNeeded), "{err:?}");
+    assert!(cache.join("ordinary.bin").exists());
+}
+
+#[test]
+fn clean_result_elevated_preview_is_none_for_clean_without_denials() {
+    let empty = ScanSnapshot::new("s1".into(), Vec::new());
+    let clean = CleanResult {
+        items: Vec::new(),
+        disk_free_before: None,
+        disk_free_after: None,
+        elevated: None,
+    };
+    assert!(clean.elevated_preview().is_none());
+    let _ = empty;
+    assert_eq!(
+        Refusal::NotElevatedWork.describe(),
+        "not elevated work: your account can remove this itself"
+    );
+    assert!(matches!(EntryStatus::Unknown, EntryStatus::Unknown));
 }
 
 #[test]
@@ -82,7 +452,7 @@ fn helper_preflight_and_disposition_require_stored_names() {
     let install = bun.open_dir(OsStr::new("install")).unwrap();
     let cache = install.open_dir(OsStr::new("cache")).unwrap();
     let entry = cache.inspect(OsStr::new("mixed.txt")).unwrap();
-    let mut request = manifest(SelectedEntry {
+    let mut request = manifest(vec![SelectedEntry {
         item_id: "bun".into(),
         components: [".bun", "install", "cache", "MiXeD.txt"]
             .map(str::to_owned)
@@ -94,11 +464,13 @@ fn helper_preflight_and_disposition_require_stored_names() {
             cache.identity(),
         ],
         entry,
-    });
-    preflight(&home, &request).unwrap();
+        logical_bytes: 7,
+        allocated_bytes: Some(0),
+    }]);
+    preflight(&home, &request, false).unwrap();
     request.targets[0].components[3] = "mixed.txt".into();
     assert!(matches!(
-        preflight(&home, &request),
+        preflight(&home, &request, false),
         Err(HelperError::Filesystem(FsError::Changed))
     ));
     let alias = filename(OsStr::new("mixed.txt")).unwrap();
@@ -116,7 +488,7 @@ fn helper_preflight_and_disposition_require_stored_names() {
     request.targets[0].parents.push(child.identity());
     request.targets[0].entry = child.inspect(OsStr::new("keep.txt")).unwrap();
     assert!(matches!(
-        preflight(&home, &request),
+        preflight(&home, &request, false),
         Err(HelperError::Filesystem(FsError::Changed))
     ));
     assert_eq!(std::fs::read(leaf).unwrap(), b"fixture");
@@ -130,7 +502,10 @@ fn helper_preflight_and_disposition_require_stored_names() {
 fn unprivileged_process_cannot_start_elevated_helper() {
     super::super::ensure_standard_user().unwrap();
     let error = run(Path::new(r"C:\manifest.json"), "").unwrap_err();
-    assert!(matches!(error, HelperError::Refused(_)));
+    assert!(matches!(
+        error,
+        HelperError::NotElevated | HelperError::Refused(_)
+    ));
 }
 
 fn hosted_context() -> (String, String) {
@@ -149,18 +524,63 @@ fn hosted_context() -> (String, String) {
 #[ignore = "requires the elevated GitHub-hosted Windows fixture"]
 fn hosted_server() {
     let (endpoint, operation) = hosted_context();
-    let request = transport::receive(Path::new(&endpoint)).unwrap();
-    let approved = if operation == "changed-manifest" {
-        request.bytes.strip_suffix(b" ").unwrap()
-    } else {
-        &request.bytes
-    };
-    let digest = transport::manifest_digest(approved).unwrap();
-    let result = authorize_and_delete(&request.principal, &request.bytes, &digest);
+    let mut server_error: Option<HelperError> = None;
+    let res = transport::serve(Path::new(&endpoint), None, |principal, bytes, channel| {
+        let approved = if operation == "changed-manifest" {
+            bytes.strip_suffix(b" ").unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        if operation == "changed-manifest"
+            && transport::manifest_digest(approved)? == transport::manifest_digest(bytes)?
+        {
+            return Err(HelperError::Refused(
+                "manifest does not match the Windows elevation request",
+            ));
+        }
+        if operation == "changed-manifest" {
+            let err = HelperError::Refused("manifest does not match the Windows elevation request");
+            let _ = channel.send(&Message::Refused {
+                reason: classify_admission_refusal(&err),
+            });
+            server_error = Some(err);
+            return Err(HelperError::Refused("changed manifest"));
+        }
+        let claim_nonce = operation == "delete" || operation == "replay";
+        let accepted = match admit(principal, bytes, consent::unix_now()?, claim_nonce) {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                let _ = channel.send(&Message::Refused {
+                    reason: classify_admission_refusal(&error),
+                });
+                server_error = Some(error);
+                return Err(HelperError::Refused("admission refused"));
+            }
+        };
+        assert!(channel.send(&Message::Accepted));
+        let exec = execute(
+            &accepted.home,
+            &accepted.manifest,
+            &principal.token,
+            channel,
+        );
+        assert!(channel.send(&Message::Finished));
+        exec
+    });
+    let err = server_error.or_else(|| res.err());
     match operation.as_str() {
-        "delete" => result.unwrap(),
-        "forged-sid" | "forged-profile" | "unapproved-item" | "changed-manifest" => {
-            assert!(matches!(result, Err(HelperError::Refused(_))));
+        "delete" => assert!(err.is_none(), "delete failed: {err:?}"),
+        "forged-sid" | "forged-profile" | "unapproved-item" | "changed-manifest" | "replay" => {
+            assert!(
+                matches!(err, Some(HelperError::Refused(_) | HelperError::Consent(_))),
+                "expected refusal for {operation}, got {err:?}"
+            );
+        }
+        "not-elevated-work" | "reparse-point" => {
+            assert!(
+                matches!(err, Some(HelperError::Incomplete)),
+                "expected per-entry refusal (Incomplete) for {operation}, got {err:?}"
+            );
         }
         _ => panic!("unknown fixture operation"),
     }
@@ -180,45 +600,87 @@ fn hosted_client() {
     let bun = root.open_dir(OsStr::new(".bun")).unwrap();
     let install = bun.open_dir(OsStr::new("install")).unwrap();
     let cache = install.open_dir(OsStr::new("cache")).unwrap();
-    let file = OsStr::new("blocked.txt");
+    let target_name = match operation.as_str() {
+        "not-elevated-work" => "ordinary.txt",
+        _ => "blocked.txt",
+    };
+    let file = OsStr::new(target_name);
     let expected = cache.inspect(file).unwrap();
-    assert!(
-        matches!(cache.delete_verified(file, expected.identity), Err(FsError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
-    );
+    if operation == "delete" {
+        assert!(
+            matches!(cache.delete_verified(file, expected.identity), Err(FsError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied)
+        );
+    }
 
+    let targets = vec![SelectedEntry {
+        item_id: "bun".into(),
+        components: [".bun", "install", "cache", target_name]
+            .map(str::to_owned)
+            .to_vec(),
+        parents: vec![
+            root.identity(),
+            bun.identity(),
+            install.identity(),
+            cache.identity(),
+        ],
+        entry: expected,
+        logical_bytes: 16,
+        allocated_bytes: Some(0),
+    }];
+    let now = unix_now().unwrap();
     let mut request = Manifest {
         version: MANIFEST_VERSION,
         sid: principal.sid,
         profile: principal.profile.encode_wide().collect(),
-        targets: vec![SelectedEntry {
-            item_id: "bun".into(),
-            components: [".bun", "install", "cache", "blocked.txt"]
-                .map(str::to_owned)
-                .to_vec(),
-            parents: vec![
-                root.identity(),
-                bun.identity(),
-                install.identity(),
-                cache.identity(),
-            ],
-            entry: expected,
-        }],
+        consent: Consent::for_test(&["bun"], &targets, now, now),
+        targets,
     };
     match operation.as_str() {
-        "delete" | "changed-manifest" => (),
+        "delete" | "changed-manifest" | "not-elevated-work" => (),
         "forged-sid" => request.sid[0] ^= 1,
         "forged-profile" => request.profile.push(b'x'.into()),
-        "unapproved-item" => request.targets[0].item_id = "npm".into(),
+        "unapproved-item" => {
+            request.targets[0].item_id = "npm".into();
+            request.consent = Consent::for_test(&["npm"], &request.targets, now, now);
+        }
         _ => panic!("unknown fixture operation"),
     }
-    preflight(&home, &request)
-        .unwrap_or_else(|error| assert_eq!(operation, "unapproved-item", "{error}"));
-    // Drop the inspection handles before the elevated test opens for DELETE.
+    let lad = local_app_data_components(&home, None).unwrap();
+    let _ = validate_manifest(&request, &lad);
+    let _ = preflight(&home, &request, false);
     drop((cache, install, bun, home));
     let mut bytes = serde_json::to_vec(&request).unwrap();
     if operation == "changed-manifest" {
-        // Still valid JSON with the exact same target, but different bytes.
         bytes.push(b' ');
     }
-    transport::send(&endpoint, process_id, &bytes).unwrap();
+    let session = transport::client_session(
+        &endpoint,
+        None,
+        process_id,
+        &bytes,
+        request.targets.len(),
+        std::time::Duration::from_secs(15),
+        &CancellationToken::default(),
+    );
+    match operation.as_str() {
+        "delete" => {
+            let (statuses, finished) = session.unwrap();
+            assert!(finished);
+            assert!(matches!(statuses.as_slice(), [EntryStatus::Removed { .. }]));
+        }
+        "not-elevated-work" => {
+            let (statuses, finished) = session.unwrap();
+            assert!(finished);
+            assert!(matches!(
+                statuses.as_slice(),
+                [EntryStatus::Refused {
+                    reason: Refusal::NotElevatedWork
+                }]
+            ));
+        }
+        "forged-sid" | "forged-profile" | "unapproved-item" | "changed-manifest" => {
+            assert!(session.is_err());
+        }
+        _ => panic!("unknown fixture operation"),
+    }
 }

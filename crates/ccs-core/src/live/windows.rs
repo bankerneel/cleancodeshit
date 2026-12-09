@@ -62,6 +62,7 @@ use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
 use crate::tool::{CacheMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
 use crate::walker;
+use crate::windows_fs::helper::{MAX_TARGETS, SelectedEntry};
 use crate::windows_fs::{
     CleanLock, Directory, DirectoryEntry, Entries, EntryKind, EntryMetadata, FileIdentity, FsError,
     Opened, Principal, Removed, WindowsHome, current_principal,
@@ -312,7 +313,7 @@ impl LiveBackend for Windows {
             if state.cancelled {
                 break;
             }
-            self.clean_root(root, control, &mut state);
+            self.clean_root(item_id, evidence.home, root, control, &mut state);
         }
         state.report()
     }
@@ -334,7 +335,14 @@ enum Measured {
 }
 
 impl Windows {
-    fn clean_root(&self, root: &RootBinding, control: &mut Control<'_>, state: &mut ItemState) {
+    fn clean_root(
+        &self,
+        item_id: &str,
+        home_id: FileIdentity,
+        root: &RootBinding,
+        control: &mut Control<'_>,
+        state: &mut ItemState,
+    ) {
         let chain = match self.open_parent(root) {
             Ok(chain) => chain,
             Err(Stop::Gone) => {
@@ -380,16 +388,27 @@ impl Windows {
         };
 
         let total = before.entries + u64::from(root.kind == EntryKind::Directory);
-        let mut ctx = Ctx::new(control, root.display(), Some(total));
+        let root_parent_count = root.names.len().saturating_sub(1);
+        let mut root_parents = Vec::with_capacity(root.names.len());
+        root_parents.push(home_id);
+        root_parents.extend_from_slice(&root.identities[..root_parent_count]);
+        let mut ctx = Ctx::with_evidence(
+            control,
+            item_id,
+            root.display(),
+            root.names.clone(),
+            root_parents,
+            Some(total),
+        );
         let expected = EntryMetadata {
             identity,
             kind: root.kind,
         };
-        let held = match root.kind {
-            EntryKind::File => before.allocated_bytes.unwrap_or(before.logical_bytes),
-            EntryKind::Directory => 0,
+        let (logical_held, alloc_held) = match root.kind {
+            EntryKind::File => (before.logical_bytes, before.allocated_bytes),
+            EntryKind::Directory => (0, None),
         };
-        ctx.clean_root_entry(parent, leaf, expected, held);
+        ctx.clean_root_entry(parent, leaf, expected, logical_held, alloc_held);
         let summary = ctx.finish();
         state.absorb(&summary);
     }
@@ -655,9 +674,11 @@ fn classify(error: &FsError) -> Refusal {
         | FsError::UnsupportedFilesystem => Refusal::Protected,
         FsError::Changed | FsError::InvalidDirectoryRecord => Refusal::Changed,
         FsError::Cancelled => Refusal::Cancelled,
-        FsError::Elevated | FsError::Impersonating | FsError::InvalidProfile | FsError::Busy => {
-            Refusal::Other
-        }
+        FsError::Elevated
+        | FsError::Impersonating
+        | FsError::InvalidProfile
+        | FsError::Busy
+        | FsError::NoElevationNeeded => Refusal::Other,
         FsError::Io(error) if error.kind() == io::ErrorKind::NotFound => Refusal::Gone,
         FsError::Io(error) => match error
             .raw_os_error()
@@ -715,6 +736,8 @@ struct Summary {
     /// bound and zero means the size is unknown.
     denied_unmeasured: bool,
     denied_paths: Vec<String>,
+    denied_targets: Vec<SelectedEntry>,
+    denied_too_many: bool,
     problem: Option<String>,
     cancelled: bool,
 }
@@ -725,12 +748,22 @@ fn held_bytes(entry: &DirectoryEntry) -> u64 {
     entry.allocated_bytes.unwrap_or(entry.logical_bytes)
 }
 
+struct DeniedTarget {
+    name: Option<OsString>,
+    entry: EntryMetadata,
+    logical_bytes: u64,
+    allocated_bytes: Option<u64>,
+}
+
 /// Mutable state for removing one root: the cancellation hook, the path being
 /// visited for display, and bounded counters.
 struct Ctx<'a, 'c> {
     control: &'a mut Control<'c>,
+    item_id: &'a str,
     base: String,
+    root_names: Vec<OsString>,
     stack: Vec<OsString>,
+    parent_ids: Vec<FileIdentity>,
     total: Option<u64>,
     removed: u64,
     freed: u64,
@@ -740,16 +773,33 @@ struct Ctx<'a, 'c> {
     denied_bytes: u64,
     denied_unmeasured: bool,
     denied_paths: Vec<String>,
+    denied_targets: Vec<SelectedEntry>,
+    denied_too_many: bool,
     problem: Option<String>,
     cancelled: bool,
 }
 
 impl<'a, 'c> Ctx<'a, 'c> {
+    #[cfg(test)]
     fn new(control: &'a mut Control<'c>, base: String, total: Option<u64>) -> Self {
+        Self::with_evidence(control, "", base, Vec::new(), Vec::new(), total)
+    }
+
+    fn with_evidence(
+        control: &'a mut Control<'c>,
+        item_id: &'a str,
+        base: String,
+        root_names: Vec<OsString>,
+        parent_ids: Vec<FileIdentity>,
+        total: Option<u64>,
+    ) -> Self {
         Self {
             control,
+            item_id,
             base,
+            root_names,
             stack: Vec::new(),
+            parent_ids,
             total,
             removed: 0,
             freed: 0,
@@ -759,6 +809,8 @@ impl<'a, 'c> Ctx<'a, 'c> {
             denied_bytes: 0,
             denied_unmeasured: false,
             denied_paths: Vec::new(),
+            denied_targets: Vec::new(),
+            denied_too_many: false,
             problem: None,
             cancelled: false,
         }
@@ -794,6 +846,16 @@ impl<'a, 'c> Ctx<'a, 'c> {
     /// the denied entry still holds, or `None` when it could not be measured,
     /// as for a directory this account may not list.
     fn refused(&mut self, error: &FsError, name: Option<&OsStr>, bytes: Option<u64>) {
+        self.refused_target(error, name, bytes, None);
+    }
+
+    fn refused_target(
+        &mut self,
+        error: &FsError,
+        name: Option<&OsStr>,
+        bytes: Option<u64>,
+        target: Option<DeniedTarget>,
+    ) {
         match classify(error) {
             Refusal::Gone => {}
             Refusal::InUse => self.tally.in_use += 1,
@@ -811,12 +873,53 @@ impl<'a, 'c> Ctx<'a, 'c> {
                     let path = self.display(name);
                     self.denied_paths.push(path);
                 }
+                if let Some(target) = target {
+                    self.push_denied_target(target);
+                }
             }
             Refusal::Other => {
                 self.tally.other += 1;
                 self.note(error);
             }
         }
+    }
+
+    fn push_denied_target(&mut self, target: DeniedTarget) {
+        if self.item_id.is_empty() || self.root_names.is_empty() {
+            return;
+        }
+        let Some(components) = self
+            .root_names
+            .iter()
+            .chain(self.stack.iter())
+            .chain(target.name.iter())
+            .map(|part| part.to_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+        else {
+            self.denied_too_many = true;
+            return;
+        };
+        if components.len() != self.parent_ids.len() {
+            self.denied_too_many = true;
+            return;
+        }
+        if self.denied_targets.iter().any(|seen| {
+            seen.entry.identity == target.entry.identity && seen.components == components
+        }) {
+            return;
+        }
+        if self.denied_targets.len() >= MAX_TARGETS {
+            self.denied_too_many = true;
+            return;
+        }
+        self.denied_targets.push(SelectedEntry {
+            item_id: self.item_id.to_owned(),
+            components,
+            parents: self.parent_ids.clone(),
+            entry: target.entry,
+            logical_bytes: target.logical_bytes,
+            allocated_bytes: target.allocated_bytes,
+        });
     }
 
     /// Count one confirmed removal. Only these bytes are ever called freed.
@@ -829,11 +932,12 @@ impl<'a, 'c> Ctx<'a, 'c> {
         self.control.progress(self.removed, self.total);
     }
 
-    fn settle(
+    fn settle_target(
         &mut self,
         result: Result<Removed, FsError>,
         name: Option<&OsStr>,
         bytes: Option<u64>,
+        target: Option<DeniedTarget>,
     ) -> Disposal {
         match result {
             Ok(removed) => {
@@ -841,7 +945,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
                 Disposal::Removed
             }
             Err(error) => {
-                self.refused(&error, name, bytes);
+                self.refused_target(&error, name, bytes, target);
                 if classify(&error) == Refusal::Gone {
                     Disposal::Gone
                 } else {
@@ -855,8 +959,19 @@ impl<'a, 'c> Ctx<'a, 'c> {
     /// the disposition.
     fn remove_file(&mut self, entries: &Entries<'_>, entry: &DirectoryEntry) -> bool {
         let result = entries.remove_file(entry, &|| self.control.cancelled());
-        self.settle(result, Some(&entry.name), Some(held_bytes(entry)))
-            .is_gone()
+        let denied = DeniedTarget {
+            name: Some(entry.name.clone()),
+            entry: entry.metadata(),
+            logical_bytes: entry.logical_bytes,
+            allocated_bytes: entry.allocated_bytes,
+        };
+        self.settle_target(
+            result,
+            Some(&entry.name),
+            Some(held_bytes(entry)),
+            Some(denied),
+        )
+        .is_gone()
     }
 
     /// Dispose an emptied directory through the handle that listed it.
@@ -867,44 +982,73 @@ impl<'a, 'c> Ctx<'a, 'c> {
         name: Option<&OsStr>,
     ) -> Disposal {
         if let Some(error) = blocked {
+            let identity = dir.identity();
             drop(dir);
             // The directory was emptied through a list-only handle, so it holds
             // no bytes of its own.
-            self.refused(&error, name, Some(0));
+            let denied = DeniedTarget {
+                name: name.map(OsStr::to_os_string),
+                entry: EntryMetadata {
+                    identity,
+                    kind: EntryKind::Directory,
+                },
+                logical_bytes: 0,
+                allocated_bytes: Some(0),
+            };
+            self.refused_target(&error, name, Some(0), Some(denied));
             return Disposal::Kept;
         }
         let result = dir.remove_self(&|| self.control.cancelled());
-        self.settle(result, name, Some(0))
+        self.settle_target(result, name, Some(0), None)
     }
 
-    /// Clear and remove the bound root. `held` is what a denied file root
-    /// would still hold.
+    /// Clear and remove the bound root. `logical_held`/`alloc_held` record what
+    /// a denied file root would still hold.
     fn clean_root_entry(
         &mut self,
         parent: &Directory,
         leaf: &OsStr,
         expected: EntryMetadata,
-        held: u64,
+        logical_held: u64,
+        alloc_held: Option<u64>,
     ) {
         self.root = match expected.kind {
             EntryKind::File => {
                 let result =
                     parent.remove_file(leaf, expected, false, &|| self.control.cancelled());
-                self.settle(result, None, Some(held))
+                let held = alloc_held.unwrap_or(logical_held);
+                let denied = DeniedTarget {
+                    name: None,
+                    entry: expected,
+                    logical_bytes: logical_held,
+                    allocated_bytes: alloc_held,
+                };
+                self.settle_target(result, None, Some(held), Some(denied))
             }
             EntryKind::Directory => match parent.open_removable(leaf, expected, false) {
                 Ok(Opened {
                     directory: mut dir,
                     blocked,
                 }) => {
-                    if clear_dir(&mut dir, 0, self) {
+                    self.parent_ids.push(expected.identity);
+                    let emptied = clear_dir(&mut dir, 0, self);
+                    self.parent_ids.pop();
+                    if emptied {
                         self.dispose_dir(dir, blocked, None)
                     } else {
                         drop(dir);
                         Disposal::Kept
                     }
                 }
-                Err(error) => self.settle(Err(error), None, None),
+                Err(error) => {
+                    let denied = DeniedTarget {
+                        name: None,
+                        entry: expected,
+                        logical_bytes: 0,
+                        allocated_bytes: None,
+                    };
+                    self.settle_target(Err(error), None, None, Some(denied))
+                }
             },
         };
     }
@@ -919,6 +1063,8 @@ impl<'a, 'c> Ctx<'a, 'c> {
             denied_bytes: self.denied_bytes,
             denied_unmeasured: self.denied_unmeasured,
             denied_paths: self.denied_paths,
+            denied_targets: self.denied_targets,
+            denied_too_many: self.denied_too_many,
             problem: self.problem,
             cancelled: self.cancelled,
         }
@@ -1020,7 +1166,9 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
                     blocked,
                 }) => {
                     ctx.stack.push(entry.name.clone());
+                    ctx.parent_ids.push(entry.identity);
                     let emptied = clear_dir(&mut child, depth + 1, ctx);
+                    ctx.parent_ids.pop();
                     ctx.stack.pop();
                     if emptied {
                         ctx.dispose_dir(child, blocked, Some(&entry.name)).is_gone()
@@ -1029,7 +1177,16 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
                         false
                     }
                 }
-                Err(error) => ctx.settle(Err(error), Some(&entry.name), None).is_gone(),
+                Err(error) => {
+                    let denied = DeniedTarget {
+                        name: Some(entry.name.clone()),
+                        entry: entry.metadata(),
+                        logical_bytes: 0,
+                        allocated_bytes: None,
+                    };
+                    ctx.settle_target(Err(error), Some(&entry.name), None, Some(denied))
+                        .is_gone()
+                }
             },
         };
         if !gone {
@@ -1068,6 +1225,8 @@ struct ItemState {
     denied_bytes: u64,
     denied_unmeasured: bool,
     denied_paths: Vec<String>,
+    denied_targets: Vec<SelectedEntry>,
+    denied_too_many: bool,
     problem: Option<String>,
 }
 
@@ -1091,10 +1250,23 @@ impl ItemState {
         self.tally.other += summary.tally.other;
         self.denied_bytes = self.denied_bytes.saturating_add(summary.denied_bytes);
         self.denied_unmeasured |= summary.denied_unmeasured;
+        self.denied_too_many |= summary.denied_too_many;
         for path in &summary.denied_paths {
             if self.denied_paths.len() < MAX_DISPLAY_PATHS {
                 self.denied_paths.push(path.clone());
             }
+        }
+        for target in &summary.denied_targets {
+            if self.denied_targets.iter().any(|seen| {
+                seen.entry.identity == target.entry.identity && seen.components == target.components
+            }) {
+                continue;
+            }
+            if self.denied_targets.len() >= MAX_TARGETS {
+                self.denied_too_many = true;
+                break;
+            }
+            self.denied_targets.push(target.clone());
         }
         if self.problem.is_none() {
             self.problem.clone_from(&summary.problem);
@@ -1130,6 +1302,8 @@ impl ItemState {
                     }
                 )),
                 elevation: None,
+                elevated_targets: Vec::new(),
+                elevated_too_many: false,
             };
         }
         if self.removed_roots + self.remaining_roots == 0 {
@@ -1214,6 +1388,8 @@ impl ItemState {
                 bytes: self.denied_bytes,
                 bytes_exact: !self.denied_unmeasured,
             }),
+            elevated_targets: self.denied_targets,
+            elevated_too_many: self.denied_too_many,
         }
     }
 }
@@ -1275,6 +1451,8 @@ mod tests {
             denied_bytes: 0,
             denied_unmeasured: false,
             denied_paths: Vec::new(),
+            denied_targets: Vec::new(),
+            denied_too_many: false,
             problem: None,
             cancelled: false,
         }

@@ -1,6 +1,16 @@
-//! Scoped Windows elevation. ACL access still goes through the pinned NTFS
-//! adapter. The authorization claim is checked against the pipe client token.
+//! Scoped Windows elevation.
+//!
+//! The desktop main process and CLI stay unprivileged. When a live cleanup on
+//! Windows leaves `needs admin` items behind, their exact verified file
+//! identities, parent chains, kinds and sizes are sealed inside [`CleanResult`].
+//! Calling [`launch_windows`] derives a canonical SHA-256 target digest and
+//! single-use consent nonce from that sealed evidence, verifies the bundled
+//! `ccs-elevate.exe` (or `cleancodeshit.exe`) binary in the application's
+//! install directory, and prompts UAC via `ShellExecuteExW` (`"runas"`).
 
+mod consent;
+mod nonce;
+mod report;
 #[allow(unsafe_code)]
 mod transport;
 
@@ -9,34 +19,106 @@ mod tests;
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::Path;
+use std::os::windows::io::OwnedHandle;
+use std::path::{Component, Path};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::elevated_delete::{HelperError, HelperResult};
-use crate::{ActionId, Catalog, Risk, RootKey, WindowsStatus};
+use crate::live::MAX_SNAPSHOT_AGE;
+use crate::run::{CancellationToken, CleanResult, Confirmation};
+use crate::{Catalog, RootKey, WindowsStatus};
 
+use self::consent::Consent;
+use self::report::Message;
+use self::transport::{MAX_MANIFEST_BYTES, PollStop};
 use super::{
-    Directory, EntryKind, EntryMetadata, FileIdentity, FsError, PinnedDirectory, WindowsHome,
-    filename,
+    Directory, ElevatedCleanLock, EntryKind, EntryMetadata, FileIdentity, FsError, PinnedDirectory,
+    WindowsHome, filename,
 };
 
-const MANIFEST_VERSION: u32 = 1;
-const MAX_TARGETS: usize = 128;
+pub use self::report::{ElevatedReport, EntryReport, EntryStatus, Refusal};
+
+const MANIFEST_VERSION: u32 = 2;
+pub(crate) const MAX_TARGETS: usize = 4096;
 const MAX_COMPONENTS: usize = 32;
 
-/// One selected entry, ordered deepest first if the selection includes both
-/// a directory and its descendants. `parents` starts with the pinned profile
-/// and holds an identity for each parent component in `components`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// One sealed entry that requires administrator rights on Windows.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SelectedEntry {
+pub(crate) struct SelectedEntry {
     pub item_id: String,
     pub components: Vec<String>,
     pub parents: Vec<FileIdentity>,
     pub entry: EntryMetadata,
+    pub logical_bytes: u64,
+    pub allocated_bytes: Option<u64>,
+}
+
+/// Sealed evidence attached to a [`CleanResult`] when a live Windows clean
+/// encountered access-denied entries.
+#[derive(Debug)]
+pub(crate) struct SealedElevation {
+    pub scan_id: String,
+    pub scanned_at: Instant,
+    pub targets: Vec<SelectedEntry>,
+    pub too_many: bool,
+}
+
+/// Read-only view of one sealed entry offered for administrator retry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElevatedTargetSummary {
+    pub item_id: String,
+    pub path: String,
+    pub kind: EntryKind,
+    pub logical_bytes: u64,
+    pub estimated_bytes: u64,
+}
+
+/// Read-only summary of all sealed entries that need administrator rights for
+/// a [`CleanResult`]. Callers can display this list and pass `&CleanResult` plus
+/// a [`Confirmation`] to [`launch_windows`], never raw paths.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElevatedPreview {
+    pub scan_id: String,
+    pub entries: Vec<ElevatedTargetSummary>,
+    pub total_bytes: u64,
+    pub too_many: bool,
+    pub expired: bool,
+}
+
+impl SealedElevation {
+    pub(crate) fn preview(&self) -> ElevatedPreview {
+        let entries: Vec<_> = self
+            .targets
+            .iter()
+            .map(|target| {
+                let estimated_bytes = target.allocated_bytes.unwrap_or(target.logical_bytes);
+                ElevatedTargetSummary {
+                    item_id: target.item_id.clone(),
+                    path: target.components.join("\\"),
+                    kind: target.entry.kind,
+                    logical_bytes: target.logical_bytes,
+                    estimated_bytes,
+                }
+            })
+            .collect();
+        let total_bytes = entries
+            .iter()
+            .fold(0u64, |sum, entry| sum.saturating_add(entry.estimated_bytes));
+        let expired = Instant::now().saturating_duration_since(self.scanned_at) > MAX_SNAPSHOT_AGE;
+        ElevatedPreview {
+            scan_id: self.scan_id.clone(),
+            entries,
+            total_bytes,
+            too_many: self.too_many,
+            expired,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -45,42 +127,108 @@ struct Manifest {
     version: u32,
     sid: Vec<u8>,
     profile: Vec<u16>,
+    consent: Consent,
     targets: Vec<SelectedEntry>,
 }
 
-/// Invoke the installed Windows CLI's helper after the application has
-/// obtained consent for these exact entries and UAC permits the launch.
-/// This function is intended for a worker thread because it waits for UAC.
-pub fn launch_windows(targets: Vec<SelectedEntry>) -> Result<(), HelperError> {
+/// Retry administrator removal for the sealed `needs admin` entries recorded in
+/// `result`, after an explicit user `confirmation`.
+///
+/// The target list is derived strictly from sealed evidence inside `result`;
+/// no caller-supplied paths are accepted. Run this from a worker thread because
+/// UAC and pipe I/O block until the helper finishes or is cancelled.
+pub fn launch_windows(
+    result: &CleanResult,
+    confirmation: &Confirmation,
+    cancel: &CancellationToken,
+) -> Result<ElevatedReport, HelperError> {
+    if cancel.is_cancelled() {
+        return Err(HelperError::Cancelled);
+    }
     super::ensure_standard_user()?;
+    let sealed = result.elevated_evidence().ok_or(HelperError::Refused(
+        "nothing in this cleanup needs administrator rights",
+    ))?;
+    let (consent, targets) = Consent::grant(sealed, confirmation)?;
+    let request = build_request(targets, consent)?;
+    let (statuses, finished) = transport::launch(&request.bytes, request.entries.len(), cancel)?;
+    Ok(assemble(&request.entries, statuses, finished))
+}
+
+struct Request {
+    bytes: Vec<u8>,
+    entries: Vec<(String, Vec<String>)>,
+}
+
+fn build_request(targets: Vec<SelectedEntry>, consent: Consent) -> HelperResult<Request> {
     let principal = transport::current_principal()?;
+    let home = WindowsHome::open_current()?;
+    let local_app_data = local_app_data_components(&home, None)?;
+    let entries: Vec<_> = targets
+        .iter()
+        .map(|target| (target.item_id.clone(), target.components.clone()))
+        .collect();
     let manifest = Manifest {
         version: MANIFEST_VERSION,
         sid: principal.sid,
         profile: principal.profile.encode_wide().collect(),
+        consent,
         targets,
     };
-    let home = WindowsHome::open_current()?;
-    preflight(&home, &manifest)?;
+    validate_manifest(&manifest, &local_app_data)?;
+    preflight(&home, &manifest, false)?;
     let bytes = serde_json::to_vec(&manifest).map_err(HelperError::Manifest)?;
-    transport::launch(&bytes)
-}
-
-pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
-    let request = transport::receive(path)?;
-    authorize_and_delete(&request.principal, &request.bytes, digest)
-}
-
-fn authorize_and_delete(
-    principal: &transport::Principal,
-    bytes: &[u8],
-    digest: &str,
-) -> HelperResult<()> {
-    if transport::manifest_digest(bytes)? != digest {
+    if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(HelperError::Refused(
-            "manifest does not match the Windows elevation request",
+            "manifest message exceeds supported size limit",
         ));
     }
+    Ok(Request { bytes, entries })
+}
+
+struct Accepted {
+    home: WindowsHome,
+    manifest: Manifest,
+    _lock: ElevatedCleanLock,
+}
+
+/// Entry point for elevated `ccs-elevate.exe` / `cleancodeshit.exe elevated-delete`.
+pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
+    if !matches!(super::sys::standard_user(), Err(FsError::Elevated)) {
+        return Err(HelperError::NotElevated);
+    }
+    let (_, expected_sid) = transport::parse_endpoint(path)?;
+    transport::verify_running_helper(Some(&expected_sid))?;
+    transport::serve(path, Some(digest), |principal, bytes, channel| {
+        let accepted = match admit(principal, bytes, consent::unix_now()?, true) {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                let _ = channel.send(&Message::Refused {
+                    reason: classify_admission_refusal(&error),
+                });
+                return Err(error);
+            }
+        };
+        if !channel.send(&Message::Accepted) {
+            return Err(HelperError::Cancelled);
+        }
+        let result = execute(
+            &accepted.home,
+            &accepted.manifest,
+            &principal.token,
+            channel,
+        );
+        let _ = channel.send(&Message::Finished);
+        result
+    })
+}
+
+fn admit(
+    principal: &transport::Principal,
+    bytes: &[u8],
+    now: u64,
+    claim_nonce: bool,
+) -> HelperResult<Accepted> {
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(HelperError::Manifest)?;
     let claimed_home = OsString::from_wide(&manifest.profile);
     if manifest.sid != principal.sid || claimed_home != principal.profile {
@@ -88,27 +236,109 @@ fn authorize_and_delete(
             "manifest SID or profile does not match the authenticated Windows user",
         ));
     }
-    let home = WindowsHome::pin(principal.profile.as_os_str().into())?;
-    preflight(&home, &manifest)?;
-    for target in &manifest.targets {
-        let (parent, name) = verified_parent(&home, target)?;
-        parent.delete_component(&name, target.entry.identity, Some(target.entry.kind))?;
+    let home = WindowsHome::pin_elevated(principal.profile.as_os_str().into())?;
+    let local_app_data = local_app_data_components(&home, Some(&principal.token))?;
+    validate_manifest(&manifest, &local_app_data)?;
+    manifest.consent.check(now, &manifest.targets)?;
+    preflight(&home, &manifest, true)?;
+    let lock = home
+        .lock_cleanup_elevated(&principal.sid, None)
+        .map_err(|error| match error {
+            FsError::Busy => HelperError::Busy,
+            other => HelperError::from(other),
+        })?;
+    if claim_nonce {
+        nonce::claim(&manifest.consent.nonce, &principal.sid)?;
     }
-    Ok(())
+    Ok(Accepted {
+        home,
+        manifest,
+        _lock: lock,
+    })
 }
 
-fn preflight(home: &WindowsHome, manifest: &Manifest) -> HelperResult<()> {
-    validate_manifest(manifest)?;
+fn execute(
+    home: &WindowsHome,
+    manifest: &Manifest,
+    client_token: &OwnedHandle,
+    channel: &transport::PipeChannel,
+) -> HelperResult<()> {
+    let mut all_removed = true;
+    let mut cancelled = false;
+    for (index, target) in manifest.targets.iter().enumerate() {
+        match channel.poll_stop() {
+            PollStop::Continue => {}
+            PollStop::Cancelled => {
+                cancelled = true;
+                break;
+            }
+            PollStop::ChannelLost => return Err(HelperError::Cancelled),
+        }
+        let outcome = match delete_one(home, target, client_token) {
+            Ok(removed) => EntryStatus::Removed {
+                logical_bytes: removed.logical_bytes,
+                estimated_reclaimed_bytes: removed.freed_bytes,
+            },
+            Err(error) => {
+                all_removed = false;
+                classify_entry_error(&error)
+            }
+        };
+        let index_u32 = u32::try_from(index).unwrap_or(u32::MAX);
+        if !channel.send(&Message::Entry {
+            index: index_u32,
+            outcome,
+        }) {
+            return Err(HelperError::Cancelled);
+        }
+    }
+    if cancelled {
+        Err(HelperError::Cancelled)
+    } else if all_removed {
+        Ok(())
+    } else {
+        Err(HelperError::Incomplete)
+    }
+}
+
+fn delete_one(
+    home: &WindowsHome,
+    target: &SelectedEntry,
+    client_token: &OwnedHandle,
+) -> super::Result<super::ElevatedRemoved> {
+    let (parent, name) = verified_parent(home, target, true)?;
+    parent.delete_component_elevated(
+        &name,
+        target.entry.identity,
+        target.entry.kind,
+        client_token,
+    )
+}
+
+fn preflight(home: &WindowsHome, manifest: &Manifest, strict_open: bool) -> HelperResult<()> {
+    if !(1..=MAX_TARGETS).contains(&manifest.targets.len()) {
+        return Err(HelperError::Refused("unsupported target entry count"));
+    }
     for target in &manifest.targets {
-        let (parent, name) = verified_parent(home, target)?;
-        if parent.inspect_component(&name, true)?.0 != target.entry {
-            return Err(FsError::Changed.into());
+        let (parent, name) = verified_parent(home, target, strict_open)?;
+        match parent.inspect_component(&name, true) {
+            Ok((metadata, _)) if metadata == target.entry => {}
+            Ok(_) => return Err(FsError::Changed.into()),
+            Err(FsError::Io(ref err))
+                if !strict_open && err.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                let listed = parent.pinned.lookup(&name, true)?;
+                if listed != target.entry {
+                    return Err(FsError::Changed.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())
 }
 
-fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
+fn validate_manifest(manifest: &Manifest, local_app_data: &[String]) -> HelperResult<()> {
     if manifest.version != MANIFEST_VERSION || !(1..=MAX_TARGETS).contains(&manifest.targets.len())
     {
         return Err(HelperError::Refused(
@@ -120,16 +350,15 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
     for target in &manifest.targets {
         if !(1..=MAX_COMPONENTS).contains(&target.components.len())
             || target.components.len() != target.parents.len()
-            || !selected.insert(target.entry.identity)
+            || !selected.insert((target.entry.identity, target.components.clone()))
         {
             return Err(HelperError::Refused(
-                "invalid entry components, parent identities or duplicate identities",
+                "invalid entry components, parent identities or duplicate entries",
             ));
         }
         for name in &target.components {
-            // `filename` applies the handle layer's one name policy, which
-            // includes the shared disk image list, so a privileged request
-            // refuses exactly the images the unprivileged scan never lists.
+            // `filename` applies the handle layer's one-name policy, refusing
+            // `.git`, excluded disk image extensions, streams and reserved names.
             filename(OsStr::new(name))?;
         }
         let item = catalog
@@ -138,9 +367,10 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
             .find(|item| item.id == target.item_id);
         let scope = item.filter(|item| {
             item.status == WindowsStatus::Planned
-                && item.action_id == ActionId::RemoveEntries
-                && item.risk == Risk::Safe
+                && item.action_id == crate::ActionId::RemoveEntries
+                && matches!(item.risk, crate::Risk::Safe | crate::Risk::Caution)
                 && item.must_close.is_empty()
+                && crate::live::WHOLE_ROOT_WINDOWS.contains(&item.id.as_str())
         });
         let Some(item) = scope else {
             return Err(HelperError::Refused(
@@ -148,19 +378,46 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
             ));
         };
         let target_allowed = item.roots.iter().any(|root| {
-            if root.root != RootKey::Home {
-                return false;
+            let mut prefix: Vec<String> = match root.root {
+                RootKey::Home => Vec::new(),
+                RootKey::DataHome => vec![".local".to_owned(), "share".to_owned()],
+                RootKey::LocalAppData => local_app_data.to_vec(),
+                RootKey::NpmCache => {
+                    let mut p = local_app_data.to_vec();
+                    p.push("npm-cache".to_owned());
+                    p
+                }
+                _ => return false,
+            };
+            if !root.path.is_empty() {
+                prefix.extend(root.path.split('/').map(str::to_owned));
             }
-            let prefix: Vec<_> = root.path.split('/').collect();
             let Some((actual, suffix)) = target.components.split_at_checked(prefix.len()) else {
                 return false;
             };
-            if actual.iter().map(String::as_str).ne(prefix) {
+            let matches_prefix =
+                actual
+                    .iter()
+                    .zip(prefix.iter())
+                    .all(|(found, expected)| match root.root {
+                        RootKey::LocalAppData | RootKey::NpmCache => {
+                            found.eq_ignore_ascii_case(expected)
+                        }
+                        _ => found == expected,
+                    });
+            if !matches_prefix {
                 return false;
             }
             match item.id.as_str() {
-                "bun" => !suffix.is_empty() || target.entry.kind == EntryKind::Directory,
-                "cargo" => matches!(suffix, [_, name] if target.entry.kind == EntryKind::File && has_extension(name, "crate")),
+                "cargo" => match target.entry.kind {
+                    EntryKind::File => {
+                        matches!(suffix, [_, name] if has_extension(name, "crate"))
+                    }
+                    EntryKind::Directory => suffix.len() <= 1,
+                },
+                "bun" | "codex_logs" | "copilot_logs" | "npx" | "opencode_logs" | "playwright" => {
+                    !suffix.is_empty() || target.entry.kind == EntryKind::Directory
+                }
                 _ => false,
             }
         });
@@ -173,9 +430,31 @@ fn validate_manifest(manifest: &Manifest) -> HelperResult<()> {
     Ok(())
 }
 
+fn local_app_data_components(
+    home: &WindowsHome,
+    token: Option<&OwnedHandle>,
+) -> super::Result<Vec<String>> {
+    let relative = match token {
+        Some(client) => home.app_data_for_token(client, false)?,
+        None => home.app_data(false)?,
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return Err(FsError::InvalidProfile);
+        };
+        let Some(text) = segment.to_str() else {
+            return Err(FsError::InvalidProfile);
+        };
+        parts.push(text.to_owned());
+    }
+    Ok(parts)
+}
+
 fn verified_parent(
     home: &WindowsHome,
     target: &SelectedEntry,
+    strict_open: bool,
 ) -> super::Result<(Directory, Vec<u16>)> {
     let (leaf, parents) = target.components.split_last().ok_or(FsError::InvalidName)?;
     let (root, expected_parents) = target.parents.split_first().ok_or(FsError::Changed)?;
@@ -185,9 +464,22 @@ fn verified_parent(
     }
     for (name, expected) in parents.iter().zip(expected_parents) {
         let name = filename(OsStr::new(name))?;
-        pinned = PinnedDirectory::open(&pinned, &name, true)?;
-        if pinned.identity != *expected {
-            return Err(FsError::Changed);
+        match PinnedDirectory::open(&pinned, &name, true) {
+            Ok(next) => {
+                if next.identity != *expected {
+                    return Err(FsError::Changed);
+                }
+                pinned = next;
+            }
+            Err(FsError::Io(ref err))
+                if !strict_open && err.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                return Err(FsError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "parent directory is inaccessible before elevation",
+                )));
+            }
+            Err(error) => return Err(error),
         }
     }
     pinned.verify_chain()?;
@@ -199,6 +491,80 @@ fn verified_parent(
         },
         filename(OsStr::new(leaf))?,
     ))
+}
+
+fn classify_admission_refusal(error: &HelperError) -> Refusal {
+    match error {
+        HelperError::Busy => Refusal::Busy,
+        HelperError::Consent(msg) if *msg == consent::REPLAYED => Refusal::Replayed,
+        HelperError::Consent(_) => Refusal::Consent,
+        HelperError::Filesystem(FsError::Changed | FsError::InvalidDirectoryRecord) => {
+            Refusal::Changed
+        }
+        HelperError::Filesystem(FsError::UnsupportedFilesystem) => Refusal::MountBoundary,
+        HelperError::Filesystem(FsError::UnsafeEntry) => Refusal::Unsafe,
+        HelperError::Filesystem(FsError::NoElevationNeeded) => Refusal::NotElevatedWork,
+        _ => Refusal::Request,
+    }
+}
+
+fn classify_entry_error(error: &FsError) -> EntryStatus {
+    match error {
+        FsError::NoElevationNeeded => EntryStatus::Refused {
+            reason: Refusal::NotElevatedWork,
+        },
+        FsError::Changed | FsError::InvalidDirectoryRecord => EntryStatus::Refused {
+            reason: Refusal::Changed,
+        },
+        FsError::UnsupportedFilesystem => EntryStatus::Refused {
+            reason: Refusal::MountBoundary,
+        },
+        FsError::UnsafeEntry => EntryStatus::Refused {
+            reason: Refusal::Unsafe,
+        },
+        FsError::ReadOnly
+        | FsError::SystemEntry
+        | FsError::InvalidName
+        | FsError::CannotDelete
+        | FsError::DeletePending => EntryStatus::Refused {
+            reason: Refusal::Protected,
+        },
+        FsError::Io(io_err) => EntryStatus::Failed {
+            code: io_err.raw_os_error(),
+        },
+        FsError::Busy => EntryStatus::Refused {
+            reason: Refusal::Busy,
+        },
+        FsError::Elevated
+        | FsError::Impersonating
+        | FsError::InvalidProfile
+        | FsError::Cancelled => EntryStatus::Refused {
+            reason: Refusal::Request,
+        },
+    }
+}
+
+fn assemble(
+    entries: &[(String, Vec<String>)],
+    statuses: Vec<EntryStatus>,
+    finished: bool,
+) -> ElevatedReport {
+    let mut statuses = statuses.into_iter();
+    ElevatedReport {
+        entries: entries
+            .iter()
+            .map(|(item_id, components)| EntryReport {
+                item_id: item_id.clone(),
+                components: components.clone(),
+                status: statuses.next().unwrap_or(if finished {
+                    EntryStatus::NotAttempted
+                } else {
+                    EntryStatus::Unknown
+                }),
+            })
+            .collect(),
+        finished,
+    }
 }
 
 fn has_extension(name: &str, extension: &str) -> bool {
