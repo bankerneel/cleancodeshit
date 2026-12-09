@@ -342,17 +342,21 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # On macOS without the Command Line Tools, /usr/bin/git is a shim that
 # prompts to install them when run. Never call it in that state: treat git
 # as unavailable unless the resolved git is somewhere else (for example a
-# Homebrew git), or xcode-select -p succeeds. Probing with xcode-select -p
-# only prints a path and does not trigger the prompt, so it is safe. Do not
-# probe with git, xcrun, or xcodebuild, which can trigger the prompt.
+# Homebrew git), or xcode-select -p names a developer folder that still has
+# git in it. Removing the tools folder by hand to free space leaves the
+# selected path in place, so the folder itself is checked too. Probing with
+# xcode-select -p only prints a path and does not trigger the prompt, so it
+# is safe. Do not probe with git, xcrun, or xcodebuild, which can trigger
+# the prompt.
 git_available() {
-  local resolved
+  local resolved developer
   resolved=$(command -v git 2>/dev/null) || return 1
   [ "$OS" = Darwin ] || return 0
   case "$resolved" in
     */usr/bin/git)
       have xcode-select || return 1
-      xcode-select -p >/dev/null 2>&1 ;;
+      developer=$(xcode-select -p 2>/dev/null) || return 1
+      [ -n "$developer" ] && [ -x "$developer/usr/bin/git" ] ;;
     *) return 0 ;;
   esac
 }

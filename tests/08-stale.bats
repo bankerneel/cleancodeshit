@@ -100,6 +100,53 @@ load test_helper
   [ -d "$PROJECT_ROOT/node_modules" ]
 }
 
+@test "stale scan on macOS skips the git shim when the selected tools folder was removed" {
+  # Deleting /Library/Developer/CommandLineTools by hand leaves xcode-select
+  # pointing at the missing folder, and the shim would prompt again.
+  make_project demo
+  fixture "$PROJECT_ROOT/.git/index"
+  mkdir -p -- "$CASE_ROOT/usr/bin"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'printf "%s\n" invoked >> "${CCS_FAKE_GIT_MARKER:-/dev/null}"' \
+    'exit 99' > "$CASE_ROOT/usr/bin/git"
+  chmod +x "$CASE_ROOT/usr/bin/git"
+  export CCS_FAKE_UNAME=Darwin CCS_FAKE_XCODE_SELECT=ok
+  export CCS_FAKE_XCODE_DIR="$CASE_ROOT/removed-tools"
+  export CCS_FAKE_GIT_MARKER="$CASE_ROOT/git-invoked"
+  export PATH="$CASE_ROOT/usr/bin:$PATH"
+  run ccs --list --in "$HOME/work"
+  [ "$status" -eq 0 ]
+  [ ! -e "$CCS_FAKE_GIT_MARKER" ]
+  lacks 'demo/node_modules'
+}
+
+@test "stale scan on macOS uses the system git when the developer tools are present" {
+  make_project demo
+  fixture "$PROJECT_ROOT/.git/index"
+  mkdir -p -- "$CASE_ROOT/usr/bin" "$CASE_ROOT/tools/usr/bin"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    'printf "%s\n" invoked >> "${CCS_FAKE_GIT_MARKER:-/dev/null}"' \
+    'for arg in "$@"; do' \
+    '  case "$arg" in' \
+    '    ls-files) exit 0 ;;' \
+    '    check-ignore) exit 0 ;;' \
+    '  esac' \
+    'done' \
+    'exit 99' > "$CASE_ROOT/usr/bin/git"
+  chmod +x "$CASE_ROOT/usr/bin/git"
+  cp -- "$CASE_ROOT/usr/bin/git" "$CASE_ROOT/tools/usr/bin/git"
+  export CCS_FAKE_UNAME=Darwin CCS_FAKE_XCODE_SELECT=ok
+  export CCS_FAKE_XCODE_DIR="$CASE_ROOT/tools"
+  export CCS_FAKE_GIT_MARKER="$CASE_ROOT/git-invoked"
+  export PATH="$CASE_ROOT/usr/bin:$PATH"
+  run ccs --list --in "$HOME/work"
+  [ "$status" -eq 0 ]
+  [ -e "$CCS_FAKE_GIT_MARKER" ]
+  has 'demo/node_modules'
+}
+
 @test "stale scan on macOS still uses a Homebrew git from PATH" {
   make_project demo
   fixture "$PROJECT_ROOT/.git/index"

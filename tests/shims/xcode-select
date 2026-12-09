@@ -3,7 +3,7 @@
 . "$(dirname -- "$0")/_log.sh"
 ccs_shim_log xcode-select "$@"
 if [ "${CCS_FAKE_XCODE_SELECT:-fail}" = ok ]; then
-  printf '%s\n' '/Library/Developer/CommandLineTools'
+  printf '%s\n' "${CCS_FAKE_XCODE_DIR:-/Library/Developer/CommandLineTools}"
   exit 0
 fi
 exit 1
