@@ -255,6 +255,165 @@ mod unix_policy {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_acl {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use rustix::fs::{XattrFlags, setxattr};
+
+    use crate::process::tests::temp_dir;
+
+    use super::super::acl_linux::problem_in;
+    use super::super::{check_directory, check_executable};
+
+    const ME: u32 = 1000;
+    const MY_GROUP: Option<u32> = Some(1000);
+    const NO_ID: u32 = u32::MAX;
+    const USER_OBJ: u16 = 0x01;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const GROUP: u16 = 0x08;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+
+    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut out = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&perm.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn named_entries_for_others_that_grant_write_are_refused_with_the_mask_applied() {
+        // A named user other than the invoking one, with write and a mask
+        // that lets it through.
+        let value = acl(&[
+            (USER_OBJ, 7, NO_ID),
+            (USER, 6, 4242),
+            (GROUP_OBJ, 5, NO_ID),
+            (MASK, 7, NO_ID),
+            (OTHER, 0, NO_ID),
+        ]);
+        assert!(problem_in(&value, ME, MY_GROUP).is_some());
+        // The same entry with a read-only mask grants nothing.
+        let masked = acl(&[
+            (USER_OBJ, 7, NO_ID),
+            (USER, 6, 4242),
+            (GROUP_OBJ, 5, NO_ID),
+            (MASK, 5, NO_ID),
+            (OTHER, 0, NO_ID),
+        ]);
+        assert_eq!(problem_in(&masked, ME, MY_GROUP), None);
+        // Read-only entries are fine.
+        let read_only = acl(&[
+            (USER_OBJ, 7, NO_ID),
+            (USER, 4, 4242),
+            (GROUP_OBJ, 5, NO_ID),
+            (MASK, 7, NO_ID),
+            (OTHER, 0, NO_ID),
+        ]);
+        assert_eq!(problem_in(&read_only, ME, MY_GROUP), None);
+        // The invoking user and root may hold write.
+        for id in [ME, 0] {
+            let own = acl(&[
+                (USER_OBJ, 7, NO_ID),
+                (USER, 7, id),
+                (GROUP_OBJ, 5, NO_ID),
+                (MASK, 7, NO_ID),
+                (OTHER, 0, NO_ID),
+            ]);
+            assert_eq!(problem_in(&own, ME, MY_GROUP), None, "uid {id}");
+        }
+        // A named group is refused unless it is the user's private group.
+        let group = |gid| {
+            acl(&[
+                (USER_OBJ, 7, NO_ID),
+                (GROUP_OBJ, 5, NO_ID),
+                (GROUP, 7, gid),
+                (MASK, 7, NO_ID),
+                (OTHER, 0, NO_ID),
+            ])
+        };
+        assert!(problem_in(&group(27), ME, MY_GROUP).is_some());
+        assert_eq!(problem_in(&group(1000), ME, MY_GROUP), None);
+        assert!(problem_in(&group(1000), ME, None).is_some());
+        // A value that cannot be parsed is refused, never skipped.
+        assert!(problem_in(&[], ME, MY_GROUP).is_some());
+        assert!(problem_in(&[2, 0, 0, 0, 1, 2, 3], ME, MY_GROUP).is_some());
+        assert!(problem_in(&[1, 0, 0, 0], ME, MY_GROUP).is_some());
+    }
+
+    fn make_dir(parent: &Path, name: &str, mode: u32) -> PathBuf {
+        let path = parent.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    /// Writes an access ACL that names `other` with `perm` and a full mask,
+    /// or returns false when the file system keeps no ACLs.
+    fn set_named_user(path: &Path, other: u32, perm: u16) -> bool {
+        let value = acl(&[
+            (USER_OBJ, 7, NO_ID),
+            (USER, perm, other),
+            (GROUP_OBJ, 5, NO_ID),
+            (MASK, 7, NO_ID),
+            (OTHER, 5, NO_ID),
+        ]);
+        setxattr(path, "system.posix_acl_access", &value, XattrFlags::empty()).is_ok()
+    }
+
+    #[test]
+    fn a_named_user_with_write_on_a_folder_or_the_program_makes_it_untrusted() {
+        let root = temp_dir();
+        let bin = make_dir(root.path(), "bin", 0o755);
+        let exe = bin.join("tool");
+        fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        check_executable(&exe).unwrap();
+
+        // Read-only for another account changes nothing.
+        if !set_named_user(&bin, 54321, 5) {
+            return; // this file system keeps no POSIX ACLs
+        }
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+
+        // Write for another account on the folder: the folder and the program
+        // reached through it are refused, the mode now shows the mask.
+        assert!(set_named_user(&bin, 54321, 6));
+        let reason = check_directory(&bin).unwrap_err();
+        assert!(reason.contains("access list"), "{reason}");
+        let reason = check_executable(&exe).unwrap_err();
+        assert!(reason.contains("access list"), "{reason}");
+        assert!(set_named_user(&bin, 54321, 5));
+        check_executable(&exe).unwrap();
+
+        // The same on the program file itself.
+        assert!(set_named_user(&exe, 54321, 6));
+        let reason = check_executable(&exe).unwrap_err();
+        assert!(reason.contains("access list"), "{reason}");
+    }
+
+    #[test]
+    fn the_private_group_exception_does_not_hide_a_named_user() {
+        // With an ACL the group bits are the mask. A mask of rwx for a named
+        // user must not be read as "the private group may write".
+        let root = temp_dir();
+        let bin = make_dir(root.path(), "bin", 0o775);
+        if !set_named_user(&bin, 54321, 6) {
+            return;
+        }
+        let reason = check_directory(&bin).unwrap_err();
+        assert!(reason.contains("access list"), "{reason}");
+    }
+}
+
 #[cfg(windows)]
 mod windows_policy {
     use std::fs;

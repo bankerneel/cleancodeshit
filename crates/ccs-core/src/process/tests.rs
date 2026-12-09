@@ -1437,6 +1437,54 @@ fn an_extended_acl_on_a_scratch_folder_or_an_ancestor_is_refused() {
     let _ = home;
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_posix_acl_on_a_scratch_folder_or_an_ancestor_is_refused() {
+    // USER_OBJ rwx, named user 54321 rw, GROUP_OBJ r-x, MASK rwx, OTHER ---.
+    let mut value = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01u16, 7u16, u32::MAX),
+        (0x02, 6, 54321),
+        (0x04, 5, u32::MAX),
+        (0x10, 7, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        value.extend_from_slice(&tag.to_le_bytes());
+        value.extend_from_slice(&perm.to_le_bytes());
+        value.extend_from_slice(&id.to_le_bytes());
+    }
+    let add = |path: &Path| {
+        rustix::fs::setxattr(
+            path,
+            "system.posix_acl_access",
+            &value,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .is_ok()
+    };
+    let dir = temp_dir();
+    let base = scratch_in(&dir);
+    drop(PrivateDir::create(&base).unwrap());
+    if !add(&base.path()) {
+        return; // this file system keeps no POSIX ACLs
+    }
+    let error = PrivateDir::create(&base)
+        .err()
+        .expect("an ACL on the base is refused");
+    assert!(error.to_string().contains("access list"), "{error}");
+
+    // On the home above it.
+    let fresh = dir.path().join("second-home");
+    fs::create_dir(&fresh).unwrap();
+    assert!(add(&fresh));
+    let error = PrivateDir::create(&ScratchBase::for_home(plain(
+        &fs::canonicalize(&fresh).unwrap(),
+    )))
+    .err()
+    .expect("an ACL on the home is refused");
+    assert!(error.to_string().contains("access list"), "{error}");
+}
+
 #[cfg(windows)]
 #[test]
 fn a_windows_base_that_inherits_its_access_list_is_refused() {

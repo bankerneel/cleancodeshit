@@ -177,6 +177,12 @@ impl Walk {
             if let Some(problem) = super::acl_macos::path_problem(folder, self.who.uid) {
                 return Err(format!("a folder above the program: {problem}"));
             }
+            #[cfg(target_os = "linux")]
+            if let Some(problem) =
+                super::acl_linux::path_problem(folder, self.who.uid, self.who.private_gid)
+            {
+                return Err(format!("a folder above the program {problem}"));
+            }
         }
         Ok(())
     }
@@ -240,7 +246,14 @@ pub(super) fn check_executable(path: &Path) -> Result<(), String> {
         return Err(format!("the program file: {problem}"));
     }
     #[cfg(target_os = "linux")]
-    check_capabilities(&canonical)?;
+    {
+        if let Some(problem) =
+            super::acl_linux::path_problem(&canonical, walk.who.uid, walk.who.private_gid)
+        {
+            return Err(format!("the program file {problem}"));
+        }
+        check_capabilities(&canonical)?;
+    }
 
     // The path as written: a link in it, or a folder it passes through, can
     // be as dangerous as the resolved file.

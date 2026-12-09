@@ -60,6 +60,8 @@
 
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+mod acl_linux;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod acl_macos;
@@ -99,19 +101,19 @@ pub(crate) fn ancestor_problem(owner: u32, gid: u32, mode: u32) -> Option<&'stat
     unix::ancestor_problem(owner, gid, mode)
 }
 
-/// The macOS extended-ACL problem of an opened folder, if any. Linux has no
-/// equivalent here: POSIX ACL entries show up in the group bits, which the
-/// mode checks already refuse.
+/// The access-list problem of an opened folder, if any: the extended ACL on
+/// macOS, the POSIX ACL on Linux. The group bits of a mode do not show who an
+/// ACL names, so the private-group exception cannot rest on the mode alone.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn fd_acl_problem(fd: std::os::fd::BorrowedFd<'_>) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
     {
         acl_macos::fd_problem(fd, rustix::process::geteuid().as_raw())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = fd;
-        None
+        let who = unix::account();
+        acl_linux::fd_problem(fd, who.uid, who.private_gid)
     }
 }
 
