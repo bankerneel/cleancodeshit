@@ -1605,24 +1605,22 @@ fn check_script_chain(
     search: &SearchPath,
     depth: usize,
 ) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
     if depth > MAX_INTERPRETER_DEPTH {
         return Err(format!("{program} starts too many nested interpreters"));
     }
-    let Some(line) = read_shebang(script) else {
-        return Ok(());
-    };
-    let (interpreter, rest) = line
-        .split_once(char::is_whitespace)
-        .map_or((line.as_str(), ""), |(first, rest)| (first, rest.trim()));
-    if interpreter.is_empty() {
-        return Ok(());
-    }
-    let interpreter = Path::new(interpreter);
-    if !interpreter.is_absolute() {
-        return Err(format!("{program} starts a relative interpreter"));
-    }
-    let is_env = interpreter.file_name().is_some_and(|name| name == "env");
-    if is_env && interpreter != Path::new("/usr/bin/env") && interpreter != Path::new("/bin/env") {
+    // A file that cannot be read is not a native program: the tool is refused.
+    let head = read_program_head(script)
+        .map_err(|_| format!("{program} cannot be read to check how it starts"))?;
+    let (interpreter, arg) =
+        match parse_shebang(&head).map_err(|why| format!("{program} was refused: {why}"))? {
+            Shebang::Native => return Ok(()),
+            Shebang::Script { interpreter, arg } => (interpreter, arg),
+        };
+    let interpreter = Path::new(std::ffi::OsStr::from_bytes(interpreter));
+    let is_env = interpreter == Path::new("/usr/bin/env") || interpreter == Path::new("/bin/env");
+    if !is_env && interpreter.file_name().is_some_and(|name| name == "env") {
         return Err(format!(
             "{program} uses an env interpreter at a path other than /usr/bin/env or /bin/env"
         ));
@@ -1631,7 +1629,7 @@ fn check_script_chain(
     trust::check_executable(interpreter).map_err(refused)?;
     let mut executed = interpreter.to_path_buf();
     if is_env {
-        let name = env_shebang_name(rest).map_err(|why| {
+        let name = env_shebang_name(arg).map_err(|why| {
             format!("{program} uses an env shebang that is not supported ({why})")
         })?;
         executed = search
@@ -1647,15 +1645,19 @@ fn check_script_chain(
 }
 
 /// The one bare command name of an `env` shebang, or why the form is refused.
-/// Only `NAME` is accepted: no options (`-S`, `-i`, `-u`, `--`), no `VAR=value`
-/// assignments, no path, no second word.
+/// The kernel hands everything after the interpreter to it as one argument, so
+/// only `NAME` is accepted: no options (`-S`, `-i`, `-u`, `--`), no `VAR=value`
+/// assignments, no path, and nothing that the kernel would pass as a single
+/// argument containing a space or tab.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn env_shebang_name(rest: &str) -> Result<&str, &'static str> {
-    let mut words = rest.split_whitespace();
-    let Some(name) = words.next() else {
+fn env_shebang_name(arg: Option<&[u8]>) -> Result<&str, &'static str> {
+    let Some(arg) = arg else {
         return Err("no command is named");
     };
-    if words.next().is_some() {
+    let Ok(name) = std::str::from_utf8(arg) else {
+        return Err("the command name is not plain text");
+    };
+    if name.contains([' ', '\t']) {
         return Err("more than one word follows env");
     }
     if name.starts_with('-') {
@@ -1670,17 +1672,101 @@ fn env_shebang_name(rest: &str) -> Result<&str, &'static str> {
     Ok(name)
 }
 
-/// The first line of a script after `#!`, when the file starts with one.
+/// The most bytes of a file the kernel looks at to find a `#!` line: the
+/// whole line and its newline must fit in this many (a line of at most 255
+/// bytes on Linux, 511 on macOS).
+#[cfg(target_os = "linux")]
+const SHEBANG_BUF: usize = 256;
+#[cfg(target_os = "macos")]
+const SHEBANG_BUF: usize = 512;
+
+/// What the kernel does with the start of a program file.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn read_shebang(path: &Path) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum Shebang<'a> {
+    /// A native executable image (ELF or Mach-O): no interpreter.
+    Native,
+    /// A `#!` script: the interpreter path and the single optional argument,
+    /// as bytes, exactly as the kernel splits the line.
+    Script {
+        interpreter: &'a [u8],
+        arg: Option<&'a [u8]>,
+    },
+}
+
+/// The first bytes of a program file, at most [`SHEBANG_BUF`]. A read error
+/// is an error, never an empty head.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_program_head(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 
-    let mut head = [0u8; 256];
-    let read = fs::File::open(path).ok()?.read(&mut head).ok()?;
-    let head = &head[..read];
-    let rest = head.strip_prefix(b"#!")?;
-    let line = rest.split(|&b| b == b'\n').next()?;
-    Some(String::from_utf8_lossy(line).trim().to_owned())
+    let mut head = Vec::with_capacity(SHEBANG_BUF);
+    fs::File::open(path)?
+        .take(SHEBANG_BUF as u64)
+        .read_to_end(&mut head)?;
+    Ok(head)
+}
+
+/// Splits the start of a file the way the kernel's `#!` handler does, as
+/// bytes: no Unicode trimming, only an ASCII space or tab separates the
+/// interpreter from its argument and trims the line, the argument is the whole
+/// rest of the line as one string, and the line must end in a newline inside
+/// the kernel's buffer. Forms with more than one reading are refused: no end
+/// of line in the buffer, an empty or relative interpreter, control bytes
+/// (a carriage return included), and a file that is neither a `#!` script nor
+/// a native image (the C library would hand such a file to `/bin/sh`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn parse_shebang(head: &[u8]) -> Result<Shebang<'_>, &'static str> {
+    const NATIVE_MAGIC: [&[u8]; 7] = [
+        b"\x7fELF",
+        &[0xfe, 0xed, 0xfa, 0xce],
+        &[0xfe, 0xed, 0xfa, 0xcf],
+        &[0xce, 0xfa, 0xed, 0xfe],
+        &[0xcf, 0xfa, 0xed, 0xfe],
+        &[0xca, 0xfe, 0xba, 0xbe],
+        &[0xca, 0xfe, 0xba, 0xbf],
+    ];
+    let is_blank = |b: &u8| matches!(b, b' ' | b'\t');
+
+    let Some(rest) = head.strip_prefix(b"#!") else {
+        return if NATIVE_MAGIC.iter().any(|magic| head.starts_with(magic)) {
+            Ok(Shebang::Native)
+        } else {
+            Err("it is neither a native program nor a script that starts with #!")
+        };
+    };
+    let Some(end) = rest.iter().position(|&b| b == b'\n') else {
+        return Err("its #! line is too long or does not end");
+    };
+    let mut line = &rest[..end];
+    if line
+        .iter()
+        .any(|&b| (b < 0x20 && !is_blank(&b)) || b == 0x7f)
+    {
+        return Err("its #! line has a control character");
+    }
+    while let [head @ .., last] = line {
+        if is_blank(last) {
+            line = head;
+        } else {
+            break;
+        }
+    }
+    let skip_blanks = |s: &[u8]| -> usize { s.iter().take_while(|b| is_blank(b)).count() };
+    let line = &line[skip_blanks(line)..];
+    let interpreter_len = line.iter().take_while(|b| !is_blank(b)).count();
+    let (interpreter, tail) = line.split_at(interpreter_len);
+    if interpreter.is_empty() {
+        return Err("its #! line names no interpreter");
+    }
+    if interpreter.first() != Some(&b'/') {
+        return Err("it starts a relative interpreter");
+    }
+    let arg = &tail[skip_blanks(tail)..];
+    Ok(Shebang::Script {
+        interpreter,
+        arg: (!arg.is_empty()).then_some(arg),
+    })
 }
 
 #[cfg(windows)]

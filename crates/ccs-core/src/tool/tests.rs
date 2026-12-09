@@ -2380,6 +2380,151 @@ fn only_a_single_bare_name_env_shebang_is_accepted() {
 
 #[cfg(unix)]
 #[test]
+fn shebang_is_split_as_bytes_like_the_kernel() {
+    let script = |line: &[u8]| {
+        let mut file = line.to_vec();
+        file.extend_from_slice(b"\nexit 0\n");
+        file
+    };
+    let parse = |bytes: &[u8]| {
+        parse_shebang(&bytes[..bytes.len().min(SHEBANG_BUF)]).map(|s| match s {
+            Shebang::Native => (None, None),
+            Shebang::Script { interpreter, arg } => {
+                (Some(interpreter.to_vec()), arg.map(<[u8]>::to_vec))
+            }
+        })
+    };
+    // Space and tab separate and trim, the rest is one argument.
+    assert_eq!(
+        parse(&script(b"#!/bin/sh")),
+        Ok((Some(b"/bin/sh".to_vec()), None))
+    );
+    assert_eq!(
+        parse(&script(b"#! \t/usr/bin/env \t node \t")),
+        Ok((Some(b"/usr/bin/env".to_vec()), Some(b"node".to_vec())))
+    );
+    assert_eq!(
+        parse(&script(b"#!/bin/sh -e -x")),
+        Ok((Some(b"/bin/sh".to_vec()), Some(b"-e -x".to_vec())))
+    );
+    // Unicode white space is not white space to the kernel: a no-break space
+    // or an ideographic space is part of the interpreter's name.
+    assert_eq!(
+        parse(&script("#!/usr/bin/env\u{a0}node".as_bytes())),
+        Ok((Some("/usr/bin/env\u{a0}node".as_bytes().to_vec()), None))
+    );
+    assert_eq!(
+        parse(&script("#!/bin/sh\u{3000}x".as_bytes())),
+        Ok((Some("/bin/sh\u{3000}x".as_bytes().to_vec()), None))
+    );
+    // The longest line the kernel reads is one byte short of its buffer.
+    let longest = format!("#!/bin/{}", "a".repeat(SHEBANG_BUF - 1 - "#!/bin/".len()));
+    assert!(parse(&script(longest.as_bytes())).is_ok());
+    let too_long = format!("{longest}a");
+    assert!(parse(&script(too_long.as_bytes())).is_err());
+    // Native images have no interpreter.
+    assert_eq!(parse(b"\x7fELF\x02\x01\x01"), Ok((None, None)));
+    assert_eq!(parse(&[0xcf, 0xfa, 0xed, 0xfe, 0, 0]), Ok((None, None)));
+    // Ambiguous or unreadable forms are refused.
+    for (what, bytes) in [
+        ("a carriage return", script(b"#!/bin/sh\r")),
+        ("a NUL byte", script(b"#!/bin/sh\0x")),
+        ("an escape byte", script(b"#!/bin/sh \x1b[0m")),
+        ("an empty interpreter", script(b"#!")),
+        ("blanks only", script(b"#!  \t ")),
+        ("a relative interpreter", script(b"#!sh")),
+        ("no end of line", b"#!/bin/sh".to_vec()),
+        (
+            "a line longer than the kernel buffer",
+            script(format!("#!/bin/{}", "a".repeat(SHEBANG_BUF)).as_bytes()),
+        ),
+        ("no shebang and no native header", b"echo hi\n".to_vec()),
+        ("an empty file", Vec::new()),
+    ] {
+        assert!(parse(&bytes).is_err(), "{what} was accepted");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shebang_with_a_no_break_space_is_one_interpreter_name_and_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    setup.install_fake("node", &[]);
+    let script = setup.bin.join("npm");
+    // Read as text, this looks like `env node`. The kernel reads one long
+    // interpreter name, which does not exist.
+    fs::write(&script, "#!/usr/bin/env\u{a0}node\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let env = setup
+        .env()
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(reason.contains("interpreter"), "{reason}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_cannot_be_read_is_refused_not_treated_as_native() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if rustix::process::geteuid().is_root() {
+        return; // root reads anything
+    }
+    let setup = FakeToolSetup::new();
+    let script = setup.bin.join("npm");
+    fs::write(&script, "#!/usr/bin/env node\nexit 0\n").unwrap();
+    // Executable but not readable: the kernel could run it, the check cannot
+    // read how it starts.
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o111)).unwrap();
+    let env = setup
+        .env()
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(reason.contains("cannot be read"), "{reason}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_script_without_a_shebang_line_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let setup = FakeToolSetup::new();
+    let script = setup.bin.join("npm");
+    // `execvp` would run this through /bin/sh on ENOEXEC.
+    fs::write(&script, "echo hi\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let env = setup
+        .env()
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(reason.contains("neither a native program"), "{reason}");
+}
+
+#[cfg(unix)]
+#[test]
 fn interpreter_lookup_uses_the_same_search_path_as_the_child() {
     use std::os::unix::fs::PermissionsExt;
 
