@@ -51,7 +51,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_RoamingAppData,
-    KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+    KF_FLAG_DONT_UNEXPAND, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
 };
 use windows_sys::core::GUID;
 
@@ -270,6 +270,18 @@ pub(super) fn app_data_for_token(token: &OwnedHandle, roaming: bool) -> Result<O
     )
 }
 
+pub(super) fn app_data_unexpanded(token: Option<&OwnedHandle>, roaming: bool) -> Result<OsString> {
+    known_folder_with_flags(
+        if roaming {
+            &FOLDERID_RoamingAppData
+        } else {
+            &FOLDERID_LocalAppData
+        },
+        (KF_FLAG_DONT_UNEXPAND | KF_FLAG_DONT_VERIFY) as u32,
+        token.map_or(null_mut(), OwnedHandle::as_raw_handle),
+    )
+}
+
 pub(super) fn program_data() -> Result<OsString> {
     known_folder(&FOLDERID_ProgramData)
 }
@@ -279,11 +291,14 @@ fn known_folder(id: &GUID) -> Result<OsString> {
 }
 
 fn known_folder_for(id: &GUID, token: HANDLE) -> Result<OsString> {
+    known_folder_with_flags(id, KF_FLAG_DONT_VERIFY as u32, token)
+}
+
+fn known_folder_with_flags(id: &GUID, flags: u32, token: HANDLE) -> Result<OsString> {
     let mut buffer = null_mut();
     // SAFETY: buffer is a writable out-pointer for the token's known folder
     // (or current user when token is null). The allocation belongs to caller.
-    let status =
-        unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, token, &mut buffer) };
+    let status = unsafe { SHGetKnownFolderPath(id, flags, token, &mut buffer) };
     let path = if status < 0 {
         Err(io::Error::from_raw_os_error(status).into())
     } else if buffer.is_null() {

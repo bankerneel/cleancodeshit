@@ -108,10 +108,45 @@ fn helper_accepts_only_selected_default_catalog_actions() {
         ("npx", npx.as_slice()),
     ] {
         assert!(
-            validate_manifest(&manifest(vec![selected(id, path, EntryKind::File)]), &lad).is_ok(),
+            validate_manifest(
+                &manifest(vec![selected(id, path, EntryKind::File)]),
+                Some(&lad)
+            )
+            .is_ok(),
             "{id} should be accepted"
         );
     }
+
+    assert!(
+        validate_manifest(
+            &manifest(vec![selected("bun", &bun, EntryKind::File)]),
+            None
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_manifest(
+            &manifest(vec![selected("playwright", &playwright, EntryKind::File)]),
+            None
+        )
+        .is_err()
+    );
+    assert_eq!(
+        unexpanded_profile_components(OsStr::new(r"%USERPROFILE%\AppData\Local")),
+        Some(vec!["AppData".to_owned(), "Local".to_owned()])
+    );
+    assert_eq!(
+        unexpanded_profile_components(OsStr::new(r"%userprofile%/AppData/Local")),
+        Some(vec!["AppData".to_owned(), "Local".to_owned()])
+    );
+    assert_eq!(
+        unexpanded_profile_components(OsStr::new(r"%USERPROFILE%\..\Escape")),
+        None
+    );
+    assert_eq!(
+        unexpanded_profile_components(OsStr::new(r"D:\RedirectedLocal")),
+        None
+    );
 
     for (id, path) in [
         ("npm", bun.as_slice()),
@@ -128,7 +163,11 @@ fn helper_accepts_only_selected_default_catalog_actions() {
         ),
     ] {
         assert!(
-            validate_manifest(&manifest(vec![selected(id, path, EntryKind::File)]), &lad).is_err(),
+            validate_manifest(
+                &manifest(vec![selected(id, path, EntryKind::File)]),
+                Some(&lad)
+            )
+            .is_err(),
             "{id} {path:?} should be refused"
         );
     }
@@ -139,13 +178,13 @@ fn helper_accepts_only_selected_default_catalog_actions() {
         assert!(
             validate_manifest(
                 &manifest(vec![selected("cargo", &path, EntryKind::File)]),
-                &lad
+                Some(&lad)
             )
             .is_err()
         );
     }
     let dup = selected("bun", &bun, EntryKind::File);
-    assert!(validate_manifest(&manifest(vec![dup.clone(), dup]), &lad).is_err());
+    assert!(validate_manifest(&manifest(vec![dup.clone(), dup]), Some(&lad)).is_err());
 }
 
 #[test]
@@ -159,7 +198,7 @@ fn helper_refuses_every_disk_image_extension_the_handle_layer_refuses() {
             let path = [".bun", "install", "cache", leaf.as_str()];
             let request = manifest(vec![selected("bun", &path, EntryKind::File)]);
             assert!(
-                validate_manifest(&request, &lad).is_err(),
+                validate_manifest(&request, Some(&lad)).is_err(),
                 "{leaf} must be outside elevated deletion scope"
             );
         }
@@ -168,7 +207,7 @@ fn helper_refuses_every_disk_image_extension_the_handle_layer_refuses() {
     assert!(
         validate_manifest(
             &manifest(vec![selected("bun", &plain, EntryKind::File)]),
-            &lad
+            Some(&lad)
         )
         .is_ok()
     );
@@ -814,8 +853,8 @@ fn hosted_client() {
         }
         _ => panic!("unknown fixture operation: {operation}"),
     }
-    let lad = local_app_data_components(&home, None).unwrap();
-    let _ = validate_manifest(&request, &lad);
+    let lad = local_app_data_components(&home, None);
+    let _ = validate_manifest(&request, lad.as_deref());
     let _ = preflight(&home, &request, false);
     drop((cache, install, bun, home));
     let mut bytes = serde_json::to_vec(&request).unwrap();

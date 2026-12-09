@@ -163,7 +163,7 @@ struct Request {
 fn build_request(targets: Vec<SelectedEntry>, consent: Consent) -> HelperResult<Request> {
     let principal = transport::current_principal()?;
     let home = WindowsHome::open_current()?;
-    let local_app_data = local_app_data_components(&home, None)?;
+    let local_app_data = local_app_data_components(&home, None);
     let entries: Vec<_> = targets
         .iter()
         .map(|target| (target.item_id.clone(), target.components.clone()))
@@ -175,7 +175,7 @@ fn build_request(targets: Vec<SelectedEntry>, consent: Consent) -> HelperResult<
         consent,
         targets,
     };
-    validate_manifest(&manifest, &local_app_data)?;
+    validate_manifest(&manifest, local_app_data.as_deref())?;
     preflight(&home, &manifest, false)?;
     let bytes = serde_json::to_vec(&manifest).map_err(HelperError::Manifest)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
@@ -237,8 +237,8 @@ fn admit(
         ));
     }
     let home = WindowsHome::pin_elevated(principal.profile.as_os_str().into())?;
-    let local_app_data = local_app_data_components(&home, Some(&principal.token))?;
-    validate_manifest(&manifest, &local_app_data)?;
+    let local_app_data = local_app_data_components(&home, Some(&principal.token));
+    validate_manifest(&manifest, local_app_data.as_deref())?;
     manifest.consent.check(now, &manifest.targets)?;
     preflight(&home, &manifest, true)?;
     let lock = home
@@ -338,7 +338,7 @@ fn preflight(home: &WindowsHome, manifest: &Manifest, strict_open: bool) -> Help
     Ok(())
 }
 
-fn validate_manifest(manifest: &Manifest, local_app_data: &[String]) -> HelperResult<()> {
+fn validate_manifest(manifest: &Manifest, local_app_data: Option<&[String]>) -> HelperResult<()> {
     if manifest.version != MANIFEST_VERSION || !(1..=MAX_TARGETS).contains(&manifest.targets.len())
     {
         return Err(HelperError::Refused(
@@ -381,9 +381,17 @@ fn validate_manifest(manifest: &Manifest, local_app_data: &[String]) -> HelperRe
             let mut prefix: Vec<String> = match root.root {
                 RootKey::Home => Vec::new(),
                 RootKey::DataHome => vec![".local".to_owned(), "share".to_owned()],
-                RootKey::LocalAppData => local_app_data.to_vec(),
+                RootKey::LocalAppData => {
+                    let Some(lad) = local_app_data else {
+                        return false;
+                    };
+                    lad.to_vec()
+                }
                 RootKey::NpmCache => {
-                    let mut p = local_app_data.to_vec();
+                    let Some(lad) = local_app_data else {
+                        return false;
+                    };
+                    let mut p = lad.to_vec();
                     p.push("npm-cache".to_owned());
                     p
                 }
@@ -430,25 +438,51 @@ fn validate_manifest(manifest: &Manifest, local_app_data: &[String]) -> HelperRe
     Ok(())
 }
 
-fn local_app_data_components(
-    home: &WindowsHome,
-    token: Option<&OwnedHandle>,
-) -> super::Result<Vec<String>> {
-    let relative = match token {
-        Some(client) => home.app_data_for_token(client, false)?,
-        None => home.app_data(false)?,
-    };
+fn unexpanded_profile_components(raw: &OsStr) -> Option<Vec<String>> {
+    let text = raw.to_str()?;
+    let prefix = "%USERPROFILE%";
+    if text.len() <= prefix.len() || !text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = &text[prefix.len()..];
+    let suffix = rest.strip_prefix('\\').or_else(|| rest.strip_prefix('/'))?;
+    normal_path_components(Path::new(suffix))
+}
+
+fn normal_path_components(relative: &Path) -> Option<Vec<String>> {
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
     let mut parts = Vec::new();
     for component in relative.components() {
         let Component::Normal(segment) = component else {
-            return Err(FsError::InvalidProfile);
+            return None;
         };
-        let Some(text) = segment.to_str() else {
-            return Err(FsError::InvalidProfile);
-        };
-        parts.push(text.to_owned());
+        parts.push(segment.to_str()?.to_owned());
     }
-    Ok(parts)
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn local_app_data_components(
+    home: &WindowsHome,
+    token: Option<&OwnedHandle>,
+) -> Option<Vec<String>> {
+    let resolved = match token {
+        Some(client) => home.app_data_for_token(client, false),
+        None => home.app_data(false),
+    };
+    if let Some(parts) = resolved
+        .ok()
+        .and_then(|relative| normal_path_components(&relative))
+    {
+        return Some(parts);
+    }
+    // In cross-user elevation (or non-interactive child environments) Windows
+    // may expand %USERPROFILE% against the caller process instead of the
+    // token's profile; accept the unexpanded folder only when anchored to
+    // %USERPROFILE%.
+    let unexpanded = super::sys::app_data_unexpanded(token, false).ok()?;
+    unexpanded_profile_components(&unexpanded)
 }
 
 fn verified_parent(

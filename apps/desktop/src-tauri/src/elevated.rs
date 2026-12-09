@@ -54,6 +54,7 @@ pub(crate) struct RetryElevatedRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum RetryEntryStatus {
     Removed,
     Refused,
@@ -76,6 +77,7 @@ pub(crate) struct RetryEntryOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum RetryOutcomeKind {
     Complete,
     Partial,
@@ -99,6 +101,7 @@ pub(crate) struct RetryElevatedReport {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum ElevatedError {
     Unsupported,
     NotAvailable,
