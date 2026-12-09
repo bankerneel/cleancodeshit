@@ -103,13 +103,11 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
-    #[allow(dead_code)]
     pub(crate) const fn device(self) -> u64 {
         self.device
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) const fn test_value(inode: u64) -> Self {
         Self { device: 1, inode }
     }
@@ -165,7 +163,6 @@ pub fn volume_space() -> Result<crate::volume::VolumeSpace> {
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 static ACTIVE_HOME_LOCKS: Mutex<Option<HashSet<FileIdentity>>> = Mutex::new(None);
 
 pub struct UnixHome {
@@ -191,7 +188,6 @@ impl UnixHome {
         &self.path
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn uid(&self) -> u32 {
         getuid().as_raw()
     }
@@ -202,7 +198,6 @@ impl UnixHome {
 
     /// Take the exclusive cleanup lock for this home without waiting.
     /// Contends both within the current process and across processes via `flock`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lock_cleanup(&self) -> Result<CleanLock> {
         let identity = self.root.identity();
         {
@@ -266,7 +261,6 @@ impl UnixHome {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 struct LockEntryGuard(Option<FileIdentity>);
 
 impl Drop for LockEntryGuard {
@@ -280,7 +274,6 @@ impl Drop for LockEntryGuard {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct CleanLock {
     _entry: LockEntryGuard,
     _fd: OwnedFd,
@@ -361,7 +354,6 @@ impl PinnedDirectory {
 }
 
 /// What one verified removal released.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Removed {
     /// Allocated bytes freed when this was the file's last link (`st_nlink == 1`),
@@ -371,7 +363,6 @@ pub(crate) struct Removed {
 }
 
 /// A directory opened for removal.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Opened {
     pub directory: Directory,
 }
@@ -386,7 +377,6 @@ impl Directory {
         self.pinned.identity
     }
 
-    #[allow(dead_code)]
     pub(crate) fn with_cancel(mut self, cancel: &CancellationToken) -> Self {
         self.cancel = Some(cancel.clone());
         self
@@ -415,7 +405,6 @@ impl Directory {
     }
 
     /// Inspect one component including its birth time when available.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn describe(&self, name: &OsStr) -> Result<EntryMetadata> {
         let name = component(name)?;
         ensure_standard_user()?;
@@ -463,7 +452,6 @@ impl Directory {
 
     /// Remove one verified regular file relative to this pinned directory.
     /// `stop` is checked immediately before `unlinkat`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn remove_file(
         &self,
         name: &OsStr,
@@ -514,7 +502,6 @@ impl Directory {
     }
 
     /// Open a verified child directory for listing and eventual removal.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn open_removable(&self, name: &OsStr, expected: EntryMetadata) -> Result<Opened> {
         if expected.kind != EntryKind::Directory {
             return Err(FsError::Changed);
@@ -550,7 +537,6 @@ impl Directory {
 
     /// Remove this emptied directory relative to its pinned parent.
     /// Refuses the home directory itself, protected directories, or changes.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn remove_self(self, stop: &dyn Fn() -> bool) -> Result<Removed> {
         ensure_standard_user()?;
         let Some(parent) = self.pinned.parent.as_ref() else {
@@ -638,7 +624,6 @@ impl Entries<'_> {
     /// How many entries this enumeration skipped on purpose (`.git`, disk
     /// images, symlinks, special files and mount points). `.` and `..` and
     /// entries that vanished mid-scan are never counted.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn skipped(&self) -> u64 {
         self.skipped
     }
@@ -703,12 +688,10 @@ impl Entries<'_> {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn open_removable_dir(&self, entry: &DirectoryEntry) -> Result<Opened> {
         self.directory.open_removable(&entry.name, entry.metadata)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn remove_file(
         &self,
         entry: &DirectoryEntry,
@@ -748,7 +731,6 @@ fn changed_if_missing(error: FsError) -> FsError {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
 fn link_count(stat: &fs::Stat) -> u64 {
     u64::from(stat.st_nlink)
@@ -766,7 +748,7 @@ fn metadata_device(stat: &fs::Stat) -> u64 {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(target_os = "macos")]
 fn metadata_identity(stat: &fs::Stat) -> FileIdentity {
     FileIdentity {
         device: metadata_device(stat),

@@ -4,7 +4,7 @@ use std::os::unix::fs::symlink;
 use super::*;
 use crate::Catalog;
 use crate::run::{Event, Operation, ScanRequest, complete_run};
-use crate::scan::{candidates, scan_candidates};
+use crate::scan::candidates;
 
 fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
     let space = tempfile::tempdir().unwrap();
@@ -14,6 +14,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
         home: UnixHome::open(&home).unwrap(),
         platform: Platform::Linux,
         workers: 2,
+        hermetic: true,
     };
     (space, home, backend)
 }
@@ -40,7 +41,14 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
     let candidates = candidates(&catalog, Platform::Linux);
     let probe = |id: &str, configured: fn(&str) -> bool| {
         let item = candidates.iter().find(|item| item.info.id == id).unwrap();
-        backend.probe_with(item, &CancellationToken::default(), &mut |_| {}, configured)
+        let direct = item.direct_deletion(Platform::Linux);
+        backend.probe_with(
+            item,
+            direct,
+            &CancellationToken::default(),
+            &mut |_| {},
+            configured,
+        )
     };
     let bun = probe("bun", |_| false);
     assert_eq!(bun.status, ItemStatus::Complete);
@@ -48,15 +56,18 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
         bun.detail.as_deref(),
         Some("2 protected or skipped entries are not counted and stay in place")
     );
+    assert!(bun.evidence.is_some());
     assert_eq!(bun.totals.entries, 1);
     assert_eq!(bun.totals.logical_bytes, 1024 * 1024);
     assert!(bun.totals.allocated_bytes.unwrap() < bun.totals.logical_bytes);
     let codex = probe("codex_logs", |_| false);
     assert_eq!(codex.status, ItemStatus::Incomplete);
+    assert!(codex.evidence.is_none());
     assert_eq!(codex.totals.entries, 0);
     assert_eq!(probe("cargo", |_| false).status, ItemStatus::Missing);
     let pip = probe("pip", |_| false);
     assert_eq!(pip.status, ItemStatus::Complete);
+    assert!(pip.evidence.is_none());
     assert_eq!(pip.totals.logical_bytes, 5);
     assert_eq!(
         probe("pip", |name| name == "XDG_CACHE_HOME").status,
@@ -127,9 +138,10 @@ fn cancellation_during_fake_home_scan_emits_one_terminal_event() {
         }
         events.push(event);
     };
-    let result = scan_candidates(&request, items, &mut sink, &cancel, |item, progress| {
-        backend.probe_with(item, &cancel, progress, |_| false)
-    });
+    let result = crate::scan::collect(&request, items, &mut sink, &cancel, |item, progress| {
+        backend.probe_with(item, false, &cancel, progress, |_| false)
+    })
+    .map(|collected| crate::run::ScanSnapshot::new(request.run_id.clone(), collected.items));
     assert_eq!(
         complete_run(request.run_id, Operation::Scan, &mut sink, result).unwrap_err(),
         RunError::Cancelled

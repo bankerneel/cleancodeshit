@@ -1,16 +1,23 @@
+use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::{Candidate, Probe};
+use crate::live::unix::{Evidence, ItemEvidence, RootBinding};
+use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::{Platform, RootKey};
 
-pub(super) struct Backend {
+pub(crate) struct Backend {
     home: UnixHome,
     platform: Platform,
     workers: usize,
+    /// Fixtures ignore ambient tool overrides so results do not depend on the
+    /// machine running them. Production builds have no such switch.
+    #[cfg(test)]
+    hermetic: bool,
 }
 
 impl Backend {
@@ -23,23 +30,59 @@ impl Backend {
             home,
             platform,
             workers,
+            #[cfg(test)]
+            hermetic: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        path: &Path,
+        platform: Platform,
+        workers: usize,
+    ) -> Result<Self, FsError> {
+        Ok(Self {
+            home: UnixHome::open(path)?,
+            platform,
+            workers,
+            hermetic: true,
+        })
+    }
+
+    /// Bind the scan to the user, home and verified direct-deletion roots.
+    pub(super) fn seal(&self, items: HashMap<String, ItemEvidence>) -> Result<Evidence, RunError> {
+        Ok(Evidence::new(
+            self.home.uid(),
+            self.home.path().to_path_buf(),
+            self.home.root().identity(),
+            items,
+        ))
     }
 
     pub(super) fn probe(
         &self,
         candidate: &Candidate<'_>,
+        direct: bool,
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
-        self.probe_with(candidate, cancel, progress, |name| {
-            std::env::var_os(name).is_some_and(|value| !value.is_empty())
+        self.probe_with(candidate, direct, cancel, progress, |name| {
+            self.configured(name)
         })
+    }
+
+    fn configured(&self, name: &str) -> bool {
+        #[cfg(test)]
+        if self.hermetic {
+            return false;
+        }
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
     }
 
     fn probe_with(
         &self,
         candidate: &Candidate<'_>,
+        direct: bool,
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
         configured: impl Fn(&str) -> bool,
@@ -50,20 +93,27 @@ impl Backend {
         };
         let mut report = Report::default();
         let mut found = false;
+        let mut bindings = Vec::new();
         for path in paths {
             if cancel.is_cancelled() {
                 break;
             }
             match resolve(self.home.root(), &path) {
-                Ok(dir) => {
+                Ok((target, binding)) => {
                     found = true;
-                    let walked = walker::walk(dir, self.workers, cancel, |current| {
-                        progress(walker::sum(report.totals, current));
-                    });
-                    report.add(walked.totals);
-                    report.skip(walked.skipped);
-                    if let Some(problem) = walked.problem {
-                        report.note(problem);
+                    bindings.push(binding);
+                    match target {
+                        Target::Directory(dir) => {
+                            let walked = walker::walk(dir, self.workers, cancel, |current| {
+                                progress(walker::sum(report.totals, current));
+                            });
+                            report.add(walked.totals);
+                            report.skip(walked.skipped);
+                            if let Some(problem) = walked.problem {
+                                report.note(problem);
+                            }
+                        }
+                        Target::File(totals) => report.add(totals),
                     }
                 }
                 Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
@@ -78,6 +128,9 @@ impl Backend {
         } else {
             ItemStatus::Missing
         };
+        let evidence = (direct && status == ItemStatus::Complete)
+            .then(|| ItemEvidence::new(bindings))
+            .flatten();
         let detail = report.problem.or_else(|| {
             (status == ItemStatus::Complete)
                 .then(|| skipped_note(report.skipped))
@@ -87,7 +140,18 @@ impl Backend {
             totals: report.totals,
             status,
             detail,
+            evidence,
         }
+    }
+}
+
+fn skipped_note(count: u64) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 protected or skipped entry is not counted and stays in place".to_owned()),
+        count => Some(format!(
+            "{count} protected or skipped entries are not counted and stay in place"
+        )),
     }
 }
 
@@ -162,20 +226,69 @@ fn paths(
 fn is_literal_leaf(path: &str) -> bool {
     path.split('/').all(|name| {
         !matches!(name, "" | "." | "..")
-            && !name.eq_ignore_ascii_case(".git")
+            && !is_git_bytes(name.as_bytes())
+            && !is_unix_disk_image(name.as_bytes())
             && !name.contains(['\0', '*', '?', '[', ']', '<', '>'])
     })
 }
 
-fn resolve(root: &Directory, path: &Path) -> Result<Directory, FsError> {
-    let mut opened = None;
-    for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
+enum Target {
+    Directory(Directory),
+    File(Totals),
+}
+
+/// Open every component below home without following symlinks and record each
+/// component's identity and birth time (where supported).
+fn resolve(root: &Directory, path: &Path) -> Result<(Target, Option<RootBinding>), FsError> {
+    let mut components = path.components();
+    let Some(Component::Normal(leaf)) = components.next_back() else {
+        return Err(FsError::InvalidName);
+    };
+    let mut names = Vec::new();
+    let mut identities = Vec::new();
+    let mut births = Vec::new();
+    let mut parent = None;
+    for component in components {
+        let Component::Normal(name) = component else {
             return Err(FsError::InvalidName);
         };
-        opened = Some(opened.as_ref().unwrap_or(root).open_dir(name)?);
+        let current_parent = parent.as_ref().unwrap_or(root);
+        let described = current_parent.describe(name)?;
+        if described.kind != EntryKind::Directory {
+            return Err(FsError::Changed);
+        }
+        let next = current_parent.open_dir(name)?;
+        if next.identity() != described.identity {
+            return Err(FsError::Changed);
+        }
+        names.push(name.to_os_string());
+        identities.push(described.identity);
+        births.push(described.birth);
+        parent = Some(next);
     }
-    opened.ok_or(FsError::InvalidName)
+    let current_parent = parent.as_ref().unwrap_or(root);
+    let entry = current_parent.describe(leaf)?;
+    let target = match entry.kind {
+        EntryKind::File => Target::File(Totals {
+            logical_bytes: entry.logical_bytes,
+            allocated_bytes: entry.allocated_bytes,
+            entries: 1,
+        }),
+        EntryKind::Directory => {
+            let directory = current_parent.open_dir(leaf)?;
+            if directory.identity() != entry.identity {
+                return Err(FsError::Changed);
+            }
+            Target::Directory(directory)
+        }
+    };
+    names.push(leaf.to_os_string());
+    identities.push(entry.identity);
+    births.push(entry.birth);
+    Ok((
+        target,
+        RootBinding::new(names, identities, births, entry.kind, entry.logical_bytes),
+    ))
 }
 
 pub(crate) struct WalkListing<'a> {
@@ -232,14 +345,19 @@ impl WalkEntries for WalkListing<'_> {
     }
 }
 
-fn skipped_note(count: u64) -> Option<String> {
-    match count {
-        0 => None,
-        1 => Some("1 protected or skipped entry is not counted and stays in place".to_owned()),
-        count => Some(format!(
-            "{count} protected or skipped entries are not counted and stay in place"
-        )),
-    }
+/// Run the real scan against a fixture home instead of the current user's home.
+#[cfg(test)]
+pub(crate) fn scan_in_fixture(
+    home: &Path,
+    request: crate::run::ScanRequest,
+    events: &mut crate::run::EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<crate::run::ScanSnapshot, RunError> {
+    let result = super::scan_unix(&request, events, cancel, || {
+        let platform = super::current_platform()?;
+        Backend::fixture(home, platform, 2).map_err(|error| RunError::Refused(error.to_string()))
+    });
+    crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
 }
 
 #[cfg(test)]

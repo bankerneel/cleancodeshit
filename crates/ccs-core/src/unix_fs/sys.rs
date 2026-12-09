@@ -181,7 +181,6 @@ pub(super) fn entries(directory: &OwnedFd) -> Result<fs::Dir> {
 /// Verify an already-open non-O_PATH descriptor carries no immutable, append or
 /// restricted flags. Fails closed when flags cannot be read.
 #[cfg(target_os = "macos")]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn check_protected_fd(fd: &OwnedFd) -> Result<()> {
     let stat = fs::fstat(fd)?;
     check_protected_stat(&stat)
