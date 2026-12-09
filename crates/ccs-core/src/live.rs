@@ -189,8 +189,10 @@ pub(crate) trait LiveBackend: Sized {
     /// Prove the process is still the principal and home the scan bound.
     fn open(evidence: &Self::Evidence) -> Result<Self, RunError>;
 
-    /// Whether the scan bound verified roots for this item.
-    fn is_bound(evidence: &Self::Evidence, item_id: &str) -> bool;
+    /// Returns `None` when the scan bound verified targets for `item_id` (and
+    /// for tool-driven items, the executable resolved cleanly), or a precise
+    /// human-readable reason otherwise.
+    fn binding_blocker(evidence: &Self::Evidence, item_id: &str) -> Option<String>;
 
     /// Remove one item's bound roots. The backend rechecks identity and
     /// containment for every entry, honors cancellation and never mutates
@@ -209,7 +211,8 @@ pub(crate) struct Control<'a> {
     progress: &'a mut (dyn FnMut(u64, Option<u64>) + 'a),
 }
 
-// The cancellation and progress hooks serve adapters that delete.
+// The cancellation and progress hooks serve adapters that delete or supervise
+// external tools.
 #[cfg_attr(
     not(any(windows, target_os = "linux", target_os = "macos")),
     allow(dead_code)
@@ -226,6 +229,7 @@ impl<'a> Control<'a> {
         self.cancel
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
@@ -240,6 +244,9 @@ impl<'a> Control<'a> {
 pub(crate) struct ItemReport {
     pub outcome: CleanOutcome,
     pub freed_bytes: Option<u64>,
+    /// True when `freed_bytes` is a before-and-after estimate (tool-driven
+    /// items) rather than the sum of entries the core removed itself.
+    pub freed_estimated: bool,
     pub detail: Option<String>,
     pub elevation: Option<Elevation>,
 }
@@ -249,6 +256,7 @@ impl ItemReport {
         Self {
             outcome: CleanOutcome::Skipped,
             freed_bytes: None,
+            freed_estimated: false,
             detail: Some(reason.into()),
             elevation: None,
         }
@@ -273,11 +281,24 @@ fn refused(message: &str) -> RunError {
     RunError::Refused(message.to_owned())
 }
 
-/// Why an item cannot be removed directly by this build, or `None`.
+const fn is_tool_action(action: ActionId) -> bool {
+    matches!(
+        action,
+        ActionId::NpmCacheClean
+            | ActionId::PnpmStorePrune
+            | ActionId::UvCachePrune
+            | ActionId::GoCacheClean
+            | ActionId::BrewCleanup
+            | ActionId::NugetClearHttpCache
+            | ActionId::NugetClearPluginsCache
+            | ActionId::NugetClearTemp
+    )
+}
+
+/// Why an item cannot be cleaned live by this build, or `None`.
 ///
-/// Tool-driven and supervisor-required actions are never direct deletions.
-/// Matching on every action keeps a newly added action closed until it is
-/// classified here.
+/// Matches every catalog action so new actions stay closed until explicitly
+/// handled here.
 pub(crate) fn skip_reason(
     platform: Platform,
     id: &str,
@@ -285,42 +306,57 @@ pub(crate) fn skip_reason(
     must_close: &[String],
 ) -> Option<&'static str> {
     match action {
-        ActionId::RemoveEntries => {}
+        ActionId::RemoveEntries => {
+            if !must_close.is_empty() {
+                return Some("active application check pending");
+            }
+            if matches!(platform, Platform::Linux | Platform::Macos) && id == "npx" {
+                return Some(
+                    "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
+                );
+            }
+            if !whole_root_items(platform).contains(&id) {
+                return Some(
+                    "entry filter pending; whole-root deletion is not verified for this item",
+                );
+            }
+            None
+        }
         ActionId::NpmCacheClean
         | ActionId::PnpmStorePrune
         | ActionId::UvCachePrune
-        | ActionId::GoCacheClean
-        | ActionId::BrewCleanup
-        | ActionId::NugetClearHttpCache
+        | ActionId::GoCacheClean => None,
+        ActionId::BrewCleanup => {
+            if platform == Platform::Windows {
+                Some("Homebrew is unavailable on Windows")
+            } else {
+                None
+            }
+        }
+        ActionId::NugetClearHttpCache
         | ActionId::NugetClearPluginsCache
-        | ActionId::NugetClearTemp
-        | ActionId::DockerRemoveAllContainers
+        | ActionId::NugetClearTemp => {
+            if platform == Platform::Windows {
+                None
+            } else {
+                Some("NuGet Windows cache cleanup is only supported on Windows")
+            }
+        }
+        ActionId::DockerRemoveAllContainers
         | ActionId::DockerPruneStoppedContainers
         | ActionId::DockerRemoveMatchingImages
         | ActionId::DockerPruneImages
         | ActionId::DockerPruneBuildCache
         | ActionId::DockerPruneNetworks
         | ActionId::DockerPruneVolumes => {
-            return Some("tool-driven action; direct deletion is not allowed");
+            Some("Docker cleanup requires endpoint discovery and pinning")
         }
         ActionId::RemoveStaleArtifacts => {
-            return Some("stale artifact cleanup needs project verification first");
+            Some("stale artifact cleanup needs project verification first")
         }
-        ActionId::InventoryOnly => return Some("inventory only"),
-        ActionId::Unavailable => return Some("no verified catalog action"),
+        ActionId::InventoryOnly => Some("inventory only"),
+        ActionId::Unavailable => Some("no verified catalog action"),
     }
-    if !must_close.is_empty() {
-        return Some("active application check pending");
-    }
-    if matches!(platform, Platform::Linux | Platform::Macos) && id == "npx" {
-        return Some(
-            "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
-        );
-    }
-    if !whole_root_items(platform).contains(&id) {
-        return Some("entry filter pending; whole-root deletion is not verified for this item");
-    }
-    None
 }
 
 /// Only catalog rules that explicitly authorize a regular-file root allow a
@@ -395,7 +431,7 @@ fn plan<'a>(
     request: &'a CleanRequest<'_>,
     catalog: &Catalog,
     platform: Platform,
-    is_bound: impl Fn(&str) -> bool,
+    binding_blocker: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<Step<'a>>, RunError> {
     let rules = rules(catalog, platform);
     let snapshot = request.snapshot.items();
@@ -450,7 +486,7 @@ fn plan<'a>(
     Ok(selected
         .into_iter()
         .map(
-            |(item, rule)| match decide(platform, item, rule, is_bound(&item.info.id)) {
+            |(item, rule)| match decide(platform, item, rule, binding_blocker(&item.info.id)) {
                 None => Step::Clean(item),
                 Some(reason) => Step::Skip(item, reason),
             },
@@ -476,10 +512,21 @@ fn check_confirmation(confirmation: &Confirmation, danger: bool) -> Result<(), R
 
 /// `None` means the item may go to the adapter. Otherwise the reason it will
 /// be skipped.
-fn decide(platform: Platform, item: &ScannedItem, rule: Rule<'_>, bound: bool) -> Option<String> {
+fn decide(
+    platform: Platform,
+    item: &ScannedItem,
+    rule: Rule<'_>,
+    binding_blocker: Option<String>,
+) -> Option<String> {
     match item.status {
         ItemStatus::Complete => {}
-        ItemStatus::Missing => return Some("nothing was found at scan time".to_owned()),
+        ItemStatus::Missing => {
+            return Some(if is_tool_action(rule.action) {
+                "cache folder not found".to_owned()
+            } else {
+                "nothing was found at scan time".to_owned()
+            });
+        }
         ItemStatus::Unavailable => {
             return Some(
                 item.detail
@@ -500,10 +547,7 @@ fn decide(platform: Platform, item: &ScannedItem, rule: Rule<'_>, bound: bool) -
     if let Some(reason) = skip_reason(platform, &item.info.id, rule.action, rule.must_close) {
         return Some(reason.to_owned());
     }
-    if !bound {
-        return Some("the scan did not bind verified target identities".to_owned());
-    }
-    None
+    binding_blocker
 }
 
 /// Why a live clean would skip each scanned item, or `None` for an item it
@@ -549,7 +593,12 @@ fn blockers_with<B: LiveBackend>(
                 Some(rule) if item.info.risk != rule.risk => {
                     Some("scanned risk does not match the catalog; scan again".to_owned())
                 }
-                Some(rule) => decide(platform, item, rule, B::is_bound(sealed.evidence(), id)),
+                Some(rule) => decide(
+                    platform,
+                    item,
+                    rule,
+                    B::binding_blocker(sealed.evidence(), id),
+                ),
             };
             (item.info.id.clone(), reason)
         })
@@ -589,7 +638,9 @@ pub(crate) fn run<B: LiveBackend>(
     let catalog = Catalog::builtin().map_err(|error| RunError::Refused(error.to_string()))?;
     let platform = crate::scan::current_platform()?;
     let evidence = sealed.evidence();
-    let steps = plan(request, &catalog, platform, |id| B::is_bound(evidence, id))?;
+    let steps = plan(request, &catalog, platform, |id| {
+        B::binding_blocker(evidence, id)
+    })?;
     cancel.check()?;
     let backend = open(evidence)?;
     execute(&backend, evidence, steps, &request.run_id, events, cancel)
@@ -631,6 +682,7 @@ fn execute<B: LiveBackend>(
         let ItemReport {
             outcome,
             freed_bytes,
+            freed_estimated,
             detail,
             elevation,
         } = report;
@@ -652,6 +704,7 @@ fn execute<B: LiveBackend>(
             run_id: run_id.to_owned(),
             item_id: item_id.clone(),
             freed_bytes,
+            freed_estimated,
             outcome,
             detail: detail.map(|detail| bounded(&detail)),
         });
@@ -685,6 +738,7 @@ fn cancel_remaining<'a>(
             run_id: run_id.to_owned(),
             item_id: step.item().info.id.clone(),
             freed_bytes: None,
+            freed_estimated: false,
             outcome: CleanOutcome::Cancelled,
             detail: Some("not started; cancelled before this item".to_owned()),
         });
@@ -742,8 +796,12 @@ mod tests {
             Err(refused("mock backends are injected"))
         }
 
-        fn is_bound(_: &MockEvidence, item_id: &str) -> bool {
-            item_id != "codex_logs"
+        fn binding_blocker(_: &MockEvidence, item_id: &str) -> Option<String> {
+            if item_id == "codex_logs" {
+                Some("the scan did not bind verified target identities".to_owned())
+            } else {
+                None
+            }
         }
 
         fn clean_item(
@@ -761,6 +819,7 @@ mod tests {
         ItemReport {
             outcome: CleanOutcome::Cleaned,
             freed_bytes: Some(4096),
+            freed_estimated: false,
             detail: Some("removed".to_owned()),
             elevation: None,
         }
@@ -794,6 +853,7 @@ mod tests {
                 item("npm", Risk::Safe, ItemStatus::Complete),
                 item("codex_logs", Risk::Safe, ItemStatus::Complete),
                 item("playwright", Risk::Caution, ItemStatus::Complete),
+                item("dk_build", Risk::Safe, ItemStatus::Complete),
                 item("claude_history", Risk::Danger, ItemStatus::Complete),
                 item("stale", Risk::Caution, ItemStatus::Complete),
                 item("copilot_logs", Risk::Safe, ItemStatus::Missing),
@@ -897,15 +957,36 @@ mod tests {
     fn policy_never_deletes_tool_driven_stale_or_unverified_items() {
         let none: &[String] = &[];
         for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
+            let windows = platform == Platform::Windows;
             for action in [
                 ActionId::NpmCacheClean,
                 ActionId::PnpmStorePrune,
                 ActionId::UvCachePrune,
                 ActionId::GoCacheClean,
-                ActionId::BrewCleanup,
+            ] {
+                assert_eq!(
+                    skip_reason(platform, "bun", action, none),
+                    None,
+                    "{platform}: {action}"
+                );
+            }
+            assert_eq!(
+                skip_reason(platform, "brew", ActionId::BrewCleanup, none).is_some(),
+                windows,
+                "{platform}: brew"
+            );
+            for action in [
                 ActionId::NugetClearHttpCache,
                 ActionId::NugetClearPluginsCache,
                 ActionId::NugetClearTemp,
+            ] {
+                assert_eq!(
+                    skip_reason(platform, "nuget", action, none).is_none(),
+                    windows,
+                    "{platform}: {action}"
+                );
+            }
+            for action in [
                 ActionId::DockerRemoveAllContainers,
                 ActionId::DockerPruneStoppedContainers,
                 ActionId::DockerRemoveMatchingImages,
@@ -914,9 +995,10 @@ mod tests {
                 ActionId::DockerPruneNetworks,
                 ActionId::DockerPruneVolumes,
             ] {
-                assert_eq!(
-                    skip_reason(platform, "bun", action, none),
-                    Some("tool-driven action; direct deletion is not allowed"),
+                assert!(
+                    skip_reason(platform, "dk_build", action, none)
+                        .unwrap()
+                        .contains("Docker"),
                     "{platform}: {action}"
                 );
             }
@@ -1073,16 +1155,17 @@ mod tests {
     #[test]
     fn presets_exclude_danger_and_stale_and_skip_what_the_scan_cannot_authorize() {
         let outcome = run_simple(Selection::All, Confirmation::Confirmed);
-        // npm is tool-driven and codex_logs has no scan binding, so only bun
-        // and playwright reach the adapter.
-        assert_eq!(outcome.calls, ["bun", "playwright"]);
+        // dk_build (Docker) is disabled and codex_logs has no scan binding,
+        // so bun, npm, and playwright reach the adapter.
+        assert_eq!(outcome.calls, ["bun", "npm", "playwright"]);
         let events = cleaned_events(&outcome);
         let seen: Vec<_> = events.iter().map(|(id, _)| *id).collect();
         assert!(!seen.contains(&"claude_history"), "danger is not a preset");
         assert!(!seen.contains(&"stale"), "stale is not a preset");
         for (id, expected) in [
             ("bun", CleanOutcome::Cleaned),
-            ("npm", CleanOutcome::Skipped),
+            ("npm", CleanOutcome::Cleaned),
+            ("dk_build", CleanOutcome::Skipped),
             ("codex_logs", CleanOutcome::Skipped),
             ("copilot_logs", CleanOutcome::Skipped),
             ("opencode_logs", CleanOutcome::Skipped),
@@ -1092,7 +1175,7 @@ mod tests {
         }
 
         let outcome = run_simple(Selection::Safe, Confirmation::Confirmed);
-        assert_eq!(outcome.calls, ["bun"]);
+        assert_eq!(outcome.calls, ["bun", "npm"]);
         let seen: Vec<_> = cleaned_events(&outcome)
             .into_iter()
             .map(|(id, _)| id)
@@ -1107,10 +1190,10 @@ mod tests {
         let blockers: HashMap<_, _> = blockers_with::<Mock<'_>>(&snapshot, fresh.as_ref())
             .into_iter()
             .collect();
-        for id in ["bun", "playwright"] {
+        for id in ["bun", "npm", "playwright"] {
             assert_eq!(blockers[id], None, "{id} goes to the adapter");
         }
-        assert!(blockers["npm"].as_deref().unwrap().contains("tool-driven"));
+        assert!(blockers["dk_build"].as_deref().unwrap().contains("Docker"));
         assert!(
             blockers["codex_logs"]
                 .as_deref()
@@ -1150,7 +1233,7 @@ mod tests {
     fn skip_reasons_are_reported_without_calling_the_adapter() {
         let outcome = run_simple(
             ids(&[
-                "npm",
+                "dk_build",
                 "codex_logs",
                 "copilot_logs",
                 "opencode_logs",
@@ -1172,7 +1255,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(reasons["npm"].contains("tool-driven"));
+        assert!(reasons["dk_build"].contains("Docker"));
         assert!(reasons["codex_logs"].contains("did not bind"));
         assert!(reasons["copilot_logs"].contains("nothing was found"));
         assert!(reasons["opencode_logs"].contains("incomplete"));
@@ -1250,6 +1333,7 @@ mod tests {
             ItemReport {
                 outcome: CleanOutcome::NeedsElevation,
                 freed_bytes: Some(8192),
+                freed_estimated: false,
                 detail: Some("1 entry denied".to_owned()),
                 elevation: Some(Elevation {
                     paths: vec!["AppData\\x".to_owned()],
@@ -1326,6 +1410,7 @@ mod tests {
                 return ItemReport {
                     outcome: CleanOutcome::Cancelled,
                     freed_bytes: None,
+                    freed_estimated: false,
                     detail: Some("cancelled after removing 3 entries".to_owned()),
                     elevation: None,
                 };

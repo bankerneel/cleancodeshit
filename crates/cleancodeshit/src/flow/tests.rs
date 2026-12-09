@@ -208,6 +208,7 @@ fn cleaned_event(id: &str, freed: Option<u64>) -> Event {
         run_id: "clean".to_owned(),
         item_id: id.to_owned(),
         freed_bytes: freed,
+        freed_estimated: false,
         outcome: CleanOutcome::Cleaned,
         detail: Some("removed 3 entries".to_owned()),
     }
@@ -839,6 +840,7 @@ fn ctrl_c_during_the_clean_prints_the_exact_partial_result_and_exits_130() {
             run_id: "clean".to_owned(),
             item_id: "cargo".to_owned(),
             freed_bytes: Some(512 * 1024),
+            freed_estimated: false,
             outcome: CleanOutcome::Cancelled,
             detail: Some("cancelled after removing 40 entries; 524288 bytes were verified freed before it stopped".to_owned()),
         });
@@ -846,6 +848,7 @@ fn ctrl_c_during_the_clean_prints_the_exact_partial_result_and_exits_130() {
             run_id: "clean".to_owned(),
             item_id: "playwright".to_owned(),
             freed_bytes: None,
+            freed_estimated: false,
             outcome: CleanOutcome::Cancelled,
             detail: Some("not started; cancelled before this item".to_owned()),
         });
@@ -920,6 +923,7 @@ fn needs_admin_uses_at_least_and_unknown_size_wording_and_never_elevates() {
             run_id: "clean".to_owned(),
             item_id: "bun".to_owned(),
             freed_bytes: Some(3 * MIB),
+            freed_estimated: false,
             outcome: CleanOutcome::NeedsElevation,
             detail: Some(
                 "partial: removed 4 entries; left in place: 4 access denied by Windows".to_owned(),
@@ -936,6 +940,7 @@ fn needs_admin_uses_at_least_and_unknown_size_wording_and_never_elevates() {
             run_id: "clean".to_owned(),
             item_id: "cargo".to_owned(),
             freed_bytes: None,
+            freed_estimated: false,
             outcome: CleanOutcome::NeedsElevation,
             detail: None,
         });
@@ -996,6 +1001,7 @@ fn a_failed_item_exits_1_and_shows_why() {
             run_id: "clean".to_owned(),
             item_id: "bun".to_owned(),
             freed_bytes: Some(100),
+            freed_estimated: false,
             outcome: CleanOutcome::Failed,
             detail: Some("partial: removed 2 entries; left in place: 2 in use".to_owned()),
         });

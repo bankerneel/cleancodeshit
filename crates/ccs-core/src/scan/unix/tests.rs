@@ -6,6 +6,13 @@ use crate::Catalog;
 use crate::run::{Event, Operation, ScanRequest, complete_run};
 use crate::scan::candidates;
 
+fn empty_bound() -> crate::scan::CollectedBound {
+    crate::scan::CollectedBound {
+        items: std::collections::HashMap::new(),
+        tools: std::collections::HashMap::new(),
+    }
+}
+
 fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
     let space = tempfile::tempdir().unwrap();
     let home = space.path().canonicalize().unwrap().join("home");
@@ -14,6 +21,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
         home: UnixHome::open(&home).unwrap(),
         platform: Platform::Linux,
         workers: 2,
+        tool_env: ToolEnv::for_test(home.clone()),
         hermetic: true,
         elevation: std::sync::Mutex::default(),
     };
@@ -106,7 +114,7 @@ fn a_completed_approved_item_is_sealed_with_what_needs_elevation_and_nothing_els
             |_| false,
         );
     }
-    let sealed = backend.seal(HashMap::new()).unwrap();
+    let sealed = backend.seal(empty_bound()).unwrap();
     let elevation = sealed.elevation();
     // Everything here is the user's, so there is nothing for root to remove,
     // and the scan says so for the item that completed.
@@ -118,7 +126,7 @@ fn a_completed_approved_item_is_sealed_with_what_needs_elevation_and_nothing_els
     assert!(elevation.candidates("cargo").is_none());
     assert!(elevation.candidates("pip").is_none());
     // Sealing hands the findings over once.
-    let again = backend.seal(HashMap::new()).unwrap();
+    let again = backend.seal(empty_bound()).unwrap();
     assert!(again.elevation().candidates("bun").is_none());
 }
 

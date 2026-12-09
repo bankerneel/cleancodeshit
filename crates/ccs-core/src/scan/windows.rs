@@ -1,12 +1,12 @@
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use super::{Candidate, Probe};
 use crate::RootKey;
-use crate::live::windows::{Evidence, ItemEvidence, RootBinding};
+use crate::live::windows::{Evidence, ItemEvidence, RootBinding, ToolBinding};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
+use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::windows_fs::{
     Directory, DirectoryEntry, Entries, EntryKind, FileIdentity, FsError, WindowsHome,
@@ -16,6 +16,7 @@ use crate::windows_fs::{
 pub(crate) struct Backend {
     home: WindowsHome,
     workers: usize,
+    tool_env: ToolEnv,
     /// Fixtures ignore ambient tool overrides so results do not depend on the
     /// machine running them. Production builds have no such switch.
     #[cfg(test)]
@@ -28,9 +29,11 @@ impl Backend {
         let workers = requested.map_or(parallelism, usize::from).clamp(1, 8);
         let home =
             WindowsHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
+        let tool_env = ToolEnv::for_windows(&home);
         Ok(Self {
             home,
             workers,
+            tool_env,
             #[cfg(test)]
             hermetic: false,
         })
@@ -38,23 +41,41 @@ impl Backend {
 
     #[cfg(test)]
     pub(crate) fn fixture(path: &Path, workers: usize) -> Result<Self, FsError> {
+        let home = WindowsHome::open_fixture(path)?;
+        let tool_env = ToolEnv::for_test(home.profile().to_path_buf());
+        Ok(Self {
+            home,
+            workers,
+            tool_env,
+            hermetic: true,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_env(
+        path: &Path,
+        workers: usize,
+        tool_env: ToolEnv,
+    ) -> Result<Self, FsError> {
         Ok(Self {
             home: WindowsHome::open_fixture(path)?,
             workers,
+            tool_env,
             hermetic: true,
         })
     }
 
     /// Bind the scan to the account and home it ran as, plus every direct
-    /// deletion root it resolved.
-    pub(super) fn seal(&self, items: HashMap<String, ItemEvidence>) -> Result<Evidence, RunError> {
+    /// deletion root and tool target it resolved.
+    pub(super) fn seal(&self, bound: super::CollectedBound) -> Result<Evidence, RunError> {
         let principal =
             current_principal().map_err(|error| RunError::Refused(error.to_string()))?;
         Ok(Evidence::new(
             principal,
             self.home.profile().to_path_buf(),
             self.home.root().identity(),
-            items,
+            bound.items,
+            bound.tools,
         ))
     }
 
@@ -65,6 +86,9 @@ impl Backend {
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
+        if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
+            return self.probe_tool(tool_action, cancel, progress);
+        }
         let paths = match self.paths(candidate) {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
@@ -121,6 +145,94 @@ impl Backend {
             status,
             detail,
             evidence,
+            tool_evidence: None,
+        }
+    }
+
+    fn probe_tool(
+        &self,
+        tool_action: ToolAction,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+    ) -> Probe {
+        let target = match resolve_tool_target(
+            tool_action,
+            crate::Platform::Windows,
+            &self.tool_env,
+            cancel,
+        ) {
+            Ok(target) => target,
+            Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
+            Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
+        };
+        let measured_path = components_to_path(&target.measured_rel);
+        let (measured_target, measured_binding) = match resolve(self.home.root(), &measured_path) {
+            Ok(found) => found,
+            Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Probe {
+                    totals: Totals::default(),
+                    status: ItemStatus::Missing,
+                    detail: Some("cache folder not found".to_owned()),
+                    evidence: None,
+                    tool_evidence: None,
+                };
+            }
+            Err(error) => return Probe::unavailable(error.to_string()),
+        };
+        let Target::Directory(dir) = measured_target else {
+            return Probe::unavailable("cache path is a file, expected a directory");
+        };
+        let Some(measured_binding) = measured_binding else {
+            return Probe::unavailable("could not bind verified cache folder identity");
+        };
+        let arg_binding = match &target.arg_rel {
+            Some(arg_rel) => {
+                let arg_path = components_to_path(arg_rel);
+                match resolve(self.home.root(), &arg_path) {
+                    Ok((Target::Directory(_), Some(binding))) => Some(binding),
+                    Ok(_) => return Probe::unavailable("could not bind configured cache root"),
+                    Err(error) => return Probe::unavailable(error.to_string()),
+                }
+            }
+            None => None,
+        };
+        let walked = walker::walk(dir, self.workers, cancel, &mut *progress);
+        progress(walked.totals);
+        if walked.problem.is_some() || walked.skipped > 0 {
+            let detail = walked.problem.or_else(|| skipped_note(walked.skipped));
+            return Probe {
+                totals: walked.totals,
+                status: ItemStatus::Incomplete,
+                detail,
+                evidence: None,
+                tool_evidence: None,
+            };
+        }
+        let cache_display = target
+            .measured_rel
+            .iter()
+            .map(|part| part.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\\");
+        let detail = target.resolved_tool.as_ref().err().cloned().or(target.note);
+        let spec = ToolEvidenceSpec {
+            action: tool_action,
+            abs_arg_path: target.abs_arg_path,
+            abs_measured_path: target.abs_measured_path,
+            cache_display,
+            resolved_tool: target.resolved_tool,
+        };
+        Probe {
+            totals: walked.totals,
+            status: ItemStatus::Complete,
+            detail,
+            evidence: None,
+            tool_evidence: Some(ToolBinding {
+                spec,
+                measured_rel: target.measured_rel,
+                arg_binding,
+                measured_binding,
+            }),
         }
     }
 
@@ -197,6 +309,14 @@ impl Backend {
             _ => Err(FsError::InvalidProfile),
         }
     }
+}
+
+fn components_to_path(parts: &[std::ffi::OsString]) -> PathBuf {
+    let mut path = PathBuf::new();
+    for part in parts {
+        path.push(part);
+    }
+    path
 }
 
 /// What a complete scan says about the entries it left out, or `None` when it
@@ -345,6 +465,21 @@ pub(crate) fn scan_in_fixture(
 ) -> Result<crate::run::ScanSnapshot, RunError> {
     let result = super::scan_with(&request, events, cancel, || {
         Backend::fixture(home, 2).map_err(|error| RunError::Refused(error.to_string()))
+    });
+    crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
+}
+
+#[cfg(test)]
+pub(crate) fn scan_in_fixture_with_env(
+    home: &Path,
+    request: crate::run::ScanRequest,
+    tool_env: ToolEnv,
+    events: &mut crate::run::EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<crate::run::ScanSnapshot, RunError> {
+    let result = super::scan_with(&request, events, cancel, || {
+        Backend::fixture_with_env(home, 2, tool_env)
+            .map_err(|error| RunError::Refused(error.to_string()))
     });
     crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
 }

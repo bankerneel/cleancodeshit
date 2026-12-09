@@ -574,6 +574,16 @@ impl Directory {
         self
     }
 
+    /// Whether the invoking user cannot remove entries from this folder
+    /// because it belongs to someone else or lacks owner write or search. This
+    /// reads the descriptor that is already pinned, never a path.
+    pub(crate) fn is_permission_blocked(&self, uid: u32) -> Result<bool> {
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        let stat = fs::fstat(&self.pinned.fd)?;
+        Ok(stat.st_uid != uid || (stat.st_mode & 0o200) == 0 || (stat.st_mode & 0o500) != 0o500)
+    }
+
     pub fn open_dir(&self, name: &OsStr) -> Result<Self> {
         self.open_dir_with(name, true)
     }

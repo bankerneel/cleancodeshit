@@ -8,6 +8,12 @@
 //! creation times against the scan, and removes entries depth-first with
 //! `unlinkat` relative to the verified parent descriptor.
 //!
+//! Tool-driven items (`npm`, `pnpm`, `uv`, `go`, `brew`) run their catalog
+//! command through the supervised runner in [`crate::tool`] under the same
+//! pinned home and exclusive lock, after re-verifying the binary identity on
+//! `PATH` and every scan-bound directory component, and are re-measured by the
+//! read-only walker to report freed bytes and any `NeedsElevation`.
+//!
 //! Entries with immutable/append/restricted flags (`UF_IMMUTABLE`,
 //! `SF_IMMUTABLE`, `UF_APPEND`, `SF_APPEND`, `SF_RESTRICTED` on macOS;
 //! `FS_IMMUTABLE_FL`, `FS_APPEND_FL` via `FS_IOC_GETFLAGS` on Linux, failing
@@ -26,6 +32,7 @@ use std::path::PathBuf;
 use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::protected::is_git_bytes;
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
+use crate::tool::{CacheMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
 use crate::unix_fs::elevated::UnixEvidence;
 use crate::unix_fs::{
     BirthTime, CleanLock, Directory, DirectoryEntry, Entries, EntryKind, EntryMetadata,
@@ -51,6 +58,8 @@ pub(crate) struct Evidence {
     home_path: PathBuf,
     home_id: FileIdentity,
     items: HashMap<String, ItemEvidence>,
+    /// Sealed bindings of tool-driven items, keyed by catalog id.
+    tools: HashMap<String, UnixToolBinding>,
     /// The entries that only root can remove, which elevation derives its
     /// target list from. The direct path never reads them.
     elevation: UnixEvidence,
@@ -62,6 +71,7 @@ impl std::fmt::Debug for Evidence {
         formatter
             .debug_struct("Evidence")
             .field("items", &self.items.len())
+            .field("tools", &self.tools.len())
             .finish_non_exhaustive()
     }
 }
@@ -78,8 +88,15 @@ impl Evidence {
             home_path,
             home_id,
             items,
+            tools: HashMap::new(),
             elevation: UnixEvidence::default(),
         }
+    }
+
+    /// Seal the tool-driven items the scan bound.
+    pub(crate) fn with_tools(mut self, tools: HashMap<String, UnixToolBinding>) -> Self {
+        self.tools = tools;
+        self
     }
 
     /// Seal the entries that only root can remove along with the rest.
@@ -120,6 +137,22 @@ impl ItemEvidence {
         let roots = roots.into_iter().collect::<Option<Vec<_>>>()?;
         Some(Self { roots })
     }
+}
+
+/// A bound relative path below the user's home and the `(dev, ino)` identity
+/// of each directory component from the home root to the leaf.
+#[derive(Debug)]
+pub(crate) struct ChainBinding {
+    pub components: Vec<OsString>,
+    pub chain: Vec<FileIdentity>,
+}
+
+/// Sealed scan evidence for one Unix tool-driven catalog item.
+#[derive(Debug)]
+pub(crate) struct UnixToolBinding {
+    pub spec: ToolEvidenceSpec,
+    pub arg_chain: Option<ChainBinding>,
+    pub measured_chain: ChainBinding,
 }
 
 /// A catalog-resolved root: each component's name, identity and creation time
@@ -181,7 +214,7 @@ impl RootBinding {
     }
 }
 
-fn join_display<'a>(parts: impl Iterator<Item = &'a OsStr>) -> String {
+pub(crate) fn join_display<'a>(parts: impl Iterator<Item = &'a OsStr>) -> String {
     let joined = parts
         .map(|part| part.to_string_lossy())
         .collect::<Vec<_>>()
@@ -200,10 +233,11 @@ fn count_entries(count: u64) -> String {
 pub(crate) struct Unix {
     home: UnixHome,
     _lock: CleanLock,
+    tool_env: ToolEnv,
 }
 
 impl Unix {
-    fn bind(home: UnixHome, evidence: &Evidence) -> Result<Self, RunError> {
+    fn bind(home: UnixHome, evidence: &Evidence, tool_env: ToolEnv) -> Result<Self, RunError> {
         Self::available()?;
         if home.uid() != evidence.uid {
             return Err(RunError::Refused(
@@ -224,15 +258,30 @@ impl Unix {
             FsError::Busy => RunError::Busy,
             other => RunError::Refused(other.to_string()),
         })?;
-        Ok(Self { home, _lock: lock })
+        Ok(Self {
+            home,
+            _lock: lock,
+            tool_env,
+        })
     }
 
     /// Bind a fixture home. Tests only: production always resolves the account's
     /// own home from the account database.
     #[cfg(test)]
     pub(crate) fn fixture(path: &std::path::Path, evidence: &Evidence) -> Result<Self, RunError> {
+        // A fixture never launches a real tool: its environment has no PATH.
+        Self::fixture_with_env(path, evidence, ToolEnv::for_test(path.to_path_buf()))
+    }
+
+    /// Bind a fixture home with a fake-tool environment. Tests only.
+    #[cfg(test)]
+    pub(crate) fn fixture_with_env(
+        path: &std::path::Path,
+        evidence: &Evidence,
+        tool_env: ToolEnv,
+    ) -> Result<Self, RunError> {
         let home = UnixHome::open(path).map_err(|error| RunError::Refused(error.to_string()))?;
-        Self::bind(home, evidence)
+        Self::bind(home, evidence, tool_env)
     }
 }
 
@@ -247,11 +296,22 @@ impl LiveBackend for Unix {
     fn open(evidence: &Evidence) -> Result<Self, RunError> {
         let home =
             UnixHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
-        Self::bind(home, evidence)
+        let tool_env = ToolEnv::for_unix(&home);
+        Self::bind(home, evidence, tool_env)
     }
 
-    fn is_bound(evidence: &Evidence, item_id: &str) -> bool {
-        evidence.items.contains_key(item_id)
+    fn binding_blocker(evidence: &Evidence, item_id: &str) -> Option<String> {
+        if let Some(binding) = evidence.tools.get(item_id) {
+            return match &binding.spec.resolved_tool {
+                Ok(_) => None,
+                Err(reason) => Some(reason.clone()),
+            };
+        }
+        if evidence.items.contains_key(item_id) {
+            None
+        } else {
+            Some("the scan did not bind verified target identities".to_owned())
+        }
     }
 
     fn clean_item(
@@ -260,6 +320,17 @@ impl LiveBackend for Unix {
         item_id: &str,
         control: &mut Control<'_>,
     ) -> ItemReport {
+        if let Some(binding) = evidence.tools.get(item_id) {
+            let cancel = control.cancel().clone();
+            return run_tool_cleanup(
+                &binding.spec,
+                &self.tool_env,
+                &cancel,
+                &mut |entries, bytes| control.progress(entries, bytes),
+                || self.verify_pre_run(binding),
+                |walk_cancel| self.measure_post_run(binding, walk_cancel),
+            );
+        }
         let Some(item) = evidence.items.get(item_id) else {
             return ItemReport::skipped("the scan did not bind verified target identities");
         };
@@ -277,6 +348,32 @@ impl LiveBackend for Unix {
     }
 }
 
+fn verify_chain(root: &Directory, binding: &ChainBinding) -> Result<(), PreRunStop> {
+    if binding.components.is_empty() || binding.components.len() != binding.chain.len() {
+        return Err(PreRunStop::Skip(
+            "the bound cache folder identity is invalid".to_owned(),
+        ));
+    }
+    let mut current: Option<Directory> = None;
+    for (name, expected_id) in binding.components.iter().zip(&binding.chain) {
+        let dir = current
+            .as_ref()
+            .unwrap_or(root)
+            .open_dir(name)
+            .map_err(|err| match &err {
+                FsError::Io(io_err) if io_err.kind() == io::ErrorKind::NotFound => PreRunStop::Gone,
+                _ => PreRunStop::Skip(err.to_string()),
+            })?;
+        if dir.identity() != *expected_id {
+            return Err(PreRunStop::Skip(
+                "cache folder changed since the scan; scan again".to_owned(),
+            ));
+        }
+        current = Some(dir);
+    }
+    Ok(())
+}
+
 enum Stop {
     Gone,
     Skip(String),
@@ -291,6 +388,131 @@ enum Measured {
 }
 
 impl Unix {
+    fn verify_pre_run(&self, binding: &UnixToolBinding) -> Result<(), PreRunStop> {
+        verify_chain(self.home.root(), &binding.measured_chain)?;
+        if let Some(ref arg_chain) = binding.arg_chain {
+            verify_chain(self.home.root(), arg_chain)?;
+        }
+        Ok(())
+    }
+
+    fn measure_post_run(
+        &self,
+        binding: &UnixToolBinding,
+        cancel: &CancellationToken,
+    ) -> CacheMeasurement {
+        let components = &binding.measured_chain.components;
+        if components.is_empty() {
+            return CacheMeasurement {
+                walk_error: Some("invalid bound cache path".to_owned()),
+                ..CacheMeasurement::default()
+            };
+        }
+        let uid = self.home.uid();
+        let mut current: Option<Directory> = None;
+
+        for (idx, name) in components.iter().enumerate() {
+            let parent = current.as_ref().unwrap_or(self.home.root());
+            let is_last = idx + 1 == components.len();
+            match parent.open_dir(name) {
+                Ok(dir) => {
+                    if !is_last
+                        && let Some(expected_id) = binding.measured_chain.chain.get(idx)
+                        && dir.identity() != *expected_id
+                    {
+                        return CacheMeasurement {
+                            walk_error: Some(
+                                "a parent directory changed identity during tool run".to_owned(),
+                            ),
+                            ..CacheMeasurement::default()
+                        };
+                    }
+                    current = Some(dir);
+                }
+                Err(FsError::Io(io_err)) if io_err.kind() == io::ErrorKind::NotFound => {
+                    return CacheMeasurement {
+                        totals: Some(Totals::default()),
+                        ..CacheMeasurement::default()
+                    };
+                }
+                Err(FsError::Io(io_err)) if io_err.kind() == io::ErrorKind::PermissionDenied => {
+                    let display = join_display(components[..=idx].iter().map(OsString::as_os_str));
+                    return CacheMeasurement {
+                        totals: None,
+                        blocked_paths: vec![display],
+                        blocked_bytes: 0,
+                        blocked_exact: false,
+                        permission_denied: true,
+                        walk_error: Some(io_err.to_string()),
+                    };
+                }
+                Err(other) => {
+                    return CacheMeasurement {
+                        walk_error: Some(other.to_string()),
+                        ..CacheMeasurement::default()
+                    };
+                }
+            }
+        }
+
+        let Some(leaf_dir) = current else {
+            return CacheMeasurement {
+                walk_error: Some("missing cache directory handle".to_owned()),
+                ..CacheMeasurement::default()
+            };
+        };
+
+        let blocked_self = leaf_dir.is_permission_blocked(uid).unwrap_or(false);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_MEASURE_WORKERS);
+        let walked = walker::walk(leaf_dir, workers, cancel, |_| {});
+        let mut perm_denied = false;
+        if let Some(ref problem) = walked.problem {
+            let lower = problem.to_ascii_lowercase();
+            if lower.contains("permission denied")
+                || lower.contains("operation not permitted")
+                || lower.contains("eacces")
+                || lower.contains("eperm")
+            {
+                perm_denied = true;
+            }
+        }
+        if blocked_self && walked.totals.entries > 0 {
+            perm_denied = true;
+        }
+        let remaining_bytes = walked
+            .totals
+            .allocated_bytes
+            .unwrap_or(walked.totals.logical_bytes);
+        if walked.problem.is_some() {
+            return CacheMeasurement {
+                totals: None,
+                blocked_paths: if perm_denied {
+                    vec![binding.spec.cache_display.clone()]
+                } else {
+                    Vec::new()
+                },
+                blocked_bytes: if perm_denied { remaining_bytes } else { 0 },
+                blocked_exact: false,
+                permission_denied: perm_denied,
+                walk_error: walked.problem,
+            };
+        }
+        CacheMeasurement {
+            totals: Some(walked.totals),
+            blocked_paths: if perm_denied {
+                vec![binding.spec.cache_display.clone()]
+            } else {
+                Vec::new()
+            },
+            blocked_bytes: if perm_denied { remaining_bytes } else { 0 },
+            blocked_exact: perm_denied,
+            permission_denied: perm_denied,
+            walk_error: None,
+        }
+    }
+
     fn clean_root(
         &self,
         item_id: &str,
@@ -917,6 +1139,7 @@ impl ItemState {
             return ItemReport {
                 outcome: CleanOutcome::Cancelled,
                 freed_bytes: freed,
+                freed_estimated: false,
                 detail: Some(format!(
                     "cancelled after removing {}; {}",
                     count_entries(self.removed),
@@ -1006,6 +1229,7 @@ impl ItemState {
         ItemReport {
             outcome,
             freed_bytes: freed,
+            freed_estimated: false,
             detail: Some(parts.join("; ")),
             elevation: (self.tally.denied > 0).then_some(Elevation {
                 paths: self.denied_paths,
@@ -1462,11 +1686,12 @@ mod tests {
                     .to_owned()
             ))
         );
+        // npm is cleaned through its own command. The fixture has no `PATH`,
+        // so it is blocked because npm is not installed, never deleted
+        // directly.
         assert_eq!(
             blockers.get("npm"),
-            Some(&Some(
-                "tool-driven action; direct deletion is not allowed".to_owned()
-            ))
+            Some(&Some("npm is not installed".to_owned()))
         );
         assert_eq!(
             blockers.get("npx"),
@@ -2275,5 +2500,137 @@ mod tests {
             elevated[0].0,
             vec![".bun/install/cache/root-owned/file".to_owned()]
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+    use crate::live::run;
+    use crate::process::tests::{fake_binary, temp_dir};
+    use crate::run::{CleanOutcome, CleanRequest, Confirmation, Event, Selection, complete_run};
+    use crate::scan::scan_unix_fixture;
+
+    #[test]
+    fn chmod_555_or_000_cache_maps_to_needs_elevation_and_rejects_busy_second_run() {
+        let dir = temp_dir();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        let bin = dir.path().canonicalize().unwrap().join("bin");
+        let log = dir.path().canonicalize().unwrap().join("npm.log");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+
+        let cache_dir = home.join(".npm");
+        let cacache = cache_dir.join("_cacache");
+        fs::create_dir_all(&cacache).unwrap();
+        let file = cacache.join("blob");
+        fs::write(&file, vec![0xAB; 8192]).unwrap();
+
+        let npm_exe = bin.join("npm");
+        fs::copy(fake_binary(), &npm_exe).unwrap();
+        fs::set_permissions(&npm_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            npm_exe.with_extension("cfg"),
+            format!(
+                "log={}\nmode=npm\nexit=1\nstderr=EACCES: permission denied, unlink {}\n",
+                log.display(),
+                file.display()
+            ),
+        )
+        .unwrap();
+
+        let tool_env = ToolEnv::for_test(home.clone()).with_var("PATH", bin.as_os_str());
+        let mut scan_events = Vec::new();
+        let snapshot = scan_unix_fixture(
+            &home,
+            crate::run::ScanRequest {
+                run_id: "scan-1".to_owned(),
+                item_ids: vec!["npm".to_owned()],
+                workers: Some(1),
+            },
+            tool_env.clone(),
+            &mut |event| scan_events.push(event),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+
+        // Seal verification & second-lock contention check.
+        let evidence = snapshot.sealed().expect("sealed evidence").evidence();
+        let _held = Unix::fixture_with_env(&home, evidence, tool_env.clone()).unwrap();
+        let busy = Unix::fixture_with_env(&home, evidence, tool_env.clone());
+        assert!(matches!(busy, Err(RunError::Busy)));
+        drop(_held);
+
+        // Lock `_cacache` read-only so cleanup returns EACCES -> NeedsElevation.
+        fs::set_permissions(&cacache, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut clean_events = Vec::new();
+        let req = CleanRequest {
+            run_id: "clean-1".to_owned(),
+            snapshot: &snapshot,
+            selection: Selection::Ids(vec!["npm".to_owned()]),
+            confirmation: Confirmation::Confirmed,
+            dry_run: false,
+        };
+        let res = {
+            let mut sink = |e: Event| clean_events.push(e);
+            let out = run::<Unix>(
+                &req,
+                Some(snapshot.sealed().unwrap()),
+                |ev| Unix::fixture_with_env(&home, ev, tool_env.clone()),
+                &mut sink,
+                &CancellationToken::default(),
+            );
+            complete_run(
+                "clean-1".to_owned(),
+                crate::run::Operation::Clean,
+                &mut sink,
+                out,
+            )
+        };
+        // Restore write permission so TempDir cleanup always succeeds cleanly.
+        let _ = fs::set_permissions(&cacache, fs::Permissions::from_mode(0o755));
+
+        let result = res.unwrap();
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].outcome, CleanOutcome::NeedsElevation);
+        assert!(clean_events.iter().any(|e| matches!(
+            e,
+            Event::NeedsElevation { item_id, bytes, .. } if item_id == "npm" && *bytes >= 8192
+        )));
+
+        // Also ensure pre-run rejects symlink swap before calling tool.
+        fs::remove_dir_all(&cacache).unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, &cacache).unwrap();
+        fs::write(&log, "").unwrap();
+        let mut symlink_events = Vec::new();
+        let req2 = CleanRequest {
+            run_id: "clean-2".to_owned(),
+            snapshot: &snapshot,
+            selection: Selection::Ids(vec!["npm".to_owned()]),
+            confirmation: Confirmation::Confirmed,
+            dry_run: false,
+        };
+        let mut sink2 = |e: Event| symlink_events.push(e);
+        let out2 = run::<Unix>(
+            &req2,
+            Some(snapshot.sealed().unwrap()),
+            |ev| Unix::fixture_with_env(&home, ev, tool_env.clone()),
+            &mut sink2,
+            &CancellationToken::default(),
+        );
+        let res2 = complete_run(
+            "clean-2".to_owned(),
+            crate::run::Operation::Clean,
+            &mut sink2,
+            out2,
+        )
+        .unwrap();
+        assert_eq!(res2.items[0].outcome, CleanOutcome::Skipped);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "");
     }
 }

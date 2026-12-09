@@ -86,6 +86,7 @@ fn cleaned(item_id: &str, freed_bytes: Option<u64>, outcome: CleanOutcome) -> Ev
         run_id: "clean-1".to_owned(),
         item_id: item_id.to_owned(),
         freed_bytes,
+        freed_estimated: false,
         outcome,
         detail: None,
     }
@@ -413,6 +414,32 @@ fn the_report_sums_what_the_core_freed_and_flags_unsized_removals() {
 }
 
 #[test]
+fn a_figure_measured_around_a_tool_run_is_flagged_as_an_estimate() {
+    let script: Script = Box::new(|_, events, _| {
+        events(cleaned("bun", Some(2000), CleanOutcome::Cleaned));
+        events(Event::ItemCleaned {
+            run_id: "clean-1".to_owned(),
+            item_id: "cargo".to_owned(),
+            freed_bytes: Some(700),
+            freed_estimated: true,
+            outcome: CleanOutcome::Cleaned,
+            detail: Some("cargo exited 0; about 700 bytes freed (estimate)".to_owned()),
+        });
+        Ok(())
+    });
+    let (result, _, _) = run(
+        Fake::new("scan-1", script),
+        request(&["bun", "cargo"], true, None),
+    );
+    let report = result.unwrap();
+    assert_eq!(report.freed_bytes, 2700);
+    assert!(report.freed_exact);
+    assert!(report.freed_estimated);
+    assert!(!report.items[0].freed_estimated);
+    assert!(report.items[1].freed_estimated);
+}
+
+#[test]
 fn needs_admin_entries_are_reported_with_bounded_display_paths_and_never_counted_as_freed() {
     let paths: Vec<String> = (0..MAX_HELD_PATHS + 7)
         .map(|index| format!("display-{index}"))
@@ -554,6 +581,7 @@ fn cancel_flips_the_core_token_and_returns_the_partial_report() {
                 run_id: "clean-1".to_owned(),
                 item_id: id.clone(),
                 freed_bytes: None,
+                freed_estimated: false,
                 outcome: CleanOutcome::Cancelled,
                 detail: Some("not started; cancelled before this item".to_owned()),
             });

@@ -110,6 +110,10 @@ pub enum Event {
         run_id: String,
         item_id: String,
         freed_bytes: Option<u64>,
+        /// True when `freed_bytes` is an estimate from measuring the cache
+        /// before and after a tool ran, not a sum of removed entries.
+        #[serde(default)]
+        freed_estimated: bool,
         outcome: CleanOutcome,
         detail: Option<String>,
     },
@@ -347,6 +351,7 @@ fn preview_clean(
             run_id: request.run_id.clone(),
             item_id: item_id.clone(),
             freed_bytes: None,
+            freed_estimated: false,
             outcome,
             detail,
         });

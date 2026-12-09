@@ -42,6 +42,8 @@ export interface ReportItem {
   scanned_bytes: number;
   outcome: CleanOutcome;
   freed_bytes: number | null;
+  // True when the figure is a before-and-after estimate from a tool-driven item.
+  freed_estimated?: boolean;
   detail: string | null;
   held: HeldEntries | null;
 }
@@ -49,6 +51,8 @@ export interface CleanReport {
   status: "complete" | "cancelled";
   freed_bytes: number;
   freed_exact: boolean;
+  // True when part of the figure is an estimate, so it can be off in both directions.
+  freed_estimated?: boolean;
   held_bytes: number;
   held_exact: boolean;
   items: ReportItem[];
@@ -76,7 +80,14 @@ export function failureFrom(error: unknown): CleanFailure {
   };
 }
 
-export interface CleanCandidate { id: string; label: string; group: string; risk: Risk; bytes: number }
+export interface CleanCandidate { id: string; label: string; group: string; risk: Risk; bytes: number; note?: string }
+
+// What a tool-driven item removes beyond the folder the scan measured. It is
+// shown next to the item before consent, so the size on the row is not read as
+// the whole effect.
+export const scopeNotes: Readonly<Record<string, string>> = {
+  brew: "Also removes old versions of installed formulae from the Cellar. Only the download cache is measured, so the size shown leaves them out.",
+};
 
 export interface ConfirmPlan {
   rows: CleanCandidate[];
@@ -87,8 +98,10 @@ export interface ConfirmPlan {
 
 // The sheet lists exactly what will go, safest first, largest first within a tier.
 export function buildConfirm(candidates: readonly CleanCandidate[]): ConfirmPlan {
-  const rows = [...candidates].sort((a, b) =>
-    riskOrder[a.risk] - riskOrder[b.risk] || b.bytes - a.bytes || a.label.localeCompare(b.label));
+  const rows = candidates
+    .map(row => (scopeNotes[row.id] === undefined ? row : { ...row, note: scopeNotes[row.id] }))
+    .sort((a, b) =>
+      riskOrder[a.risk] - riskOrder[b.risk] || b.bytes - a.bytes || a.label.localeCompare(b.label));
   return {
     rows,
     totalBytes: rows.reduce((sum, row) => sum + row.bytes, 0),
@@ -142,6 +155,7 @@ export interface ResultSummary {
   cancelled: boolean;
   freedBytes: number;
   freedExact: boolean;
+  freedEstimated: boolean;
   freedText: string;
   /** The words before the big number, or the whole message when nothing was freed. */
   lead: string;
@@ -183,13 +197,13 @@ export function summarize(report: CleanReport): ResultSummary {
   const none = report.freed_bytes === 0;
   const lead = none
     ? (cancelled ? "Cancelled. Nothing was freed" : "Nothing was freed")
-    : `${cancelled ? "Cancelled. " : ""}Freed${report.freed_exact ? "" : " at least"}`;
+    : `${cancelled ? "Cancelled. " : ""}Freed${report.freed_estimated ? " about" : report.freed_exact ? "" : " at least"}`;
   const figure = none ? null : freedText;
   const headline = figure === null ? lead : `${lead} ${figure}`;
   const heldBytes = admin.reduce((sum, row) => sum + row.heldBytes, 0);
   const heldExact = admin.every(row => row.heldExact);
   return {
-    cancelled, freedBytes: report.freed_bytes, freedExact: report.freed_exact, freedText, lead, figure, headline,
+    cancelled, freedBytes: report.freed_bytes, freedExact: report.freed_exact, freedEstimated: report.freed_estimated === true, freedText, lead, figure, headline,
     removed, leftInPlace,
     needsAdmin: {
       rows: admin, count: admin.length, heldBytes, heldExact,

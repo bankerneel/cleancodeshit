@@ -644,7 +644,7 @@ export class Desktop {
               if (this.catalog && !this.dry.checked) this.diskFree = this.cleanBaseFree + this.freed;
             }
             if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatBytes(measured(item.totals))}`), "mute");
-            else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, `freed ${formatBytes(event.freed_bytes)}`), "ok");
+            else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, event.freed_estimated ? `freed about ${formatBytes(event.freed_bytes)} (estimate)` : `freed ${formatBytes(event.freed_bytes)}`), "ok");
           }
           break;
         }

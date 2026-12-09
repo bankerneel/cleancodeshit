@@ -31,7 +31,7 @@ const MAX_HELD_PATHS: usize = 50;
 const MAX_MESSAGE_CHARS: usize = 300;
 /// Live cleanup exists only where the core ships a verified adapter. The core
 /// refuses elsewhere, so the window shows the action as coming soon.
-const LIVE_CLEAN_SUPPORTED: bool = cfg!(windows);
+const LIVE_CLEAN_SUPPORTED: bool = cfg!(any(windows, target_os = "linux", target_os = "macos"));
 
 /// What the window needs to know about one scanned item.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -503,6 +503,9 @@ pub(crate) struct ReportItem {
     scanned_bytes: u64,
     outcome: CleanOutcome,
     freed_bytes: Option<u64>,
+    /// True when `freed_bytes` was estimated by measuring a cache before and
+    /// after a tool ran, so it can be a little off in either direction.
+    freed_estimated: bool,
     detail: Option<String>,
     held: Option<HeldEntries>,
 }
@@ -516,6 +519,10 @@ pub(crate) struct CleanReport {
     /// False when the core could not size a removal, so the real figure is at
     /// least `freed_bytes`.
     freed_exact: bool,
+    /// True when any part of `freed_bytes` is an estimate from measuring a
+    /// cache before and after a tool ran. The figure is then approximate in
+    /// both directions.
+    freed_estimated: bool,
     /// Bytes Windows denied access to and left in place, as far as measured.
     held_bytes: u64,
     /// False when any denied directory could not be listed, so `held_bytes` is
@@ -534,6 +541,7 @@ struct ItemResult {
     id: String,
     outcome: CleanOutcome,
     freed_bytes: Option<u64>,
+    freed_estimated: bool,
     detail: Option<String>,
     held: Option<HeldEntries>,
 }
@@ -565,6 +573,7 @@ impl Collector {
             Event::ItemCleaned {
                 item_id,
                 freed_bytes,
+                freed_estimated,
                 outcome,
                 detail,
                 ..
@@ -572,6 +581,7 @@ impl Collector {
                 let result = self.result_for(item_id);
                 result.outcome = *outcome;
                 result.freed_bytes = *freed_bytes;
+                result.freed_estimated = *freed_estimated;
                 result.detail = detail.clone();
             }
             _ => {}
@@ -589,6 +599,7 @@ impl Collector {
                     id: item_id.to_owned(),
                     outcome: CleanOutcome::Skipped,
                     freed_bytes: None,
+                    freed_estimated: false,
                     detail: None,
                     held: None,
                 });
@@ -608,6 +619,7 @@ impl Collector {
                         CleanOutcome::Skipped
                     },
                     freed_bytes: None,
+                    freed_estimated: false,
                     detail: Some(
                         if status == ReportStatus::Cancelled {
                             "not started; cancelled before this item"
@@ -622,6 +634,7 @@ impl Collector {
         }
         let mut freed = 0_u64;
         let mut exact = true;
+        let mut estimated = false;
         let mut held = 0_u64;
         let mut held_exact = true;
         let mut items = Vec::with_capacity(self.results.len());
@@ -630,6 +643,7 @@ impl Collector {
                 continue;
             };
             freed = freed.saturating_add(result.freed_bytes.unwrap_or(0));
+            estimated |= result.freed_estimated;
             if result.freed_bytes.is_none()
                 && matches!(
                     result.outcome,
@@ -648,6 +662,7 @@ impl Collector {
                 scanned_bytes: summary.bytes,
                 outcome: result.outcome,
                 freed_bytes: result.freed_bytes,
+                freed_estimated: result.freed_estimated,
                 detail: result.detail,
                 held: result.held,
             });
@@ -656,6 +671,7 @@ impl Collector {
             status,
             freed_bytes: freed,
             freed_exact: exact,
+            freed_estimated: estimated,
             held_bytes: held,
             held_exact,
             items,

@@ -1,12 +1,16 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use super::{Candidate, Probe};
-use crate::live::unix::{Evidence, ItemEvidence, RootBinding};
+use crate::live::unix::{
+    ChainBinding, Evidence, ItemEvidence, RootBinding, UnixToolBinding, join_display,
+};
 use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
+use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
 use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
@@ -16,6 +20,7 @@ pub(crate) struct Backend {
     home: UnixHome,
     platform: Platform,
     workers: usize,
+    tool_env: ToolEnv,
     /// Fixtures ignore ambient tool overrides so results do not depend on the
     /// machine running them. Production builds have no such switch.
     #[cfg(test)]
@@ -30,10 +35,12 @@ impl Backend {
         let workers = requested.map_or(parallelism, usize::from).clamp(1, 8);
         let home =
             UnixHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
+        let tool_env = ToolEnv::for_unix(&home);
         Ok(Self {
             home,
             platform,
             workers,
+            tool_env,
             #[cfg(test)]
             hermetic: false,
             elevation: Mutex::default(),
@@ -46,17 +53,35 @@ impl Backend {
         platform: Platform,
         workers: usize,
     ) -> Result<Self, FsError> {
+        // A fixture never launches a real tool: its environment has no PATH.
+        Self::fixture_with_env(
+            path,
+            platform,
+            workers,
+            ToolEnv::for_test(path.to_path_buf()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_env(
+        path: &Path,
+        platform: Platform,
+        workers: usize,
+        tool_env: ToolEnv,
+    ) -> Result<Self, FsError> {
         Ok(Self {
             home: UnixHome::open(path)?,
             platform,
             workers,
+            tool_env,
             hermetic: true,
             elevation: Mutex::default(),
         })
     }
 
-    /// Bind the scan to the user, home and verified direct-deletion roots.
-    pub(super) fn seal(&self, items: HashMap<String, ItemEvidence>) -> Result<Evidence, RunError> {
+    /// Bind the scan to the user, home and verified direct-deletion roots and
+    /// tool-driven items.
+    pub(super) fn seal(&self, bound: super::CollectedBound) -> Result<Evidence, RunError> {
         let found = self
             .elevation
             .lock()
@@ -66,8 +91,9 @@ impl Backend {
             self.home.uid(),
             self.home.path().to_path_buf(),
             self.home.root().identity(),
-            items,
+            bound.items,
         )
+        .with_tools(bound.tools)
         .with_elevation(UnixEvidence::from(found)))
     }
 
@@ -109,6 +135,9 @@ impl Backend {
         progress: &mut dyn FnMut(Totals),
         configured: impl Fn(&str) -> bool,
     ) -> Probe {
+        if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
+            return self.probe_tool(tool_action, cancel, progress);
+        }
         let paths = match paths(candidate, self.platform, configured) {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
@@ -167,8 +196,94 @@ impl Backend {
             status,
             detail,
             evidence,
+            tool_evidence: None,
         }
     }
+
+    fn probe_tool(
+        &self,
+        tool_action: ToolAction,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+    ) -> Probe {
+        let target = match resolve_tool_target(tool_action, self.platform, &self.tool_env, cancel) {
+            Ok(target) => target,
+            Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
+            Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
+        };
+        let (dir, measured_chain) = match resolve_chain(self.home.root(), &target.measured_rel) {
+            Ok(found) => found,
+            Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Probe {
+                    totals: Totals::default(),
+                    status: ItemStatus::Missing,
+                    detail: Some("cache folder not found".to_owned()),
+                    evidence: None,
+                    tool_evidence: None,
+                };
+            }
+            Err(error) => return Probe::unavailable(error.to_string()),
+        };
+        let arg_chain = match &target.arg_rel {
+            Some(arg_rel) => match resolve_chain(self.home.root(), arg_rel) {
+                Ok((_, chain)) => Some(chain),
+                Err(error) => return Probe::unavailable(error.to_string()),
+            },
+            None => None,
+        };
+        let walked = walker::walk(dir, self.workers, cancel, &mut *progress);
+        progress(walked.totals);
+        if walked.problem.is_some() {
+            return Probe {
+                totals: walked.totals,
+                status: ItemStatus::Incomplete,
+                detail: walked.problem,
+                evidence: None,
+                tool_evidence: None,
+            };
+        }
+        let cache_display = join_display(target.measured_rel.iter().map(OsString::as_os_str));
+        let detail = target.resolved_tool.as_ref().err().cloned().or(target.note);
+        let spec = ToolEvidenceSpec {
+            action: tool_action,
+            abs_arg_path: target.abs_arg_path,
+            abs_measured_path: target.abs_measured_path,
+            cache_display,
+            resolved_tool: target.resolved_tool,
+        };
+        Probe {
+            totals: walked.totals,
+            status: ItemStatus::Complete,
+            detail,
+            evidence: None,
+            tool_evidence: Some(UnixToolBinding {
+                spec,
+                arg_chain,
+                measured_chain,
+            }),
+        }
+    }
+}
+
+fn resolve_chain(
+    root: &Directory,
+    components: &[OsString],
+) -> Result<(Directory, ChainBinding), FsError> {
+    let mut chain = Vec::with_capacity(components.len());
+    let mut current: Option<Directory> = None;
+    for name in components {
+        let dir = current.as_ref().unwrap_or(root).open_dir(name)?;
+        chain.push(dir.identity());
+        current = Some(dir);
+    }
+    let leaf = current.ok_or(FsError::InvalidName)?;
+    Ok((
+        leaf,
+        ChainBinding {
+            components: components.to_vec(),
+            chain,
+        },
+    ))
 }
 
 fn skipped_note(count: u64) -> Option<String> {
@@ -403,6 +518,22 @@ pub(crate) fn scan_in_fixture(
     let result = super::scan_unix(&request, events, cancel, || {
         let platform = super::current_platform()?;
         Backend::fixture(home, platform, 2).map_err(|error| RunError::Refused(error.to_string()))
+    });
+    crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
+}
+
+#[cfg(test)]
+pub(crate) fn scan_unix_fixture(
+    home: &Path,
+    request: crate::run::ScanRequest,
+    tool_env: ToolEnv,
+    events: &mut crate::run::EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<crate::run::ScanSnapshot, RunError> {
+    let result = super::scan_unix(&request, events, cancel, || {
+        let platform = super::current_platform()?;
+        Backend::fixture_with_env(home, platform, 2, tool_env)
+            .map_err(|error| RunError::Refused(error.to_string()))
     });
     crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
 }

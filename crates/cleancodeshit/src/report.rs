@@ -395,6 +395,7 @@ mod tests {
             run_id: "r".to_owned(),
             item_id: id.to_owned(),
             freed_bytes: freed,
+            freed_estimated: false,
             outcome: CleanOutcome::Cleaned,
             detail: Some("removed 3 entries".to_owned()),
         }
@@ -438,6 +439,7 @@ mod tests {
             run_id: "r".to_owned(),
             item_id: "bun".to_owned(),
             freed_bytes: Some(5),
+            freed_estimated: false,
             outcome: CleanOutcome::NeedsElevation,
             detail: None,
         });

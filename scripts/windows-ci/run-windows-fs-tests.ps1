@@ -33,8 +33,10 @@ function Start-LibTest {
     foreach ($argument in $Arguments) {
         $start.ArgumentList.Add($argument)
     }
-    foreach ($entry in $FixtureEnvironment.GetEnumerator()) {
-        $start.Environment[$entry.Key] = $entry.Value
+    if ($FixtureEnvironment.Count -gt 0) {
+        foreach ($entry in $FixtureEnvironment.GetEnumerator()) {
+            $start.Environment[$entry.Key] = $entry.Value
+        }
     }
     if ($Credential) {
         $start.UserName = $Credential.UserName
@@ -83,10 +85,11 @@ function Invoke-LibTest {
         [string] $Executable,
         [string[]] $Arguments,
         [string[]] $ExpectedTest,
-        [pscredential] $Credential
+        [pscredential] $Credential,
+        [hashtable] $FixtureEnvironment = @{}
     )
 
-    $process = Start-LibTest -Executable $Executable -Arguments $Arguments -Credential $Credential
+    $process = Start-LibTest -Executable $Executable -Arguments $Arguments -Credential $Credential -FixtureEnvironment $FixtureEnvironment
     Wait-LibTest -Process $process -ExpectedTest $ExpectedTest
 }
 
@@ -156,6 +159,94 @@ $standardTests = @(
     'windows_fs::tests_removal::the_per_home_cleanup_lock_is_exclusive_and_released_on_drop'
     'windows_fs::tests_removal::a_cancel_token_travels_with_a_directory_and_stops_its_own_iterator'
 )
+$processElevatedTest = 'process::tests::refuses_elevated_process'
+$processStandardTests = @(
+    'process::tests::captures_bounded_output_and_inherits_only_allowlisted_env'
+    'process::tests::env_clear_prevents_inheriting_unlisted_parent_env'
+    'process::tests::timeout_kills_entire_process_tree'
+    'process::tests::cancellation_kills_entire_process_tree'
+    'process::tests::windows_batch_scripts_reject_unsafe_cmd_characters'
+    'process::tests::relative_executable_is_refused'
+    'process::tests::child_runs_in_an_empty_private_directory_that_is_removed_afterwards'
+    'process::tests::private_directories_are_unique_and_empty'
+    'process::tests::a_stdout_reader_that_cannot_start_kills_and_reaps_the_tool_tree'
+    'process::tests::a_stderr_reader_that_cannot_start_kills_and_reaps_the_tool_tree'
+    'process::tests::windows_resume::a_suspended_tool_is_resumed_through_its_primary_thread_handle'
+    'process::tests::windows_resume::resume_refuses_any_suspend_count_other_than_one'
+    'process::tests::the_private_base_is_made_closed_and_reused'
+    'process::tests::the_private_base_has_a_protected_acl_for_the_user_system_and_administrators'
+    'process::tests::a_windows_base_that_other_accounts_can_write_to_is_refused'
+    'process::tests::a_windows_base_that_inherits_its_access_list_is_refused'
+    'process::tests::a_chain_that_other_accounts_can_modify_is_refused_before_anything_is_created'
+    'process::tests::a_junction_in_the_chain_is_refused_before_anything_is_created'
+    'process::tests::an_inherit_only_ace_on_an_ancestor_does_not_make_the_created_intermediates_writable'
+    'process::tests::the_folders_above_a_run_directory_cannot_be_renamed_while_it_exists'
+    'process::tests::wrapper_that_spawns_a_grandchild_and_exits_leaves_nothing_running'
+    'process::tests::drain_stops_at_its_deadline_and_keeps_what_it_read'
+    'process::tests::drain_returns_as_soon_as_the_pipe_reaches_end_of_file'
+)
+$trustStandardTests = @(
+    'process::trust::tests::windows_policy::private_temp_folder_and_file_are_trusted'
+    'process::trust::tests::windows_policy::folder_that_everyone_can_write_to_is_refused'
+    'process::trust::tests::windows_policy::program_that_users_can_change_is_refused_in_a_private_folder'
+    'process::trust::tests::windows_policy::read_and_execute_for_everyone_is_allowed'
+    'process::trust::tests::windows_policy::delete_child_and_change_permission_rights_are_refused'
+    'process::trust::tests::windows_junctions::a_junction_is_refused_before_it_is_resolved'
+    'process::trust::tests::windows_trusted_accounts::a_listed_local_sid_is_treated_like_the_user_and_an_unlisted_one_is_refused'
+    'process::trust::tests::windows_trusted_accounts::a_foreign_entry_is_still_refused_when_a_different_account_is_trusted'
+    'process::trust::tests::windows_trusted_accounts::broad_and_well_known_principals_cannot_be_trusted'
+    'process::trust::tests::windows_trusted_accounts::a_trusted_account_may_also_own_the_file_like_the_user'
+    'process::trust::tests::windows_trusted_accounts::a_domain_controller_refuses_a_nonempty_trust_list_and_strict_mode_is_unaffected'
+)
+$toolStandardTests = @(
+    'tool::tests::resolves_tool_from_path_ignoring_relative_and_cache_entries'
+    'tool::tests::windows_cmd_shim_resolves_and_rejects_unsafe_cache_paths'
+    'tool::tests::outside_home_override_is_unavailable'
+    'tool::tests::uv_lock_timeout_triggers_single_force_retry_and_respects_older_uv_and_nonzero_exit'
+    'tool::tests::freed_bytes_use_the_pre_run_baseline_and_are_never_negative'
+    'tool::tests::baseline_is_measured_after_the_pre_run_check_and_before_the_tool_starts'
+    'tool::tests::needs_elevation_requires_filesystem_evidence_never_stderr_alone'
+    'tool::tests::tool_failures_report_structured_diagnostics_only'
+    'tool::tests::tool_timeout_reports_a_fixed_category'
+    'tool::tests::candidate_in_an_untrusted_folder_is_refused_with_a_reason'
+    'tool::tests::child_path_keeps_only_absolute_existing_trusted_entries_in_original_order'
+    'tool::tests::the_first_candidate_decides_and_a_failing_one_is_refused_not_skipped'
+    'tool::tests::a_shim_that_names_its_sibling_node_uses_the_sibling_and_checks_it'
+    'tool::tests::a_shim_whose_sibling_is_missing_gets_the_first_node_on_the_search_path'
+    'tool::tests::pnpm_under_a_corepack_folder_is_blocked_and_never_launched'
+    'tool::tests::pnpm_script_that_references_corepack_is_blocked_and_never_launched'
+    'tool::tests::an_ordinary_pnpm_is_not_mistaken_for_a_corepack_shim'
+    'tool::tests::each_uv_attempt_gets_its_own_baseline_and_the_figures_add_up'
+    'tool::tests::a_failed_tool_reports_how_many_entries_remain_without_claiming_elevation'
+    'tool::tests::child_runs_in_an_empty_private_directory_not_in_the_home_itself'
+    'tool::tests::npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone'
+    'tool::tests::uv_binary_swapped_during_the_lock_wait_is_refused_before_help_and_force'
+    'tool::tests::uv_force_retry_rechecks_the_sealed_cache_after_the_lock_wait'
+    'tool::tests::planted_node_exe_in_the_home_is_not_executed_by_an_npm_shim'
+    'tool::tests::npm_shim_is_refused_when_node_only_resolves_through_an_untrusted_folder'
+    'tool::tests::force_flag_parser_matches_bash_rules'
+    'tool::tests::a_uv_retry_cancelled_after_launch_reports_the_remaining_count_as_unknown'
+    'tool::tests::shim_parser_accepts_the_stock_npm_and_pnpm_forms'
+    'tool::tests::shim_parser_refuses_a_second_unconditional_launch_a_reordering_and_an_extra_line'
+    'tool::tests::shim_parser_requires_the_same_target_and_node_path_in_every_branch'
+    'tool::tests::shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_edits'
+    'tool::tests::a_shim_whose_script_target_is_untrusted_is_refused_and_names_the_file'
+    'tool::tests::a_batch_wrapper_as_first_node_is_refused_as_not_native'
+    'tool::tests::node_com_is_accepted_only_when_pathext_lists_it_before_exe'
+    'tool::tests::shim_parser_refuses_absolute_or_escaping_script_remainders'
+    'tool::tests::a_shim_with_a_drive_rooted_remainder_is_refused_in_a_trusted_bin_dir'
+    'tool::tests::a_shim_whose_node_path_directory_is_untrusted_is_refused_and_names_it'
+    'tool::tests::shim_parser_refuses_every_other_form_with_a_reason'
+    'tool::tests::shim_parser_does_not_trust_text_that_only_mentions_the_sibling'
+    'tool::tests::a_shim_of_an_unknown_form_is_refused_with_a_reason'
+    'tool::tests::the_child_gets_the_effective_pathext_not_the_raw_value'
+    'tool::tests::the_resolver_and_the_child_share_one_pathext'
+    'tool::tests::e2e_all_platform_tool_items_scan_blockers_and_clean_with_exact_args'
+    'tool::tests::e2e_missing_cache_missing_tool_and_changed_binary_blockers'
+    'tool::tests::e2e_uv_lock_timeout_and_tree_kill_on_timeout_and_cancel'
+    'tool::tests::e2e_windows_unsafe_batch_arg_and_access_denied_map_correctly'
+    'tool::tests::e2e_env_overrides_and_npm_config_discovery'
+)
 # The CLI end-to-end cases. The first runs as the runner's elevated token and
 # proves the CLI refuses it. The others run as the disposable standard account,
 # against that account's own profile, which this script deletes afterwards.
@@ -171,6 +262,7 @@ $helperClient = 'windows_fs::helper::tests::hosted_client'
 $source = (Resolve-Path -LiteralPath $TestExecutable).Path
 $stage = Join-Path $env:ProgramData ('ccs-windows-fs-' + [guid]::NewGuid().ToString('N'))
 $executable = Join-Path $stage 'ccs-core-tests.exe'
+$fakeExe = Join-Path $stage 'fake_tool.exe'
 $cliTestStaged = Join-Path $stage 'ccs-cli-tests.exe'
 $cliStaged = Join-Path $stage 'cleancodeshit.exe'
 # The CLI tests refuse to clean unless this file names the account whose
@@ -196,6 +288,7 @@ $account = $null
 try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     Invoke-LibTest -Executable $source -Arguments @('--ignored', '--exact', $elevatedTest) -ExpectedTest $elevatedTest
+    Invoke-LibTest -Executable $source -Arguments @('--ignored', '--exact', $processElevatedTest) -ExpectedTest $processElevatedTest -FixtureEnvironment @{ CCS_TEST_FAKE_BINARY_OUT = $fakeExe }
 
     Copy-Item -LiteralPath (Resolve-Path -LiteralPath $CliTestExecutable).Path -Destination $cliTestStaged
     Copy-Item -LiteralPath (Resolve-Path -LiteralPath $CliExecutable).Path -Destination $cliStaged
@@ -247,6 +340,21 @@ try {
     if (-not $profile -or $profile.Special -or -not [System.IO.Directory]::Exists($profile.LocalPath)) {
         throw 'The disposable standard-user profile was not loaded.'
     }
+    $userTemp = Join-Path $profile.LocalPath 'AppData\Local\Temp'
+    $userLocalAppData = Join-Path $profile.LocalPath 'AppData\Local'
+    $userRoamingAppData = Join-Path $profile.LocalPath 'AppData\Roaming'
+    New-Item -ItemType Directory -Path $userTemp -Force | Out-Null
+    $stdToolEnv = @{
+        CCS_TEST_FAKE_BINARY = $fakeExe
+        TEMP = $userTemp
+        TMP = $userTemp
+        USERPROFILE = $profile.LocalPath
+        LOCALAPPDATA = $userLocalAppData
+        APPDATA = $userRoamingAppData
+    }
+    Invoke-LibTest -Executable $executable -Arguments @('process::tests::', '--skip', $processElevatedTest) -ExpectedTest $processStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
+    Invoke-LibTest -Executable $executable -Arguments @('process::trust::tests::') -ExpectedTest $trustStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
+    Invoke-LibTest -Executable $executable -Arguments @('tool::tests::') -ExpectedTest $toolStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
     $cache = Join-Path $profile.LocalPath '.bun/install/cache'
     $blocked = Join-Path $cache 'blocked.txt'
     $sentinel = Join-Path $profile.LocalPath 'ccs-helper-outside.txt'
@@ -310,6 +418,9 @@ finally {
             [System.IO.Directory]::Delete($links)
         }
         if ([System.IO.Directory]::Exists($stage)) {
+            if ([System.IO.File]::Exists($fakeExe)) {
+                [System.IO.File]::Delete($fakeExe)
+            }
             [System.IO.File]::Delete($accountSid)
             [System.IO.File]::Delete($cliMarker)
             [System.IO.File]::Delete($cliStaged)

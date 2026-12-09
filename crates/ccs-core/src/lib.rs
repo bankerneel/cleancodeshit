@@ -8,9 +8,14 @@
 pub mod catalog;
 pub mod elevated_delete;
 mod live;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod process;
 mod protected;
 pub mod run;
 mod scan;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod tool;
+pub mod trusted_accounts;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix_fs;
 pub mod volume;

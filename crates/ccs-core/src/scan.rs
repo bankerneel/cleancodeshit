@@ -14,14 +14,27 @@ mod unix;
 mod windows;
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), test))]
-pub(crate) use unix::scan_in_fixture;
+pub(crate) use unix::{scan_in_fixture, scan_unix_fixture};
 #[cfg(all(windows, test))]
-pub(crate) use windows::{assert_native_fixture, scan_in_fixture};
+pub(crate) use windows::{assert_native_fixture, scan_in_fixture, scan_in_fixture_with_env};
+
+#[cfg(windows)]
+type ToolBound = live::windows::ToolBinding;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type ToolBound = live::unix::UnixToolBinding;
 
 #[cfg(windows)]
 type BoundEvidence = live::windows::ItemEvidence;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 type BoundEvidence = live::unix::ItemEvidence;
+
+/// What a scan bound: verified direct-deletion roots and tool-driven items,
+/// keyed by catalog id.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(super) struct CollectedBound {
+    pub items: std::collections::HashMap<String, BoundEvidence>,
+    pub tools: std::collections::HashMap<String, ToolBound>,
+}
 
 struct Candidate<'a> {
     info: ItemInfo,
@@ -47,7 +60,8 @@ impl Candidate<'_> {
         allow(dead_code)
     )]
     fn direct_deletion(&self, platform: Platform) -> bool {
-        live::skip_reason(platform, &self.info.id, self.action, self.must_close).is_none()
+        self.action == ActionId::RemoveEntries
+            && live::skip_reason(platform, &self.info.id, self.action, self.must_close).is_none()
     }
 }
 
@@ -59,6 +73,9 @@ struct Probe {
     /// whose scan was complete.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     evidence: Option<BoundEvidence>,
+    /// Sealed evidence for complete tool-driven items.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    tool_evidence: Option<ToolBound>,
 }
 
 impl Probe {
@@ -69,6 +86,8 @@ impl Probe {
             detail: Some(reason.into()),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             evidence: None,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            tool_evidence: None,
         }
     }
 }
@@ -200,9 +219,9 @@ fn scan_candidates(
 
 struct Collected {
     items: Vec<ScannedItem>,
-    /// Identities bound for direct-deletion items, keyed by catalog id.
+    /// Identities bound for direct-deletion and tool-driven items.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    bound: std::collections::HashMap<String, BoundEvidence>,
+    bound: CollectedBound,
 }
 
 fn collect(
@@ -213,7 +232,10 @@ fn collect(
     mut probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
 ) -> Result<Collected, RunError> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    let mut bound = std::collections::HashMap::new();
+    let mut bound = CollectedBound {
+        items: std::collections::HashMap::new(),
+        tools: std::collections::HashMap::new(),
+    };
     events(Event::ScanStarted {
         run_id: request.run_id.clone(),
         items: candidates.iter().map(|item| item.info.clone()).collect(),
@@ -251,7 +273,11 @@ fn collect(
         });
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(found) = probe.evidence.take() {
-            bound.insert(item_id.clone(), found);
+            bound.items.insert(item_id.clone(), found);
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(found) = probe.tool_evidence.take() {
+            bound.tools.insert(item_id.clone(), found);
         }
         items.push(ScannedItem {
             info: candidate.info,
@@ -331,8 +357,7 @@ fn unavailable_action(action: ActionId) -> Option<&'static str> {
         | ActionId::DockerPruneImages
         | ActionId::DockerPruneBuildCache
         | ActionId::DockerPruneNetworks
-        | ActionId::DockerPruneVolumes
-        | ActionId::PnpmStorePrune => Some("tool discovery pending"),
+        | ActionId::DockerPruneVolumes => Some("tool discovery pending"),
         ActionId::RemoveStaleArtifacts => Some("explicit project scan pending"),
         ActionId::InventoryOnly => Some("inventory only"),
         ActionId::Unavailable => Some("no verified catalog action"),
