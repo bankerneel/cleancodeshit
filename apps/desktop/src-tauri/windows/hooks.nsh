@@ -761,7 +761,7 @@ Var CCSChainRoot
   ${EndIf}
   StrCpy $CCSFlagHasUnderscoreEquals "0"
   StrLen $R0 $CMDLINE
-  IntOp $1 0
+  StrCpy $1 "0"
   ${While} $1 < $R0
     StrCpy $R2 $CMDLINE 3 $1
     ${If} $R2 == "_?="
