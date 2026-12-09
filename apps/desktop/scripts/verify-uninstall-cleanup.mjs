@@ -232,14 +232,55 @@ function verifyStatic() {
     "existing-install validation must run FindWixInstall before checking $WixSearchResult",
   );
   const multiuserInitIdx = templateCode.indexOf("!insertmacro MULTIUSER_INIT");
-  const onInitHookIdx = templateCode.indexOf("!insertmacro NSIS_HOOK_ONINIT");
+  const onInitHookIdx = templateCode.indexOf("!insertmacro NSIS_HOOK_ONINIT\n");
   need(
     onInitHookIdx > multiuserInitIdx && multiuserInitIdx >= 0,
     "installer.nsi must validate existing installs in .onInit after MULTIUSER_INIT",
   );
   need(code.includes("!macro NSIS_HOOK_ONINIT"), "hooks.nsh lacks NSIS_HOOK_ONINIT");
+  const onInitEarlyIdx = templateCode.indexOf("!insertmacro NSIS_HOOK_ONINIT_EARLY");
+  const onInitFunctionIdx = templateCode.indexOf("Function .onInit");
+  need(
+    onInitEarlyIdx > onInitFunctionIdx && onInitEarlyIdx < multiuserInitIdx,
+    "installer.nsi must run the elevation gate in .onInit before MULTIUSER_INIT",
+  );
+  need(code.includes("!macro NSIS_HOOK_ONINIT_EARLY"), "hooks.nsh lacks NSIS_HOOK_ONINIT_EARLY");
+  need(code.includes("!macro CCS_DETECT_ELEVATION"), "hooks.nsh lacks token elevation detection");
+  need(code.includes("GetTokenInformation") && code.includes("i 20"), "elevation detection must read TokenElevation (class 20)");
+  need(code.includes("Run the installer without administrator rights"), "elevated CurrentUser refusal must explain how to install per-user");
+  need(code.includes('ExecShellWait "runas"'), "AllUsers relaunch must restart elevated via runas");
+  need(code.includes("/CCSReloaded"), "elevated relaunch must carry the single-relaunch marker");
+  need(
+    templateCode.includes("!define MULTIUSER_EXECUTIONLEVEL User"),
+    "template must start at user execution level so CurrentUser never runs elevated",
+  );
+  need(
+    !templateCode.includes("MULTIUSER_EXECUTIONLEVEL Highest"),
+    "template must not request Highest execution level",
+  );
+  need(
+    templateCode.includes("!define MULTIUSER_PAGE_CUSTOMFUNCTION_LEAVE CCS_ModePageLeave"),
+    "template must gate the install-mode page leave on elevation",
+  );
+  const modePageIdx = templateCode.indexOf("!insertmacro MULTIUSER_PAGE_INSTALLMODE");
+  const modeLeaveDefineIdx = templateCode.indexOf("MULTIUSER_PAGE_CUSTOMFUNCTION_LEAVE");
+  need(
+    modeLeaveDefineIdx >= 0 && modeLeaveDefineIdx < modePageIdx,
+    "install-mode page leave gate must be defined before the mode page",
+  );
+  need(templateCode.includes("Function CCS_ModePageLeave"), "template lacks CCS_ModePageLeave");
+  need(templateCode.includes("NSIS_HOOK_UNONINIT_ELEVATION"), "template must elevate AllUsers uninstalls in un.onInit");
+  need(code.includes("!macro NSIS_HOOK_UNONINIT_ELEVATION"), "hooks.nsh lacks NSIS_HOOK_UNONINIT_ELEVATION");
   const fixtureSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
   need(fixtureSource.includes("function runInstaller"), "fixture must run the installer through the wrapper helper");
+  need(
+    fixtureSource.includes("/trustlevel:0x20000"),
+    "fixture must launch per-user scenarios with a basic token",
+  );
+  need(
+    fixtureSource.includes("elevated: /CurrentUser refused"),
+    "fixture must cover the elevated CurrentUser refusal case",
+  );
 
   // Hooks: switch off Tauri's bundled delete block for all modes and guard registry cleanup by UpdateMode.
   const pre = at("!macro NSIS_HOOK_PREUNINSTALL");
@@ -314,6 +355,24 @@ function execInstaller(installer, args, label, timeout = 180000) {
 }
 function runInstaller(installer, args, label, timeout = 180000) {
   const { result } = execInstaller(installer, args, label, timeout);
+  need(
+    result.status === 0,
+    `${label} failed (status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}): ${result.stdout ?? ""}${result.stderr ?? ""}`,
+  );
+  return result;
+}
+
+// Launches with a basic (unelevated) token for the same user. The hosted
+// runner's own token is elevated, and the installer refuses CurrentUser
+// mode while elevated, so per-user scenarios must start unelevated. The
+// fresh AllUsers install also starts basic-token to exercise the elevated
+// relaunch inside the installer.
+function runBasicToken(program, args, label, timeout = 180000) {
+  const result = spawnSync("runas.exe", ["/trustlevel:0x20000", program, ...args], {
+    encoding: "utf8",
+    timeout,
+    windowsHide: true,
+  });
   need(
     result.status === 0,
     `${label} failed (status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}): ${result.stdout ?? ""}${result.stderr ?? ""}`,
@@ -469,7 +528,7 @@ function verifyFixture(installer) {
 
   function scenario(name, flags, { seedOptions, expectRegistryKept = true, checkRetryDisabled = false } = {}) {
     removeTree(installDir);
-    runInstaller(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], `${name}: install`);
+    runBasicToken(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], `${name}: install`);
     const exe = join(installDir, "cleancodeshit-desktop.exe");
     const elevateExe = join(installDir, "ccs-elevate.exe");
     need(existsSync(exe) && existsSync(elevateExe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install all binaries`);
@@ -483,7 +542,7 @@ function verifyFixture(installer) {
     const outside = absent ? null : seed(name, seedOptions);
     const optionalLinks = absent || targetIsJunction ? [] : ["symlink-dir", "symlink-file"]
       .filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
-    run(join(installDir, "uninstall.exe"), [...flags, "/CurrentUser", `_?=${installDir}`], `${name}: uninstall`);
+    runBasicToken(join(installDir, "uninstall.exe"), [...flags, "/CurrentUser", `_?=${installDir}`], `${name}: uninstall`);
     need(!existsSync(exe) && !existsSync(elevateExe), `${name}: the uninstaller did not run to its end`);
     need(
       regExists(REG_KEY) === expectRegistryKept,
@@ -513,6 +572,48 @@ function verifyFixture(installer) {
   }
 
   try {
+    // Elevated plus /CurrentUser must be refused in .onInit before any
+    // registry write, stock maintenance (which would run the HKCU
+    // UninstallString with the elevated token), or extraction. The decoy
+    // HKCU uninstall command proves maintenance never ran: its marker must
+    // stay absent and both seeded registry values must be unchanged.
+    const elevatedDecoyKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
+    const elevatedDecoyMarker = join(base, "elevated-currentuser-decoy-ran.txt");
+    run(
+      "reg.exe",
+      ["add", elevatedDecoyKey, "/v", "UninstallString", "/t", "REG_SZ", "/d", `cmd.exe /c echo ran>"${elevatedDecoyMarker}"`, "/f"],
+      "elevated refusal: seed decoy HKCU uninstall command",
+    );
+    run(
+      "reg.exe",
+      ["add", REG_KEY, "/ve", "/t", "REG_SZ", "/d", installDir, "/f"],
+      "elevated refusal: seed decoy HKCU install location",
+    );
+    const elevatedRefused = spawnSync(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    need(
+      elevatedRefused.status !== 0,
+      `elevated: /CurrentUser refused case unexpectedly succeeded (${elevatedRefused.status})`,
+    );
+    need(!existsSync(elevatedDecoyMarker), "elevated: /CurrentUser refusal still ran the decoy HKCU uninstaller");
+    need(!probe(installDir), "elevated: /CurrentUser refusal still created the install directory");
+    need(!regExists(HKLM_REG_KEY), "elevated: /CurrentUser refusal still wrote the HKLM key");
+    const decoyQuery = spawnSync("reg.exe", ["query", elevatedDecoyKey, "/v", "UninstallString"], { encoding: "utf8", windowsHide: true });
+    need(
+      decoyQuery.status === 0 && (decoyQuery.stdout ?? "").includes("elevated-currentuser-decoy-ran.txt"),
+      "elevated: /CurrentUser refusal changed the seeded HKCU UninstallString",
+    );
+    const locationQuery = spawnSync("reg.exe", ["query", REG_KEY], { encoding: "utf8", windowsHide: true });
+    need(
+      locationQuery.status === 0 && (locationQuery.stdout ?? "").includes(installDir),
+      "elevated: /CurrentUser refusal changed the seeded HKCU install location",
+    );
+    spawnSync("reg.exe", ["delete", elevatedDecoyKey, "/f"], { windowsHide: true });
+    spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
+    console.log("ok elevated-currentuser-refused (/CurrentUser)");
+
     scenario("silent", ["/S"], { expectRegistryKept: true, checkRetryDisabled: true });
     scenario("silent-deleteappdata", ["/S", "/DELETEAPPDATA"], { expectRegistryKept: false });
     scenario("passive", ["/P"], { expectRegistryKept: true });
@@ -545,8 +646,9 @@ function verifyFixture(installer) {
     removeTree(perMachineDir);
     removeTree(junctionSink);
 
-    // Fresh per-machine install in Program Files.
-    runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh install");
+    // Fresh per-machine install in Program Files. Starts with a basic token
+    // so the installer must restart itself elevated for AllUsers mode.
+    runBasicToken(installer, ["/S", "/NS", "/AllUsers"], "per-machine: fresh install");
     const pmExe = join(perMachineDir, "cleancodeshit-desktop.exe");
     const pmElevateExe = join(perMachineDir, "ccs-elevate.exe");
     const pmUninstallExe = join(perMachineDir, "uninstall.exe");
@@ -656,6 +758,7 @@ function verifyFixture(installer) {
   } finally {
     spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
     spawnSync("reg.exe", ["delete", HKLM_REG_KEY, "/f"], { windowsHide: true });
+    spawnSync("reg.exe", ["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit", "/f"], { windowsHide: true });
     for (const path of [owned, sibling, ownedRoaming, ...created, installDir, perMachineDir, base]) {
       try { removeTree(path); } catch (error) { console.log(`cleanup of ${path} failed: ${error.message}`); }
     }

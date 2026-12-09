@@ -174,7 +174,12 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !define MULTIUSER_INSTALLMODE_DEFAULT_REGISTRY_VALUENAME "CurrentUser"
   !define MULTIUSER_INSTALLMODEPAGE_SHOWUSERNAME
   !define MULTIUSER_INSTALLMODE_FUNCTION SetMultiUserInstallLocation
-  !define MULTIUSER_EXECUTIONLEVEL Highest
+  ; Start unelevated so a per-user install never runs with an elevated token
+  ; (hooks.nsh refuses CurrentUser while elevated). MULTIUSER_EXECUTIONLEVEL_ALLUSERS
+  ; is pre-defined so MultiUser's mixed-mode page compiles with a user-level
+  ; manifest; AllUsers runs restart elevated from .onInit / the mode page.
+  !define MULTIUSER_EXECUTIONLEVEL User
+  !define MULTIUSER_EXECUTIONLEVEL_ALLUSERS
   !include MultiUser.nsh
 !endif
 
@@ -233,6 +238,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 3. Install mode (if it is set to `both`)
 !if "${INSTALLMODE}" == "both"
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+  !define MULTIUSER_PAGE_CUSTOMFUNCTION_LEAVE CCS_ModePageLeave
   !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !endif
 
@@ -253,6 +259,45 @@ Function CCS_PageLeaveReinstall
     !insertmacro NSIS_HOOK_PREMAINTENANCE
   !endif
   Call PageLeaveReinstall
+FunctionEnd
+
+; Runs after the install-mode page sets $MultiUser.InstallMode. An elevated
+; process must not continue in CurrentUser mode (stock maintenance would run
+; the previous uninstaller from HKCU with the elevated token), and an
+; unelevated AllUsers choice restarts this installer elevated before the
+; maintenance page can touch anything.
+Function CCS_ModePageLeave
+  ${If} $MultiUser.InstallMode == "CurrentUser"
+  ${AndIf} $CCSInstallerElevated == "1"
+    DetailPrint "stage modepage: refusing elevated CurrentUser install"
+    MessageBox MB_ICONSTOP "Refusing a per-user install from an elevated installer.$\r$\nRun the installer without administrator rights to install for the current user, or choose All users."
+    Abort
+  ${EndIf}
+  ${If} $MultiUser.InstallMode == "AllUsers"
+  ${AndIf} $CCSInstallerElevated != "1"
+    ClearErrors
+    ${GetOptions} $CMDLINE "/CCSReloaded" $R0
+    ${IfNot} ${Errors}
+      DetailPrint "stage modepage: relaunched installer is still not elevated, refusing AllUsers install"
+      MessageBox MB_ICONSTOP "The installer was restarted with administrator rights but is still not elevated.$\r$\nRun it again and approve the prompt, or choose the current-user install."
+      Abort
+    ${EndIf}
+    ${GetParameters} $R8
+    StrCpy $R8 "$R8 /AllUsers /CCSReloaded"
+    ${If} $CmdLineInstallDir != ""
+      StrCpy $R8 "$R8 /D=$CmdLineInstallDir"
+    ${EndIf}
+    DetailPrint "stage modepage: restarting installer with administrator rights for AllUsers install"
+    HideWindow
+    ClearErrors
+    ExecShellWait "runas" "$EXEPATH" "$R8" SW_SHOW
+    ${If} ${Errors}
+      BringToFront
+      MessageBox MB_ICONSTOP "Administrator approval was declined or could not be started, so the all-users install cannot continue.$\r$\nChoose the current-user install, or try again and approve the prompt."
+      Abort
+    ${EndIf}
+    Quit
+  ${EndIf}
 FunctionEnd
 
 Function CCS_SkipDirectoryIfPassiveOrAllUsers
@@ -343,6 +388,12 @@ Function .onInit
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
   ${EndIf}
+
+  ; Elevation gate runs before MULTIUSER_INIT or any registry read: refuse
+  ; elevated CurrentUser installs and restart elevated for AllUsers runs.
+  !ifmacrodef NSIS_HOOK_ONINIT_EARLY
+    !insertmacro NSIS_HOOK_ONINIT_EARLY
+  !endif
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
     !insertmacro MUI_LANGDLL_DISPLAY
@@ -547,6 +598,11 @@ Function .onInstSuccess
 FunctionEnd
 
 Function un.onInit
+  ; Restart elevated for AllUsers uninstalls before MULTIUSER_UNINIT runs.
+  !ifmacrodef NSIS_HOOK_UNONINIT_ELEVATION
+    !insertmacro NSIS_HOOK_UNONINIT_ELEVATION
+  !endif
+
   !insertmacro SetContext
 
   !if "${INSTALLMODE}" == "both"

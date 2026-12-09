@@ -33,6 +33,11 @@
 ; 1 when the interactive checkbox or /DELETEAPPDATA requested installer cleanup.
 Var CCSDeleteRegistryRequested
 
+; "1" when the installer/uninstaller process token is elevated, "0" when it
+; is not. Defaults to "1" (fail closed) until CCS_DETECT_ELEVATION runs in
+; .onInit / un.onInit before any page, maintenance or extraction.
+Var CCSInstallerElevated
+
 !macro CCS_ASSERT_LOCAL_ATTR TARGET_PATH EXPECT_DIR
 !macroend
 
@@ -490,6 +495,224 @@ Var CCSDeleteRegistryRequested
   ${EndIf}
 !macroend
 
+; Reads the process token elevation (TokenElevation, class 20) into
+; $CCSInstallerElevated ("1" elevated, "0" not). Failures leave the
+; fail-closed default "1". The pseudo-handle from GetCurrentProcess is
+; never closed; only the duplicated process token handle is.
+!macro CCS_DETECT_ELEVATION
+  StrCpy $CCSInstallerElevated "1"
+  System::Alloc 4
+  Pop $R5
+  ${If} $R5 <> 0
+    System::Call "kernel32::GetCurrentProcess() p .R6"
+    System::Call "advapi32::OpenProcessToken(p R6, i 0x8, *p .R7) i .r0"
+    ${If} $0 <> 0
+      System::Call "advapi32::GetTokenInformation(p R7, i 20, p R5, i 4, *i .r1) i .r0"
+      ${If} $0 <> 0
+        System::Call "*$R5(i .r0)"
+        ${If} $0 <> 0
+          StrCpy $CCSInstallerElevated "1"
+        ${Else}
+          StrCpy $CCSInstallerElevated "0"
+        ${EndIf}
+      ${EndIf}
+      System::Call "kernel32::CloseHandle(p R7)"
+    ${EndIf}
+    System::Free $R5
+  ${EndIf}
+!macroend
+
+; Relaunches the installer elevated with the original parameters plus the
+; /CCSReloaded marker, waits for it to finish, then quits this (unelevated)
+; parent. APPEND_D=1 also re-appends /D=$INSTDIR last (the /D= value NSIS
+; took from the original command line is not part of $CMDLINE). On success
+; this never returns (Quit); on failure it falls through with ${Errors} set
+; and the window brought back, for the caller to report and Abort.
+!macro CCS_RELAUNCH_ELEVATED APPEND_D
+  ${GetParameters} $R8
+  StrCpy $R8 "$R8 /AllUsers /CCSReloaded"
+  !if "${APPEND_D}" == "1"
+    ${If} $INSTDIR != "${PLACEHOLDER_INSTALL_DIR}"
+      StrCpy $R8 "$R8 /D=$INSTDIR"
+    ${EndIf}
+  !endif
+  HideWindow
+  ClearErrors
+  ExecShellWait "runas" "$EXEPATH" "$R8" SW_SHOW
+  ${If} ${Errors}
+    BringToFront
+  ${Else}
+    Quit
+  ${EndIf}
+!macroend
+
+; Runs at the very top of .onInit (after only command-line flag parsing, so
+; it reads no registry): detect elevation, refuse an explicit /CurrentUser
+; install from an elevated process before MULTIUSER_INIT, pages, stock
+; maintenance or extraction can touch anything, and restart elevated for
+; installs that are clearly headed for AllUsers mode (explicit /AllUsers,
+; or an automated silent/passive/update run whose recorded install mode is
+; per-machine). Interactive mode-page choices are handled separately by
+; CCS_ModePageLeave in the template.
+!macro NSIS_HOOK_ONINIT_EARLY
+  !insertmacro CCS_DETECT_ELEVATION
+  ${If} $CCSInstallerElevated == "1"
+    ClearErrors
+    ${GetOptions} $CMDLINE "/CurrentUser" $R0
+    ${IfNot} ${Errors}
+      !insertmacro CCS_LOG_STAGE "stage oninit: refusing elevated CurrentUser install before initialization reads"
+      ${If} ${Silent}
+      ${OrIf} $PassiveMode = 1
+        !insertmacro WriteErrorToConsole "Refusing a per-user install from an elevated installer. Run the installer without administrator rights to install for the current user, or choose All users.$\n"
+      ${Else}
+        MessageBox MB_ICONSTOP "Refusing a per-user install from an elevated installer.$\r$\nRun the installer without administrator rights to install for the current user, or choose All users."
+      ${EndIf}
+      Abort
+    ${EndIf}
+  ${Else}
+    ; Not elevated: decide whether this run is headed for AllUsers.
+    StrCpy $R9 "0"
+    ClearErrors
+    ${GetOptions} $CMDLINE "/AllUsers" $R0
+    ${IfNot} ${Errors}
+      StrCpy $R9 "1"
+    ${EndIf}
+    ${If} $R9 = "0"
+      ${If} ${Silent}
+        StrCpy $R9 "auto"
+      ${EndIf}
+    ${EndIf}
+    ${If} $R9 = "0"
+    ${AndIf} $PassiveMode = 1
+      StrCpy $R9 "auto"
+    ${EndIf}
+    ${If} $R9 = "0"
+    ${AndIf} $UpdateMode = 1
+      StrCpy $R9 "auto"
+    ${EndIf}
+    ${If} $R9 == "auto"
+      ReadRegStr $R8 HKLM "${UNINSTKEY}" "AllUsers"
+      ${If} $R8 == "1"
+        StrCpy $R9 "1"
+      ${Else}
+        UserInfo::GetAccountType
+        Pop $R8
+        ${If} $R8 == "Admin"
+        ${OrIf} $R8 == "Power"
+          ReadRegStr $R8 HKCU "${UNINSTKEY}" "CurrentUser"
+          ${If} $R8 == ""
+            ReadRegStr $R8 HKLM "${UNINSTKEY}" "CurrentUser"
+            ${If} $R8 == ""
+              StrCpy $R9 "1"
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    ${If} $R9 == "1"
+      ClearErrors
+      ${GetOptions} $CMDLINE "/CCSReloaded" $R0
+      ${IfNot} ${Errors}
+        !insertmacro CCS_LOG_STAGE "stage oninit: relaunched installer is still not elevated, refusing AllUsers install"
+        ${If} ${Silent}
+        ${OrIf} $PassiveMode = 1
+          !insertmacro WriteErrorToConsole "The installer was restarted with administrator rights but is still not elevated. Run it again and approve the prompt, or install for the current user.$\n"
+        ${Else}
+          MessageBox MB_ICONSTOP "The installer was restarted with administrator rights but is still not elevated.$\r$\nRun it again and approve the prompt, or choose the current-user install."
+        ${EndIf}
+        Abort
+      ${EndIf}
+      !insertmacro CCS_LOG_STAGE "stage oninit: restarting installer with administrator rights for AllUsers install"
+      !insertmacro CCS_RELAUNCH_ELEVATED 1
+      ${If} ${Silent}
+      ${OrIf} $PassiveMode = 1
+        !insertmacro WriteErrorToConsole "Administrator approval was declined or could not be started, so the all-users install cannot continue.$\r$\nRun the installer without administrator rights to install for the current user, or approve the prompt to install for all users.$\n"
+      ${Else}
+        MessageBox MB_ICONSTOP "Administrator approval was declined or could not be started, so the all-users install cannot continue.$\r$\nRun the installer without administrator rights to install for the current user, or approve the prompt to install for all users."
+      ${EndIf}
+      Abort
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Runs at the top of un.onInit, before MULTIUSER_UNINIT or any deletion: an
+; AllUsers uninstaller starting unelevated restarts itself elevated (the
+; previous per-machine install cannot be removed with a medium token).
+!macro NSIS_HOOK_UNONINIT_ELEVATION
+  !insertmacro CCS_DETECT_ELEVATION
+  ClearErrors
+  ${GetOptions} $CMDLINE "/P" $R0
+  ${IfNot} ${Errors}
+    StrCpy $PassiveMode 1
+  ${EndIf}
+  ${If} $CCSInstallerElevated != "1"
+    StrCpy $R9 "0"
+    ClearErrors
+    ${GetOptions} $CMDLINE "/AllUsers" $R0
+    ${IfNot} ${Errors}
+      StrCpy $R9 "1"
+    ${EndIf}
+    ${If} $R9 = "0"
+      ReadRegStr $R8 HKLM "${UNINSTKEY}" "AllUsers"
+      ${If} $R8 == "1"
+        StrCpy $R9 "1"
+      ${EndIf}
+    ${EndIf}
+    ${If} $R9 == "1"
+      ClearErrors
+      ${GetOptions} $CMDLINE "/CCSReloaded" $R0
+      ${IfNot} ${Errors}
+        !insertmacro CCS_LOG_STAGE "stage unoninit: relaunched uninstaller is still not elevated, refusing AllUsers uninstall"
+        ${If} ${Silent}
+        ${OrIf} $PassiveMode = 1
+          !insertmacro WriteErrorToConsole "The uninstaller was restarted with administrator rights but is still not elevated. Run it again and approve the prompt.$\n"
+        ${Else}
+          MessageBox MB_ICONSTOP "The uninstaller was restarted with administrator rights but is still not elevated.$\r$\nRun it again and approve the prompt."
+        ${EndIf}
+        Abort
+      ${EndIf}
+      ; Rebuild uninstaller parameters from scratch: _?= must stay last and
+      ; the uninstaller takes no /D=. Start from the recognized flags.
+      StrCpy $R8 "/AllUsers"
+      ${If} ${Silent}
+        StrCpy $R8 "$R8 /S"
+      ${EndIf}
+      ClearErrors
+      ${GetOptions} $CMDLINE "/P" $R0
+      ${IfNot} ${Errors}
+        StrCpy $R8 "$R8 /P"
+      ${EndIf}
+      ClearErrors
+      ${GetOptions} $CMDLINE "/UPDATE" $R0
+      ${IfNot} ${Errors}
+        StrCpy $R8 "$R8 /UPDATE"
+      ${EndIf}
+      ClearErrors
+      ${GetOptions} $CMDLINE "/DELETEAPPDATA" $R0
+      ${IfNot} ${Errors}
+        StrCpy $R8 "$R8 /DELETEAPPDATA"
+      ${EndIf}
+      StrCpy $R8 "$R8 /CCSReloaded _?=$INSTDIR"
+      !insertmacro CCS_LOG_STAGE "stage unoninit: restarting uninstaller with administrator rights for AllUsers uninstall"
+      HideWindow
+      ClearErrors
+      ExecShellWait "runas" "$EXEPATH" "$R8" SW_SHOW
+      ${If} ${Errors}
+        BringToFront
+      ${Else}
+        Quit
+      ${EndIf}
+      ${If} ${Silent}
+      ${OrIf} $PassiveMode = 1
+        !insertmacro WriteErrorToConsole "Administrator approval was declined or could not be started, so the all-users uninstall cannot continue.$\n"
+      ${Else}
+        MessageBox MB_ICONSTOP "Administrator approval was declined or could not be started, so the all-users uninstall cannot continue."
+      ${EndIf}
+      Abort
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 ; Validates a preexisting AllUsers install before anything may touch the
 ; install directory or run a previous uninstaller. Called from
 ; `NSIS_HOOK_PREMAINTENANCE` (before stock `PageReinstall` can display or run
@@ -570,10 +793,24 @@ Var CCSDeleteRegistryRequested
   !insertmacro CCS_VALIDATE_EXISTING_INSTALL "page"
 !macroend
 
-; Runs in `.onInit` after MULTIUSER_INIT. Automated silent, passive and update
-; runs validate any existing AllUsers install here, before any page, section
-; or previous-uninstaller execution can touch the install directory.
+; Runs in `.onInit` after MULTIUSER_INIT. Refuses a CurrentUser install mode
+; reached by default (rather than by explicit flag, already refused in
+; NSIS_HOOK_ONINIT_EARLY) when this process token is elevated, before any
+; page, maintenance or extraction. Automated silent, passive and update
+; runs also validate any existing AllUsers install here, before any page,
+; section or previous-uninstaller execution can touch the install directory.
 !macro NSIS_HOOK_ONINIT
+  ${If} $MultiUser.InstallMode == "CurrentUser"
+  ${AndIf} $CCSInstallerElevated == "1"
+    !insertmacro CCS_LOG_STAGE "stage oninit: refusing elevated CurrentUser install"
+    ${If} ${Silent}
+    ${OrIf} $PassiveMode = 1
+      !insertmacro WriteErrorToConsole "Refusing a per-user install from an elevated installer. Run the installer without administrator rights to install for the current user, or choose All users.$\n"
+    ${Else}
+      MessageBox MB_ICONSTOP "Refusing a per-user install from an elevated installer.$\r$\nRun the installer without administrator rights to install for the current user, or choose All users."
+    ${EndIf}
+    Abort
+  ${EndIf}
   ${If} $MultiUser.InstallMode == "AllUsers"
     ${If} ${Silent}
     ${OrIf} $PassiveMode = 1
@@ -588,6 +825,11 @@ Var CCSDeleteRegistryRequested
 ; absent `$INSTDIR` atomically with final protected security descriptor, or fails
 ; closed on any untrusted preexisting directory/file without ACL resets.
 !macro NSIS_HOOK_PREINSTALL
+  ${If} $MultiUser.InstallMode == "CurrentUser"
+  ${AndIf} $CCSInstallerElevated == "1"
+    !insertmacro CCS_LOG_STAGE "stage preinstall: refusing elevated CurrentUser install"
+    Abort "Refusing a per-user install from an elevated installer. Run the installer without administrator rights to install for the current user, or choose All users."
+  ${EndIf}
   ${If} $MultiUser.InstallMode == "AllUsers"
     !insertmacro CCS_LOG_STAGE "stage preinstall: start"
     ${If} $INSTDIR == "$PROGRAMFILES64\${PRODUCTNAME}"
