@@ -1369,6 +1369,9 @@ struct ShimLaunch {
     /// The target script path relative to the shim folder, with the
     /// `%dp0%\` or `%~dp0\` prefix removed.
     target: String,
+    /// The configured `NODE_PATH` value of a stock template that carries
+    /// one, exactly as captured (entries still joined with `;`).
+    node_path: Option<String>,
 }
 
 /// The largest shim read. The stock shims are well under 1 KiB.
@@ -1541,14 +1544,43 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
 
     // The rest of the script argument after its `%dp0%\` or `%~dp0\`
     // prefix, or `None` when the value is not such a quoted argument or
-    // carries a command separator.
+    // carries a command separator. The remainder must be relative as
+    // cmd.exe expands it after the shim folder: it may not start with a
+    // separator, be empty, contain a colon (a drive letter or an
+    // alternate stream) or a UNC prefix, or contain an empty or `.`
+    // component. A run of leading `..` components is allowed (the stock
+    // fixtures' `..\node_modules\...` form); a `..` after any other
+    // component is refused here, and the bounded append in
+    // `check_shim_interpreter` refuses a leading run that escapes the
+    // package root. Returning the remainder as written matters: joining
+    // it with `Path::join` would read a leading separator as
+    // drive-rooted, which is not the file cmd.exe runs.
     fn script_rest(value: &str) -> Option<&str> {
         let inner = value.strip_prefix('"')?.strip_suffix('"')?;
         let rest = inner
             .strip_prefix("%dp0%\\")
             .or_else(|| inner.strip_prefix("%~dp0\\"))?;
-        (!rest.is_empty() && !rest.contains(['"', '&', '|', '<', '>', '^', '%', '!']))
-            .then_some(rest)
+        if rest.is_empty()
+            || rest.starts_with(['\\', '/'])
+            || rest.contains(['"', '&', '|', '<', '>', '^', '%', '!', ':'])
+        {
+            return None;
+        }
+        let mut components = rest.split(['\\', '/']);
+        let mut in_leading_parent_run = true;
+        for component in &mut components {
+            if component.is_empty() || component == "." {
+                return None;
+            }
+            if component == ".." {
+                if !in_leading_parent_run {
+                    return None;
+                }
+            } else {
+                in_leading_parent_run = false;
+            }
+        }
+        Some(rest)
     }
     let is_node_path_value = |value: &str| -> bool {
         !value.is_empty()
@@ -1619,10 +1651,58 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
                 sibling: true,
                 fallback: true,
                 target: rest.to_owned(),
+                node_path: node_path.map(ToOwned::to_owned),
             });
         }
     }
     Err("unrecognised command shim")
+}
+
+/// Appends a validated relative remainder to the shim folder component by
+/// component, exactly as cmd.exe expands `%dp0%` followed by the remainder,
+/// and returns `None` when the result would escape the package root the
+/// stock templates imply: the shim folder itself for a remainder without
+/// a leading `..` run (the layout where the shim sits in the install
+/// root), or its parent (the layout where the shim sits in a `bin`
+/// folder below the root, as in `bin\tool.cmd` running
+/// `..\node_modules\...\tool.js`). A remainder the parser's relative
+/// checks would refuse (a leading separator, a colon anywhere, an empty
+/// or `.` component, a `..` after a normal component) also returns
+/// `None` here, so this helper is safe to use on its own. The path is
+/// deliberately not built with `Path::join`: joining a remainder that
+/// starts with a separator would be read as drive-rooted, judging a
+/// different file than the one cmd.exe runs.
+#[cfg(windows)]
+fn append_under_shim_dir(shim_dir: &Path, remainder: &str) -> Option<PathBuf> {
+    if remainder.is_empty() || remainder.starts_with(['\\', '/']) || remainder.contains(':') {
+        return None;
+    }
+    let mut components = remainder.split(['\\', '/']);
+    let first = components.next()?;
+    let bound = if first == ".." {
+        shim_dir.parent()?.to_path_buf()
+    } else {
+        shim_dir.to_path_buf()
+    };
+    let mut out = shim_dir.to_path_buf();
+    let mut in_leading_parent_run = true;
+    for component in std::iter::once(first).chain(components) {
+        if component.is_empty() || component == "." {
+            return None;
+        }
+        if component == ".." {
+            if !in_leading_parent_run || !out.pop() {
+                return None;
+            }
+        } else {
+            in_leading_parent_run = false;
+            out.push(component);
+        }
+        if !path_starts_with(&out, &bound) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Checks the interpreter a Windows `.cmd` shim of `npm` or `pnpm` will start.
@@ -1644,7 +1724,11 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
 ///
 /// The script the shim hands to `node` is code the launch will run, so it
 /// must pass the same trust policy as an executable: the file itself and
-/// every ancestor folder, with no reparse point on the way.
+/// every ancestor folder, with no reparse point on the way. Its path is
+/// the validated relative remainder appended to the shim folder exactly
+/// as cmd.exe expands it, bounded to the package root above. A stock
+/// template that sets `NODE_PATH` is checked the same way, directory by
+/// directory, before launch.
 ///
 /// Anything that is not a `.cmd` or `.bat` shim of `npm` or `pnpm` passes.
 #[cfg(windows)]
@@ -1682,9 +1766,16 @@ fn check_shim_interpreter(
     let launch = parse_cmd_shim(&String::from_utf8_lossy(&head))
         .map_err(|why| format!("{name} was refused: its form is not supported ({why})"))?;
     // The script the shim hands to node runs with this launch, so it is
-    // judged like an executable before any interpreter is accepted.
+    // judged like an executable before any interpreter is accepted. It
+    // is built by appending the validated relative remainder to the shim
+    // folder, exactly as cmd.exe expands it, never by `Path::join`.
     if let Some(shim_dir) = binary.path.parent() {
-        let script = shim_dir.join(&launch.target);
+        let Some(script) = append_under_shim_dir(shim_dir, &launch.target) else {
+            return Err(format!(
+                "{name} was refused: the script it starts ({}) is not a relative path inside the shim's package root",
+                launch.target
+            ));
+        };
         let script_name = script.file_name().map_or_else(
             || launch.target.clone(),
             |n| n.to_string_lossy().into_owned(),
@@ -1700,6 +1791,45 @@ fn check_shim_interpreter(
         trust::check_executable(&script).map_err(refused)?;
         if let Some(parent) = script.parent() {
             trust::check_ancestor_chain(parent).map_err(refused)?;
+        }
+    }
+    // A configured NODE_PATH puts module folders on node's search path
+    // for this launch, so every entry is judged like a folder a tool
+    // could be replaced through: the directory and every ancestor, with
+    // no reparse point and no write for another account. Entries are
+    // `%dp0%`-relative (appended exactly as cmd expands them) or
+    // absolute paths; any other variable expansion is not modelled and
+    // is refused, naming the entry.
+    if let (Some(configured), Some(shim_dir)) = (launch.node_path.as_deref(), binary.path.parent())
+    {
+        for entry in configured.split(';') {
+            let refused = |reason: String| {
+                format!(
+                    "{name} was refused: a NODE_PATH directory ({entry}) it sets was refused: {reason}"
+                )
+            };
+            let remainder = entry
+                .strip_prefix("%dp0%\\")
+                .or_else(|| entry.strip_prefix("%~dp0\\"));
+            let dir = if let Some(rest) = remainder {
+                append_under_shim_dir(shim_dir, rest).ok_or_else(|| {
+                    refused("it is not a relative path inside the shim's package root".to_owned())
+                })?
+            } else if entry.contains('%') {
+                return Err(refused(
+                    "it contains a variable this check cannot expand".to_owned(),
+                ));
+            } else {
+                let candidate = Path::new(entry);
+                if entry.is_empty() || !candidate.is_absolute() {
+                    return Err(refused("it is empty or relative".to_owned()));
+                }
+                candidate.to_path_buf()
+            };
+            if !dir.is_dir() {
+                return Err(refused("it does not exist or is not a folder".to_owned()));
+            }
+            trust::check_ancestor_chain(&dir).map_err(refused)?;
         }
     }
     if launch.sibling

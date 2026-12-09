@@ -2860,14 +2860,27 @@ fn shim_parser_accepts_the_stock_npm_and_pnpm_forms() {
         sibling: true,
         fallback: true,
         target: target.to_owned(),
+        node_path: None,
+    };
+    let expected_node_path = |target: &str, node_path: &str| ShimLaunch {
+        sibling: true,
+        fallback: true,
+        target: target.to_owned(),
+        node_path: Some(node_path.to_owned()),
     };
     let npm_target = expected(r"node_modules\npm\bin\npm-cli.js");
     assert_eq!(parse_cmd_shim(MODERN_SHIM_TEXT), Ok(npm_target.clone()));
     assert_eq!(parse_cmd_shim(NPM6_CMD_SHIM), Ok(npm_target.clone()));
     assert_eq!(parse_cmd_shim(MODERN_CURRENT_SHIM_TEXT), Ok(npm_target));
     let pnpm_target = expected(r"..\node_modules\pnpm\bin\pnpm.cjs");
-    assert_eq!(parse_cmd_shim(PNPM_CMD_SHIM), Ok(pnpm_target.clone()));
-    assert_eq!(parse_cmd_shim(PNPM_NODE_PATH_CMD_SHIM), Ok(pnpm_target));
+    assert_eq!(parse_cmd_shim(PNPM_CMD_SHIM), Ok(pnpm_target));
+    assert_eq!(
+        parse_cmd_shim(PNPM_NODE_PATH_CMD_SHIM),
+        Ok(expected_node_path(
+            r"..\node_modules\pnpm\bin\pnpm.cjs",
+            r"%~dp0\node_modules\pnpm\bin\node_modules;%~dp0\node_modules"
+        ))
+    );
     // The NODE_PATH forms of the npm generators carry one extra
     // `@SET NODE_PATH=...` line right after `CALL :find_dp0`.
     for text in [MODERN_SHIM_TEXT, MODERN_CURRENT_SHIM_TEXT] {
@@ -2877,7 +2890,10 @@ fn shim_parser_accepts_the_stock_npm_and_pnpm_forms() {
         );
         assert_eq!(
             parse_cmd_shim(&with_node_path),
-            Ok(expected(r"node_modules\npm\bin\npm-cli.js"))
+            Ok(expected_node_path(
+                r"node_modules\npm\bin\npm-cli.js",
+                r"%~dp0\node_modules\npm\bin\node_modules;%~dp0\node_modules"
+            ))
         );
     }
     // The target script path is the one part that differs between the
@@ -2935,6 +2951,120 @@ fn shim_parser_requires_the_same_target_and_node_path_in_every_branch() {
 }
 
 #[test]
+fn shim_parser_refuses_absolute_or_escaping_script_remainders() {
+    // A remainder starting with a separator: cmd.exe expands it inside
+    // the shim folder, but joining it would read it as drive-rooted and
+    // judge a different file than node runs.
+    for (what, text) in [
+        (
+            "a leading backslash",
+            NPM6_CMD_SHIM.replace(r"%~dp0\node_modules", r"%~dp0\\node_modules"),
+        ),
+        (
+            "a drive letter",
+            NPM6_CMD_SHIM.replace(r"%~dp0\node_modules", r"%~dp0\C:\node_modules"),
+        ),
+        (
+            "a UNC prefix",
+            NPM6_CMD_SHIM.replace(r"%~dp0\node_modules", r"%~dp0\\server\share"),
+        ),
+        (
+            "a .. after a normal component",
+            PNPM_CMD_SHIM.replace(
+                r"%~dp0\..\node_modules\pnpm\bin\pnpm.cjs",
+                r"%~dp0\node_modules\..\evil.js",
+            ),
+        ),
+        (
+            "an empty remainder",
+            NPM6_CMD_SHIM.replace(r"%~dp0\node_modules\npm\bin\npm-cli.js", r"%~dp0\"),
+        ),
+    ] {
+        assert_eq!(
+            parse_cmd_shim(&text),
+            Err("unrecognised command shim"),
+            "{what}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_shim_with_a_drive_rooted_remainder_is_refused_in_a_trusted_bin_dir() {
+    let setup = FakeToolSetup::new();
+    setup.install_fake("node", &[]);
+    // The trusted file cmd.exe would run for the double-backslash form
+    // exists beside the shim, and the drive-rooted reading would name a
+    // different one. Either way the capture is refused before any file
+    // is judged.
+    let scripts = setup.bin.join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    fs::write(scripts.join("tool.js"), "// fake cli\n").unwrap();
+    let text = PNPM_CMD_SHIM.replace(
+        r"%~dp0\..\node_modules\pnpm\bin\pnpm.cjs",
+        r"%~dp0\\scripts\tool.js",
+    );
+    fs::write(setup.bin.join("pnpm.cmd"), &text).unwrap();
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&setup.bin]))
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::PnpmStorePrune,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(reason.contains("unrecognised command shim"), "{reason}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_shim_whose_node_path_directory_is_untrusted_is_refused_and_names_it() {
+    let setup = FakeToolSetup::new();
+    setup.install_fake("node", &[]);
+    // The pnpm NODE_PATH form: its script is one folder above the shim
+    // folder, and its configured NODE_PATH entries are the two folders
+    // below the shim folder.
+    let script_dir = setup
+        .dir
+        .path()
+        .join("node_modules")
+        .join("pnpm")
+        .join("bin");
+    fs::create_dir_all(&script_dir).unwrap();
+    fs::write(script_dir.join("pnpm.cjs"), "// fake cli\n").unwrap();
+    let node_path_dir = setup
+        .bin
+        .join("node_modules")
+        .join("pnpm")
+        .join("bin")
+        .join("node_modules");
+    fs::create_dir_all(&node_path_dir).unwrap();
+    fs::write(setup.bin.join("pnpm.cmd"), PNPM_NODE_PATH_CMD_SHIM).unwrap();
+    let resolve = || {
+        let env = ToolEnv::for_test(setup.home.clone())
+            .with_var("PATH", path_of(&[&setup.bin]))
+            .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+        resolve_tool_target(
+            ToolAction::PnpmStorePrune,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .resolved_tool
+    };
+    assert!(resolve().is_ok(), "{:?}", resolve());
+    make_untrusted_dir(&node_path_dir);
+    let reason = resolve().unwrap_err();
+    assert!(reason.contains("NODE_PATH"), "{reason}");
+    assert!(reason.contains("node_modules"), "{reason}");
+    assert!(reason.contains("refused"), "{reason}");
+}
+
+#[test]
 fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_edits() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cmd-shim");
     let mut names: Vec<String> = fs::read_dir(&dir)
@@ -2959,6 +3089,15 @@ fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_e
             "{name}"
         );
         assert!(accepted.sibling && accepted.fallback, "{name}");
+        if name.contains("node-path") {
+            assert_eq!(
+                accepted.node_path.as_deref(),
+                Some(r"%~dp0\node_modules\tool\bin\node_modules;%~dp0\node_modules"),
+                "{name}"
+            );
+        } else {
+            assert_eq!(accepted.node_path, None, "{name}");
+        }
 
         let normalized = text.replace("\r\n", "\n");
         let mut lines: Vec<&str> = normalized.split('\n').collect();
