@@ -22,7 +22,7 @@ import {
 } from "../src/clean-elevated.ts";
 import type {
   ElevatedRetryPreview,
-  ManualElevatedCommands,
+  ManualElevatedList,
   RetryElevatedReport,
   RetryElevatedRequest,
 } from "../src/clean-elevated.ts";
@@ -45,6 +45,7 @@ function preview(patch: Partial<ElevatedRetryPreview> = {}): ElevatedRetryPrevie
       {
         item_id: "cargo",
         path: "C:\\Users\\alice\\.cargo\\registry\\locked.dat",
+        full_path: "C:\\Users\\alice\\.cargo\\registry\\locked.dat",
         kind: "file",
         logical_bytes: 4 * KiB,
         estimated_bytes: 4 * KiB,
@@ -52,6 +53,7 @@ function preview(patch: Partial<ElevatedRetryPreview> = {}): ElevatedRetryPrevie
       {
         item_id: "cargo",
         path: "C:\\Users\\alice\\.cargo\\registry\\dir-denied",
+        full_path: "C:\\Users\\alice\\.cargo\\registry\\dir-denied",
         kind: "directory",
         logical_bytes: 0,
         estimated_bytes: 2 * KiB,
@@ -61,8 +63,6 @@ function preview(patch: Partial<ElevatedRetryPreview> = {}): ElevatedRetryPrevie
     expired: false,
     retry_enabled: true,
     retry_disabled_reason: null,
-    manual_powershell_command:
-      "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked.dat'",
     ...patch,
   };
 }
@@ -106,7 +106,7 @@ function cleanReportWithElevated(
 const flush = () => new Promise<void>(done => setImmediate(done));
 
 function elevatedHarness(options: {
-  manualHandler?: (cleanRunId: string) => Promise<ManualElevatedCommands>;
+  manualHandler?: (cleanRunId: string) => Promise<ManualElevatedList>;
 } = {}) {
   const states: FlowState[] = [];
   const retryRequests: RetryElevatedRequest[] = [];
@@ -134,15 +134,14 @@ function elevatedHarness(options: {
     cancelElevated: async cleanRunId => {
       cancelElevatedCalls.push(cleanRunId);
     },
-    manualElevatedCommands: async cleanRunId => {
+    manualElevatedList: async cleanRunId => {
       manualCalls.push(cleanRunId);
       if (options.manualHandler) {
         return options.manualHandler(cleanRunId);
       }
       return {
         clean_run_id: cleanRunId,
-        command: "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked.dat'",
-        directory_omitted_count: 1,
+        paths: ["C:\\Users\\alice\\.cargo\\registry\\locked.dat"],
         remaining_secs: 1200,
       };
     },
@@ -716,7 +715,10 @@ test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UA
       initialElevatedState(perUserPreview),
       {
         ...actions,
-        onCopyCommand: text => { copied = text; },
+        onCopyList: () => {
+          copied = perUserPreview.entries.map(entry => entry.full_path).join("\n");
+          return copied;
+        },
       },
     );
     assert.equal(perUserMount.submitButton, null);
@@ -724,27 +726,27 @@ test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UA
     const perUserText = collectText(container);
     assert.match(perUserText, /locked\.dat/);
     assert.match(perUserText, /dir-denied/);
-    assert.match(perUserText, /all users inside Program Files/i);
-    assert.match(perUserText, /Directory entry is omitted from manual PowerShell commands/i);
-    assert.match(perUserText, /no sealed file-identity, reparse-point, or attribute guarantee/i);
-    assert.match(perUserText, /Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked\.dat'/);
-    assert.doesNotMatch(perUserText, /Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\dir-denied'/);
-    const copyButton = findByText(container, "Copy PowerShell command");
+    assert.match(perUserText, /Install Clean Code Shit for all users to enable one-click administrator retry\./);
+    assert.doesNotMatch(perUserText, /Remove-Item/);
+    const copyButton = findByText(container, "Copy list");
     assert(copyButton);
     copyButton.click();
     await flush();
-    assert.equal(copied, perUserPreview.manual_powershell_command);
+    assert.equal(
+      copied,
+      "C:\\Users\\alice\\.cargo\\registry\\locked.dat\nC:\\Users\\alice\\.cargo\\registry\\dir-denied",
+    );
     assert.equal(elevatedRetryAvailable(initialElevatedState(perUserPreview)), false);
 
-    // Expired per-user scan must omit manual PowerShell commands and Copy button.
+    // Expired per-user scan must omit the manual list copy button.
     const expiredPerUser = preview({
       retry_enabled: false,
       expired: true,
     });
     renderElevatedPanel(container as unknown as HTMLElement, summary, initialElevatedState(expiredPerUser), actions);
-    assert.equal(findByText(container, "Copy PowerShell command"), null);
+    assert.equal(findByText(container, "Copy list"), null);
     const expiredText = collectText(container);
-    assert.match(expiredText, /older than 30 minutes, so manual removal commands are omitted/i);
+    assert.match(expiredText, /older than 30 minutes, so the manual path list is omitted/i);
     assert.doesNotMatch(expiredText, /Remove-Item/);
   } finally {
     (globalThis as { document?: unknown }).document = prevDocument;
@@ -760,8 +762,7 @@ test("open per-user result expires on timer and verifies backend freshness at co
       }
       return {
         clean_run_id: cleanRunId,
-        command: "Remove-Item -LiteralPath 'C:\\Users\\alice\\fresh-verified.dat'",
-        directory_omitted_count: 1,
+        paths: ["C:\\Users\\alice\\fresh-verified.dat"],
         remaining_secs: 900,
       };
     },
@@ -777,22 +778,21 @@ test("open per-user result expires on timer and verifies backend freshness at co
     freed_bytes: 0,
     unsized_removals: 0,
     items: [],
-    elevated: preview({ retry_enabled: false, remaining_secs: 1800, directory_omitted_count: 1 }),
+    elevated: preview({ retry_enabled: false, remaining_secs: 1800 }),
   });
   await cleaning;
 
   assert.equal(h.timers.size, 1);
   assert.equal(h.controller.elevatedState?.preview?.expired, false);
-  const copied = await h.controller.copyManualElevatedCommand();
-  assert.equal(copied, "Remove-Item -LiteralPath 'C:\\Users\\alice\\fresh-verified.dat'");
+  const copied = await h.controller.copyManualElevatedList();
+  assert.equal(copied, "C:\\Users\\alice\\fresh-verified.dat");
   assert.deepEqual(h.manualCalls, ["clean-run-1"]);
 
   // If the backend now considers the snapshot expired, copy refuses and expires UI state.
   backendExpired = true;
-  const rejected = await h.controller.copyManualElevatedCommand();
+  const rejected = await h.controller.copyManualElevatedList();
   assert.equal(rejected, null);
   assert.equal(h.controller.elevatedState?.preview?.expired, true);
-  assert.equal(h.controller.elevatedState?.preview?.manual_powershell_command, "");
 
   // Separately verify wall-clock timer automatically expires an open per-user result.
   const h2 = elevatedHarness();
@@ -812,14 +812,14 @@ test("open per-user result expires on timer and verifies backend freshness at co
   assert.equal(h2.controller.elevatedState?.preview?.expired, false);
   h2.advanceTimeAndFire(600_000);
   assert.equal(h2.controller.elevatedState?.preview?.expired, true);
-  assert.equal(h2.controller.elevatedState?.preview?.manual_powershell_command, "");
+  assert.equal(h2.controller.elevatedState?.failure?.manual_list ?? null, null);
 
   // Close clears any pending expiry timer.
   h2.controller.close();
   assert.equal(h2.timers.size, 0);
 });
 
-test("cross-account refusal renders shared non-expired manual fallback with caveats and expires on timer", async () => {
+test("cross-account refusal renders shared non-expired manual fallback list and expires on timer", async () => {
   const prevDocument = (globalThis as { document?: unknown }).document;
   (globalThis as { document: unknown }).document = {
     createElement: (tag: string) => createMockElement(tag),
@@ -843,8 +843,7 @@ test("cross-account refusal renders shared non-expired manual fallback with cave
       const h = elevatedHarness({
         manualHandler: async cleanRunId => ({
           clean_run_id: cleanRunId,
-          command: "Remove-Item -LiteralPath 'C:\\Users\\alice\\fresh-cross.dat'",
-          directory_omitted_count: 1,
+          paths: ["C:\\Users\\alice\\fresh-cross.dat"],
           remaining_secs: 600,
         }),
       });
@@ -857,7 +856,7 @@ test("cross-account refusal renders shared non-expired manual fallback with cave
         freed_bytes: 0,
         unsized_removals: 0,
         items: [],
-        elevated: preview({ retry_enabled: true, remaining_secs: 1800, directory_omitted_count: 1 }),
+        elevated: preview({ retry_enabled: true, remaining_secs: 1800 }),
       });
       await cleaning;
 
@@ -866,10 +865,9 @@ test("cross-account refusal renders shared non-expired manual fallback with cave
       h.failRetry({
         kind: "cross_account_refused",
         message: "Administrator approval used a different Windows account.",
-        manual_commands: {
+        manual_list: {
           clean_run_id: "clean-run-1",
-          command: "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked.dat'",
-          directory_omitted_count: 1,
+          paths: ["C:\\Users\\alice\\.cargo\\registry\\locked.dat"],
           remaining_secs: 600,
         },
       });
@@ -889,38 +887,37 @@ test("cross-account refusal renders shared non-expired manual fallback with cave
         onTypeConfirm: v => h.controller.typeElevated(v),
         onSubmitConfirm: () => void h.controller.confirmElevated(),
         onCancelRun: () => h.controller.cancelElevated(),
-        onCopyCommand: () => h.controller.copyManualElevatedCommand(),
+        onCopyList: () => h.controller.copyManualElevatedList(),
       });
 
       const rendered = collectText(container);
       assert.match(rendered, /different Windows account/i);
       assert.match(rendered, /locked\.dat/);
       assert.match(rendered, /dir-denied/);
-      assert.match(rendered, /Directory entry is omitted from manual PowerShell commands/i);
-      assert.match(rendered, /no sealed file-identity, reparse-point, or attribute guarantee/i);
-      assert.match(rendered, /Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked\.dat'/);
+      assert.match(rendered, /Install Clean Code Shit for all users to enable one-click administrator retry\./);
+      assert.doesNotMatch(rendered, /Remove-Item/);
 
-      const copyBtn = findByText(container, "Copy PowerShell command");
+      const copyBtn = findByText(container, "Copy list");
       assert(copyBtn);
       copyBtn.click();
       await flush();
       assert.deepEqual(h.manualCalls, ["clean-run-1"]);
-      assert.deepEqual(clipboardWrites, ["Remove-Item -LiteralPath 'C:\\Users\\alice\\fresh-cross.dat'"]);
+      assert.deepEqual(clipboardWrites, ["C:\\Users\\alice\\fresh-cross.dat"]);
 
-      // Advancing past 600s expires the cross-account manual commands too.
+      // Advancing past 600s expires the cross-account manual list too.
       h.advanceTimeAndFire(600_000);
       const afterExpire = h.controller.elevatedState!;
       assert.equal(afterExpire.preview?.expired, true);
-      assert.equal(afterExpire.preview?.manual_powershell_command, "");
+      assert.equal(afterExpire.failure?.manual_list ?? null, null);
       renderElevatedPanel(container as unknown as HTMLElement, summary, afterExpire, {
         onOpenConfirm: () => h.controller.openElevatedConfirm(),
         onCancelConfirm: () => h.controller.cancelElevatedConfirm(),
         onTypeConfirm: v => h.controller.typeElevated(v),
         onSubmitConfirm: () => void h.controller.confirmElevated(),
         onCancelRun: () => h.controller.cancelElevated(),
-        onCopyCommand: () => h.controller.copyManualElevatedCommand(),
+        onCopyList: () => h.controller.copyManualElevatedList(),
       });
-      assert.equal(findByText(container, "Copy PowerShell command"), null);
+      assert.equal(findByText(container, "Copy list"), null);
       assert.doesNotMatch(collectText(container), /Remove-Item/);
     } finally {
       Object.defineProperty(globalThis, "navigator", {

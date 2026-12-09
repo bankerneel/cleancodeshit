@@ -2,13 +2,13 @@
 // tests can use a fake that never deletes anything.
 import type { RunEvent } from "./events.ts";
 import {
-  applyElevatedFailure, applyElevatedReport, applyManualCommands, cancelElevatedConfirm,
+  applyElevatedFailure, applyElevatedReport, applyManualList, cancelElevatedConfirm,
   elevatedConfirmReady, elevatedErrorFrom, elevatedNeedsDangerWord, expireElevatedPreview,
   initialElevatedState, markElevatedCancelling, mergeElevatedIntoResult, openElevatedConfirm,
   startElevatedRetry, typeElevatedConsent,
 } from "./clean-elevated.ts";
 import type {
-  ElevatedRetryState, ManualElevatedCommands, RetryElevatedReport, RetryElevatedRequest,
+  ElevatedRetryState, ManualElevatedList, RetryElevatedReport, RetryElevatedRequest,
 } from "./clean-elevated.ts";
 import {
   consentFor, consentReady, failureFrom, idle, reduce, staleFailure,
@@ -23,7 +23,7 @@ export interface CleanApi {
   cancel(runId: string): Promise<void>;
   retryElevated?(request: RetryElevatedRequest): Promise<RetryElevatedReport>;
   cancelElevated?(cleanRunId: string): Promise<void>;
-  manualElevatedCommands?(cleanRunId: string): Promise<ManualElevatedCommands>;
+  manualElevatedList?(cleanRunId: string): Promise<ManualElevatedList>;
 }
 
 export interface CleanEnv {
@@ -263,8 +263,8 @@ export class CleanController {
         type: "elevated",
         elevated: failed,
       });
-      if (failed.failure?.kind === "cross_account_refused" && failed.failure.manual_commands) {
-        const manualExpiry = this.env.now() + Math.max(0, failed.failure.manual_commands.remaining_secs) * 1000;
+      if (failed.failure?.kind === "cross_account_refused" && failed.failure.manual_list) {
+        const manualExpiry = this.env.now() + Math.max(0, failed.failure.manual_list.remaining_secs) * 1000;
         this.elevatedExpiresAt = this.elevatedExpiresAt !== null
           ? Math.min(this.elevatedExpiresAt, manualExpiry)
           : manualExpiry;
@@ -273,7 +273,7 @@ export class CleanController {
     }
   }
 
-  async copyManualElevatedCommand(): Promise<string | null> {
+  async copyManualElevatedList(): Promise<string | null> {
     const state = this.state;
     if (state.phase !== "result" || !state.elevated?.preview) return null;
     if (this.isElevatedExpired(this.env.now()) || state.elevated.preview.expired) {
@@ -281,7 +281,7 @@ export class CleanController {
       return null;
     }
     const cleanRunId = state.elevated.preview.clean_run_id;
-    const fetcher = this.api.manualElevatedCommands;
+    const fetcher = this.api.manualElevatedList;
     if (!fetcher) return null;
     try {
       const fresh = await fetcher(cleanRunId);
@@ -303,10 +303,10 @@ export class CleanController {
       }
       this.dispatch({
         type: "elevated",
-        elevated: applyManualCommands(current.elevated, fresh),
+        elevated: applyManualList(current.elevated, fresh),
       });
       this.armExpiryTimer();
-      return fresh.command || null;
+      return fresh.paths.length > 0 ? fresh.paths.join("\n") : null;
     } catch (error) {
       const current = this.state;
       if (current.phase !== "result" || !current.elevated) return null;

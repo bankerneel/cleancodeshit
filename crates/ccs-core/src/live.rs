@@ -200,7 +200,7 @@ pub(crate) trait LiveBackend: Sized {
     fn binding_blocker(evidence: &Self::Evidence, item_id: &str) -> Option<String>;
 
     /// Profile directory anchored during scan, used only on Windows to format
-    /// copyable manual cleanup commands from sealed scan evidence.
+    /// manual path lists from sealed scan evidence.
     #[cfg(windows)]
     fn elevated_profile(&self) -> std::path::PathBuf {
         std::path::PathBuf::new()

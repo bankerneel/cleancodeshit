@@ -48,7 +48,7 @@ impl Refusal {
             Self::Cancelled => "the administrator cancelled deletion in the confirmation dialog",
             Self::DeletePending => "a delete disposition is already applied or pending while open",
             Self::CrossAccount => {
-                "cross-account alternate credentials cannot auto-approve here; use an Administrator PowerShell window"
+                "cross-account alternate credentials cannot auto-approve here; install Clean Code Shit for all users to enable one-click administrator retry"
             }
             Self::NotElevatedWork => "not elevated work: your account can remove this itself",
             Self::Protected => "the entry is protected, read-only, system or in use",

@@ -27,17 +27,20 @@ use ccs_core::windows_fs::EntryKind;
 pub(crate) struct ElevatedTargetEntry {
     pub item_id: String,
     pub path: String,
+    pub full_path: String,
     pub kind: &'static str,
     pub logical_bytes: u64,
     pub estimated_bytes: u64,
 }
 
+/// Plain exact paths for manual inspection. Deliberately carries no delete
+/// command: a path-based command could delete outside the reviewed list if
+/// a parent were replaced after the preview.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) struct ManualElevatedCommands {
+pub(crate) struct ManualElevatedList {
     pub clean_run_id: String,
-    pub command: String,
-    pub directory_omitted_count: usize,
+    pub paths: Vec<String>,
     pub remaining_secs: u64,
 }
 
@@ -54,8 +57,6 @@ pub(crate) struct ElevatedRetryPreview {
     pub remaining_secs: u64,
     pub retry_enabled: bool,
     pub retry_disabled_reason: Option<String>,
-    pub manual_powershell_command: String,
-    pub directory_omitted_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -85,46 +86,6 @@ pub(crate) fn admin_retry_trust() -> AdminRetryStatus {
             reason: Some("Administrator retry is only supported on Windows.".to_owned()),
         }
     }
-}
-
-#[cfg(any(windows, test))]
-fn is_powershell_single_quote(ch: char) -> bool {
-    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn quote_powershell_literal(path: &str) -> Option<String> {
-    if path.is_empty()
-        || path
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '\u{0085}' | '\u{2028}' | '\u{2029}'))
-    {
-        return None;
-    }
-    let mut escaped = String::with_capacity(path.len() + 8);
-    for ch in path.chars() {
-        escaped.push(ch);
-        if is_powershell_single_quote(ch) {
-            escaped.push(ch);
-        }
-    }
-    Some(format!("Remove-Item -LiteralPath '{escaped}'"))
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn format_powershell_remove_entries<'a>(
-    entries: impl IntoIterator<Item = (bool, &'a str)>,
-    expired: bool,
-) -> String {
-    if expired {
-        return String::new();
-    }
-    entries
-        .into_iter()
-        .filter(|(is_file, _)| *is_file)
-        .filter_map(|(_, path)| quote_powershell_literal(path))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,7 +161,7 @@ pub(crate) enum ElevatedError {
     },
     CrossAccountRefused {
         message: String,
-        manual_commands: Option<ManualElevatedCommands>,
+        manual_list: Option<ManualElevatedList>,
     },
     Refused {
         message: String,
@@ -229,24 +190,13 @@ impl ElevateRunner for CoreElevateRunner {
     fn preview(&self, clean_run_id: &str) -> Option<ElevatedRetryPreview> {
         let preview = self.result.elevated_preview()?;
         let trust = admin_retry_trust();
-        let directory_omitted_count = preview
-            .entries
-            .iter()
-            .filter(|entry| entry.kind != EntryKind::File)
-            .count();
-        let manual_powershell_command = format_powershell_remove_entries(
-            preview
-                .entries
-                .iter()
-                .map(|entry| (entry.kind == EntryKind::File, entry.full_path.as_str())),
-            preview.expired,
-        );
         let entries = preview
             .entries
             .into_iter()
             .map(|entry| ElevatedTargetEntry {
                 item_id: entry.item_id,
                 path: entry.path,
+                full_path: entry.full_path,
                 kind: match entry.kind {
                     EntryKind::File => "file",
                     EntryKind::Directory => "directory",
@@ -266,8 +216,6 @@ impl ElevateRunner for CoreElevateRunner {
             remaining_secs: preview.remaining_secs,
             retry_enabled: trust.retry_enabled,
             retry_disabled_reason: trust.reason,
-            manual_powershell_command,
-            directory_omitted_count,
         })
     }
 
@@ -477,7 +425,7 @@ fn map_helper_error(error: HelperError) -> Result<RetryElevatedReport, ElevatedE
             } else if msg == Refusal::CrossAccount.describe() {
                 Err(ElevatedError::CrossAccountRefused {
                     message: msg.to_owned(),
-                    manual_commands: None,
+                    manual_list: None,
                 })
             } else {
                 Err(ElevatedError::Refused {
@@ -693,45 +641,43 @@ fn run_retry_sync<S: Scanned, R: ElevateRunner>(
     let mut outcome = runner.launch(&confirmation, &cancel);
     finish_retry(store, &clean_run_id, &outcome);
     if let Err(ElevatedError::CrossAccountRefused { message, .. }) = outcome {
-        let manual_commands = build_manual_commands(scans, store, &clean_run_id)?;
+        let manual_list = build_manual_list(scans, store, &clean_run_id)?;
         outcome = Err(ElevatedError::CrossAccountRefused {
             message,
-            manual_commands: Some(manual_commands),
+            manual_list: Some(manual_list),
         });
     }
     outcome
 }
 
-fn build_manual_commands<S: Scanned, R: ElevateRunner>(
+fn build_manual_list<S: Scanned, R: ElevateRunner>(
     scans: &crate::clean::Scans<S>,
     store: &ElevatedStore<R>,
     clean_run_id: &str,
-) -> Result<ManualElevatedCommands, ElevatedError> {
+) -> Result<ManualElevatedList, ElevatedError> {
     if !cfg!(windows) && !cfg!(test) {
         return Err(ElevatedError::Unsupported);
     }
     let mut guard = store.0.lock().map_err(|_| ElevatedError::WorkerFailed)?;
     let (_held, preview) = inspect_active_preview(&mut guard, scans, clean_run_id)?;
-    let command = if preview.expired {
-        String::new()
-    } else {
-        preview.manual_powershell_command
-    };
-    Ok(ManualElevatedCommands {
+    Ok(ManualElevatedList {
         clean_run_id: clean_run_id.to_owned(),
-        command,
-        directory_omitted_count: preview.directory_omitted_count,
+        paths: preview
+            .entries
+            .iter()
+            .map(|entry| entry.full_path.clone())
+            .collect(),
         remaining_secs: preview.remaining_secs,
     })
 }
 
 #[tauri::command]
-pub(crate) async fn manual_elevated_commands(
+pub(crate) async fn manual_elevated_list(
     scans: State<'_, SealedScans>,
     elevated: State<'_, SealedElevated>,
     clean_run_id: String,
-) -> Result<ManualElevatedCommands, ElevatedError> {
-    build_manual_commands(scans.inner(), elevated.inner(), &clean_run_id)
+) -> Result<ManualElevatedList, ElevatedError> {
+    build_manual_list(scans.inner(), elevated.inner(), &clean_run_id)
 }
 
 #[tauri::command]

@@ -55,6 +55,7 @@ impl FakeRunner {
                 entries: vec![ElevatedTargetEntry {
                     item_id: "bun".to_owned(),
                     path: r".bun\install\cache\blocked.bin".to_owned(),
+                    full_path: r"C:\Users\alice\.bun\install\cache\blocked.bin".to_owned(),
                     kind: "file",
                     logical_bytes: 8192,
                     estimated_bytes: 8192,
@@ -64,10 +65,6 @@ impl FakeRunner {
                 remaining_secs: 1800,
                 retry_enabled: true,
                 retry_disabled_reason: None,
-                manual_powershell_command:
-                    r"Remove-Item -LiteralPath 'C:\Users\alice\.bun\install\cache\blocked.bin'"
-                        .to_owned(),
-                directory_omitted_count: 0,
             }),
             launches: Mutex::new(Vec::new()),
             outcome: Arc::new(Mutex::new(outcome)),
@@ -304,39 +301,7 @@ fn busy_keeps_retryable_while_unknown_and_expired_retire() {
 }
 
 #[test]
-fn per_user_install_refuses_retry_and_formats_quoted_powershell_commands() {
-    let entries = [
-        (true, r"C:\Users\alice\AppData\Local\temp's\locked.dat"),
-        (
-            true,
-            "C:\\Users\\alice\\.cargo\\registry\\\u{2018}q1\u{2019}\u{201A}q2\u{201B}\\crate.crate",
-        ),
-        (
-            true,
-            "C:\\Users\\alice\\AppData\\Local\\\"dquote\"\\\u{201C}curl\u{201D}\\$(calc);&[1]*?.txt",
-        ),
-        (
-            true,
-            "C:\\Users\\alice smith\\my cache\\locked [1] $dollar `tick`.bin",
-        ),
-        (false, r"C:\Users\alice\AppData\Local\unreviewed-dir"),
-        (true, "bad\nline"),
-        (true, "bad\u{2028}sep"),
-        (true, ""),
-    ];
-    let command = format_powershell_remove_entries(entries, false);
-    assert_eq!(
-        command,
-        concat!(
-            "Remove-Item -LiteralPath 'C:\\Users\\alice\\AppData\\Local\\temp''s\\locked.dat'\n",
-            "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\\u{2018}\u{2018}q1\u{2019}\u{2019}\u{201A}\u{201A}q2\u{201B}\u{201B}\\crate.crate'\n",
-            "Remove-Item -LiteralPath 'C:\\Users\\alice\\AppData\\Local\\\"dquote\"\\\u{201C}curl\u{201D}\\$(calc);&[1]*?.txt'\n",
-            "Remove-Item -LiteralPath 'C:\\Users\\alice smith\\my cache\\locked [1] $dollar `tick`.bin'"
-        )
-    );
-    assert!(!command.contains("unreviewed-dir"));
-    assert!(format_powershell_remove_entries(entries, true).is_empty());
-
+fn per_user_install_refuses_retry_without_launching() {
     let scans = Scans::default();
     scans.store(FakeScan {
         id: "scan-1".to_owned(),
@@ -376,83 +341,8 @@ fn per_user_install_refuses_retry_and_formats_quoted_powershell_commands() {
     assert!(launches_empty);
 }
 
-#[cfg(windows)]
 #[test]
-fn powershell_parser_only_verifies_delimiters_without_execution() {
-    let adversarial_paths = [
-        r"C:\Users\alice\temp's\locked.dat",
-        "C:\\Users\\alice\\a\u{2018}b\u{2019}c\u{201A}d\u{201B}e\\file.txt",
-        "C:\\Users\\alice\\quote\"and\u{201C}curl\u{201D}\u{201E}\\;Invoke-Expression.txt",
-        "C:\\Users\\alice\\`tick\\$(Remove-Item C:\\)\\&calc|[a-z]*?.log",
-        "C:\\Users\\alice\\ümlaut\\äöü\\nested.bin",
-        r"C:\Users\alice smith\my cache\locked [1].bin",
-        "C:\\Users\\alice\\a'b\u{2019}c\\$dollar `tick` [x]*?.log",
-    ];
-    let script = format_powershell_remove_entries(
-        adversarial_paths
-            .iter()
-            .map(|p| (true, *p))
-            .chain(std::iter::once((false, r"C:\Users\alice\dir-skipped"))),
-        false,
-    );
-    let verifier = r#"
-        $ErrorActionPreference = 'Stop'
-        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $tokens = $null
-        $errors = $null
-        $ast = [System.Management.Automation.Language.Parser]::ParseInput(
-            $env:CCS_TEST_PS_SCRIPT,
-            [ref]$tokens,
-            [ref]$errors
-        )
-        if ($errors.Count -ne 0) {
-            throw "Parse errors: $($errors | ForEach-Object { $_.Message })"
-        }
-        $stmts = $ast.EndBlock.Statements
-        if ($stmts.Count -ne 7) {
-            throw "Expected 7 statements, got $($stmts.Count)"
-        }
-        foreach ($stmt in $stmts) {
-            if ($stmt.PipelineElements.Count -ne 1) {
-                throw "Expected single command pipeline"
-            }
-            $cmd = $stmt.PipelineElements[0]
-            if ($cmd.CommandElements.Count -ne 3) {
-                throw "Unexpected element count: $($cmd.CommandElements.Count)"
-            }
-            $name = $cmd.CommandElements[0].Value
-            $param = $cmd.CommandElements[1].ParameterName
-            $lit = $cmd.CommandElements[2]
-            if ($name -ne 'Remove-Item' -or $param -ne 'LiteralPath') {
-                throw "Unexpected command/param: $name -$param"
-            }
-            if ($lit.StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::SingleQuoted) {
-                throw "Expected SingleQuoted literal, got $($lit.StringConstantType)"
-            }
-            [Console]::WriteLine($lit.Value)
-        }
-    "#;
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", verifier])
-        .env("CCS_TEST_PS_SCRIPT", &script)
-        .output()
-        .expect("run powershell parser");
-    assert!(
-        out.status.success(),
-        "PowerShell AST check failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let parsed_lines: Vec<String> = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(parsed_lines, adversarial_paths);
-}
-
-#[test]
-fn manual_elevated_commands_verifies_active_scan_and_expiration_at_copy_time() {
+fn manual_elevated_list_verifies_active_scan_and_expiration_at_copy_time() {
     let scans = Scans::default();
     scans.store(FakeScan {
         id: "scan-1".to_owned(),
@@ -465,15 +355,16 @@ fn manual_elevated_commands_verifies_active_scan_and_expiration_at_copy_time() {
         preview.retry_disabled_reason = Some(
             "administrator retry requires installing Clean Code Shit for all users".to_owned(),
         );
-        preview.directory_omitted_count = 1;
         preview.remaining_secs = 900;
     }
     store.store_runner("clean-per-user", runner);
 
-    let fresh = build_manual_commands(&scans, &store, "clean-per-user").unwrap();
-    assert_eq!(fresh.directory_omitted_count, 1);
+    let fresh = build_manual_list(&scans, &store, "clean-per-user").unwrap();
     assert_eq!(fresh.remaining_secs, 900);
-    assert!(fresh.command.contains("Remove-Item -LiteralPath"));
+    assert_eq!(
+        fresh.paths,
+        [r"C:\Users\alice\.bun\install\cache\blocked.bin"]
+    );
 
     // Mark the held preview expired after opening the result: copy-time check rejects.
     let scans_exp = Scans::default();
@@ -484,7 +375,7 @@ fn manual_elevated_commands_verifies_active_scan_and_expiration_at_copy_time() {
     let mut exp_runner = FakeRunner::new("scan-2", "clean-expired", Ok(complete_report()));
     exp_runner.preview.as_mut().unwrap().retry_enabled = false;
     store_exp.store_runner("clean-expired", exp_runner);
-    assert!(build_manual_commands(&scans_exp, &store_exp, "clean-expired").is_ok());
+    assert!(build_manual_list(&scans_exp, &store_exp, "clean-expired").is_ok());
 
     let store_stale = ElevatedStore::default();
     let mut stale_runner = FakeRunner::new("scan-2", "clean-stale", Ok(complete_report()));
@@ -495,11 +386,11 @@ fn manual_elevated_commands_verifies_active_scan_and_expiration_at_copy_time() {
     }
     store_stale.store_runner("clean-stale", stale_runner);
     assert_eq!(
-        build_manual_commands(&scans_exp, &store_stale, "clean-stale"),
+        build_manual_list(&scans_exp, &store_stale, "clean-stale"),
         Err(ElevatedError::Expired)
     );
     assert_eq!(
-        build_manual_commands(&scans_exp, &store_stale, "clean-stale"),
+        build_manual_list(&scans_exp, &store_stale, "clean-stale"),
         Err(ElevatedError::AlreadyRetired)
     );
 
@@ -508,13 +399,13 @@ fn manual_elevated_commands_verifies_active_scan_and_expiration_at_copy_time() {
         id: "scan-3".to_owned(),
     });
     assert_eq!(
-        build_manual_commands(&scans_exp, &store_exp, "clean-expired"),
+        build_manual_list(&scans_exp, &store_exp, "clean-expired"),
         Err(ElevatedError::NotAvailable)
     );
 }
 
 #[test]
-fn cross_account_refusal_keeps_resealed_manual_commands_until_expired() {
+fn cross_account_refusal_keeps_resealed_manual_list_until_expired() {
     let scans = Scans::default();
     scans.store(FakeScan {
         id: "scan-1".to_owned(),
@@ -525,7 +416,7 @@ fn cross_account_refusal_keeps_resealed_manual_commands_until_expired() {
         "clean-cross",
         Err(ElevatedError::CrossAccountRefused {
             message: "administrator prompt used a different Windows account".to_owned(),
-            manual_commands: None,
+            manual_list: None,
         }),
     );
     store.store_runner("clean-cross", runner);
@@ -542,15 +433,15 @@ fn cross_account_refusal_keeps_resealed_manual_commands_until_expired() {
     .unwrap_err();
     match err {
         ElevatedError::CrossAccountRefused {
-            manual_commands: Some(manual),
+            manual_list: Some(manual),
             ..
         } => {
             assert_eq!(manual.clean_run_id, "clean-cross");
-            assert!(manual.command.contains("blocked.bin"));
+            assert!(manual.paths.iter().any(|path| path.contains("blocked.bin")));
         }
-        other => panic!("expected CrossAccountRefused with manual commands, got {other:?}"),
+        other => panic!("expected CrossAccountRefused with manual list, got {other:?}"),
     }
-    assert!(build_manual_commands(&scans, &store, "clean-cross").is_ok());
+    assert!(build_manual_list(&scans, &store, "clean-cross").is_ok());
 
     // If the snapshot expires before cross-account cleanup finishes, return Expired cleanly.
     let expired_store = ElevatedStore::default();
@@ -559,7 +450,7 @@ fn cross_account_refusal_keeps_resealed_manual_commands_until_expired() {
         "clean-cross-exp",
         Err(ElevatedError::CrossAccountRefused {
             message: "administrator prompt used a different Windows account".to_owned(),
-            manual_commands: None,
+            manual_list: None,
         }),
     );
     let shared_outcome = Arc::clone(&expired_runner.outcome);
@@ -579,12 +470,9 @@ fn cross_account_refusal_keeps_resealed_manual_commands_until_expired() {
         .unwrap_err(),
         ElevatedError::CrossAccountRefused {
             message: "administrator prompt used a different Windows account".to_owned(),
-            manual_commands: Some(ManualElevatedCommands {
+            manual_list: Some(ManualElevatedList {
                 clean_run_id: "clean-cross-exp".to_owned(),
-                command:
-                    r"Remove-Item -LiteralPath 'C:\Users\alice\.bun\install\cache\blocked.bin'"
-                        .to_owned(),
-                directory_omitted_count: 0,
+                paths: vec![r"C:\Users\alice\.bun\install\cache\blocked.bin".to_owned()],
                 remaining_secs: 1800,
             }),
         }
