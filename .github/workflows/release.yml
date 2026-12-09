@@ -308,15 +308,23 @@ jobs:
           git -C tap diff -- Formula/cleancodeshit.rb >> "$GITHUB_STEP_SUMMARY" || true
           echo "file=$all_file" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          # The local bottle filename uses a double hyphen, but the download
+          # name brew builds from root_url uses a single hyphen (see
+          # Bottle::Filename#url_encode in brew). Ship the same bytes under
+          # both names so the pour finds the file brew asks for.
+          download_file="cleancodeshit-$VERSION.all.bottle.tar.gz"
+          cp "$all_file" "$download_file"
+          echo "download_file=$download_file" >> "$GITHUB_OUTPUT"
           if [[ "$DRY_RUN" == true ]]; then
-            cp "$all_file" "$RUNNER_TEMP/bottles/$all_file"
+            cp "$all_file" "$download_file" "$RUNNER_TEMP/bottles/"
           fi
       - name: Upload the bottle to the release
         if: steps.mode.outputs.run_bottle == 'true' && steps.mode.outputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BOTTLE_FILE: ${{ steps.bottle.outputs.file }}
-        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$BOTTLE_FILE"
+          DOWNLOAD_FILE: ${{ steps.bottle.outputs.download_file }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$BOTTLE_FILE" "$DOWNLOAD_FILE"
       - name: Push the bottle block to the tap
         if: steps.mode.outputs.run_bottle == 'true' && steps.mode.outputs.dry_run != 'true'
         env:
