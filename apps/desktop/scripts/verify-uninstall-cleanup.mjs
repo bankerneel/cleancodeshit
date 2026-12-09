@@ -274,8 +274,8 @@ function verifyStatic() {
   const fixtureSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
   need(fixtureSource.includes("function runInstaller"), "fixture must run the installer through the wrapper helper");
   need(
-    fixtureSource.includes("runAsPerUser") && fixtureSource.includes("-Credential"),
-    "fixture must launch per-user scenarios as a disposable standard user",
+    fixtureSource.includes("runAsPerUser") && fixtureSource.includes("LoadUserProfile"),
+    "fixture must launch per-user scenarios as a disposable standard user with a loaded profile",
   );
   need(
     fixtureSource.includes("elevated: /CurrentUser refused"),
@@ -492,8 +492,24 @@ function verifyFixture(installer) {
     return result.status === 0;
   }
   function runAsPerUser(program, args, label, timeout = 180000) {
-    const script = `$pw = ConvertTo-SecureString '${perUserPassword}' -AsPlainText -Force; $cred = [pscredential]::new('${perUserName}', $pw); $p = Start-Process -FilePath '${program}' -ArgumentList '${args.join(" ")}' -Credential $cred -Wait -PassThru; exit $p.ExitCode`;
-    run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], label, timeout);
+    // .NET ProcessStartInfo with LoadUserProfile mirrors the Rust CI
+    // fixture: plain Start-Process -Credential does not load the profile
+    // hive, so per-user HKCU writes would land in the default hive.
+    const script = [
+      `$pw = ConvertTo-SecureString '${perUserPassword}' -AsPlainText -Force`,
+      `$si = [System.Diagnostics.ProcessStartInfo]::new('${program}')`,
+      `$si.Arguments = '${args.join(" ")}'`,
+      `$si.UserName = '${perUserName}'`,
+      `$si.Password = $pw`,
+      `$si.Domain = '.'`,
+      `$si.LoadUserProfile = $true`,
+      `$si.UseShellExecute = $false`,
+      `$si.WorkingDirectory = 'C:\\'`,
+      `$p = [System.Diagnostics.Process]::Start($si)`,
+      `$p.WaitForExit(${timeout})`,
+      `exit $p.ExitCode`,
+    ].join("; ");
+    run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], label, timeout + 60000);
   }
   function setupPerUser() {
     const createScript = `$pw = ConvertTo-SecureString '${perUserPassword}' -AsPlainText -Force; $u = New-LocalUser -Name '${perUserName}' -Password $pw -PasswordNeverExpires -AccountNeverExpires; $u.SID.Value`;
