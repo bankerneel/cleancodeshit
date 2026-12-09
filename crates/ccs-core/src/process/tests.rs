@@ -93,17 +93,34 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+/// The arguments the tool sees. When an npm style shim starts it as
+/// `node SCRIPT.js args`, the script is dropped here and its own `.cfg` is
+/// layered over the program's by `load_cfg`.
+fn user_args() -> Vec<String> {
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a.ends_with(".js")) {
+        args.remove(0);
+    }
+    args
+}
+
+fn read_cfg_into(map: &mut HashMap<String, String>, path: PathBuf) {
+    if let Ok(content) = fs::read_to_string(path) {
+        for line in content.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k.to_owned(), v.to_owned());
+            }
+        }
+    }
+}
+
 fn load_cfg() -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Ok(exe) = env::current_exe() {
-        let cfg_path = exe.with_extension("cfg");
-        if let Ok(content) = fs::read_to_string(cfg_path) {
-            for line in content.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    map.insert(k.to_owned(), v.to_owned());
-                }
-            }
-        }
+        read_cfg_into(&mut map, exe.with_extension("cfg"));
+    }
+    if let Some(script) = env::args().nth(1).filter(|a| a.ends_with(".js")) {
+        read_cfg_into(&mut map, PathBuf::from(script).with_extension("cfg"));
     }
     for (k, v) in env::vars() {
         if let Some(short) = k.strip_prefix("CCS_TEST_") {
@@ -116,10 +133,7 @@ fn load_cfg() -> HashMap<String, String> {
 fn log_invocation(cfg: &HashMap<String, String>) {
     if let Some(log_path) = cfg.get("log") {
         let mut f = OpenOptions::new().create(true).append(true).open(log_path).unwrap();
-        let args: Vec<String> = env::args_os()
-            .skip(1)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        let args = user_args();
         let cwd = env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         writeln!(f, "ARGS={}", args.join("\t")).unwrap();
         writeln!(f, "CWD={cwd}").unwrap();
@@ -134,6 +148,7 @@ fn log_invocation(cfg: &HashMap<String, String>) {
         }
         for key in [
             "PATH",
+            "PATHEXT",
             "CCS_SAFE_KEEP",
             "CCS_BLOCKED_SECRET",
             "CARGO_HOME",
@@ -312,7 +327,7 @@ fn main() {
         err.write_all(b" TAIL_ERROR\n").unwrap();
         return;
     }
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args = user_args();
     deny_dir(&cfg);
     if mode == "npm" {
         // Emulate npm pruning its logs directory on every start: the one given

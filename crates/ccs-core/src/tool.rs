@@ -1159,6 +1159,12 @@ fn path_entries(env: &ToolEnv) -> Vec<PathBuf> {
 /// can never pick different programs because they searched different lists.
 struct SearchPath {
     dirs: Vec<PathBuf>,
+    /// The one effective `PATHEXT` of the launch (Windows): the user's list
+    /// cut down to `.com`, `.exe`, `.bat` and `.cmd`, in their order. The
+    /// resolver tries these extensions and the child gets exactly this value,
+    /// so `cmd.exe` cannot find a program the resolver did not judge.
+    #[cfg(windows)]
+    pathext: Vec<String>,
     /// The cache roots a candidate must not resolve into, as given and
     /// canonical.
     forbidden: Vec<PathBuf>,
@@ -1184,6 +1190,8 @@ impl SearchPath {
             .collect();
         Self {
             dirs,
+            #[cfg(windows)]
+            pathext: windows_allowed_pathext(env),
             forbidden: forbidden_roots.iter().map(|p| p.to_path_buf()).collect(),
             forbidden_canonical,
         }
@@ -1196,6 +1204,12 @@ impl SearchPath {
         } else {
             std::env::join_paths(&self.dirs).ok()
         }
+    }
+
+    /// The `PATHEXT` value the child receives (Windows): the effective list.
+    #[cfg(windows)]
+    fn pathext_var(&self) -> OsString {
+        OsString::from(self.pathext.join(";"))
     }
 
     /// Resolves `binary` the way the child's own lookup will:
@@ -1211,7 +1225,7 @@ impl SearchPath {
             return Err(format!("{binary} is not installed"));
         }
         for dir in &self.dirs {
-            match find_in_dir(dir, binary, env, self) {
+            match find_in_dir(dir, binary, self) {
                 Lookup::Found(found) => return Ok(found),
                 Lookup::Refused(reason) => return Err(reason),
                 Lookup::Absent => {}
@@ -1221,7 +1235,7 @@ impl SearchPath {
         // the filter removed holds it, so the reason is not a bare "not
         // installed".
         for dir in path_entries(env) {
-            if !self.dirs.contains(&dir) && candidate_exists(&dir, binary, env) {
+            if !self.dirs.contains(&dir) && candidate_exists(&dir, binary, self) {
                 return Err(format!(
                     "{binary} was refused: it is only in a folder that other accounts can change or that is inside the cache being cleaned"
                 ));
@@ -1262,24 +1276,25 @@ fn refusal(binary: &str, reason: &str) -> Lookup {
 /// The file names tried for `binary` in one folder, in lookup order. On
 /// Windows that is `PATHEXT` order, restricted to the extensions that run.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn candidate_names(binary: &str, _env: &ToolEnv) -> Vec<OsString> {
+fn candidate_names(binary: &str, _search: &SearchPath) -> Vec<OsString> {
     vec![OsString::from(binary)]
 }
 
 #[cfg(windows)]
-fn candidate_names(binary: &str, env: &ToolEnv) -> Vec<OsString> {
-    windows_allowed_pathext(env)
-        .into_iter()
+fn candidate_names(binary: &str, search: &SearchPath) -> Vec<OsString> {
+    search
+        .pathext
+        .iter()
         .map(|ext| {
             let mut name = OsString::from(binary);
-            name.push(&ext);
+            name.push(ext);
             name
         })
         .collect()
 }
 
-fn candidate_exists(dir: &Path, binary: &str, env: &ToolEnv) -> bool {
-    candidate_names(binary, env)
+fn candidate_exists(dir: &Path, binary: &str, search: &SearchPath) -> bool {
+    candidate_names(binary, search)
         .iter()
         .any(|name| fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file()))
 }
@@ -1308,8 +1323,8 @@ fn file_identity(canonical: &Path, _meta: &fs::Metadata) -> Option<ToolFileIdent
 /// The first existing candidate in a folder decides for that folder, in
 /// lookup order (`PATHEXT` order on Windows), so a refused `.com` is never
 /// passed over for an `.exe` beside it.
-fn find_in_dir(dir: &Path, binary: &str, env: &ToolEnv, search: &SearchPath) -> Lookup {
-    for name in candidate_names(binary, env) {
+fn find_in_dir(dir: &Path, binary: &str, search: &SearchPath) -> Lookup {
+    for name in candidate_names(binary, search) {
         let candidate = dir.join(name);
         // Links are followed for the target here. The trust policy reads each
         // link itself, and the folder that holds it, before it is trusted.
@@ -1319,14 +1334,16 @@ fn find_in_dir(dir: &Path, binary: &str, env: &ToolEnv, search: &SearchPath) -> 
         if !target_meta.is_file() || !can_execute(&candidate) {
             continue;
         }
+        // The path as written is judged first, level by level, so a link or
+        // junction in it is refused before anything resolves it.
+        if let Err(reason) = trust::check_executable(&candidate) {
+            return refusal(binary, &reason);
+        }
         let Ok(canonical) = fs::canonicalize(&candidate) else {
             continue;
         };
         if search.inside_forbidden(&candidate, &canonical) {
             return refusal(binary, "it is inside the cache being cleaned");
-        }
-        if let Err(reason) = trust::check_executable(&candidate) {
-            return refusal(binary, &reason);
         }
         let Some(identity) = file_identity(&canonical, &target_meta) else {
             return refusal(binary, "its file identity could not be read");
@@ -1340,17 +1357,150 @@ fn find_in_dir(dir: &Path, binary: &str, env: &ToolEnv, search: &SearchPath) -> 
     Lookup::Absent
 }
 
-/// Checks the interpreter a Windows `.cmd` shim of `npm` or `pnpm` will start,
-/// modelling `cmd.exe` exactly:
+/// What a recognised npm or pnpm `.cmd` shim starts.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+struct ShimLaunch {
+    /// It runs the `node.exe` beside itself, when that file exists.
+    sibling: bool,
+    /// It runs `node`, which `cmd.exe` looks up (working directory, then the
+    /// `PATH` of the child, in `PATHEXT` order).
+    fallback: bool,
+}
+
+/// The largest shim read. The stock shims are well under 1 KiB.
+#[cfg(windows)]
+const MAX_SHIM_BYTES: usize = 16 * 1024;
+
+/// Parses the shim forms npm's `cmd-shim` writes for `npm`, `npx` and `pnpm`,
+/// old and current, and refuses everything else with a reason.
 ///
-/// - When the shim names `node.exe` next to itself with `%~dp0` (the way the
-///   stock npm and pnpm shims do) and that file exists, that explicit path is
-///   what runs first. It must pass the trust policy.
+/// Every line must be one of the fixed lines of those forms, or a launch line.
+/// A launch line starts `node`, `"%dp0%\node.exe"`, `"%~dp0\node.exe"` or
+/// `"%_prog%"` (with `_prog` set to one of those or to `node`), ends with
+/// `%*`, and has no command separator or redirection. A shim that starts
+/// anything else, or has any other line, is not modelled and is refused, so
+/// the text of the file cannot hide a second program or a different `node`.
+#[cfg(any(windows, test))]
+fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
+    const FIXED: &[&str] = &[
+        "echo off",
+        "setlocal",
+        "goto start",
+        ":find_dp0",
+        ":start",
+        "set dp0=%~dp0",
+        "exit /b",
+        "call :find_dp0",
+        ")",
+        ") else (",
+        "else (",
+        "if not defined node_path (",
+        "set pathext=%pathext:;.js;=;%",
+    ];
+    const SIBLING: [&str; 2] = ["%dp0%\\node.exe", "%~dp0\\node.exe"];
+    const ENDLOCAL_PREFIX: &str = "endlocal & goto #_undefined_# 2>nul || title %comspec% & ";
+
+    let mut prog_sibling = false;
+    let mut prog_node = false;
+    let mut launch = ShimLaunch {
+        sibling: false,
+        fallback: false,
+    };
+    let mut launches = 0usize;
+    for raw in text.trim_start_matches('\u{feff}').split('\n') {
+        let lowered = raw
+            .trim()
+            .trim_start_matches('@')
+            .trim()
+            .to_ascii_lowercase();
+        let line = lowered.as_str();
+        if line.is_empty() || FIXED.contains(&line) || line.starts_with("rem ") {
+            continue;
+        }
+        if let Some(path) = line
+            .strip_prefix("if exist \"")
+            .and_then(|rest| rest.strip_suffix("\" ("))
+        {
+            if !SIBLING.contains(&path) {
+                return Err("it tests for a file other than node.exe beside itself");
+            }
+            continue;
+        }
+        if let Some(value) = line
+            .strip_prefix("set \"node_path=")
+            .and_then(|rest| rest.strip_suffix('"'))
+            .or_else(|| line.strip_prefix("set node_path="))
+        {
+            if value.contains(['&', '|', '<', '>', '^', '"']) {
+                return Err("its NODE_PATH line contains a command separator");
+            }
+            continue;
+        }
+        if let Some(value) = line
+            .strip_prefix("set \"_prog=")
+            .and_then(|rest| rest.strip_suffix('"'))
+            .or_else(|| line.strip_prefix("set _prog="))
+        {
+            if SIBLING.contains(&value) {
+                prog_sibling = true;
+            } else if value == "node" {
+                prog_node = true;
+            } else {
+                return Err("it sets its program to something other than node");
+            }
+            continue;
+        }
+        let command = line.strip_prefix(ENDLOCAL_PREFIX).unwrap_or(line);
+        let rest = if let Some(rest) = command.strip_prefix("\"%_prog%\"") {
+            if !prog_sibling && !prog_node {
+                return Err("it launches a program it never set");
+            }
+            launch.sibling |= prog_sibling;
+            launch.fallback |= prog_node;
+            rest
+        } else if let Some(rest) = SIBLING.iter().find_map(|path| {
+            command
+                .strip_prefix('"')
+                .and_then(|c| c.strip_prefix(path))
+                .and_then(|c| c.strip_prefix('"'))
+        }) {
+            launch.sibling = true;
+            rest
+        } else if let Some(rest) = command
+            .strip_prefix("\"node\"")
+            .or_else(|| command.strip_prefix("node"))
+            .filter(|rest| rest.starts_with(' '))
+        {
+            launch.fallback = true;
+            rest
+        } else {
+            return Err("it has a line that is not part of a known npm or pnpm shim");
+        };
+        if !rest.trim_end().ends_with("%*") || rest.contains(['&', '|', '<', '>', '^', '!']) {
+            return Err("a launch line has a command separator or does not pass the arguments");
+        }
+        launches += 1;
+    }
+    if launches == 0 || (!launch.sibling && !launch.fallback) {
+        return Err("it never launches node");
+    }
+    Ok(launch)
+}
+
+/// Checks the interpreter a Windows `.cmd` shim of `npm` or `pnpm` will start.
+///
+/// Only the shim forms [`parse_cmd_shim`] knows are supported. Each is
+/// modelled as `cmd.exe` runs it:
+///
+/// - When the shim runs `node.exe` beside itself (`%~dp0` or `%dp0%`, the way
+///   the stock npm and pnpm shims do) and that file exists, that explicit path
+///   is what runs first. It must pass the trust policy.
 /// - Otherwise `node` is looked up by `cmd.exe` in the working directory,
 ///   which is an empty private folder, and then along `PATH` in `PATHEXT`
-///   order. That `PATH` is the search path this launch built, so the first
-///   match there is what runs. It must exist and pass the policy, or the shim
-///   is refused.
+///   order. Both are the effective values this launch built and passes to the
+///   child, so the first match there is what runs. It must exist and pass the
+///   policy, or the shim is refused.
 ///
 /// Anything that is not a `.cmd` or `.bat` shim of `npm` or `pnpm` passes.
 #[cfg(windows)]
@@ -1360,6 +1510,8 @@ fn check_shim_interpreter(
     env: &ToolEnv,
     search: &SearchPath,
 ) -> Result<(), String> {
+    use std::io::Read;
+
     if !is_batch_script(&binary.path)
         || !matches!(
             action,
@@ -1372,34 +1524,37 @@ fn check_shim_interpreter(
         || "the tool".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     );
-    if let Some(shim_dir) = binary.path.parent() {
+    let mut head = Vec::new();
+    let read = fs::File::open(&binary.path)
+        .and_then(|file| file.take(MAX_SHIM_BYTES as u64 + 1).read_to_end(&mut head));
+    if read.is_err() {
+        return Err(format!("{name} cannot be read to check what it starts"));
+    }
+    if head.len() > MAX_SHIM_BYTES {
+        return Err(format!(
+            "{name} is too large to be a known npm or pnpm shim"
+        ));
+    }
+    let launch = parse_cmd_shim(&String::from_utf8_lossy(&head))
+        .map_err(|why| format!("{name} was refused: its form is not supported ({why})"))?;
+    if launch.sibling
+        && let Some(shim_dir) = binary.path.parent()
+    {
         let sibling = shim_dir.join("node.exe");
-        if shim_names_sibling_node(&binary.path) && sibling.is_file() {
+        if sibling.is_file() {
             return trust::check_executable(&sibling)
                 .map_err(|reason| format!("node.exe next to {name} was refused: {reason}"));
         }
+    }
+    if !launch.fallback {
+        return Err(format!(
+            "{name} was refused: it needs the node.exe next to it, which is missing"
+        ));
     }
     search
         .resolve("node", env)
         .map(|_| ())
         .map_err(|reason| format!("{name} needs node, but {reason}"))
-}
-
-/// Whether a `.cmd` shim names `node.exe` beside itself through `%~dp0` or the
-/// `%dp0%` variable the stock shims define. Read from the first 16 KiB.
-#[cfg(windows)]
-fn shim_names_sibling_node(shim: &Path) -> bool {
-    use std::io::Read;
-
-    let mut head = Vec::new();
-    let Ok(file) = fs::File::open(shim) else {
-        return false;
-    };
-    if file.take(16 * 1024).read_to_end(&mut head).is_err() {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
-    (text.contains("%~dp0") || text.contains("%dp0%")) && text.contains("node.exe")
 }
 
 /// Checks the interpreter a resolved program starts, so privilege or a swap
@@ -1681,11 +1836,12 @@ fn minimal_child_env(
     #[cfg(windows)]
     {
         push("USERPROFILE", env.home().as_os_str().to_os_string());
+        // Exactly the extensions the resolver tried, never the raw value.
+        push("PATHEXT", search.pathext_var());
         for key in [
             "SystemRoot",
             "WINDIR",
             "ComSpec",
-            "PATHEXT",
             "XDG_CACHE_HOME",
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME",

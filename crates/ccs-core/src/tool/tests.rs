@@ -168,12 +168,7 @@ fn unix_symlink_on_path_pointing_into_cache_is_ignored() {
 fn windows_cmd_shim_resolves_and_rejects_unsafe_cache_paths() {
     let setup = FakeToolSetup::new();
     setup.install_fake("node", &[]);
-    let shim = setup.bin.join("npm.cmd");
-    fs::write(
-        &shim,
-        format!("@echo off\r\n\"{}\" %*\r\n", fake_binary().display()),
-    )
-    .unwrap();
+    install_fake_cmd_shim(&setup, "npm", &[]);
 
     // Unsafe cache path containing '&' refuses at batch safety check.
     let bad_cache = setup.home.join("bad&cache");
@@ -756,20 +751,29 @@ fn populate_cache_file(dir: &Path, rel_file: &str, len: usize) -> PathBuf {
     file
 }
 
+/// The `.cmd` shim npm's cmd-shim writes today, with `SCRIPT` as the script it
+/// hands to node.
+#[cfg(windows)]
+const MODERN_CMD_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\SCRIPT\" %*\r\n";
+
 #[cfg(windows)]
 fn install_fake_cmd_shim(setup: &FakeToolSetup, name: &str, cfg_lines: &[(&str, &str)]) -> PathBuf {
-    // npm and pnpm shims need `node`. The sibling `node.exe` is what a real
-    // install has, and what the shim is allowed to rely on.
+    // The shim is the stock form: it runs the `node.exe` beside it with a
+    // script. The fake `node.exe` takes its behaviour from the script's own
+    // `.cfg`, which is how one `node.exe` can stand in for npm and for pnpm.
     if !setup.bin.join("node.exe").exists() {
         setup.install_fake("node", &[]);
     }
-    let real_exe = setup.install_fake(&format!("{name}_shim_target"), cfg_lines);
+    let script_dir = setup.bin.join("node_modules").join(name).join("bin");
+    fs::create_dir_all(&script_dir).unwrap();
+    let mut cfg = String::new();
+    for (k, v) in cfg_lines {
+        cfg.push_str(&format!("{k}={v}\n"));
+    }
+    fs::write(script_dir.join(format!("{name}-cli.cfg")), cfg).unwrap();
+    let script = format!("node_modules\\{name}\\bin\\{name}-cli.js");
     let shim = setup.bin.join(format!("{name}.cmd"));
-    fs::write(
-        &shim,
-        format!("@echo off\r\n\"{}\" %*\r\n", real_exe.display()),
-    )
-    .unwrap();
+    fs::write(&shim, MODERN_CMD_SHIM.replace("SCRIPT", &script)).unwrap();
     shim
 }
 
@@ -2478,4 +2482,176 @@ fn a_shim_that_does_not_name_a_sibling_gets_the_first_node_on_the_search_path() 
     let reason = resolve().unwrap_err();
     assert!(reason.contains("needs node"), "{reason}");
     assert!(reason.contains("refused"), "{reason}");
+}
+
+const NPM6_CMD_SHIM: &str = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n) ELSE (\r\n  @SETLOCAL\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n)";
+
+const PNPM_CMD_SHIM: &str = "@SETLOCAL\r\n@IF NOT DEFINED NODE_PATH (\r\n  @SET \"NODE_PATH=%~dp0\\node_modules\\pnpm\\bin\\node_modules;%~dp0\\node_modules\"\r\n) ELSE (\r\n  @SET \"NODE_PATH=%~dp0\\node_modules;%NODE_PATH%\"\r\n)\r\n@IF EXIST \"%~dp0\\node.exe\" (\r\n  @SET \"_prog=%~dp0\\node.exe\"\r\n) ELSE (\r\n  @SET _prog=node\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n@\"%_prog%\" \"%~dp0\\node_modules\\pnpm\\bin\\pnpm.cjs\" %*\r\n";
+
+const MODERN_SHIM_TEXT: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n";
+
+#[test]
+fn shim_parser_accepts_the_stock_npm_and_pnpm_forms() {
+    let both = ShimLaunch {
+        sibling: true,
+        fallback: true,
+    };
+    assert_eq!(parse_cmd_shim(MODERN_SHIM_TEXT), Ok(both));
+    assert_eq!(
+        parse_cmd_shim(NPM6_CMD_SHIM),
+        Ok(ShimLaunch {
+            sibling: true,
+            fallback: true
+        })
+    );
+    assert_eq!(
+        parse_cmd_shim(PNPM_CMD_SHIM),
+        Ok(ShimLaunch {
+            sibling: true,
+            fallback: true
+        })
+    );
+    assert_eq!(
+        parse_cmd_shim("@echo off\r\nnode %*\r\n"),
+        Ok(ShimLaunch {
+            sibling: false,
+            fallback: true
+        })
+    );
+}
+
+#[test]
+fn shim_parser_refuses_every_other_form_with_a_reason() {
+    for (what, text) in [
+        (
+            "a program of its own",
+            "@echo off\r\n\"C:\\tools\\evil.exe\" %*\r\n",
+        ),
+        (
+            "a second program after node",
+            "@echo off\r\nnode %*\r\nevil.exe\r\n",
+        ),
+        ("a command separator", "@echo off\r\nnode %* & evil.exe\r\n"),
+        ("a redirection", "@echo off\r\nnode %* > out.txt\r\n"),
+        (
+            "a _prog that is something else",
+            "@echo off\r\nSET \"_prog=C:\\evil.exe\"\r\n\"%_prog%\" %*\r\n",
+        ),
+        ("an unset _prog", "@echo off\r\n\"%_prog%\" %*\r\n"),
+        (
+            "a different file tested for",
+            "@echo off\r\nIF EXIST \"%~dp0\\other.exe\" (\r\n  node %*\r\n)\r\n",
+        ),
+        ("no launch at all", "@echo off\r\n"),
+        (
+            "the arguments not passed on",
+            "@echo off\r\nnode script.js\r\n",
+        ),
+        (
+            "an extra command in the Corepack style",
+            "@echo off\r\ncorepack pnpm %*\r\n",
+        ),
+        (
+            "a NODE_PATH line with a separator",
+            "@echo off\r\nSET \"NODE_PATH=a&b\"\r\nnode %*\r\n",
+        ),
+    ] {
+        assert!(
+            parse_cmd_shim(text).is_err(),
+            "{what} was accepted: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn shim_parser_does_not_trust_text_that_only_mentions_the_sibling() {
+    // A comment that names node.exe beside the shim must not make the shim
+    // count as running it.
+    let text = "@echo off\r\nrem uses %~dp0\\node.exe\r\nnode %*\r\n";
+    assert_eq!(
+        parse_cmd_shim(text),
+        Ok(ShimLaunch {
+            sibling: false,
+            fallback: true
+        })
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_shim_of_an_unknown_form_is_refused_with_a_reason() {
+    let setup = FakeToolSetup::new();
+    setup.install_fake("node", &[]);
+    fs::write(
+        setup.bin.join("npm.cmd"),
+        "@echo off\r\n\"%~dp0\\other.exe\" %*\r\n",
+    )
+    .unwrap();
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&setup.bin]))
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let reason = target.resolved_tool.unwrap_err();
+    assert!(reason.contains("form is not supported"), "{reason}");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_child_gets_the_effective_pathext_not_the_raw_value() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache").join("go-build");
+    fs::create_dir_all(&cache).unwrap();
+    setup.install_fake("go", &[]);
+    let env = setup
+        .env()
+        .with_var("PATHEXT", ".VBS;.JS;.cmd;.WSF;.EXE;.cmd;.PS1");
+    let target = resolve_tool_target(
+        ToolAction::GoCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+    let spec = evidence(target, ToolAction::GoCacheClean, "go-build");
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(0, 0)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    let logged = fs::read_to_string(&setup.log).unwrap();
+    let pathext = logged
+        .lines()
+        .find_map(|line| line.strip_prefix("ENV:PATHEXT="))
+        .expect("the tool logged its PATHEXT");
+    assert_eq!(pathext, ".cmd;.EXE", "only the runnable extensions, once");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_resolver_and_the_child_share_one_pathext() {
+    let setup = FakeToolSetup::new();
+    // `tool.cmd` and `tool.exe` side by side: the first extension in the
+    // user's PATHEXT order that survives the filter decides, and the child is
+    // told the same order.
+    setup.install_fake("tool", &[]);
+    fs::write(setup.bin.join("tool.cmd"), "@echo off\r\n").unwrap();
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&setup.bin]))
+        .with_var("PATHEXT", ".VBS;.CMD;.EXE");
+    let search = SearchPath::new(&env, &[]);
+    assert_eq!(search.pathext_var(), OsString::from(".CMD;.EXE"));
+    let found = search.resolve("tool", &env).unwrap();
+    assert_eq!(
+        found.path.extension().map(|e| e.to_ascii_lowercase()),
+        Some(OsString::from("cmd"))
+    );
 }
