@@ -44,7 +44,7 @@ use super::{
     WindowsHome, filename,
 };
 
-pub use self::report::{ElevatedReport, EntryReport, EntryStatus, Refusal};
+pub use self::report::{ElevatedReport, EntryReport, EntryStatus, Refusal, TerminalOutcome};
 
 const MANIFEST_VERSION: u32 = 2;
 pub(crate) const MAX_TARGETS: usize = 4096;
@@ -181,8 +181,9 @@ pub fn launch_windows(
     ))?;
     let (consent, targets) = Consent::grant(sealed, confirmation)?;
     let request = build_request(targets, consent)?;
-    let (statuses, finished) = transport::launch(&request.bytes, request.entries.len(), cancel)?;
-    Ok(assemble(&request.entries, statuses, finished))
+    let (statuses, finished, terminal) =
+        transport::launch(&request.bytes, request.entries.len(), cancel)?;
+    Ok(assemble(&request.entries, statuses, finished, terminal))
 }
 
 struct Request {
@@ -541,7 +542,14 @@ where
             cancelled = true;
         }
     }
-    let _ = channel.send(&Message::Finished);
+    let terminal = if expired {
+        TerminalOutcome::Expired
+    } else if cancelled {
+        TerminalOutcome::Cancelled
+    } else {
+        TerminalOutcome::Completed
+    };
+    let _ = channel.send(&Message::Finished { outcome: terminal });
     if expired {
         Err(HelperError::Consent(
             "the consent record has expired; scan again",
@@ -915,6 +923,7 @@ fn assemble(
     entries: &[(String, Vec<String>)],
     statuses: Vec<EntryStatus>,
     finished: bool,
+    terminal: Option<TerminalOutcome>,
 ) -> ElevatedReport {
     let mut statuses = statuses.into_iter();
     ElevatedReport {
@@ -931,6 +940,7 @@ fn assemble(
             })
             .collect(),
         finished,
+        terminal,
     }
 }
 

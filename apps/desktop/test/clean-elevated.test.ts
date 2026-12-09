@@ -530,6 +530,11 @@ test("mergeElevatedIntoResult handles refused, failed, not_attempted, and outcom
   assert.match(mergedPending.needsAdmin.sentence, /1 removed, 1 left in place/);
   assert.equal(formatEntrySize({ estimated_bytes: 0, logical_bytes: 512 }), "512 B logical");
   assert.equal(reportSummaryHeading(partial), "Removed 1 of 2 entries (4 KiB)");
+  assert.equal(reportSummaryHeading({ ...partial, status: "expired" }), "Expired after removing 1 entry");
+  assert.equal(
+    reportSummaryHeading({ ...partial, status: "expired", removed_count: 0 }),
+    "Administrator retry expired",
+  );
 });
 
 test("elevated errors separate retryable busy/run_in_progress from fatal/expired failures", async () => {

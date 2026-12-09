@@ -596,6 +596,7 @@ fn cross_account_refusal_keeps_resealed_manual_commands_until_expired() {
 fn pending_entry_is_not_counted_as_removed_or_complete() {
     let report = ElevatedReport {
         finished: true,
+        terminal: Some(TerminalOutcome::Completed),
         entries: vec![
             ccs_core::elevated_delete::EntryReport {
                 item_id: "bun".to_owned(),
@@ -629,5 +630,61 @@ fn pending_entry_is_not_counted_as_removed_or_complete() {
             .refusal_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("not confirmed gone"))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn expired_or_cancelled_terminal_never_reports_complete() {
+    let removed_entry = || ccs_core::elevated_delete::EntryReport {
+        item_id: "bun".to_owned(),
+        components: [".bun", "install", "cache", "gone.bin"]
+            .map(str::to_owned)
+            .to_vec(),
+        status: EntryStatus::Removed {
+            logical_bytes: 10,
+            estimated_reclaimed_bytes: Some(4096),
+        },
+    };
+
+    let expired = ElevatedReport {
+        finished: true,
+        terminal: Some(TerminalOutcome::Expired),
+        entries: vec![removed_entry()],
+    };
+    let mapped_expired = map_windows_report(&expired);
+    assert_eq!(mapped_expired.status, RetryOutcomeKind::Expired);
+    assert_eq!(mapped_expired.removed_count, 1);
+    assert!(mapped_expired.detail.contains("expired"));
+
+    let cancelled = ElevatedReport {
+        finished: true,
+        terminal: Some(TerminalOutcome::Cancelled),
+        entries: vec![removed_entry()],
+    };
+    let mapped_cancelled = map_windows_report(&cancelled);
+    assert_eq!(mapped_cancelled.status, RetryOutcomeKind::Cancelled);
+    assert_eq!(mapped_cancelled.removed_count, 1);
+
+    // Same entries with a completed terminal do report Complete.
+    let completed = ElevatedReport {
+        finished: true,
+        terminal: Some(TerminalOutcome::Completed),
+        entries: vec![removed_entry()],
+    };
+    assert_eq!(
+        map_windows_report(&completed).status,
+        RetryOutcomeKind::Complete
+    );
+
+    // A finished report with no terminal outcome is unknown, never complete.
+    let no_terminal = ElevatedReport {
+        finished: true,
+        terminal: None,
+        entries: vec![removed_entry()],
+    };
+    assert_eq!(
+        map_windows_report(&no_terminal).status,
+        RetryOutcomeKind::OutcomeUnknown
     );
 }

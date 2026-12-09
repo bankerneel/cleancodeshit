@@ -56,7 +56,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-use super::report::{EntryStatus, Message, Refusal};
+use super::report::{EntryStatus, Message, Refusal, TerminalOutcome};
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::run::CancellationToken;
 use crate::windows_fs::{EntryKind, FsError, WindowsHome, filename, sys};
@@ -367,7 +367,7 @@ pub(super) fn launch(
     request_bytes: &[u8],
     entry_count: usize,
     cancel: &CancellationToken,
-) -> HelperResult<(Vec<EntryStatus>, bool)> {
+) -> HelperResult<(Vec<EntryStatus>, bool, Option<TerminalOutcome>)> {
     check_manifest_size(request_bytes)?;
     if cancel.is_cancelled() {
         return Err(HelperError::Cancelled);
@@ -412,7 +412,7 @@ pub(super) fn launch(
     if process_id == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    let session = client_session(
+    let (statuses, finished, terminal) = client_session(
         &endpoint,
         Some(&process),
         process_id,
@@ -421,15 +421,47 @@ pub(super) fn launch(
         HANDSHAKE_TIMEOUT,
         cancel,
     )?;
-    let exit_wait_ms = if session.1 { 1_000 } else { 5_000 };
-    // SAFETY: process stays live for this bounded exit wait after the session ends.
-    let _ = unsafe { WaitForSingleObject(process.as_raw_handle(), exit_wait_ms) };
-    let mut code = 0u32;
-    // SAFETY: process is live and code is writable u32 storage.
-    if !session.1 && unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
+    if !finished {
+        // SAFETY: process stays live for this bounded exit wait after the session ends.
+        let _ = unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) };
+        let mut code = 0u32;
+        // SAFETY: process is live and code is writable u32 storage.
+        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
+            return Err(HelperError::OutcomeUnknown);
+        }
+        return Ok((statuses, false, None));
+    }
+    // The protocol says the helper finished. Cross-check that claim against
+    // the process itself: it must actually exit, promptly, with a status
+    // consistent with the terminal outcome it reported. Anything else is
+    // treated as unknown rather than success.
+    let outcome = terminal.ok_or(HelperError::OutcomeUnknown)?;
+    // SAFETY: process stays live for this bounded exit wait after Finished.
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) };
+    if waited != WAIT_OBJECT_0 {
         return Err(HelperError::OutcomeUnknown);
     }
-    Ok(session)
+    let mut code = 0u32;
+    // SAFETY: process has exited and code is writable u32 storage.
+    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0
+        || !terminal_exit_consistent(outcome, code)
+    {
+        return Err(HelperError::OutcomeUnknown);
+    }
+    Ok((statuses, true, Some(outcome)))
+}
+
+/// Whether a helper exit code can belong to the terminal outcome it sent.
+/// The helper exits 0 only on full success and 1 on any refusal or
+/// incomplete/cancelled/expired return, so a completed loop may exit 0
+/// (every entry removed) or 1 (some entries refused, reported per entry),
+/// while cancelled and expired always exit 1. Any other code (usage errors,
+/// crashes, still-active) contradicts the reported outcome.
+fn terminal_exit_consistent(outcome: TerminalOutcome, code: u32) -> bool {
+    match outcome {
+        TerminalOutcome::Completed => code <= 1,
+        TerminalOutcome::Cancelled | TerminalOutcome::Expired => code == 1,
+    }
 }
 
 pub(super) fn serve<F>(
@@ -488,7 +520,7 @@ pub(super) fn client_session(
     entry_count: usize,
     handshake_timeout: Duration,
     cancel: &CancellationToken,
-) -> HelperResult<(Vec<EntryStatus>, bool)> {
+) -> HelperResult<(Vec<EntryStatus>, bool, Option<TerminalOutcome>)> {
     let deadline = Instant::now() + handshake_timeout;
     let connection = loop {
         if cancel.is_cancelled() {
@@ -565,7 +597,9 @@ pub(super) fn client_session(
             wait_for_dialog_acceptance(&connection, child_process, &mut reader, cancel)?;
         }
         Message::Refused { reason } => return Err(refusal_error(reason)),
-        Message::Entry { .. } | Message::Finished => return Err(HelperError::OutcomeUnknown),
+        Message::Entry { .. } | Message::Finished { .. } => {
+            return Err(HelperError::OutcomeUnknown);
+        }
     }
     Ok(collect_statuses(
         &connection,
@@ -601,7 +635,7 @@ fn wait_for_dialog_acceptance(
                     Message::Accepted => return Ok(()),
                     Message::Refused { reason } => return Err(refusal_error(reason)),
                     Message::Confirming => {}
-                    Message::Entry { .. } | Message::Finished => {
+                    Message::Entry { .. } | Message::Finished { .. } => {
                         return Err(HelperError::Refused(
                             "unexpected protocol sequence during elevated confirmation",
                         ));
@@ -650,7 +684,7 @@ fn collect_statuses(
     reader: &mut FrameReader,
     count: usize,
     cancel: &CancellationToken,
-) -> (Vec<EntryStatus>, bool) {
+) -> (Vec<EntryStatus>, bool, Option<TerminalOutcome>) {
     let mut statuses = Vec::with_capacity(count);
     let mut last_message = Instant::now();
     let mut stop_requested = false;
@@ -663,7 +697,7 @@ fn collect_statuses(
         match reader.read_frame(connection, MAX_FRAME_BYTES, step_deadline) {
             Ok(Some(bytes)) => {
                 let Ok(message) = serde_json::from_slice::<Message>(&bytes) else {
-                    return (statuses, false);
+                    return (statuses, false, None);
                 };
                 match message {
                     Message::Entry { index, outcome } => {
@@ -677,24 +711,26 @@ fn collect_statuses(
                                 | EntryStatus::NotAttempted
                         );
                         if !in_order || !reported || statuses.len() == count {
-                            return (statuses, false);
+                            return (statuses, false, None);
                         }
                         statuses.push(outcome);
                         last_message = Instant::now();
                     }
-                    Message::Finished => return (statuses, true),
+                    Message::Finished { outcome } => {
+                        return (statuses, true, Some(outcome));
+                    }
                     Message::Confirming | Message::Accepted | Message::Refused { .. } => {
-                        return (statuses, false);
+                        return (statuses, false, None);
                     }
                 }
             }
-            Ok(None) => return (statuses, false),
+            Ok(None) => return (statuses, false, None),
             Err(HelperError::HandshakeTimedOut) => {
                 if last_message.elapsed() >= COMPLETION_TIMEOUT {
-                    return (statuses, false);
+                    return (statuses, false, None);
                 }
             }
-            Err(_) => return (statuses, false),
+            Err(_) => return (statuses, false, None),
         }
     }
 }
@@ -1277,9 +1313,11 @@ mod tests {
                         estimated_reclaimed_bytes: Some(4096),
                     },
                 }));
-                assert!(channel.send(&Message::Finished));
+                assert!(channel.send(&Message::Finished {
+                    outcome: TerminalOutcome::Completed,
+                }));
             });
-            let (statuses, finished) = client_session(
+            let (statuses, finished, terminal) = client_session(
                 &ok_ep,
                 None,
                 std::process::id(),
@@ -1291,6 +1329,7 @@ mod tests {
             .unwrap();
             server.join().unwrap();
             assert!(finished);
+            assert_eq!(terminal, Some(TerminalOutcome::Completed));
             assert!(matches!(statuses.as_slice(), [EntryStatus::Removed { .. }]));
         });
     }
@@ -1357,7 +1396,7 @@ mod tests {
                 }));
                 drop(channel);
             });
-            let (statuses, finished) = client_session(
+            let (statuses, finished, terminal) = client_session(
                 &endpoint,
                 None,
                 std::process::id(),
@@ -1369,6 +1408,7 @@ mod tests {
             .unwrap();
             server.join().unwrap();
             assert!(!finished);
+            assert_eq!(terminal, None);
             assert_eq!(statuses.len(), 1);
             assert!(matches!(
                 statuses[0],
@@ -1378,5 +1418,21 @@ mod tests {
                 }
             ));
         });
+    }
+
+    #[test]
+    fn terminal_outcome_must_match_helper_exit_status() {
+        // Completed may exit 0 (all removed) or 1 (incomplete, per-entry
+        // refusals already reported exactly).
+        assert!(terminal_exit_consistent(TerminalOutcome::Completed, 0));
+        assert!(terminal_exit_consistent(TerminalOutcome::Completed, 1));
+        assert!(!terminal_exit_consistent(TerminalOutcome::Completed, 2));
+        assert!(!terminal_exit_consistent(TerminalOutcome::Completed, 259));
+        // Cancelled and expired always return an error from the helper.
+        assert!(terminal_exit_consistent(TerminalOutcome::Cancelled, 1));
+        assert!(terminal_exit_consistent(TerminalOutcome::Expired, 1));
+        assert!(!terminal_exit_consistent(TerminalOutcome::Cancelled, 0));
+        assert!(!terminal_exit_consistent(TerminalOutcome::Expired, 0));
+        assert!(!terminal_exit_consistent(TerminalOutcome::Expired, 2));
     }
 }

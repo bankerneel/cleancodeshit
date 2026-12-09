@@ -17,7 +17,7 @@ use crate::clean::{Scanned, SealedScans};
 
 #[cfg(windows)]
 use ccs_core::elevated_delete::{
-    ElevatedReport, EntryStatus, HelperError, Refusal, launch_windows,
+    ElevatedReport, EntryStatus, HelperError, Refusal, TerminalOutcome, launch_windows,
 };
 #[cfg(windows)]
 use ccs_core::windows_fs::EntryKind;
@@ -166,6 +166,7 @@ pub(crate) enum RetryOutcomeKind {
     Complete,
     Partial,
     Cancelled,
+    Expired,
     UacDeclined,
     OutcomeUnknown,
 }
@@ -378,14 +379,21 @@ fn map_windows_report(report: &ElevatedReport) -> RetryElevatedReport {
         .filter(|entry| entry.status == RetryEntryStatus::Removed)
         .count();
     let has_unknown = !report.finished
+        || report.terminal.is_none()
         || entries
             .iter()
             .any(|entry| entry.status == RetryEntryStatus::Unknown);
     let has_not_attempted = entries
         .iter()
         .any(|entry| entry.status == RetryEntryStatus::NotAttempted);
+    // The helper terminal outcome wins over entry tallies: expiry or cancel
+    // during the last confirmed removal must never surface as Complete.
     let status = if has_unknown {
         RetryOutcomeKind::OutcomeUnknown
+    } else if report.terminal == Some(TerminalOutcome::Cancelled) {
+        RetryOutcomeKind::Cancelled
+    } else if report.terminal == Some(TerminalOutcome::Expired) {
+        RetryOutcomeKind::Expired
     } else if report.all_removed() {
         RetryOutcomeKind::Complete
     } else if has_not_attempted {
@@ -408,6 +416,11 @@ fn map_windows_report(report: &ElevatedReport) -> RetryElevatedReport {
         }
         RetryOutcomeKind::Cancelled => {
             format!("Stopped after {removed_count} of {entry_count} entries.")
+        }
+        RetryOutcomeKind::Expired => {
+            format!(
+                "The confirmation expired after {removed_count} of {entry_count} entries were removed. Rescan to verify what remains."
+            )
         }
         RetryOutcomeKind::OutcomeUnknown => {
             "Connection to the elevated helper ended early. Rescan before retrying.".to_owned()

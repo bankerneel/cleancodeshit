@@ -57,7 +57,7 @@ export interface RetryEntryOutcome {
   failure_code: number | null;
 }
 
-export type RetryOutcomeKind = "complete" | "partial" | "cancelled" | "uac_declined" | "outcome_unknown";
+export type RetryOutcomeKind = "complete" | "partial" | "cancelled" | "expired" | "uac_declined" | "outcome_unknown";
 
 export interface RetryElevatedReport {
   status: RetryOutcomeKind;
@@ -486,6 +486,10 @@ export function reportSummaryHeading(report: RetryElevatedReport): string {
       return report.removed_count > 0
         ? `Cancelled after removing ${pluralCount(report.removed_count, "entry", "entries")}`
         : "Administrator retry cancelled";
+    case "expired":
+      return report.removed_count > 0
+        ? `Expired after removing ${pluralCount(report.removed_count, "entry", "entries")}`
+        : "Administrator retry expired";
     case "uac_declined":
       return "Administrator approval declined";
     case "outcome_unknown":

@@ -96,8 +96,23 @@ pub(super) enum Message {
     Refused { reason: Refusal },
     /// Outcome for entry `index` in request order.
     Entry { index: u32, outcome: EntryStatus },
-    /// All entries were handled or cancellation stopped execution.
-    Finished,
+    /// All entries were handled or cancellation stopped execution. Carries
+    /// the terminal reason so expiry or cancellation during the last entry
+    /// can never be mistaken for a clean completion.
+    Finished { outcome: TerminalOutcome },
+}
+
+/// How an elevated run ended, carried by the terminal `Finished` message
+/// and cross-checked against the helper process exit status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalOutcome {
+    /// The loop ran to completion (entries may still be refused or failed).
+    Completed,
+    /// Cancellation stopped the loop before completion.
+    Cancelled,
+    /// The consent deadline expired before completion.
+    Expired,
 }
 
 /// One requested entry and its outcome.
@@ -113,6 +128,9 @@ pub struct EntryReport {
 pub struct ElevatedReport {
     pub entries: Vec<EntryReport>,
     pub finished: bool,
+    /// Terminal reason from the helper when `finished` is true. `None` when
+    /// the connection ended before any terminal message.
+    pub terminal: Option<TerminalOutcome>,
 }
 
 impl ElevatedReport {
@@ -132,6 +150,7 @@ impl ElevatedReport {
     /// True only when the helper finished and removed every entry.
     pub fn all_removed(&self) -> bool {
         self.finished
+            && self.terminal == Some(TerminalOutcome::Completed)
             && self
                 .entries
                 .iter()

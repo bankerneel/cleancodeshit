@@ -6,7 +6,7 @@ use std::process::Command;
 
 use super::consent::{Consent, REPLAYED, canonical_targets_bytes, targets_digest, unix_now};
 use super::nonce::{QUOTA, RETENTION_SECONDS, claim_in};
-use super::report::{EntryStatus, Refusal};
+use super::report::{EntryStatus, Refusal, TerminalOutcome};
 use super::*;
 use crate::run::{Confirmation, ScanSnapshot};
 use crate::windows_fs::{EntryKind, EntryMetadata, FileIdentity, FsError, WindowsHome};
@@ -777,7 +777,7 @@ fn execute_with_confirmer_skips_dialog_when_only_not_elevated_work_remains() {
                 panic!("confirmer must not run when only NotElevatedWork exists: {summary:?}");
             })
         });
-        let (statuses, finished) = transport::client_session(
+        let (statuses, finished, terminal) = transport::client_session(
             &endpoint,
             None,
             std::process::id(),
@@ -790,6 +790,7 @@ fn execute_with_confirmer_skips_dialog_when_only_not_elevated_work_remains() {
         let err = server.join().unwrap().unwrap_err();
         assert!(matches!(err, HelperError::Incomplete));
         assert!(finished);
+        assert_eq!(terminal, Some(TerminalOutcome::Completed));
         assert!(matches!(
             statuses.as_slice(),
             [EntryStatus::Refused {
@@ -1073,9 +1074,11 @@ fn expiry_during_deletion_reports_consent_refusal_distinct_from_cancellation() {
                 }),
             ];
             send_expired_remaining(&channel, &mut pre_refused, 1).unwrap();
-            assert!(channel.send(&Message::Finished));
+            assert!(channel.send(&Message::Finished {
+                outcome: TerminalOutcome::Expired,
+            }));
         });
-        let (statuses, finished) = transport::client_session(
+        let (statuses, finished, terminal) = transport::client_session(
             &endpoint,
             None,
             std::process::id(),
@@ -1087,6 +1090,7 @@ fn expiry_during_deletion_reports_consent_refusal_distinct_from_cancellation() {
         .unwrap();
         server.join().unwrap();
         assert!(finished);
+        assert_eq!(terminal, Some(TerminalOutcome::Expired));
         assert!(matches!(
             statuses.as_slice(),
             [
@@ -1176,7 +1180,7 @@ fn mixed_batch_with_delete_pending_refuses_only_pending_entry() {
                 panic!("confirmer must not run when only pre-refused entries exist: {summary:?}");
             })
         });
-        let (statuses, finished) = transport::client_session(
+        let (statuses, finished, terminal) = transport::client_session(
             &endpoint,
             None,
             std::process::id(),
@@ -1189,6 +1193,7 @@ fn mixed_batch_with_delete_pending_refuses_only_pending_entry() {
         let err = server.join().unwrap().unwrap_err();
         assert!(matches!(err, HelperError::Incomplete));
         assert!(finished);
+        assert_eq!(terminal, Some(TerminalOutcome::Completed));
         assert!(
             matches!(
                 statuses.as_slice(),
@@ -1442,8 +1447,9 @@ fn hosted_client() {
                 );
             }
             "send-e2e" => {
-                let (statuses, finished) = session.unwrap();
+                let (statuses, finished, terminal) = session.unwrap();
                 assert!(finished);
+                assert_eq!(terminal, Some(TerminalOutcome::Completed));
                 assert!(
                     statuses
                         .iter()
@@ -1605,13 +1611,15 @@ fn hosted_client() {
     );
     match operation.as_str() {
         "delete" => {
-            let (statuses, finished) = session.unwrap();
+            let (statuses, finished, terminal) = session.unwrap();
             assert!(finished);
+            assert_eq!(terminal, Some(TerminalOutcome::Completed));
             assert!(matches!(statuses.as_slice(), [EntryStatus::Removed { .. }]));
         }
         "not-elevated-work" => {
-            let (statuses, finished) = session.unwrap();
+            let (statuses, finished, terminal) = session.unwrap();
             assert!(finished);
+            assert_eq!(terminal, Some(TerminalOutcome::Completed));
             assert!(matches!(
                 statuses.as_slice(),
                 [EntryStatus::Refused {
@@ -1620,8 +1628,9 @@ fn hosted_client() {
             ));
         }
         "mixed-delete-pending" => {
-            let (statuses, finished) = session.unwrap();
+            let (statuses, finished, terminal) = session.unwrap();
             assert!(finished);
+            assert_eq!(terminal, Some(TerminalOutcome::Completed));
             assert!(
                 matches!(
                     statuses.as_slice(),

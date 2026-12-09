@@ -19,7 +19,7 @@ use crate::windows_fs::FsError;
 #[cfg(windows)]
 pub use crate::windows_fs::helper::{
     ElevatedPreview, ElevatedReport, ElevatedTargetSummary, EntryReport, EntryStatus, Refusal,
-    launch_windows,
+    TerminalOutcome, launch_windows,
 };
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
