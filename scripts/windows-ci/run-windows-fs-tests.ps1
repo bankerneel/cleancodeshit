@@ -127,6 +127,9 @@ $standardTests = @(
     'windows_fs::helper::tests::clean_result_elevated_preview_is_none_for_clean_without_denials'
     'windows_fs::helper::tests::helper_preflight_and_disposition_require_stored_names'
     'windows_fs::helper::tests::unprivileged_process_cannot_start_elevated_helper'
+    'windows_fs::helper::tests::dialog_summary_formats_count_total_size_and_caps_paths_at_ten'
+    'windows_fs::helper::tests::execute_with_confirmer_skips_dialog_when_only_not_elevated_work_remains'
+    'windows_fs::helper::transport::tests::dialog_confirming_cancel_returns_consent_cancelled_and_accept_proceeds_beyond_handshake'
     'windows_fs::helper::transport::tests::timeout_after_request_delivery_is_indeterminate'
     'windows_fs::helper::transport::tests::pipe_disconnect_mid_run_marks_unreported_entries_unknown'
     # Live deletion runs only here, as the disposable standard account, against
@@ -311,10 +314,60 @@ try {
         Add-LocalGroupMember -SID $users -Member $account
     }
     $credential = [pscredential]::new($name, $password)
+    # Lock the staging directory BEFORE copying or creating children so every
+    # staged binary and fixture inherits strict Administrators/SYSTEM/standard-RX
+    # permissions. Owner assignment must be a separate icacls invocation.
+    & icacls.exe $stage /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' "*$($account.SID):(OI)(CI)(RX)"
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not set the ACL on the disposable test staging directory.'
+    }
+    & icacls.exe $stage /setowner '*S-1-5-32-544'
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not set owner on the disposable test staging directory.'
+    }
+
     Copy-Item -LiteralPath $source -Destination $executable
+    & icacls.exe $executable /setowner '*S-1-5-32-544'
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not set owner on staged ccs-core-tests.exe.'
+    }
     if ($elevateSource) {
         Copy-Item -LiteralPath $elevateSource -Destination $elevateStaged
+        & icacls.exe $elevateStaged /setowner '*S-1-5-32-544'
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Could not set owner on staged ccs-elevate.exe.'
+        }
     }
+
+    foreach ($aclTarget in @($stage, $executable) + $(if ($elevateSource) { @($elevateStaged) } else { @() })) {
+        $acl = Get-Acl -LiteralPath $aclTarget
+        $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($ownerSid -ne 'S-1-5-32-544') {
+            throw "Expected Administrators (S-1-5-32-544) owner on $aclTarget, got $ownerSid."
+        }
+        if (-not $acl.AreAccessRulesProtected) {
+            throw "Expected protected DACL on $aclTarget."
+        }
+        $denyWriteMask = [int64](
+            0x40000000L -bor
+            0x10000000L -bor
+            [int64][System.Security.AccessControl.FileSystemRights]::Write -bor
+            [int64][System.Security.AccessControl.FileSystemRights]::Delete -bor
+            [int64][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+            [int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+            [int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership
+        )
+        $nonAdminWrite = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+            $sidVal = $_.IdentityReference.Value
+            $sidVal -notin @('S-1-5-32-544', 'S-1-5-18') -and
+            $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+            (([int64]$_.FileSystemRights -band $denyWriteMask) -ne 0)
+        }
+        if ($nonAdminWrite) {
+            throw "Unexpected non-admin write/delete/ACL permission on $aclTarget."
+        }
+    }
+
     Set-Content -LiteralPath $accountSid -Value $account.SID.Value -Encoding ascii
     Set-Content -LiteralPath $cliMarker -Value $name -Encoding ascii
     New-Item -ItemType Directory -Path $links | Out-Null
@@ -329,18 +382,6 @@ try {
     New-Item -ItemType SymbolicLink -Path $cleanFileLink -Target (Join-Path $cleanOutside 'sentinel.txt') | Out-Null
     New-Item -ItemType SymbolicLink -Path $cleanDirLink -Target (Join-Path $cleanOutside 'dir') | Out-Null
 
-    # The test account can read the staged harness and link fixture. Its own
-    # loaded profile provides writable temporary directories for all mutations.
-    & icacls.exe $stage /inheritance:r /setowner '*S-1-5-32-544' /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' "*$($account.SID):(OI)(CI)(RX)"
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Could not set the ACL on the disposable test staging directory.'
-    }
-    if ($elevateSource) {
-        & icacls.exe $elevateStaged /setowner '*S-1-5-32-544'
-        if ($LASTEXITCODE -ne 0) {
-            throw 'Could not set owner on staged ccs-elevate.exe.'
-        }
-    }
     # The account may modify the fake home, so a cleanup that wrongly followed
     # or removed a link would have the permission to do it.
     & icacls.exe $cleanHome /grant "*$($account.SID):(OI)(CI)(M)"
