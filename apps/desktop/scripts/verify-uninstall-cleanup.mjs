@@ -309,11 +309,12 @@ function verifyFixture(installer) {
 
   function scenario(name, flags, { seedOptions, expectRegistryKept = true, checkRetryDisabled = false } = {}) {
     removeTree(installDir);
-    run(installer, ["/S", "/NS", `/D=${installDir}`], `${name}: install`);
+    run(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], `${name}: install`);
     const exe = join(installDir, "cleancodeshit-desktop.exe");
     const elevateExe = join(installDir, "ccs-elevate.exe");
     need(existsSync(exe) && existsSync(elevateExe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install all binaries`);
     need(regExists(REG_KEY), `${name}: installer did not write ${REG_KEY}`);
+    need(!regExists(HKLM_REG_KEY), `${name}: per-user installer unexpectedly wrote ${HKLM_REG_KEY}`);
     if (checkRetryDisabled) {
       verifyCheckAdminRetry(exe, false, `${name}: per-user`);
     }
@@ -322,7 +323,7 @@ function verifyFixture(installer) {
     const outside = absent ? null : seed(name, seedOptions);
     const optionalLinks = absent || targetIsJunction ? [] : ["symlink-dir", "symlink-file"]
       .filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
-    run(join(installDir, "uninstall.exe"), [...flags, `_?=${installDir}`], `${name}: uninstall`);
+    run(join(installDir, "uninstall.exe"), [...flags, "/CurrentUser", `_?=${installDir}`], `${name}: uninstall`);
     need(!existsSync(exe) && !existsSync(elevateExe), `${name}: the uninstaller did not run to its end`);
     need(
       regExists(REG_KEY) === expectRegistryKept,
@@ -363,7 +364,7 @@ function verifyFixture(installer) {
 
     // Clear per-user installer registry state before installing in per-machine mode.
     spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
-    run(installer, ["/S", "/NS", "/ALLUSERS"], "per-machine: install");
+    run(installer, ["/S", "/NS", "/AllUsers"], "per-machine: install");
     const pmExe = join(perMachineDir, "cleancodeshit-desktop.exe");
     const pmElevateExe = join(perMachineDir, "ccs-elevate.exe");
     const pmUninstallExe = join(perMachineDir, "uninstall.exe");
@@ -385,7 +386,7 @@ function verifyFixture(installer) {
     const pmLinks = ["symlink-dir", "symlink-file"].filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
     runUninstallerUnquoted(
       pmUninstallExe,
-      `/S /DELETEAPPDATA _?=${perMachineDir}`,
+      `/S /DELETEAPPDATA /AllUsers _?=${perMachineDir}`,
       "per-machine: uninstall",
     );
     need(!existsSync(pmExe) && !existsSync(pmElevateExe), "per-machine: uninstaller left binaries behind");
