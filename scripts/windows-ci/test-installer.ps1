@@ -546,10 +546,12 @@ try {
     $pendDir = Join-Path $root 'bin-pending'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $pendDir; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'install for the pending-state check succeeds'
+    # A crash after the record was written but before the file was moved: its
+    # entry is pending and the file is not there.
+    Remove-Item -LiteralPath (Join-Path $pendDir 'ccsh.exe')
     $text = [IO.File]::ReadAllText((Get-RecordPath))
     $document = $text | ConvertFrom-Json
     foreach ($entry in $document.files) { $entry.state = 'pending' }
-    $document.files = @($document.files) + @([pscustomobject]@{ name = 'README.txt'; sha256 = ('d' * 64); previousSha256 = ''; state = 'pending' })
     [IO.File]::WriteAllText((Get-RecordPath), ($document | ConvertTo-Json -Depth 6))
     $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $pendDir; NoPath = $true }
     Assert-That ($run.Code -eq 0) 'uninstall finishes a record with pending entries'
