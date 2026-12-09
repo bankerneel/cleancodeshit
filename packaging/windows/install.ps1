@@ -496,6 +496,21 @@ function Get-TrustEntries {
     return , $found.ToArray()
 }
 
+function Test-DomainController {
+    # True when this computer is a domain controller. On one, the account
+    # domain above is the directory's, so a domain group can look like a local
+    # one, and the trust list must not be used at all.
+    try {
+        $operatingSystem = Get-CimInstance -ClassName Win32_OperatingSystem
+        if (($null -ne $operatingSystem) -and ([int] $operatingSystem.ProductType -eq 2)) { return $true }
+    } catch { }
+    try {
+        $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem
+        if (($null -ne $computerSystem) -and ($null -ne $computerSystem.DomainRole) -and ([int] $computerSystem.DomainRole -ge 4)) { return $true }
+    } catch { }
+    return $false
+}
+
 function Get-MachineDomainSid {
     # S-1-5-21-a-b-c: the account domain of this computer, which every local
     # account's SID starts with. $null when it cannot be read.
@@ -556,6 +571,9 @@ function Initialize-Trust {
     $entries = Get-TrustEntries
     $accounts = New-Object System.Collections.Generic.List[object]
     if ($entries.Count -gt 0) {
+        if (Test-DomainController) {
+            throw 'Cannot use the trust list: trusting extra accounts is not supported on a domain controller. Nothing was changed.'
+        }
         $machine = Get-MachineDomainSid
         foreach ($entry in $entries) {
             if (($entry.Length -ge 4) -and (Test-SameName $entry.Substring(0, 4) 'S-1-')) {
@@ -1066,9 +1084,11 @@ function Save-Record($Record, [string] $StateDir) {
     # anything is written to it, then written through and flushed, then moved over
     # the record with replace and write-through.
     $temporary = $final + '.' + (New-RandomHex 8) + '.tmp'
+    $createdTemporary = $false
     try {
         try {
             [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None).Dispose()
+            $createdTemporary = $true
         } catch {
             throw ('Creating ' + $temporary + ' failed: ' + (Get-ErrorText $_))
         }
@@ -1088,7 +1108,7 @@ function Save-Record($Record, [string] $StateDir) {
     } catch {
         $failure = $_
         try {
-            if ($null -ne (Get-Attributes $temporary 'Checking')) { [IO.File]::Delete($temporary) }
+            if ($createdTemporary -and ($null -ne (Get-Attributes $temporary 'Checking'))) { [IO.File]::Delete($temporary) }
         } catch { }
         throw $failure
     }
@@ -1422,6 +1442,12 @@ function Invoke-RecordRemoval($Record, [string] $StateDir) {
             if ($state.Exists -and (-not (Test-UserPathEditable $state))) {
                 # Cannot be read as text now. Keep the entry in the record.
                 Write-Step 'Your user PATH is not a plain text value, so it was left alone. The entry stays in the install record: run the uninstaller again after fixing it.'
+            } elseif ($state.Exists -and (-not (Test-PathQuotesBalanced $state.Raw))) {
+                # Checked before anything is counted or removed: with a quote
+                # never closed, removal would rewrite the value around it.
+                # Keep the entry in the record so a later run can retry.
+                Write-Step 'Your user PATH has a double quote that is never closed, so it was left exactly as it is. The entry stays in the install record: close the quote yourself, then remove the install folder from your user PATH, or run the uninstaller again.'
+                Write-Step ('    Remove this folder from your user PATH: ' + $Record.Folder)
             } else {
                 $count = if ($state.Exists) { Get-ExactCount $state.Raw $Record.PathSegment } else { 0 }
                 if ($count -eq 1) {
@@ -1572,8 +1598,19 @@ function Invoke-Install {
     $folderMissing = Test-Chain $folder $ours
 
     $staging = $null
+    # For the rollback below: the state folder may be taken back only when
+    # this run created it on a path whose every folder was checked (the ones
+    # that existed by Test-Chain, the missing ones by New-OwnedFolder). A
+    # junction claimed at a missing folder in between fails the creation, so
+    # neither flag is set and nothing is deleted through it.
+    $stateCreated = $false
+    $stateChainValidated = $false
     try {
-        foreach ($prefix in $stateMissing) { [void] (New-OwnedFolder $prefix) }
+        foreach ($prefix in $stateMissing) {
+            $madeStateFolder = New-OwnedFolder $prefix
+            if ((Test-SameName $prefix $stateDir) -and $madeStateFolder) { $stateCreated = $true }
+        }
+        $stateChainValidated = $true
         Protect-Directory $stateDir
         $record.Version = $Version
         $context = @{ Folder = $folder; StateDir = $stateDir; Record = $record }
@@ -1662,6 +1699,12 @@ function Invoke-Install {
             $state = Get-UserPathState
             if (-not (Test-UserPathEditable $state)) {
                 Write-Step 'Your user PATH is not a plain text value, so it was left alone.'
+            } elseif (-not (Test-PathQuotesBalanced $state.Raw)) {
+                # Before the already-there check, so the manual guidance is
+                # shown the same way whether or not the folder is on PATH.
+                # Any PATH entry already in the record is kept as it is.
+                Write-Step 'Your user PATH has a double quote that is never closed, so it was left exactly as it is.'
+                Show-PathHelp $folder
             } elseif (Test-PathHasEntry $state.Raw $state.Kind $folder) {
                 if (($record.PathState -eq 'pending') -and ((Get-ExactCount $state.Raw $record.PathSegment) -eq 1)) {
                     $record.PathState = 'done'
@@ -1669,9 +1712,6 @@ function Invoke-Install {
                 }
                 Add-SessionPath $folder
                 Write-Step 'The install folder is already on your user PATH.'
-            } elseif (-not (Test-PathQuotesBalanced $state.Raw)) {
-                Write-Step 'Your user PATH has a double quote that is never closed, so it was left exactly as it is.'
-                Show-PathHelp $folder
             } else {
                 $kind = if ($state.Exists) { $state.Kind } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
                 $segment = Get-PathSegmentText $folder
@@ -1708,7 +1748,13 @@ function Invoke-Install {
             try {
                 Remove-Staging $staging
                 $staging = $null
-                if (Invoke-RecordRemoval $record $stateDir) { [void] (Remove-EmptyDirectory $stateDir) }
+                if (Invoke-RecordRemoval $record $stateDir) {
+                    if ($stateChainValidated -and $stateCreated) {
+                        [void] (Remove-EmptyDirectory $stateDir)
+                    } else {
+                        Write-Step ('Left ' + $stateDir + ' in place: this run did not create it on a checked path, so it was not removed. Remove it yourself if it is empty and yours.')
+                    }
+                }
             } catch {
                 Write-Step ('Taking back the partial install failed: ' + (Get-ErrorText $_))
             }

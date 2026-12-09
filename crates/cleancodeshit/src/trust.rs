@@ -30,6 +30,9 @@
 //!    well-known local ones below 1000, are refused. A SID that no account has
 //!    a name for (a deleted sandbox account) is fine when it is local.
 //!
+//! On a domain controller the whole list is refused: there the machine
+//! domain is the directory's, so a domain group can match it and look local.
+//!
 //! A bad entry stops the run before anything is cleaned, with a message that
 //! names it. Nothing here decides which accounts are good; it only refuses the
 //! ones that are plainly too broad to be "yours".
@@ -91,6 +94,13 @@ pub trait Directory {
     /// `S-1-5-21-<a>-<b>-<c>`: the account domain of this computer, which every
     /// local account's SID starts with.
     fn machine_domain(&self) -> Option<String>;
+    /// The kind of this Windows installation, as Windows reports it: 2 is a
+    /// domain controller, 1 a workstation and 3 a server. Zero when it could
+    /// not be read. On a domain controller the machine domain above is the
+    /// directory's, so a domain group can look like a local one.
+    fn product_type(&self) -> u32 {
+        0
+    }
 }
 
 /// Every entry the person gave: the value of the environment variable first,
@@ -178,6 +188,15 @@ pub fn refusal(sid: &str, machine: Option<&str>) -> Option<String> {
 /// one cannot be trusted. The result holds each SID once.
 #[cfg(any(windows, test))]
 pub fn resolve(entries: &[String], directory: &dyn Directory) -> Result<Vec<Trusted>, TrustError> {
+    // VER_NT_DOMAIN_CONTROLLER. On a domain controller NetUserModalsGet reads
+    // the directory, so its groups can match the machine prefix and look
+    // local. Refuse the whole list there; the strict checks still apply to a
+    // run that trusts nobody.
+    if !entries.is_empty() && directory.product_type() == 2 {
+        return Err(TrustError(
+            "trusting extra accounts is not supported on a domain controller".to_owned(),
+        ));
+    }
     let machine = directory.machine_domain();
     let mut accounts: Vec<Trusted> = Vec::new();
     for entry in entries {

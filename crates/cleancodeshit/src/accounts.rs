@@ -16,6 +16,9 @@ use windows_sys::Win32::Security::{
     LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE, SidTypeAlias, SidTypeGroup,
     SidTypeUser,
 };
+use windows_sys::Win32::System::SystemInformation::{
+    GetVersionExW, OSVERSIONINFOEXW, OSVERSIONINFOW,
+};
 
 use crate::private_dir::Sid;
 use crate::trust::Directory;
@@ -157,6 +160,23 @@ impl Directory for Accounts {
         unsafe { NetApiBufferFree(buffer.cast()) };
         text
     }
+
+    fn product_type(&self) -> u32 {
+        let mut info = OSVERSIONINFOEXW {
+            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOEXW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a live, zeroed version buffer with its size set to
+        // the extended struct. The call takes the base struct pointer it
+        // shares a prefix with, and fills the extended fields (wProductType
+        // included) because the size says so. Nothing is read on failure.
+        let read =
+            unsafe { GetVersionExW(&mut info as *mut OSVERSIONINFOEXW as *mut OSVERSIONINFOW) };
+        if read == 0 {
+            return 0;
+        }
+        u32::from(info.wProductType)
+    }
 }
 
 /// The first `length` units of a buffer, as text.
@@ -186,6 +206,15 @@ mod tests {
         let rest = machine.strip_prefix("S-1-5-21-").unwrap();
         assert_eq!(rest.split('-').count(), 3, "{machine}");
         assert!(rest.split('-').all(|part| part.parse::<u32>().is_ok()));
+    }
+
+    #[test]
+    fn the_product_type_reads_as_workstation_or_server_on_a_test_machine() {
+        let product_type = Accounts.product_type();
+        assert!(
+            product_type == 1 || product_type == 3,
+            "product type {product_type}"
+        );
     }
 
     #[test]

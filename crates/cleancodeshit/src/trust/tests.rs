@@ -5,6 +5,7 @@ const SANDBOX: &str = "S-1-5-21-111-222-333-1007";
 
 struct Fake {
     machine: Option<&'static str>,
+    product_type: u32,
 }
 
 impl Directory for Fake {
@@ -26,11 +27,16 @@ impl Directory for Fake {
     fn machine_domain(&self) -> Option<String> {
         self.machine.map(str::to_owned)
     }
+
+    fn product_type(&self) -> u32 {
+        self.product_type
+    }
 }
 
 fn directory() -> Fake {
     Fake {
         machine: Some(MACHINE),
+        product_type: 1,
     }
 }
 
@@ -127,9 +133,40 @@ fn a_capability_sid_a_domain_group_and_a_wellknown_local_rid_are_refused() {
 
 #[test]
 fn without_a_known_machine_domain_no_local_account_can_be_told_from_a_domain_one() {
-    let unknown = Fake { machine: None };
+    let unknown = Fake {
+        machine: None,
+        product_type: 1,
+    };
     let refused = resolve(&list(&[SANDBOX]), &unknown).unwrap_err();
     assert!(refused.0.contains("could not be read"), "{}", refused.0);
+}
+
+#[test]
+fn a_domain_controller_refuses_the_whole_trust_list() {
+    // Product type 2 is a domain controller: there the machine domain is the
+    // directory's, so even a SID with the machine prefix can be a domain one.
+    let controller = Fake {
+        machine: Some(MACHINE),
+        product_type: 2,
+    };
+    let refused = resolve(&list(&[SANDBOX]), &controller).unwrap_err();
+    assert!(
+        refused
+            .0
+            .contains("trusting extra accounts is not supported on a domain controller"),
+        "{}",
+        refused.0
+    );
+    // Trusting nobody is still fine there: the strict checks apply as usual.
+    assert!(resolve(&[], &controller).unwrap().is_empty());
+    // A workstation (1) and a member server (3) are not domain controllers.
+    for product_type in [1, 3] {
+        let other = Fake {
+            machine: Some(MACHINE),
+            product_type,
+        };
+        assert_eq!(resolve(&list(&[SANDBOX]), &other).unwrap().len(), 1);
+    }
 }
 
 #[test]

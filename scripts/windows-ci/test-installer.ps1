@@ -900,6 +900,91 @@ try {
     Assert-That (($run.Code -ne 0) -and (Test-Output $run.Text 'Cannot trust') -and -not (Test-Path -LiteralPath $noTrust)) 'a bad entry in the environment variable stops the run too'
     $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $noTrust; NoPath = $true; TrustAccount = 'no-such-account-91234' }
     Assert-That (($run.Code -ne 0) -and (Test-Output $run.Text 'no account has that name') -and -not (Test-Path -LiteralPath $noTrust)) 'a name that no account has is refused'
+
+    # 31. A record temporary file the installer did not create is never
+    # deleted. The copy of the installer below has one fixed temporary name,
+    # so the exact name the record write will meet is known in advance.
+    Use-FreshLocalRoot
+    $tempCopy = Join-Path $root 'install-tempname.ps1'
+    $installerText = [IO.File]::ReadAllText($install)
+    Assert-That ($installerText.Contains('(New-RandomHex 8)')) 'a copy with a fixed record temporary name can be made'
+    [IO.File]::WriteAllText($tempCopy, $installerText.Replace('(New-RandomHex 8)', "'0123456789abcdef'"))
+    $plantedTemp = Join-Path (Get-StateDir) 'install-record.json.0123456789abcdef.tmp'
+    New-Item -ItemType Directory -Path (Get-StateDir) | Out-Null
+    Set-Content -LiteralPath $plantedTemp -Value 'planted'
+    $savedInstall = $install
+    try {
+        $install = $tempCopy
+        $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = (Join-Path $root 'bin-tempname'); NoPath = $true }
+    } finally {
+        $install = $savedInstall
+    }
+    Assert-That (($run.Code -ne 0) -and (Test-Output $run.Text '0123456789abcdef')) 'creating a record temporary file that already exists fails'
+    Assert-That ((Test-Path -LiteralPath $plantedTemp) -and ((Get-Content -LiteralPath $plantedTemp) -eq 'planted')) 'the pre-existing temporary entry survives'
+
+    # 32. A junction claimed at a missing state folder ancestor between the
+    # chain check and the folder creation: the rollback must not delete the
+    # empty state leaf through it. That race cannot be timed from outside, so
+    # the copy below claims the first missing folder right after the check,
+    # before the creation loop runs.
+    Use-FreshLocalRoot
+    $raceParent = Join-Path $root 'local-state-race'
+    $raceLocal = Join-Path $raceParent 'missing-parent'
+    $raceVictim = Join-Path $root 'state-race-victim'
+    $raceVictimLeaf = Join-Path (Join-Path $raceVictim 'missing-parent') 'cleancodeshit'
+    New-Item -ItemType Directory -Path $raceVictimLeaf -Force | Out-Null
+    $raceCopy = Join-Path $root 'install-state-race.ps1'
+    $anchor = '$stateMissing = Test-Chain $stateDir @($stateDir)'
+    $injection = "    if (`$stateMissing.Count -gt 0) { New-Item -ItemType Junction -Path `$stateMissing[0] -Target '" + $raceVictim + "' | Out-Null }"
+    Assert-That ($installerText.Contains($anchor)) 'a copy that claims the missing state ancestor can be made'
+    [IO.File]::WriteAllText($raceCopy, $installerText.Replace($anchor, $anchor + "`n" + $injection))
+    $savedInstall = $install
+    try {
+        $install = $raceCopy
+        $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = (Join-Path $root 'bin-state-race'); NoPath = $true; LocalDataRoot = $raceLocal }
+    } finally {
+        $install = $savedInstall
+    }
+    Assert-That (($run.Code -ne 0) -and ($run.Text -match 'Refusing')) 'a junction claimed at the missing state ancestor is refused'
+    Assert-That (Test-Output $run.Text 'did not create it on a checked path') 'the rollback says why the state folder was left'
+    Assert-That (Test-Path -LiteralPath $raceVictimLeaf -PathType Container) 'nothing was deleted through the claimed ancestor'
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $root 'bin-state-race'))) 'nothing was installed'
+    Remove-Junction $raceParent
+    Assert-That (Test-Path -LiteralPath $raceVictimLeaf -PathType Container) 'and the folder behind the junction is still there once it is removed'
+
+    # 33. An unbalanced quote stops any PATH update on uninstall, even when
+    # the tracked segment sits before the segment with the open quote: PATH
+    # stays byte-identical and the record keeps tracking the entry, so a
+    # later uninstall (after the quote is closed) can still finish.
+    Use-FreshLocalRoot
+    $trackedDir = Join-Path $root 'bin-tracked-quote'
+    Set-ScratchPath 'C:\Alpha' 'ExpandString'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $trackedDir; UserEnvironmentKey = $scratchKey }
+    Assert-That (($run.Code -eq 0) -and ((Get-ScratchPath).Raw -ceq ('C:\Alpha;' + $trackedDir))) 'install for the unbalanced uninstall check adds the folder'
+    $unbalanced = 'C:\Alpha;' + $trackedDir + ';"C:\Unclosed'
+    Set-ScratchPath $unbalanced 'ExpandString'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $trackedDir; UserEnvironmentKey = $scratchKey }
+    Assert-That ($run.Code -eq 0) 'uninstall beside an unbalanced PATH succeeds'
+    Assert-That ([string]::Equals((Get-ScratchPath).Raw, $unbalanced, [StringComparison]::Ordinal)) 'uninstall leaves an unbalanced PATH byte-identical'
+    Assert-That (($run.Text -match 'never closed') -and (Test-Output $run.Text $trackedDir)) 'and the output says which folder to remove by hand'
+    Assert-That (($null -ne (Get-Record)) -and ((Get-Record).path.state -eq 'done')) 'the record keeps tracking the PATH entry'
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $trackedDir 'cleancodeshit.exe'))) 'the files are removed all the same'
+    Set-ScratchPath ('C:\Alpha;' + $trackedDir + ';"C:\Closed"') 'ExpandString'
+    $run = Invoke-Installer @{ Uninstall = $true; InstallDir = $trackedDir; UserEnvironmentKey = $scratchKey }
+    Assert-That ((Get-ScratchPath).Raw -ceq 'C:\Alpha;"C:\Closed"') 'once the quote is closed a later uninstall removes the entry'
+    Assert-That (-not (Test-Path -LiteralPath (Get-RecordPath))) 'and then the record goes'
+
+    # 34. On install the quote check comes before the already-there check, so
+    # an unbalanced PATH shows the manual guidance (and writes nothing) even
+    # when the install folder is already an equivalent segment on it.
+    Use-FreshLocalRoot
+    $presentDir = Join-Path $root 'bin-present-quote'
+    $presentUnbalanced = 'C:\Alpha;' + $presentDir + ';"C:\Unclosed'
+    Set-ScratchPath $presentUnbalanced 'ExpandString'
+    $run = Invoke-Installer @{ Version = $Version; Source = $release; InstallDir = $presentDir; UserEnvironmentKey = $scratchKey }
+    Assert-That (($run.Code -eq 0) -and [string]::Equals((Get-ScratchPath).Raw, $presentUnbalanced, [StringComparison]::Ordinal)) 'install leaves an unbalanced PATH alone even when its folder is on it'
+    Assert-That (($run.Text -match 'never closed') -and ($run.Text -notmatch 'already on your user PATH') -and (Test-Output $run.Text $presentDir)) 'and it shows the manual guidance instead of the already-there message'
+    Assert-That ((Get-Record).path.state -eq 'none') 'the record says nothing was added'
 }
 finally {
     $env:Path = $savedPath
