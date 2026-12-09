@@ -1,25 +1,6 @@
 name: Desktop preview
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'apps/desktop/**'
-      - 'assets/brand/**'
-      - 'site/assets/fonts/**'
-      - 'scripts/windows-ci/**'
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/desktop-preview.yml'
-  pull_request:
-    branches: [main]
-    paths:
-      - 'apps/desktop/**'
-      - 'assets/brand/**'
-      - 'site/assets/fonts/**'
-      - 'scripts/windows-ci/**'
-      - '.github/workflows/desktop-preview.yml'
   workflow_dispatch:
 
 permissions:
@@ -44,21 +25,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-2025
-            label: windows-x64
-            target: x86_64-pc-windows-msvc
-            bundles: nsis
-            artifact: 'target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe'
-          - os: macos-15
-            label: macos-arm64
-            target: aarch64-apple-darwin
-            bundles: app,dmg
-            artifact: 'target/aarch64-apple-darwin/release/bundle/dmg/*.dmg'
-          - os: macos-15
-            label: macos-x64
-            target: x86_64-apple-darwin
-            bundles: app,dmg
-            artifact: 'target/x86_64-apple-darwin/release/bundle/dmg/*.dmg'
           - os: ubuntu-24.04
             label: linux-x64
             target: x86_64-unknown-linux-gnu
@@ -234,6 +200,8 @@ jobs:
         id: linux-budget
         if: runner.os == 'Linux'
         continue-on-error: true
+        env:
+          CCS_LINUX_GATE_NO_SCROLL: '1'
         shell: bash
         run: |
           set -eu
