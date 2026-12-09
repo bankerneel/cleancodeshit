@@ -1,20 +1,32 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use super::{Candidate, Probe};
-use crate::live::unix::{ChainBinding, Evidence, UnixToolBinding, join_display};
+use crate::live::unix::{
+    ChainBinding, Evidence, ItemEvidence, RootBinding, UnixToolBinding, join_display,
+};
+use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
 use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
+use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::{Platform, RootKey};
 
-pub(super) struct Backend {
+pub(crate) struct Backend {
     home: UnixHome,
     platform: Platform,
     workers: usize,
     tool_env: ToolEnv,
+    /// Fixtures ignore ambient tool overrides so results do not depend on the
+    /// machine running them. Production builds have no such switch.
+    #[cfg(test)]
+    hermetic: bool,
+    /// For each completed approved item, the entries that only root can remove.
+    elevation: Mutex<BTreeMap<String, Candidates>>,
 }
 
 impl Backend {
@@ -29,7 +41,25 @@ impl Backend {
             platform,
             workers,
             tool_env,
+            #[cfg(test)]
+            hermetic: false,
+            elevation: Mutex::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        path: &Path,
+        platform: Platform,
+        workers: usize,
+    ) -> Result<Self, FsError> {
+        // A fixture never launches a real tool: its environment has no PATH.
+        Self::fixture_with_env(
+            path,
+            platform,
+            workers,
+            ToolEnv::for_test(path.to_path_buf()),
+        )
     }
 
     #[cfg(test)]
@@ -38,39 +68,69 @@ impl Backend {
         platform: Platform,
         workers: usize,
         tool_env: ToolEnv,
-    ) -> Result<Self, RunError> {
-        let home = UnixHome::open(path).map_err(|error| RunError::Refused(error.to_string()))?;
+    ) -> Result<Self, FsError> {
         Ok(Self {
-            home,
+            home: UnixHome::open(path)?,
             platform,
             workers,
             tool_env,
+            hermetic: true,
+            elevation: Mutex::default(),
         })
     }
 
+    /// Bind the scan to the user, home and verified direct-deletion roots and
+    /// tool-driven items.
     pub(super) fn seal(&self, bound: super::CollectedBound) -> Result<Evidence, RunError> {
+        let found = self
+            .elevation
+            .lock()
+            .map(|mut found| std::mem::take(&mut *found))
+            .unwrap_or_default();
         Ok(Evidence::new(
             self.home.uid(),
             self.home.path().to_path_buf(),
             self.home.root().identity(),
-            bound.tools,
-        ))
+            bound.items,
+        )
+        .with_tools(bound.tools)
+        .with_elevation(UnixEvidence::from(found)))
+    }
+
+    /// Remember the entries of a completed approved item that only root can
+    /// remove, for elevation to derive its target list from.
+    fn note_elevation(&self, item_id: &str, cancel: &CancellationToken) {
+        if let Some(found) = crate::unix_fs::elevated::collect(&self.home, item_id, cancel)
+            && let Ok(mut elevation) = self.elevation.lock()
+        {
+            elevation.insert(item_id.to_owned(), found);
+        }
     }
 
     pub(super) fn probe(
         &self,
         candidate: &Candidate<'_>,
+        direct: bool,
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
-        self.probe_with(candidate, cancel, progress, |name| {
-            std::env::var_os(name).is_some_and(|value| !value.is_empty())
+        self.probe_with(candidate, direct, cancel, progress, |name| {
+            self.configured(name)
         })
+    }
+
+    fn configured(&self, name: &str) -> bool {
+        #[cfg(test)]
+        if self.hermetic {
+            return false;
+        }
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
     }
 
     fn probe_with(
         &self,
         candidate: &Candidate<'_>,
+        direct: bool,
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
         configured: impl Fn(&str) -> bool,
@@ -82,21 +142,30 @@ impl Backend {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
         };
+        let allow_file = !direct || crate::live::allows_file_root(&candidate.info.id);
         let mut report = Report::default();
         let mut found = false;
+        let mut bindings = Vec::new();
         for path in paths {
             if cancel.is_cancelled() {
                 break;
             }
-            match resolve(self.home.root(), &path) {
-                Ok(dir) => {
+            match resolve(self.home.root(), &path, allow_file) {
+                Ok((target, binding)) => {
                     found = true;
-                    let walked = walker::walk(dir, self.workers, cancel, |current| {
-                        progress(walker::sum(report.totals, current));
-                    });
-                    report.add(walked.totals);
-                    if let Some(problem) = walked.problem {
-                        report.note(problem);
+                    bindings.push(binding);
+                    match target {
+                        Target::Directory(dir) => {
+                            let walked = walker::walk(dir, self.workers, cancel, |current| {
+                                progress(walker::sum(report.totals, current));
+                            });
+                            report.add(walked.totals);
+                            report.skip(walked.skipped);
+                            if let Some(problem) = walked.problem {
+                                report.note(problem);
+                            }
+                        }
+                        Target::File(totals) => report.add(totals),
                     }
                 }
                 Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
@@ -111,10 +180,22 @@ impl Backend {
         } else {
             ItemStatus::Missing
         };
+        if status == ItemStatus::Complete && !cancel.is_cancelled() {
+            self.note_elevation(&candidate.info.id, cancel);
+        }
+        let evidence = (direct && status == ItemStatus::Complete)
+            .then(|| ItemEvidence::new(bindings))
+            .flatten();
+        let detail = report.problem.or_else(|| {
+            (status == ItemStatus::Complete)
+                .then(|| skipped_note(report.skipped))
+                .flatten()
+        });
         Probe {
             totals: report.totals,
             status,
-            detail: report.problem,
+            detail,
+            evidence,
             tool_evidence: None,
         }
     }
@@ -137,6 +218,7 @@ impl Backend {
                     totals: Totals::default(),
                     status: ItemStatus::Missing,
                     detail: Some("cache folder not found".to_owned()),
+                    evidence: None,
                     tool_evidence: None,
                 };
             }
@@ -156,10 +238,11 @@ impl Backend {
                 totals: walked.totals,
                 status: ItemStatus::Incomplete,
                 detail: walked.problem,
+                evidence: None,
                 tool_evidence: None,
             };
         }
-        let cache_display = join_display(&target.measured_rel);
+        let cache_display = join_display(target.measured_rel.iter().map(OsString::as_os_str));
         let detail = target.resolved_tool.as_ref().err().cloned().or(target.note);
         let spec = ToolEvidenceSpec {
             action: tool_action,
@@ -172,6 +255,7 @@ impl Backend {
             totals: walked.totals,
             status: ItemStatus::Complete,
             detail,
+            evidence: None,
             tool_evidence: Some(UnixToolBinding {
                 spec,
                 arg_chain,
@@ -202,6 +286,16 @@ fn resolve_chain(
     ))
 }
 
+fn skipped_note(count: u64) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 protected or skipped entry is not counted and stays in place".to_owned()),
+        count => Some(format!(
+            "{count} protected or skipped entries are not counted and stay in place"
+        )),
+    }
+}
+
 fn paths(
     candidate: &Candidate<'_>,
     platform: Platform,
@@ -210,6 +304,11 @@ fn paths(
     let id = candidate.info.id.as_str();
     if matches!(id, "claude_history" | "codex_history" | "gemini_history") {
         return Err("transcript filename filters pending");
+    }
+    if id == "npx" {
+        return Err(
+            "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
+        );
     }
     if matches!(
         id,
@@ -234,7 +333,7 @@ fn paths(
             RootKey::CacheHome => cache_default,
             RootKey::ConfigHome => (".config", Some("XDG_CONFIG_HOME")),
             RootKey::DataHome => (".local/share", Some("XDG_DATA_HOME")),
-            RootKey::NpmCache if matches!(id, "npm" | "npx") => (".npm", None),
+            RootKey::NpmCache if id == "npm" => (".npm", None),
             RootKey::GoCache if id == "go" && target.path.is_empty() => (
                 if platform == Platform::Macos {
                     "Library/Caches/go-build"
@@ -273,20 +372,85 @@ fn paths(
 fn is_literal_leaf(path: &str) -> bool {
     path.split('/').all(|name| {
         !matches!(name, "" | "." | "..")
-            && !name.eq_ignore_ascii_case(".git")
+            && !is_git_bytes(name.as_bytes())
+            && !is_unix_disk_image(name.as_bytes())
             && !name.contains(['\0', '*', '?', '[', ']', '<', '>'])
     })
 }
 
-fn resolve(root: &Directory, path: &Path) -> Result<Directory, FsError> {
-    let mut opened = None;
-    for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
+enum Target {
+    Directory(Directory),
+    File(Totals),
+}
+
+/// Open every component below home without following symlinks and record each
+/// component's identity and birth time (where supported).
+fn resolve(
+    root: &Directory,
+    path: &Path,
+    allow_file: bool,
+) -> Result<(Target, Option<RootBinding>), FsError> {
+    let mut components = path.components();
+    let Some(Component::Normal(leaf)) = components.next_back() else {
+        return Err(FsError::InvalidName);
+    };
+    let mut names = Vec::new();
+    let mut identities = Vec::new();
+    let mut births = Vec::new();
+    let mut parent = None;
+    for component in components {
+        let Component::Normal(name) = component else {
             return Err(FsError::InvalidName);
         };
-        opened = Some(opened.as_ref().unwrap_or(root).open_dir(name)?);
+        let current_parent = parent.as_ref().unwrap_or(root);
+        let described = current_parent.describe(name)?;
+        if described.kind != EntryKind::Directory {
+            return Err(FsError::Changed);
+        }
+        let next = current_parent.open_dir(name)?;
+        if next.identity() != described.identity {
+            return Err(FsError::Changed);
+        }
+        names.push(name.to_os_string());
+        identities.push(described.identity);
+        births.push(described.birth);
+        parent = Some(next);
     }
-    opened.ok_or(FsError::InvalidName)
+    let current_parent = parent.as_ref().unwrap_or(root);
+    let entry = current_parent.describe(leaf)?;
+    let target = match entry.kind {
+        EntryKind::File => {
+            if !allow_file {
+                return Err(FsError::ExpectedDirectory);
+            }
+            Target::File(Totals {
+                logical_bytes: entry.logical_bytes,
+                allocated_bytes: entry.allocated_bytes,
+                entries: 1,
+            })
+        }
+        EntryKind::Directory => {
+            let directory = current_parent.open_dir(leaf)?;
+            if directory.identity() != entry.identity {
+                return Err(FsError::Changed);
+            }
+            Target::Directory(directory)
+        }
+    };
+    names.push(leaf.to_os_string());
+    identities.push(entry.identity);
+    births.push(entry.birth);
+    Ok((
+        target,
+        RootBinding::new(
+            names,
+            identities,
+            births,
+            entry.kind,
+            entry.logical_bytes,
+            allow_file,
+        ),
+    ))
 }
 
 pub(crate) struct WalkListing<'a> {
@@ -337,6 +501,25 @@ impl WalkEntries for WalkListing<'_> {
             Err(FsError::Changed)
         }
     }
+
+    fn skipped(&self) -> u64 {
+        self.entries.skipped()
+    }
+}
+
+/// Run the real scan against a fixture home instead of the current user's home.
+#[cfg(test)]
+pub(crate) fn scan_in_fixture(
+    home: &Path,
+    request: crate::run::ScanRequest,
+    events: &mut crate::run::EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<crate::run::ScanSnapshot, RunError> {
+    let result = super::scan_unix(&request, events, cancel, || {
+        let platform = super::current_platform()?;
+        Backend::fixture(home, platform, 2).map_err(|error| RunError::Refused(error.to_string()))
+    });
+    crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
 }
 
 #[cfg(test)]
@@ -347,18 +530,11 @@ pub(crate) fn scan_unix_fixture(
     events: &mut crate::run::EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<crate::run::ScanSnapshot, RunError> {
-    let platform = super::current_platform()?;
-    let catalog = crate::scan::load_catalog()?;
-    let (_, candidates) = super::select(&request, &catalog)?;
-    let backend = Backend::fixture_with_env(home, platform, 2, tool_env)?;
-    let result = super::scan_with_unix(
-        &request,
-        candidates,
-        &backend,
-        events,
-        cancel,
-        |candidate, report| backend.probe_with(candidate, cancel, report, |_| false),
-    );
+    let result = super::scan_unix(&request, events, cancel, || {
+        let platform = super::current_platform()?;
+        Backend::fixture_with_env(home, platform, 2, tool_env)
+            .map_err(|error| RunError::Refused(error.to_string()))
+    });
     crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
 }
 

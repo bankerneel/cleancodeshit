@@ -84,10 +84,8 @@ const MAX_ID_LEN: usize = 64;
 const MAX_DETAIL_CHARS: usize = 400;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Items whose catalog root is itself the unit the Bash cleaner removes
-/// (`rm -rf` of that exact directory). Every other `remove_entries` item needs
-/// an entry filter first, so it is not eligible for whole-root deletion.
-const WHOLE_ROOT_ITEMS: &[&str] = &[
+/// Windows direct-deletion items whose catalog root is removed whole-root.
+const WHOLE_ROOT_WINDOWS: &[&str] = &[
     "bun",
     "cargo",
     "codex_logs",
@@ -96,6 +94,46 @@ const WHOLE_ROOT_ITEMS: &[&str] = &[
     "opencode_logs",
     "playwright",
 ];
+
+/// Linux direct-deletion items whose catalog root is removed whole-root.
+const WHOLE_ROOT_LINUX: &[&str] = &[
+    "bun",
+    "cargo",
+    "codex_logs",
+    "copilot_logs",
+    "electron",
+    "nodegyp",
+    "opencode_logs",
+    "playwright",
+    "puppeteer",
+    "torch_hub",
+    "typescript",
+];
+
+/// macOS direct-deletion items whose catalog root is removed whole-root.
+const WHOLE_ROOT_MACOS: &[&str] = &[
+    "bun",
+    "cargo",
+    "cocoapods",
+    "codex_logs",
+    "copilot_logs",
+    "electron",
+    "nodegyp",
+    "opencode_logs",
+    "playwright",
+    "puppeteer",
+    "torch_hub",
+    "typescript",
+    "xcode",
+];
+
+fn whole_root_items(platform: Platform) -> &'static [&'static str] {
+    match platform {
+        Platform::Windows => WHOLE_ROOT_WINDOWS,
+        Platform::Linux => WHOLE_ROOT_LINUX,
+        Platform::Macos => WHOLE_ROOT_MACOS,
+    }
+}
 
 /// Evidence from a scan, stamped with the moment it was sealed.
 #[derive(Debug)]
@@ -119,6 +157,12 @@ impl<E> Sealed<E> {
 
     pub(crate) fn evidence(&self) -> &E {
         &self.evidence
+    }
+
+    /// How long before `now` the scan sealed this evidence.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.created)
     }
 
     fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
@@ -256,6 +300,7 @@ const fn is_tool_action(action: ActionId) -> bool {
 /// Matches every catalog action so new actions stay closed until explicitly
 /// handled here.
 pub(crate) fn skip_reason(
+    platform: Platform,
     id: &str,
     action: ActionId,
     must_close: &[String],
@@ -265,7 +310,12 @@ pub(crate) fn skip_reason(
             if !must_close.is_empty() {
                 return Some("active application check pending");
             }
-            if !WHOLE_ROOT_ITEMS.contains(&id) {
+            if matches!(platform, Platform::Linux | Platform::Macos) && id == "npx" {
+                return Some(
+                    "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
+                );
+            }
+            if !whole_root_items(platform).contains(&id) {
                 return Some(
                     "entry filter pending; whole-root deletion is not verified for this item",
                 );
@@ -277,7 +327,7 @@ pub(crate) fn skip_reason(
         | ActionId::UvCachePrune
         | ActionId::GoCacheClean => None,
         ActionId::BrewCleanup => {
-            if cfg!(windows) {
+            if platform == Platform::Windows {
                 Some("Homebrew is unavailable on Windows")
             } else {
                 None
@@ -286,7 +336,7 @@ pub(crate) fn skip_reason(
         ActionId::NugetClearHttpCache
         | ActionId::NugetClearPluginsCache
         | ActionId::NugetClearTemp => {
-            if cfg!(windows) {
+            if platform == Platform::Windows {
                 None
             } else {
                 Some("NuGet Windows cache cleanup is only supported on Windows")
@@ -307,6 +357,13 @@ pub(crate) fn skip_reason(
         ActionId::InventoryOnly => Some("inventory only"),
         ActionId::Unavailable => Some("no verified catalog action"),
     }
+}
+
+/// Only catalog rules that explicitly authorize a regular-file root allow a
+/// file at the bound leaf (none on Unix today).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn allows_file_root(_id: &str) -> bool {
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -429,7 +486,7 @@ fn plan<'a>(
     Ok(selected
         .into_iter()
         .map(
-            |(item, rule)| match decide(item, rule, binding_blocker(&item.info.id)) {
+            |(item, rule)| match decide(platform, item, rule, binding_blocker(&item.info.id)) {
                 None => Step::Clean(item),
                 Some(reason) => Step::Skip(item, reason),
             },
@@ -455,7 +512,12 @@ fn check_confirmation(confirmation: &Confirmation, danger: bool) -> Result<(), R
 
 /// `None` means the item may go to the adapter. Otherwise the reason it will
 /// be skipped.
-fn decide(item: &ScannedItem, rule: Rule<'_>, binding_blocker: Option<String>) -> Option<String> {
+fn decide(
+    platform: Platform,
+    item: &ScannedItem,
+    rule: Rule<'_>,
+    binding_blocker: Option<String>,
+) -> Option<String> {
     match item.status {
         ItemStatus::Complete => {}
         ItemStatus::Missing => {
@@ -482,7 +544,7 @@ fn decide(item: &ScannedItem, rule: Rule<'_>, binding_blocker: Option<String>) -
             ));
         }
     }
-    if let Some(reason) = skip_reason(&item.info.id, rule.action, rule.must_close) {
+    if let Some(reason) = skip_reason(platform, &item.info.id, rule.action, rule.must_close) {
         return Some(reason.to_owned());
     }
     binding_blocker
@@ -531,7 +593,12 @@ fn blockers_with<B: LiveBackend>(
                 Some(rule) if item.info.risk != rule.risk => {
                     Some("scanned risk does not match the catalog; scan again".to_owned())
                 }
-                Some(rule) => decide(item, rule, B::binding_blocker(sealed.evidence(), id)),
+                Some(rule) => decide(
+                    platform,
+                    item,
+                    rule,
+                    B::binding_blocker(sealed.evidence(), id),
+                ),
             };
             (item.info.id.clone(), reason)
         })
@@ -889,87 +956,119 @@ mod tests {
     #[test]
     fn policy_never_deletes_tool_driven_stale_or_unverified_items() {
         let none: &[String] = &[];
-        for action in [
-            ActionId::NpmCacheClean,
-            ActionId::PnpmStorePrune,
-            ActionId::UvCachePrune,
-            ActionId::GoCacheClean,
-        ] {
-            assert_eq!(skip_reason("bun", action, none), None, "{action}");
-        }
-        #[cfg(not(windows))]
-        assert_eq!(skip_reason("brew", ActionId::BrewCleanup, none), None);
-        #[cfg(windows)]
-        {
-            assert!(skip_reason("brew", ActionId::BrewCleanup, none).is_some());
+        for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
+            let windows = platform == Platform::Windows;
+            for action in [
+                ActionId::NpmCacheClean,
+                ActionId::PnpmStorePrune,
+                ActionId::UvCachePrune,
+                ActionId::GoCacheClean,
+            ] {
+                assert_eq!(
+                    skip_reason(platform, "bun", action, none),
+                    None,
+                    "{platform}: {action}"
+                );
+            }
+            assert_eq!(
+                skip_reason(platform, "brew", ActionId::BrewCleanup, none).is_some(),
+                windows,
+                "{platform}: brew"
+            );
             for action in [
                 ActionId::NugetClearHttpCache,
                 ActionId::NugetClearPluginsCache,
                 ActionId::NugetClearTemp,
             ] {
-                assert_eq!(skip_reason("nuget", action, none), None, "{action}");
+                assert_eq!(
+                    skip_reason(platform, "nuget", action, none).is_none(),
+                    windows,
+                    "{platform}: {action}"
+                );
+            }
+            for action in [
+                ActionId::DockerRemoveAllContainers,
+                ActionId::DockerPruneStoppedContainers,
+                ActionId::DockerRemoveMatchingImages,
+                ActionId::DockerPruneImages,
+                ActionId::DockerPruneBuildCache,
+                ActionId::DockerPruneNetworks,
+                ActionId::DockerPruneVolumes,
+            ] {
+                assert!(
+                    skip_reason(platform, "dk_build", action, none)
+                        .unwrap()
+                        .contains("Docker"),
+                    "{platform}: {action}"
+                );
+            }
+            for (action, id) in [
+                (ActionId::RemoveStaleArtifacts, "stale"),
+                (ActionId::InventoryOnly, "nuget_global_packages"),
+                (ActionId::Unavailable, "cursor"),
+            ] {
+                assert!(
+                    skip_reason(platform, id, action, none).is_some(),
+                    "{platform}: {action}"
+                );
+            }
+            let close = vec!["Code".to_owned()];
+            assert_eq!(
+                skip_reason(platform, "bun", ActionId::RemoveEntries, &close),
+                Some("active application check pending")
+            );
+            for id in [
+                "yarn",
+                "pip",
+                "hf_hub",
+                "claude_debug",
+                "claude_history",
+                "vscode",
+                "gradle",
+                "ollama",
+            ] {
+                assert!(
+                    skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
+                    "{platform}: {id} needs an entry filter before whole-root deletion"
+                );
+            }
+            for id in whole_root_items(platform) {
+                assert_eq!(
+                    skip_reason(platform, id, ActionId::RemoveEntries, none),
+                    None,
+                    "{platform}: {id}"
+                );
             }
         }
-        #[cfg(not(windows))]
-        for action in [
-            ActionId::NugetClearHttpCache,
-            ActionId::NugetClearPluginsCache,
-            ActionId::NugetClearTemp,
-        ] {
-            assert!(skip_reason("nuget", action, none).is_some(), "{action}");
-        }
-        for action in [
-            ActionId::DockerRemoveAllContainers,
-            ActionId::DockerPruneStoppedContainers,
-            ActionId::DockerRemoveMatchingImages,
-            ActionId::DockerPruneImages,
-            ActionId::DockerPruneBuildCache,
-            ActionId::DockerPruneNetworks,
-            ActionId::DockerPruneVolumes,
-        ] {
-            assert!(
-                skip_reason("dk_build", action, none)
-                    .unwrap()
-                    .contains("Docker"),
-                "{action}"
-            );
-        }
-        for (action, id) in [
-            (ActionId::RemoveStaleArtifacts, "stale"),
-            (ActionId::InventoryOnly, "nuget_global_packages"),
-            (ActionId::Unavailable, "cursor"),
-        ] {
-            assert!(skip_reason(id, action, none).is_some(), "{action}");
-        }
-        let close = vec!["Code".to_owned()];
-        assert_eq!(
-            skip_reason("bun", ActionId::RemoveEntries, &close),
-            Some("active application check pending")
+        assert!(
+            skip_reason(
+                Platform::Windows,
+                "puppeteer",
+                ActionId::RemoveEntries,
+                none
+            )
+            .is_some()
         );
-        for id in [
-            "yarn",
-            "pip",
-            "puppeteer",
-            "hf_hub",
-            "claude_debug",
-            "claude_history",
-            "vscode",
-            "gradle",
-        ] {
-            assert!(
-                skip_reason(id, ActionId::RemoveEntries, none).is_some(),
-                "{id} needs an entry filter before whole-root deletion"
+        assert!(skip_reason(Platform::Linux, "xcode", ActionId::RemoveEntries, none).is_some());
+        assert!(skip_reason(Platform::Linux, "cocoapods", ActionId::RemoveEntries, none).is_some());
+        for platform in [Platform::Linux, Platform::Macos] {
+            assert_eq!(
+                skip_reason(platform, "npx", ActionId::RemoveEntries, none),
+                Some(
+                    "npx cache location depends on npm config; enabled after the shared npm cache discovery lands"
+                )
             );
         }
-        for id in WHOLE_ROOT_ITEMS {
-            assert_eq!(skip_reason(id, ActionId::RemoveEntries, none), None, "{id}");
-        }
+        assert_eq!(
+            skip_reason(Platform::Windows, "npx", ActionId::RemoveEntries, none),
+            None
+        );
     }
 
     #[test]
     fn whole_root_items_match_catalog_direct_deletion_entries() {
         let catalog = Catalog::builtin().unwrap();
-        for id in WHOLE_ROOT_ITEMS {
+        for id in WHOLE_ROOT_WINDOWS {
             let item = catalog
                 .windows
                 .iter()
@@ -978,6 +1077,18 @@ mod tests {
             assert_eq!(item.action_id, ActionId::RemoveEntries, "{id}");
             assert!(item.must_close.is_empty(), "{id}");
             assert!(!item.roots.is_empty(), "{id}");
+        }
+        for platform in [Platform::Linux, Platform::Macos] {
+            for id in whole_root_items(platform) {
+                let item = catalog
+                    .items
+                    .iter()
+                    .find(|item| item.id == *id && item.platforms.contains(&platform))
+                    .unwrap_or_else(|| panic!("{id} is not a {platform} catalog item"));
+                assert_eq!(item.action_id, ActionId::RemoveEntries, "{platform}: {id}");
+                assert!(item.must_close.is_empty(), "{platform}: {id}");
+                assert!(!item.roots.is_empty(), "{platform}: {id}");
+            }
         }
     }
 

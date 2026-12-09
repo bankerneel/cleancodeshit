@@ -4,7 +4,14 @@ use std::os::unix::fs::symlink;
 use super::*;
 use crate::Catalog;
 use crate::run::{Event, Operation, ScanRequest, complete_run};
-use crate::scan::{candidates, scan_with_unix};
+use crate::scan::candidates;
+
+fn empty_bound() -> crate::scan::CollectedBound {
+    crate::scan::CollectedBound {
+        items: std::collections::HashMap::new(),
+        tools: std::collections::HashMap::new(),
+    }
+}
 
 fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
     let space = tempfile::tempdir().unwrap();
@@ -15,6 +22,8 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
         platform: Platform::Linux,
         workers: 2,
         tool_env: ToolEnv::for_test(home.clone()),
+        hermetic: true,
+        elevation: std::sync::Mutex::default(),
     };
     (space, home, backend)
 }
@@ -41,20 +50,33 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
     let candidates = candidates(&catalog, Platform::Linux);
     let probe = |id: &str, configured: fn(&str) -> bool| {
         let item = candidates.iter().find(|item| item.info.id == id).unwrap();
-        backend.probe_with(item, &CancellationToken::default(), &mut |_| {}, configured)
+        let direct = item.direct_deletion(Platform::Linux);
+        backend.probe_with(
+            item,
+            direct,
+            &CancellationToken::default(),
+            &mut |_| {},
+            configured,
+        )
     };
     let bun = probe("bun", |_| false);
-    assert_eq!(bun.status, ItemStatus::Incomplete);
-    assert!(bun.detail.unwrap().contains("symlink"));
+    assert_eq!(bun.status, ItemStatus::Complete);
+    assert_eq!(
+        bun.detail.as_deref(),
+        Some("2 protected or skipped entries are not counted and stay in place")
+    );
+    assert!(bun.evidence.is_some());
     assert_eq!(bun.totals.entries, 1);
     assert_eq!(bun.totals.logical_bytes, 1024 * 1024);
     assert!(bun.totals.allocated_bytes.unwrap() < bun.totals.logical_bytes);
     let codex = probe("codex_logs", |_| false);
     assert_eq!(codex.status, ItemStatus::Incomplete);
+    assert!(codex.evidence.is_none());
     assert_eq!(codex.totals.entries, 0);
     assert_eq!(probe("cargo", |_| false).status, ItemStatus::Missing);
     let pip = probe("pip", |_| false);
     assert_eq!(pip.status, ItemStatus::Complete);
+    assert!(pip.evidence.is_none());
     assert_eq!(pip.totals.logical_bytes, 5);
     assert_eq!(
         probe("pip", |name| name == "XDG_CACHE_HOME").status,
@@ -65,6 +87,47 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
         ItemStatus::Unavailable
     );
     assert_eq!(fs::read(outside.join("sentinel")).unwrap(), [0; 31]);
+}
+
+#[test]
+fn a_completed_approved_item_is_sealed_with_what_needs_elevation_and_nothing_else() {
+    use crate::unix_fs::elevated::Candidates;
+
+    let (_space, home, backend) = fixture();
+    let cache = home.join(".bun/install/cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("a.bin"), b"data").unwrap();
+    // An item outside the approved elevation scopes, which completes too.
+    let pip = home.join(".cache/pip");
+    fs::create_dir_all(pip.join("wheels")).unwrap();
+    fs::write(pip.join("wheels/package.whl"), b"wheel").unwrap();
+
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Linux);
+    for id in ["bun", "cargo", "pip"] {
+        let item = candidates.iter().find(|item| item.info.id == id).unwrap();
+        backend.probe_with(
+            item,
+            item.direct_deletion(Platform::Linux),
+            &CancellationToken::default(),
+            &mut |_| {},
+            |_| false,
+        );
+    }
+    let sealed = backend.seal(empty_bound()).unwrap();
+    let elevation = sealed.elevation();
+    // Everything here is the user's, so there is nothing for root to remove,
+    // and the scan says so for the item that completed.
+    assert!(matches!(
+        elevation.candidates("bun"),
+        Some(Candidates::Listed(entries)) if entries.is_empty()
+    ));
+    // A missing item and an item outside the approved scopes seal nothing.
+    assert!(elevation.candidates("cargo").is_none());
+    assert!(elevation.candidates("pip").is_none());
+    // Sealing hands the findings over once.
+    let again = backend.seal(empty_bound()).unwrap();
+    assert!(again.elevation().candidates("bun").is_none());
 }
 
 #[test]
@@ -125,14 +188,10 @@ fn cancellation_during_fake_home_scan_emits_one_terminal_event() {
         }
         events.push(event);
     };
-    let result = scan_with_unix(
-        &request,
-        items,
-        &backend,
-        &mut sink,
-        &cancel,
-        |item, progress| backend.probe_with(item, &cancel, progress, |_| false),
-    );
+    let result = crate::scan::collect(&request, items, &mut sink, &cancel, |item, progress| {
+        backend.probe_with(item, false, &cancel, progress, |_| false)
+    })
+    .map(|collected| crate::run::ScanSnapshot::new(request.run_id.clone(), collected.items));
     assert_eq!(
         complete_run(request.run_id, Operation::Scan, &mut sink, result).unwrap_err(),
         RunError::Cancelled

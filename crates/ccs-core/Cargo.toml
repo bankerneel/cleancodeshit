@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 crossbeam-channel = "0.5.15"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 toml = "0.8.23"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -36,9 +37,5 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(windows)'.dependencies.serde_json]
-version = "1.0.154"
-
 [dev-dependencies]
-serde_json = "1.0.154"
 tempfile = "3.15"

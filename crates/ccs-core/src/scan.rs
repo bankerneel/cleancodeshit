@@ -14,7 +14,7 @@ mod unix;
 mod windows;
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), test))]
-pub(crate) use unix::scan_unix_fixture;
+pub(crate) use unix::{scan_in_fixture, scan_unix_fixture};
 #[cfg(all(windows, test))]
 pub(crate) use windows::{assert_native_fixture, scan_in_fixture, scan_in_fixture_with_env};
 
@@ -24,32 +24,44 @@ type ToolBound = live::windows::ToolBinding;
 type ToolBound = live::unix::UnixToolBinding;
 
 #[cfg(windows)]
-pub(super) struct CollectedBound {
-    pub items: std::collections::HashMap<String, live::windows::ItemEvidence>,
-    pub tools: std::collections::HashMap<String, live::windows::ToolBinding>,
-}
-
+type BoundEvidence = live::windows::ItemEvidence;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+type BoundEvidence = live::unix::ItemEvidence;
+
+/// What a scan bound: verified direct-deletion roots and tool-driven items,
+/// keyed by catalog id.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) struct CollectedBound {
-    pub tools: std::collections::HashMap<String, live::unix::UnixToolBinding>,
+    pub items: std::collections::HashMap<String, BoundEvidence>,
+    pub tools: std::collections::HashMap<String, ToolBound>,
 }
 
 struct Candidate<'a> {
     info: ItemInfo,
     roots: &'a [Target],
     availability: Option<&'static str>,
+    #[cfg_attr(
+        not(any(windows, target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
     action: ActionId,
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(
+        not(any(windows, target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
     must_close: &'a [String],
 }
 
 impl Candidate<'_> {
     /// Whether live cleanup may remove this item directly. A scan only binds
-    /// direct-deletion root identities for items that pass.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn direct_deletion(&self) -> bool {
+    /// target identities for items that pass.
+    #[cfg_attr(
+        not(any(windows, target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
+    fn direct_deletion(&self, platform: Platform) -> bool {
         self.action == ActionId::RemoveEntries
-            && live::skip_reason(&self.info.id, self.action, self.must_close).is_none()
+            && live::skip_reason(platform, &self.info.id, self.action, self.must_close).is_none()
     }
 }
 
@@ -59,8 +71,8 @@ struct Probe {
     detail: Option<String>,
     /// Identities of the resolved roots, kept only for direct-deletion items
     /// whose scan was complete.
-    #[cfg(windows)]
-    evidence: Option<live::windows::ItemEvidence>,
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    evidence: Option<BoundEvidence>,
     /// Sealed evidence for complete tool-driven items.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     tool_evidence: Option<ToolBound>,
@@ -72,7 +84,7 @@ impl Probe {
             totals: Totals::default(),
             status: ItemStatus::Unavailable,
             detail: Some(reason.into()),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             evidence: None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             tool_evidence: None,
@@ -102,18 +114,10 @@ fn scan_items(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        cancel.check()?;
-        let catalog = load_catalog()?;
-        let (platform, candidates) = select(request, &catalog)?;
-        let backend = unix::Backend::open(platform, request.workers)?;
-        scan_with_unix(
-            request,
-            candidates,
-            &backend,
-            events,
-            cancel,
-            |candidate, report| backend.probe(candidate, cancel, report),
-        )
+        scan_unix(request, events, cancel, || {
+            let platform = current_platform()?;
+            unix::Backend::open(platform, request.workers)
+        })
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -159,10 +163,15 @@ fn scan_with(
 ) -> Result<ScanSnapshot, RunError> {
     cancel.check()?;
     let catalog = load_catalog()?;
-    let (_, candidates) = select(request, &catalog)?;
+    let (platform, candidates) = select(request, &catalog)?;
     let backend = open()?;
     let collected = collect(request, candidates, events, cancel, |candidate, report| {
-        backend.probe(candidate, candidate.direct_deletion(), cancel, report)
+        backend.probe(
+            candidate,
+            candidate.direct_deletion(platform),
+            cancel,
+            report,
+        )
     })?;
     let evidence = backend.seal(collected.bound)?;
     Ok(ScanSnapshot::new(request.run_id.clone(), collected.items)
@@ -170,21 +179,31 @@ fn scan_with(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn scan_with_unix(
+fn scan_unix(
     request: &ScanRequest,
-    candidates: Vec<Candidate<'_>>,
-    backend: &unix::Backend,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
-    probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
+    open: impl FnOnce() -> Result<unix::Backend, RunError>,
 ) -> Result<ScanSnapshot, RunError> {
-    let collected = collect(request, candidates, events, cancel, probe_candidate)?;
+    cancel.check()?;
+    let catalog = load_catalog()?;
+    let (platform, candidates) = select(request, &catalog)?;
+    let backend = open()?;
+    let collected = collect(request, candidates, events, cancel, |candidate, report| {
+        backend.probe(
+            candidate,
+            candidate.direct_deletion(platform),
+            cancel,
+            report,
+        )
+    })?;
     let evidence = backend.seal(collected.bound)?;
     Ok(ScanSnapshot::new(request.run_id.clone(), collected.items)
         .with_sealed(live::Sealed::new(evidence)))
 }
 
-/// Scan without live-cleanup evidence on unsupported platforms.
+/// Scan without live-cleanup evidence: no adapter on this platform can
+/// delete, so the snapshot seals nothing.
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn scan_candidates(
     request: &ScanRequest,
@@ -200,6 +219,7 @@ fn scan_candidates(
 
 struct Collected {
     items: Vec<ScannedItem>,
+    /// Identities bound for direct-deletion and tool-driven items.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     bound: CollectedBound,
 }
@@ -211,13 +231,9 @@ fn collect(
     cancel: &CancellationToken,
     mut probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
 ) -> Result<Collected, RunError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let mut bound = CollectedBound {
         items: std::collections::HashMap::new(),
-        tools: std::collections::HashMap::new(),
-    };
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut bound = CollectedBound {
         tools: std::collections::HashMap::new(),
     };
     events(Event::ScanStarted {
@@ -255,7 +271,7 @@ fn collect(
             status: probe.status,
             detail: probe.detail.clone(),
         });
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(found) = probe.evidence.take() {
             bound.items.insert(item_id.clone(), found);
         }
