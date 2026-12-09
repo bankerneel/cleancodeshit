@@ -1,0 +1,317 @@
+//! The elevation candidates that a scan seals into its snapshot.
+//!
+//! A scan runs as the standard user. For each approved default catalog scope
+//! that it completed, it lists the exact entries that only root can remove:
+//! their names from the home, the identity of every directory above them and
+//! each leaf's device, inode, kind, size and creation time. The list is sealed
+//! into the snapshot with the rest of the scan evidence. Elevation later
+//! derives its target list from this evidence alone, so a caller cannot submit
+//! an entry that the scan did not see, and an entry that appeared after the scan
+//! is never part of the request.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+
+use rustix::process::getuid;
+
+use super::{
+    Authority, MAX_TARGETS, SCOPES, Scope, SelectedEntry, Shape, authorize_scope,
+    production_authority,
+};
+use crate::Catalog;
+use crate::elevated_delete::{HelperError, HelperResult};
+use crate::run::CancellationToken;
+use crate::unix_fs::{Directory, DirectoryEntry, EntryKind, EntryMetadata, FileIdentity, UnixHome};
+
+/// Entries that one scope's walk looks at before it gives up. A cache that is
+/// only the user's, with nothing for root to remove, can be large.
+const VISIT_LIMIT: usize = 2 * MAX_TARGETS;
+
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    /// Entries that one item may list.
+    pub(super) entries: usize,
+    /// Entries that the walk may look at.
+    pub(super) visits: usize,
+}
+
+impl Limits {
+    pub(super) const PRODUCTION: Self = Self {
+        entries: MAX_TARGETS,
+        visits: VISIT_LIMIT,
+    };
+}
+
+/// What a scan found for one approved item.
+#[derive(Debug)]
+pub(crate) enum Candidates {
+    /// Exact entries, each directory after what it holds. May be empty when
+    /// nothing in the item needs privileges.
+    Listed(Vec<SelectedEntry>),
+    /// More entries than one elevated run takes, so none are offered.
+    TooMany,
+}
+
+/// The sealed Unix scan evidence, keyed by catalog item ID.
+#[derive(Debug, Default)]
+pub(crate) struct UnixEvidence {
+    items: BTreeMap<String, Candidates>,
+}
+
+impl From<BTreeMap<String, Candidates>> for UnixEvidence {
+    fn from(items: BTreeMap<String, Candidates>) -> Self {
+        Self { items }
+    }
+}
+
+impl UnixEvidence {
+    /// The exact targets for `item_ids`, in that order, each item's entries
+    /// with every directory after what it holds. An item that the scan did not
+    /// list, or that has nothing to elevate, is refused.
+    pub(super) fn targets_for(&self, item_ids: &[&str]) -> HelperResult<Vec<SelectedEntry>> {
+        let mut targets = Vec::new();
+        for id in item_ids {
+            match self.items.get(*id) {
+                Some(Candidates::Listed(entries)) if !entries.is_empty() => {
+                    targets.extend(entries.iter().cloned());
+                }
+                Some(Candidates::Listed(_)) => {
+                    return Err(HelperError::Refused(
+                        "nothing in this item needs elevated removal",
+                    ));
+                }
+                Some(Candidates::TooMany) => {
+                    return Err(HelperError::Refused(
+                        "this item has more entries than one elevated run takes",
+                    ));
+                }
+                None => {
+                    return Err(HelperError::Refused(
+                        "the scan found no elevated work for this item",
+                    ));
+                }
+            }
+        }
+        if targets.len() > MAX_TARGETS {
+            return Err(HelperError::Refused(
+                "the selected items have more entries than one elevated run takes",
+            ));
+        }
+        Ok(targets)
+    }
+
+    /// What the scan listed for one item.
+    #[cfg(test)]
+    pub(crate) fn candidates(&self, item_id: &str) -> Option<&Candidates> {
+        self.items.get(item_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(items: Vec<(&str, Candidates)>) -> Self {
+        Self {
+            items: items
+                .into_iter()
+                .map(|(id, found)| (id.to_owned(), found))
+                .collect(),
+        }
+    }
+}
+
+/// List the entries of one approved item that only root can remove. `None`
+/// means the item is outside the approved scopes, its directory is missing or
+/// the walk could not finish, and the scan offers nothing for it.
+pub(crate) fn collect(
+    home: &UnixHome,
+    item_id: &str,
+    cancel: &CancellationToken,
+) -> Option<Candidates> {
+    collect_with(
+        home,
+        item_id,
+        cancel,
+        production_authority(getuid().as_raw()),
+        Limits::PRODUCTION,
+    )
+}
+
+pub(super) fn collect_with(
+    home: &UnixHome,
+    item_id: &str,
+    cancel: &CancellationToken,
+    authority: Authority,
+    limits: Limits,
+) -> Option<Candidates> {
+    let scope = SCOPES.iter().find(|scope| scope.item_id == item_id)?;
+    let catalog = Catalog::builtin().ok()?;
+    let mut components = Vec::new();
+    let mut parents = Vec::new();
+    let mut base: Option<Directory> = None;
+    let mut above: Option<Directory> = None;
+    for name in scope.base {
+        let parent = base.take();
+        let opened = parent
+            .as_ref()
+            .unwrap_or(home.root())
+            .open_dir(OsStr::new(name))
+            .ok()?;
+        parents.push(parent.as_ref().unwrap_or(home.root()).identity());
+        components.push((*name).to_owned());
+        above = parent;
+        base = Some(opened);
+    }
+    let base = base?;
+    let mut walk = Walk {
+        scope,
+        catalog: &catalog,
+        authority,
+        limits,
+        cancel,
+        entries: Vec::new(),
+        visited: 0,
+    };
+    let result = walk.directory(&base, &mut components, &mut parents);
+    match result {
+        Ok(true) => {
+            // The base directory itself goes when everything in it is listed
+            // and its own parent is a directory that only root controls.
+            let parent = above.as_ref().unwrap_or(home.root());
+            let last = components.last()?;
+            let owner = authority.parent_owner?;
+            let elevated = parent
+                .pinned
+                .verify_root_controlled_parent(authority.principal, owner)
+                .is_ok();
+            if elevated {
+                let described = parent.describe(OsStr::new(last)).ok()?;
+                walk.list(&components, &parents, described).ok()?;
+            }
+            Some(Candidates::Listed(walk.entries))
+        }
+        Ok(false) => Some(Candidates::Listed(walk.entries)),
+        Err(Stop::TooMany) => Some(Candidates::TooMany),
+        Err(Stop::Incomplete) => None,
+    }
+}
+
+enum Stop {
+    /// The walk could not finish, so it says nothing about the item.
+    Incomplete,
+    TooMany,
+}
+
+struct Walk<'a> {
+    scope: &'a Scope,
+    catalog: &'a Catalog,
+    authority: Authority,
+    limits: Limits,
+    cancel: &'a CancellationToken,
+    entries: Vec<SelectedEntry>,
+    visited: usize,
+}
+
+impl Walk<'_> {
+    /// List what is below `directory`, children before the directories that hold
+    /// them. `components` names `directory` from the home and `parents` holds
+    /// the identity of each directory above it. Returns whether everything in
+    /// the directory was listed, so that the directory itself can go too.
+    fn directory(
+        &mut self,
+        directory: &Directory,
+        components: &mut Vec<String>,
+        parents: &mut Vec<FileIdentity>,
+    ) -> Result<bool, Stop> {
+        if self.cancel.is_cancelled() {
+            return Err(Stop::Incomplete);
+        }
+        let owner = self.authority.parent_owner.ok_or(Stop::Incomplete)?;
+        // Every entry in a directory shares the directory's control, so it is
+        // asked once.
+        let elevated = directory
+            .pinned
+            .verify_root_controlled_parent(self.authority.principal, owner)
+            .is_ok();
+        let listing = directory.entries().map_err(|_| Stop::Incomplete)?;
+        let mut everything = true;
+        for entry in listing {
+            let entry = entry.map_err(|_| Stop::Incomplete)?;
+            self.visited += 1;
+            if self.visited > self.limits.visits {
+                return Err(Stop::TooMany);
+            }
+            let Some(name) = entry.name.to_str() else {
+                everything = false;
+                continue;
+            };
+            components.push(name.to_owned());
+            parents.push(directory.identity());
+            let listed = self.entry(directory, &entry, elevated, components, parents);
+            parents.pop();
+            components.pop();
+            everything &= listed?;
+        }
+        Ok(everything)
+    }
+
+    /// Handle one entry, whose name is the last of `components`. Returns whether
+    /// it was listed.
+    fn entry(
+        &mut self,
+        directory: &Directory,
+        entry: &DirectoryEntry,
+        elevated: bool,
+        components: &mut Vec<String>,
+        parents: &mut Vec<FileIdentity>,
+    ) -> Result<bool, Stop> {
+        let depth = components.len() - self.scope.base.len();
+        let mut clean = true;
+        if entry.metadata.kind == EntryKind::Directory && self.descends(depth) {
+            let child = directory
+                .open_dir(&entry.name)
+                .map_err(|_| Stop::Incomplete)?;
+            clean = self.directory(&child, components, parents)?;
+        }
+        if !elevated || !clean {
+            return Ok(false);
+        }
+        let described = directory
+            .describe(&entry.name)
+            .map_err(|_| Stop::Incomplete)?;
+        if described.identity != entry.metadata.identity {
+            return Err(Stop::Incomplete);
+        }
+        self.list(components, parents, described)
+    }
+
+    /// List the entry that `components` names, whose directories above it have
+    /// the identities in `parents`, when it is within the approved scope.
+    fn list(
+        &mut self,
+        components: &[String],
+        parents: &[FileIdentity],
+        described: EntryMetadata,
+    ) -> Result<bool, Stop> {
+        let selected = SelectedEntry {
+            item_id: self.scope.item_id.to_owned(),
+            components: components.to_vec(),
+            parents: parents.to_vec(),
+            entry: described,
+        };
+        if authorize_scope(self.catalog, &selected).is_err() {
+            return Ok(false);
+        }
+        if self.entries.len() >= self.limits.entries {
+            return Err(Stop::TooMany);
+        }
+        self.entries.push(selected);
+        Ok(true)
+    }
+
+    /// Whether the walk goes into a directory at `depth` below the base.
+    fn descends(&self, depth: usize) -> bool {
+        match self.scope.shape {
+            Shape::AtOrBelow => true,
+            // Only the files directly in each registry directory qualify.
+            Shape::CrateArchives => depth == 1,
+        }
+    }
+}

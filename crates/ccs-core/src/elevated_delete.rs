@@ -12,8 +12,7 @@ use crate::CatalogError;
 use crate::unix_fs::FsError;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use crate::unix_fs::elevated::{
-    Consent, ElevatedReport, EntryReport, EntryStatus, Launcher, Refusal, SelectedEntry,
-    launch_unix,
+    ElevatedReport, EntryReport, EntryStatus, Launcher, Refusal, launch_unix,
 };
 #[cfg(windows)]
 use crate::windows_fs::FsError;

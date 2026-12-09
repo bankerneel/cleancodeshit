@@ -84,19 +84,31 @@ fn scan_items(
         let catalog = load_catalog()?;
         let (platform, candidates) = select(request, &catalog)?;
         let backend = unix::Backend::open(platform, request.workers)?;
-        scan_candidates(request, candidates, events, cancel, |candidate, report| {
-            backend.probe(candidate, cancel, report)
-        })
+        scan_candidates(
+            request,
+            candidates,
+            events,
+            cancel,
+            |candidate, report| backend.probe(candidate, cancel, report),
+            || backend.seal(),
+        )
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         cancel.check()?;
         let catalog = load_catalog()?;
         let (_, candidates) = select(request, &catalog)?;
-        scan_candidates(request, candidates, events, cancel, |candidate, _| {
-            let _ = candidate.roots;
-            Probe::unavailable("native filesystem adapter pending")
-        })
+        scan_candidates(
+            request,
+            candidates,
+            events,
+            cancel,
+            |candidate, _| {
+                let _ = candidate.roots;
+                Probe::unavailable("native filesystem adapter pending")
+            },
+            || live::NoEvidence,
+        )
     }
 }
 
@@ -142,8 +154,9 @@ fn scan_with(
         .with_sealed(live::Sealed::new(evidence)))
 }
 
-/// Scan without live-cleanup evidence: no adapter on this platform can
-/// delete, so the snapshot seals nothing.
+/// Scan without direct-cleanup evidence: no adapter on this platform can
+/// delete directly. On Linux and macOS the snapshot seals the entries that
+/// only root can remove, for elevation to derive its targets from.
 #[cfg(not(windows))]
 fn scan_candidates(
     request: &ScanRequest,
@@ -151,10 +164,11 @@ fn scan_candidates(
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
     probe_candidate: impl FnMut(&Candidate<'_>, &mut dyn FnMut(Totals)) -> Probe,
+    seal: impl FnOnce() -> live::SealedEvidence,
 ) -> Result<ScanSnapshot, RunError> {
     let collected = collect(request, candidates, events, cancel, probe_candidate)?;
     Ok(ScanSnapshot::new(request.run_id.clone(), collected.items)
-        .with_sealed(live::Sealed::new(live::NoEvidence)))
+        .with_sealed(live::Sealed::new(seal())))
 }
 
 struct Collected {

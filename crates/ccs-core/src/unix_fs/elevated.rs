@@ -11,13 +11,15 @@
 //! * The unprivileged launcher describes exact entries with the ordinary
 //!   adapter, writes a versioned, bounded manifest, and checks that the helper
 //!   binary and the launch tool sit in a chain that only root can change.
-//! * The manifest carries a [`Consent`] record: the sealed scan, the items the
-//!   user selected, how they confirmed and when, inside the snapshot age cap.
-//!   The helper refuses a request without a record that is current and covers
-//!   every entry. A `NOPASSWD` sudoers rule is a user's choice to pre-authorize
-//!   the helper, and the record is then the only thing that a direct
-//!   invocation has to present. See [`consent`] for what it can and cannot
-//!   prove.
+//! * The caller names items, never entries. The scan seals the entries that only
+//!   root can remove into its snapshot, and the launcher derives the target
+//!   list from that evidence alone. The manifest carries a consent record: the
+//!   sealed scan, the selected items, how the user confirmed, when, a digest of
+//!   that exact list and a single-use nonce. The helper refuses a request
+//!   without a record that is current, covers every entry, was made for this
+//!   list and has not been used before. A `NOPASSWD` sudoers rule is a user's
+//!   choice to pre-authorize the helper, and a process running as that user can
+//!   forge a record. See [`consent`] for what it can and cannot prove.
 //! * The helper never trusts argv, the environment, the process tree, or the
 //!   manifest for the invoking user. It serves a one-use socket in a root-owned
 //!   run directory, reads the client's effective user ID from the kernel, and
@@ -68,8 +70,10 @@
 //!   verified again right before its own removal.
 
 mod consent;
+mod evidence;
 mod launcher;
 mod lock;
+mod nonce;
 mod report;
 mod sha256;
 mod transport;
@@ -96,13 +100,14 @@ use super::{
 };
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::protected::is_protected_name;
-use crate::run::CancellationToken;
+use crate::run::{CancellationToken, Confirmation, ScanSnapshot};
 use crate::{ActionId, Catalog, Platform, Risk, RootKey};
 
-pub use consent::Consent;
 pub use launcher::Launcher;
 pub use report::{ElevatedReport, EntryReport, EntryStatus, Refusal};
 
+use consent::Consent;
+pub(crate) use evidence::{Candidates, UnixEvidence, collect};
 use report::Message;
 
 const MANIFEST_VERSION: u32 = 2;
@@ -136,8 +141,14 @@ pub struct SelectedEntry {
 impl SelectedEntry {
     /// Describe an entry beneath the current user's home with the ordinary
     /// adapter, which refuses root and verifies each parent. Names that are
-    /// not valid UTF-8 cannot be described.
-    pub fn describe(home: &UnixHome, item_id: &str, components: &[&str]) -> super::Result<Self> {
+    /// not valid UTF-8 cannot be described. Only the scan and the fixtures
+    /// build entries: elevation never takes a list from a caller.
+    #[cfg(test)]
+    pub(crate) fn describe(
+        home: &UnixHome,
+        item_id: &str,
+        components: &[&str],
+    ) -> super::Result<Self> {
         let (leaf, parents) = components.split_last().ok_or(FsError::InvalidName)?;
         let mut identities = vec![home.root().identity()];
         let mut opened: Option<Directory> = None;
@@ -162,13 +173,8 @@ impl SelectedEntry {
     }
 
     /// The catalog item that the entry belongs to.
-    pub fn item_id(&self) -> &str {
+    pub(crate) fn item_id(&self) -> &str {
         &self.item_id
-    }
-
-    /// The names from the home down to the entry.
-    pub fn components(&self) -> &[String] {
-        &self.components
     }
 }
 
@@ -418,6 +424,7 @@ fn refusal_of(error: &FsError) -> Refusal {
 fn refusal_for(error: &HelperError) -> Refusal {
     match error {
         HelperError::Busy => Refusal::Busy,
+        HelperError::Consent(consent::REPLAYED) => Refusal::Replayed,
         HelperError::Consent(_) => Refusal::Consent,
         HelperError::Filesystem(error) => refusal_of(error),
         _ => Refusal::Request,
@@ -429,6 +436,7 @@ fn refusal_error(reason: Refusal) -> HelperError {
     match reason {
         Refusal::Busy => HelperError::Busy,
         Refusal::Consent => HelperError::Consent(reason.describe()),
+        Refusal::Replayed => HelperError::Consent(consent::REPLAYED),
         other => HelperError::Refused(other.describe()),
     }
 }
@@ -577,6 +585,10 @@ fn lock_home(home: &UnixHome) -> HelperResult<(lock::HomeLock, CleanLock)> {
 fn admit(bytes: &[u8], digest: &str, peer_uid: u32) -> HelperResult<Accepted> {
     let (home, manifest) = authenticate(bytes, digest, peer_uid, consent::unix_now()?)?;
     let (lock, home_lock) = lock_home(&home)?;
+    // Under the locks, so a refusal for a busy home leaves the record unused,
+    // and before anything is checked against the filesystem, so a replay is
+    // refused as a replay.
+    nonce::claim(&manifest.consent.nonce)?;
     preflight(&home, &manifest, production_authority(peer_uid))?;
     Ok(Accepted {
         home,
@@ -738,34 +750,56 @@ pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
     }
 }
 
-/// Request elevation for `targets` via `launcher`, with the user's `consent`.
-/// The route must be fully qualified on this machine, or the call returns a
-/// typed refusal and starts nothing. The helper is the running `cleancodeshit`
-/// binary, which must be installed where only root can change it.
+/// Request elevation for the entries that `snapshot`'s scan listed for
+/// `item_ids`, after the user's `confirmation`. The caller supplies no entries:
+/// the exact list comes from the evidence sealed into the snapshot, and the
+/// consent record carries a digest of it. The route must be fully qualified on
+/// this machine, or the call returns a typed refusal and starts nothing. The
+/// helper is the running `cleancodeshit` binary, which must be installed where
+/// only root can change it.
 ///
 /// A request that the helper refuses or that never reaches it is an `Err` and
 /// removed nothing. Once the helper accepts it, the result is a report with one
 /// status per entry, however the run ends. Check [`ElevatedReport::all_removed`]
-/// before calling it done.
+/// before calling it done. A caller that holds the home's cleanup lock must
+/// drop it first, because the helper takes it.
 pub fn launch_unix(
-    targets: Vec<SelectedEntry>,
-    consent: Consent,
+    snapshot: &ScanSnapshot,
+    confirmation: &Confirmation,
+    item_ids: &[&str],
     launcher: Launcher,
+    cancel: &CancellationToken,
+) -> HelperResult<ElevatedReport> {
+    let helper = std::env::current_exe()?;
+    launch_with(
+        snapshot,
+        confirmation,
+        item_ids,
+        &helper,
+        launcher,
+        launcher::Prompt::Interactive,
+        cancel,
+    )
+}
+
+/// [`launch_unix`] with the helper and the prompt chosen by the caller, which
+/// is how the hosted fixtures reach a staged helper.
+fn launch_with(
+    snapshot: &ScanSnapshot,
+    confirmation: &Confirmation,
+    item_ids: &[&str],
+    helper: &Path,
+    launcher: Launcher,
+    prompt: launcher::Prompt,
     cancel: &CancellationToken,
 ) -> HelperResult<ElevatedReport> {
     if cancel.is_cancelled() {
         return Err(HelperError::Cancelled);
     }
     launcher.availability()?;
-    let helper = std::env::current_exe()?;
+    let (consent, targets) = Consent::grant(snapshot, confirmation, item_ids)?;
     let request = build_request(targets, consent)?;
-    send_request(
-        &helper,
-        launcher,
-        launcher::Prompt::Interactive,
-        &request,
-        cancel,
-    )
+    send_request(helper, launcher, prompt, &request, cancel)
 }
 
 /// An encoded request and the entries it names, in order.

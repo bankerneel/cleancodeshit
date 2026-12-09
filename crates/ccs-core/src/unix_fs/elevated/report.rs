@@ -17,6 +17,8 @@ pub enum Refusal {
     Busy,
     /// The consent record is missing, expired or does not cover the request.
     Consent,
+    /// The consent record was already used for an earlier helper run.
+    Replayed,
     /// The entry's directory belongs to the user, who can remove it directly.
     NotElevatedWork,
     /// A directory below the first root-owned one is not owned by root.
@@ -39,6 +41,7 @@ impl Refusal {
         match self {
             Self::Busy => "another cleanup is already running for this home",
             Self::Consent => "the consent record is missing, expired or does not cover the request",
+            Self::Replayed => "this consent was already used",
             Self::NotElevatedWork => "not elevated work: your account can remove this itself",
             Self::ParentNotRootControlled => {
                 "a directory below the first root-owned one is not owned by root"

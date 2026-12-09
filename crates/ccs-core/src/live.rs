@@ -66,8 +66,10 @@ type Native = windows::Windows;
 #[cfg(not(windows))]
 type Native = unsupported::Unsupported;
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(any(target_os = "linux", target_os = "macos"))))]
 pub(crate) use unsupported::NoEvidence;
+#[cfg(not(windows))]
+pub(crate) use unsupported::SealedEvidence;
 
 /// Scan-time evidence sealed into a snapshot by the native adapter.
 pub(crate) type NativeSealed = Sealed<<Native as LiveBackend>::Evidence>;

@@ -248,12 +248,17 @@ fn serve_with_dir<T>(
     }
 }
 
+/// `bytes` random bytes from the kernel, as lowercase hex.
+pub(super) fn random_hex(bytes: usize) -> io::Result<String> {
+    let mut random = vec![0u8; bytes];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// A fresh endpoint in the run directory. The launcher chooses the name and
 /// the helper creates it.
 pub(super) fn new_endpoint() -> HelperResult<PathBuf> {
-    let mut random = [0u8; TOKEN_HEX_LENGTH / 2];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let token = random_hex(TOKEN_HEX_LENGTH / 2)?;
     Ok(Path::new(RUN_DIRECTORY).join(format!("{FILE_PREFIX}{token}{FILE_SUFFIX}")))
 }
 

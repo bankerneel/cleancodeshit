@@ -15,6 +15,8 @@ use super::transport::{
     deliver, new_endpoint, test_connect_in_dir, test_serve_in_dir, try_connect, validate_endpoint,
 };
 use super::*;
+use crate::live::Sealed;
+use crate::run::{Confirmation, ScanSnapshot};
 
 pub(super) const PAYLOAD: &[u8] = b"ccs-elevation-payload";
 
@@ -55,7 +57,7 @@ pub(super) fn consent_for(targets: &[SelectedEntry]) -> Consent {
         ids.push("bun");
     }
     let now = unix_now().unwrap();
-    Consent::for_test(&ids, now, now)
+    Consent::for_test(&ids, targets, now, now)
 }
 
 /// `validate_manifest` at the current time.
@@ -125,21 +127,36 @@ fn unqualified_routes_return_typed_refusals() {
         ));
     }
 
-    // An empty request is refused before any launch tool starts.
+    // A scan with no sealed elevation evidence for the item is refused before
+    // any launch tool starts. So is a cancelled request.
     let cancel = CancellationToken::default();
+    let snapshot = ScanSnapshot::new("scan-1".to_owned(), Vec::new())
+        .with_sealed(Sealed::new(UnixEvidence::default()));
     for launcher in [
         Launcher::Sudo,
         Launcher::Pkexec,
         Launcher::MacAdministratorPrompt,
     ] {
         assert!(matches!(
-            launch_unix(Vec::new(), consent_for(&[]), launcher, &cancel),
-            Err(HelperError::LauncherUnavailable(_) | HelperError::Refused(_))
+            launch_unix(
+                &snapshot,
+                &Confirmation::Confirmed,
+                &["bun"],
+                launcher,
+                &cancel
+            ),
+            Err(HelperError::LauncherUnavailable(_) | HelperError::Consent(_))
         ));
     }
     cancel.cancel();
     assert!(matches!(
-        launch_unix(Vec::new(), consent_for(&[]), Launcher::Sudo, &cancel),
+        launch_unix(
+            &snapshot,
+            &Confirmation::Confirmed,
+            &["bun"],
+            Launcher::Sudo,
+            &cancel
+        ),
         Err(HelperError::Cancelled)
     ));
 }
@@ -945,6 +962,35 @@ pub(super) fn request_of(manifest: &Manifest) -> Request {
     }
 }
 
+/// A real scan as the standard user, which seals the entries that only root can
+/// remove into the snapshot.
+pub(super) fn scan_home(item_ids: &[&str]) -> ScanSnapshot {
+    let request = crate::run::ScanRequest {
+        run_id: "hosted-scan".to_owned(),
+        item_ids: item_ids.iter().map(|id| (*id).to_owned()).collect(),
+        workers: Some(1),
+    };
+    crate::run::scan(request, &mut |_| {}, &CancellationToken::default()).unwrap()
+}
+
+/// The normal path: the user confirms a scan and the target list comes from the
+/// evidence that the scan sealed, with no caller-supplied entry.
+pub(super) fn launch_scanned(
+    hosted: &Hosted,
+    snapshot: &ScanSnapshot,
+    item_ids: &[&str],
+) -> HelperResult<ElevatedReport> {
+    launch_with(
+        snapshot,
+        &Confirmation::Confirmed,
+        item_ids,
+        &hosted.helper,
+        Launcher::Sudo,
+        Prompt::Never,
+        &CancellationToken::default(),
+    )
+}
+
 /// Skip the user-side preflight so that the helper's own checks are the ones
 /// that refuse.
 pub(super) fn launch_forged(hosted: &Hosted, manifest: &Manifest) -> HelperResult<ElevatedReport> {
@@ -1041,9 +1087,12 @@ fn delete_root_owned(hosted: &Hosted) {
     assert!(fs::remove_file(cache.join("top.bin")).is_err());
     assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
 
-    // The environment of this process is hostile. It must not matter.
-    let report = launch_real(hosted, standard_targets(&home)).unwrap();
+    // The environment of this process is hostile. It must not matter. The list
+    // comes from a scan of the home, and the cache directory is not in it.
+    let snapshot = scan_home(&["bun"]);
+    let report = launch_scanned(hosted, &snapshot, &["bun"]).unwrap();
     assert!(report.all_removed(), "{report:?}");
+    assert_eq!(report.entries.len(), 3, "{report:?}");
     assert_eq!(report.logical_bytes_removed(), 2 * PAYLOAD.len() as u64);
     // Both files had one link, so each reports what it allocated.
     assert!(report.entries.iter().all(|entry| !matches!(

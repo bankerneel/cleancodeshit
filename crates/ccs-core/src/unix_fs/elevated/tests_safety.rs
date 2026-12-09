@@ -18,14 +18,16 @@ use std::time::{Duration, Instant};
 use rustix::fs::{FlockOperation, Mode, OFlags};
 
 use super::consent::unix_now;
+use super::evidence::{Candidates, Limits, UnixEvidence, collect_with};
 use super::tests::{
     Hosted, PAYLOAD, Script, assert_refused, bun_entry, cache_fixture, engine_authority,
-    fixture_home, launch_forged, launch_real, manifest_for, manifest_of, read, removed, request_of,
-    run_all, sample_entry, sample_manifest, standard_targets, validate,
+    fixture_home, launch_forged, launch_real, launch_scanned, manifest_for, manifest_of, read,
+    removed, request_of, run_all, sample_entry, sample_manifest, scan_home, standard_targets,
+    validate,
 };
 use super::transport::{FrameReader, RUN_DIRECTORY};
 use super::*;
-use crate::live::{MAX_SNAPSHOT_AGE, NoEvidence, Sealed};
+use crate::live::{MAX_SNAPSHOT_AGE, Sealed};
 use crate::run::{Confirmation, ItemInfo, ItemStatus, ScanSnapshot, ScannedItem, Totals};
 use crate::unix_fs::BirthTime;
 
@@ -262,37 +264,47 @@ fn consent_error(consent: &Consent, now: u64) -> HelperError {
 #[test]
 fn consent_must_be_current_and_cover_every_entry() {
     let now = unix_now().unwrap();
-    let current = Consent::for_test(&["bun"], now - 60, now);
+    let current = Consent::for_test(&["bun"], &[bun_target()], now - 60, now);
     current.check(now, &[bun_target()]).unwrap();
     // The bounds are inclusive at the cap and refuse one second past it.
-    let edge = Consent::for_test(&["bun"], now - HALF_HOUR, now - HALF_HOUR + 5);
+    let edge = Consent::for_test(
+        &["bun"],
+        &[bun_target()],
+        now - HALF_HOUR,
+        now - HALF_HOUR + 5,
+    );
     edge.check(now, &[bun_target()]).unwrap();
     // The clock may run a few seconds ahead and no more.
-    Consent::for_test(&["bun"], now, now + 4)
+    Consent::for_test(&["bun"], &[bun_target()], now, now + 4)
         .check(now, &[bun_target()])
         .unwrap();
 
     let long_id = "b".repeat(65);
     let refusals = [
         // The scan is older than the snapshot cap.
-        Consent::for_test(&["bun"], now - HALF_HOUR - 1, now),
+        Consent::for_test(&["bun"], &[bun_target()], now - HALF_HOUR - 1, now),
         // The user confirmed too long ago.
-        Consent::for_test(&["bun"], now - HALF_HOUR - 10, now - HALF_HOUR - 1),
+        Consent::for_test(
+            &["bun"],
+            &[bun_target()],
+            now - HALF_HOUR - 10,
+            now - HALF_HOUR - 1,
+        ),
         // A confirmation too long after its scan.
-        Consent::for_test(&["bun"], now - 2 * HALF_HOUR, now),
+        Consent::for_test(&["bun"], &[bun_target()], now - 2 * HALF_HOUR, now),
         // Dated in the future, beyond the five second clock skew allowance.
-        Consent::for_test(&["bun"], now, now + 6),
-        Consent::for_test(&["bun"], now + 3600, now + 3600),
-        Consent::for_test(&["bun"], now, now + 3600),
+        Consent::for_test(&["bun"], &[bun_target()], now, now + 6),
+        Consent::for_test(&["bun"], &[bun_target()], now + 3600, now + 3600),
+        Consent::for_test(&["bun"], &[bun_target()], now, now + 3600),
         // Confirmed before the scan it names ran.
-        Consent::for_test(&["bun"], now, now - 30),
+        Consent::for_test(&["bun"], &[bun_target()], now, now - 30),
         // Does not cover the entry's item.
-        Consent::for_test(&["npm", "cargo"], now, now),
+        Consent::for_test(&["npm", "cargo"], &[bun_target()], now, now),
         // Malformed records.
-        Consent::for_test(&[], now, now),
-        Consent::for_test(&["bun", "bun"], now, now),
-        Consent::for_test(&["bun now"], now, now),
-        Consent::for_test(&[long_id.as_str()], now, now),
+        Consent::for_test(&[], &[bun_target()], now, now),
+        Consent::for_test(&["bun", "bun"], &[bun_target()], now, now),
+        Consent::for_test(&["bun now"], &[bun_target()], now, now),
+        Consent::for_test(&[long_id.as_str()], &[bun_target()], now, now),
     ];
     for consent in &refusals {
         assert!(
@@ -300,7 +312,7 @@ fn consent_must_be_current_and_cover_every_entry() {
             "{consent:?}"
         );
     }
-    let mut no_scan = Consent::for_test(&["bun"], now, now);
+    let mut no_scan = Consent::for_test(&["bun"], &[bun_target()], now, now);
     no_scan.scan_id.clear();
     assert!(matches!(
         consent_error(&no_scan, now),
@@ -340,8 +352,13 @@ fn a_manifest_needs_a_current_consent_that_covers_its_entries() {
 
     // A stale or partial record refuses before the filesystem is touched.
     for consent in [
-        Consent::for_test(&["bun"], now - 2 * HALF_HOUR, now - 2 * HALF_HOUR),
-        Consent::for_test(&["npm"], now, now),
+        Consent::for_test(
+            &["bun"],
+            &[bun_target()],
+            now - 2 * HALF_HOUR,
+            now - 2 * HALF_HOUR,
+        ),
+        Consent::for_test(&["npm"], &[bun_target()], now, now),
     ] {
         let mut forged = sample_manifest(uid, home_text, vec![bun_target()]);
         forged.consent = consent;
@@ -385,18 +402,53 @@ fn scanned(id: &str, status: ItemStatus) -> ScannedItem {
 fn scan_items() -> Vec<ScannedItem> {
     vec![
         scanned("bun", ItemStatus::Complete),
-        scanned("npm", ItemStatus::Incomplete),
+        scanned("npm", ItemStatus::Complete),
+        scanned("cargo", ItemStatus::Complete),
+        scanned("npx", ItemStatus::Complete),
+        scanned("uv", ItemStatus::Incomplete),
     ]
+}
+
+fn second_target() -> SelectedEntry {
+    sample_entry("bun", &[".bun", "install", "cache", "b"], EntryKind::File)
+}
+
+/// What a scan lists: two entries for `bun`, nothing that needs elevation for
+/// `npm`, too many for `cargo`, and no listing at all for `npx`.
+fn evidence() -> UnixEvidence {
+    UnixEvidence::for_test(vec![
+        (
+            "bun",
+            Candidates::Listed(vec![bun_target(), second_target()]),
+        ),
+        ("npm", Candidates::Listed(Vec::new())),
+        ("cargo", Candidates::TooMany),
+    ])
+}
+
+fn sealed_snapshot() -> ScanSnapshot {
+    ScanSnapshot::new("scan-1".to_owned(), scan_items()).with_sealed(Sealed::new(evidence()))
 }
 
 #[test]
 fn consent_is_granted_only_from_a_fresh_sealed_scan_with_an_explicit_answer() {
-    let sealed =
-        ScanSnapshot::new("scan-1".to_owned(), scan_items()).with_sealed(Sealed::new(NoEvidence));
-    let consent = Consent::grant(&sealed, &Confirmation::Confirmed, &["bun"]).unwrap();
+    let sealed = sealed_snapshot();
+    let (consent, targets) = Consent::grant(&sealed, &Confirmation::Confirmed, &["bun"]).unwrap();
     assert_eq!(consent.scan_id(), "scan-1");
+    // The list comes from the scan, not from the caller.
+    let names: Vec<_> = targets
+        .iter()
+        .map(|target| target.components.clone())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            vec![".bun", "install", "cache", "a"],
+            vec![".bun", "install", "cache", "b"]
+        ]
+    );
     let now = unix_now().unwrap();
-    consent.check(now, &[bun_target()]).unwrap();
+    consent.check(now, &targets).unwrap();
     Consent::grant(&sealed, &Confirmation::Typed("yes".to_owned()), &["bun"]).unwrap();
 
     for confirmation in [
@@ -410,17 +462,22 @@ fn consent_is_granted_only_from_a_fresh_sealed_scan_with_an_explicit_answer() {
         ));
     }
     // An item the scan did not finish, or never saw, cannot be consented to.
-    for ids in [
-        &["npm"][..],
-        &["cargo"],
-        &["bun", "npm"],
-        &[],
-        &["bun", "bun"],
-    ] {
+    for ids in [&["uv"][..], &["brew"], &["bun", "uv"], &[], &["bun", "bun"]] {
         assert!(
             matches!(
                 Consent::grant(&sealed, &Confirmation::Confirmed, ids),
                 Err(HelperError::Consent(_))
+            ),
+            "{ids:?}"
+        );
+    }
+    // An item with nothing for root to remove, with too much for one run or
+    // with no listing has no elevated work to consent to.
+    for ids in [&["npm"][..], &["cargo"], &["npx"], &["bun", "npm"]] {
+        assert!(
+            matches!(
+                Consent::grant(&sealed, &Confirmation::Confirmed, ids),
+                Err(HelperError::Refused(_))
             ),
             "{ids:?}"
         );
@@ -434,7 +491,7 @@ fn consent_is_granted_only_from_a_fresh_sealed_scan_with_an_explicit_answer() {
     // A scan older than the snapshot cap is stale.
     if let Some(old) = Instant::now().checked_sub(MAX_SNAPSHOT_AGE + Duration::from_secs(1)) {
         let stale = ScanSnapshot::new("scan-1".to_owned(), scan_items())
-            .with_sealed(Sealed::created_at(NoEvidence, old));
+            .with_sealed(Sealed::created_at(evidence(), old));
         assert!(matches!(
             Consent::grant(&stale, &Confirmation::Confirmed, &["bun"]),
             Err(HelperError::Consent(_))
@@ -443,10 +500,61 @@ fn consent_is_granted_only_from_a_fresh_sealed_scan_with_an_explicit_answer() {
     // Aged evidence carries its age into the record.
     if let Some(older) = Instant::now().checked_sub(Duration::from_secs(600)) {
         let aged = ScanSnapshot::new("scan-1".to_owned(), scan_items())
-            .with_sealed(Sealed::created_at(NoEvidence, older));
-        let consent = Consent::grant(&aged, &Confirmation::Confirmed, &["bun"]).unwrap();
+            .with_sealed(Sealed::created_at(evidence(), older));
+        let (consent, _) = Consent::grant(&aged, &Confirmation::Confirmed, &["bun"]).unwrap();
         assert!(consent.scanned_at + 590 <= consent.confirmed_at);
     }
+}
+
+#[test]
+fn a_consent_covers_the_exact_list_that_the_scan_listed_and_no_other() {
+    let (consent, targets) =
+        Consent::grant(&sealed_snapshot(), &Confirmation::Confirmed, &["bun"]).unwrap();
+    let now = unix_now().unwrap();
+    consent.check(now, &targets).unwrap();
+    let refused = |list: &[SelectedEntry]| {
+        assert!(
+            matches!(consent.check(now, list), Err(HelperError::Consent(_))),
+            "{list:?}"
+        );
+    };
+
+    // An entry that appeared after the scan, under an approved item.
+    let mut with_late = targets.clone();
+    with_late.push(sample_entry(
+        "bun",
+        &[".bun", "install", "cache", "late"],
+        EntryKind::File,
+    ));
+    refused(&with_late);
+    // An entry left out, the order changed or the list emptied.
+    refused(&targets[..1]);
+    refused(&[targets[1].clone(), targets[0].clone()]);
+    refused(&[]);
+    // Any field of any entry: its path, a parent's identity, the leaf's
+    // identity, kind, size or creation time.
+    let altered = |change: &dyn Fn(&mut SelectedEntry)| {
+        let mut list = targets.clone();
+        change(&mut list[1]);
+        list
+    };
+    refused(&altered(&|entry| entry.components[3] = "other".to_owned()));
+    refused(&altered(&|entry| entry.parents[2].inode += 1));
+    refused(&altered(&|entry| entry.entry.identity.inode += 1));
+    refused(&altered(&|entry| entry.entry.identity.device += 1));
+    refused(&altered(&|entry| entry.entry.kind = EntryKind::Directory));
+    refused(&altered(&|entry| entry.entry.logical_bytes += 1));
+    refused(&altered(&|entry| {
+        entry.entry.birth = Some(BirthTime {
+            seconds: 1,
+            nanoseconds: 0,
+        });
+    }));
+    // Another request's list does not match either.
+    let (other, _) =
+        Consent::grant(&sealed_snapshot(), &Confirmation::Confirmed, &["bun"]).unwrap();
+    assert_ne!(other.nonce, consent.nonce);
+    other.check(now, &targets).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -568,6 +676,275 @@ fn a_lock_file_that_others_can_open_or_that_is_a_link_is_refused() {
         lock::acquire_in(&directory, home, uid),
         Err(HelperError::Filesystem(FsError::UnsafeEntry))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Single-use consent
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_consent_record_is_good_for_one_helper_run() {
+    let space = tempfile::tempdir().unwrap();
+    let directory = directory_fd(space.path());
+    let uid = getuid().as_raw();
+    let now = unix_now().unwrap();
+    let first = "0123456789abcdef0123456789abcdef";
+    let second = "fedcba9876543210fedcba9876543210";
+
+    nonce::claim_in(&directory, first, uid, now).unwrap();
+    // The same record again is a replay, whatever else changed.
+    for _ in 0..2 {
+        assert!(matches!(
+            nonce::claim_in(&directory, first, uid, now),
+            Err(HelperError::Consent("this consent was already used"))
+        ));
+    }
+    // Another record is another run.
+    nonce::claim_in(&directory, second, uid, now).unwrap();
+    // A nonce is never used as a path.
+    for bad in [
+        "",
+        "../etc",
+        "ABCDEF0123456789abcdef0123456789",
+        &first[1..],
+    ] {
+        assert!(
+            matches!(
+                nonce::claim_in(&directory, bad, uid, now),
+                Err(HelperError::Consent(_))
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_record_is_remembered_for_the_snapshot_window_and_then_forgotten() {
+    let space = tempfile::tempdir().unwrap();
+    let directory = directory_fd(space.path());
+    let uid = getuid().as_raw();
+    let now = unix_now().unwrap();
+    let old = "00000000000000000000000000000001";
+    let recent = "00000000000000000000000000000002";
+    nonce::claim_in(&directory, old, uid, now).unwrap();
+    nonce::claim_in(&directory, recent, uid, now).unwrap();
+
+    // The record from before the window is gone the next time any record is
+    // claimed, and by then no consent could carry it past its expiry.
+    let aged = fs::OpenOptions::new()
+        .write(true)
+        .open(space.path().join("ccs-elevated-nonces").join(old))
+        .unwrap();
+    aged.set_modified(
+        std::time::SystemTime::now() - Duration::from_secs(MAX_SNAPSHOT_AGE.as_secs() + 10 * 60),
+    )
+    .unwrap();
+    drop(aged);
+    nonce::claim_in(&directory, "00000000000000000000000000000003", uid, now).unwrap();
+    assert!(!space.path().join("ccs-elevated-nonces").join(old).exists());
+    // A record inside the window is still refused as a replay.
+    assert!(matches!(
+        nonce::claim_in(&directory, recent, uid, now),
+        Err(HelperError::Consent(_))
+    ));
+}
+
+#[test]
+fn a_record_store_that_others_can_open_or_that_belongs_to_someone_else_is_refused() {
+    let space = tempfile::tempdir().unwrap();
+    let directory = directory_fd(space.path());
+    let uid = getuid().as_raw();
+    let now = unix_now().unwrap();
+    let store = space.path().join("ccs-elevated-nonces");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+    let nonce = "0123456789abcdef0123456789abcdef";
+    assert!(matches!(
+        nonce::claim_in(&directory, nonce, uid, now),
+        Err(HelperError::Refused(_))
+    ));
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(
+        nonce::claim_in(&directory, nonce, uid + 1, now),
+        Err(HelperError::Refused(_))
+    ));
+    nonce::claim_in(&directory, nonce, uid, now).unwrap();
+    // A store that is a link is not followed.
+    fs::remove_dir_all(&store).unwrap();
+    symlink(space.path(), &store).unwrap();
+    assert!(nonce::claim_in(&directory, nonce, uid, now).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// What a scan seals
+// ---------------------------------------------------------------------------
+
+fn paths_of(found: &Candidates) -> Vec<String> {
+    let Candidates::Listed(entries) = found else {
+        panic!("expected a listing, got {found:?}");
+    };
+    entries
+        .iter()
+        .map(|entry| entry.components[3..].join("/"))
+        .collect()
+}
+
+#[test]
+fn a_scan_lists_exactly_the_entries_that_only_root_can_remove_children_first() {
+    if getuid().is_root() {
+        return;
+    }
+    let (_space, home_path, home) = cache_fixture();
+    let bun = home_path.join(".bun");
+    let install = bun.join("install");
+    let cache = install.join("cache");
+    let pkg = cache.join("pkg");
+    fs::create_dir(&pkg).unwrap();
+    fs::write(pkg.join("data.tgz"), b"data").unwrap();
+    fs::write(cache.join("top.bin"), b"top").unwrap();
+    let cancel = CancellationToken::default();
+    let find = |authority| collect_with(&home, "bun", &cancel, authority, Limits::PRODUCTION);
+
+    // In production only root counts as the owner, and everything here is the
+    // user's, so there is nothing to elevate.
+    assert_eq!(
+        paths_of(&find(production_authority(getuid().as_raw())).unwrap()),
+        Vec::<String>::new()
+    );
+    // With the user standing in for root but able to write the directories,
+    // they are the user's to change and nothing is listed either.
+    assert!(paths_of(&find(standing_in_for_root()).unwrap()).is_empty());
+
+    let _unlock = lock_down(&[bun, install, cache, pkg]);
+    let found = find(standing_in_for_root()).unwrap();
+    let paths = paths_of(&found);
+    let position = |path: &str| paths.iter().position(|found| found == path).unwrap();
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    // Each directory follows what it holds, and the cache directory comes last.
+    assert!(position("pkg/data.tgz") < position("pkg"));
+    assert!(paths.contains(&"top.bin".to_owned()));
+    assert_eq!(paths.last().map(String::as_str), Some(""));
+    // The list is a request that the helper's own validation accepts, with each
+    // entry carrying the identity of every directory above it.
+    let Candidates::Listed(entries) = found else {
+        unreachable!()
+    };
+    let manifest = manifest_of(&home_path, entries);
+    validate(&manifest).unwrap();
+    preflight(&home, &manifest, standing_in_for_root()).unwrap();
+}
+
+#[test]
+fn a_scan_leaves_out_what_the_scope_does_not_allow_and_the_directories_that_hold_it() {
+    if getuid().is_root() {
+        return;
+    }
+    let (_space, home_path, home) = cache_fixture();
+    let bun = home_path.join(".bun");
+    let install = bun.join("install");
+    let cache = install.join("cache");
+    let pkg = cache.join("pkg");
+    fs::create_dir(&pkg).unwrap();
+    fs::write(pkg.join("data.tgz"), b"data").unwrap();
+    // A disk image is never offered, so the directory around it cannot be
+    // emptied and is not offered either.
+    fs::write(pkg.join("disk.vmdk"), b"image").unwrap();
+    fs::write(cache.join("top.bin"), b"top").unwrap();
+    let _unlock = lock_down(&[bun, install, cache, pkg]);
+    let cancel = CancellationToken::default();
+    let found = collect_with(
+        &home,
+        "bun",
+        &cancel,
+        standing_in_for_root(),
+        Limits::PRODUCTION,
+    )
+    .unwrap();
+    let mut paths = paths_of(&found);
+    paths.sort();
+    assert_eq!(paths, ["pkg/data.tgz", "top.bin"]);
+}
+
+#[test]
+fn a_scan_lists_only_crate_archives_one_level_down_for_cargo() {
+    if getuid().is_root() {
+        return;
+    }
+    let (_space, home_path, home) = fixture_home();
+    let registry = home_path.join(".cargo/registry/cache/index.crates.io");
+    fs::create_dir_all(&registry).unwrap();
+    fs::write(registry.join("serde-1.0.0.crate"), b"crate").unwrap();
+    let cancel = CancellationToken::default();
+    let _unlock = lock_down(&[
+        home_path.join(".cargo"),
+        home_path.join(".cargo/registry"),
+        home_path.join(".cargo/registry/cache"),
+        registry.clone(),
+    ]);
+    let found = collect_with(
+        &home,
+        "cargo",
+        &cancel,
+        standing_in_for_root(),
+        Limits::PRODUCTION,
+    )
+    .unwrap();
+    let Candidates::Listed(entries) = found else {
+        panic!("expected a listing");
+    };
+    let names: Vec<_> = entries
+        .iter()
+        .map(|entry| entry.components.join("/"))
+        .collect();
+    assert_eq!(
+        names,
+        [".cargo/registry/cache/index.crates.io/serde-1.0.0.crate"]
+    );
+}
+
+#[test]
+fn a_scan_gives_up_on_a_scope_that_is_too_large_or_outside_the_approved_ones() {
+    if getuid().is_root() {
+        return;
+    }
+    let (_space, home_path, home) = cache_fixture();
+    let cache = home_path.join(".bun/install/cache");
+    for name in ["a", "b", "c"] {
+        fs::write(cache.join(name), name).unwrap();
+    }
+    let bun = home_path.join(".bun");
+    let _unlock = lock_down(&[bun, home_path.join(".bun/install"), cache]);
+    let cancel = CancellationToken::default();
+    let with =
+        |item: &str, limits| collect_with(&home, item, &cancel, standing_in_for_root(), limits);
+    // Too many entries to list in one run.
+    assert!(matches!(
+        with(
+            "bun",
+            Limits {
+                entries: 2,
+                visits: 100
+            }
+        ),
+        Some(Candidates::TooMany)
+    ));
+    // Too many entries to look at.
+    assert!(matches!(
+        with(
+            "bun",
+            Limits {
+                entries: 100,
+                visits: 2
+            }
+        ),
+        Some(Candidates::TooMany)
+    ));
+    // An item outside the approved scopes, or whose directory is missing.
+    assert!(with("brew", Limits::PRODUCTION).is_none());
+    assert!(with("npm", Limits::PRODUCTION).is_none());
+    // A cancelled walk says nothing about the item.
+    cancel.cancel();
+    assert!(with("bun", Limits::PRODUCTION).is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -853,6 +1230,15 @@ fn refusals_become_typed_errors_for_the_launcher() {
     ));
     assert_eq!(refusal_for(&HelperError::Busy), Refusal::Busy);
     assert_eq!(refusal_for(&HelperError::Consent("x")), Refusal::Consent);
+    // A replayed consent keeps its own reason across the connection.
+    assert_eq!(
+        refusal_for(&HelperError::Consent(consent::REPLAYED)),
+        Refusal::Replayed
+    );
+    assert!(matches!(
+        refusal_error(Refusal::Replayed),
+        HelperError::Consent(consent::REPLAYED)
+    ));
     assert_eq!(
         refusal_for(&HelperError::Filesystem(FsError::NoElevationNeeded)),
         Refusal::NotElevatedWork
@@ -989,6 +1375,7 @@ pub(super) fn hosted(hosted: &Hosted, name: &str) -> bool {
         "acl-write" => acl_write(hosted),
         "user-owned-below-anchor" => user_owned_below_anchor(hosted),
         "consent-refusals" => consent_refusals(hosted),
+        "consent-replay" => consent_replay(hosted),
         "home-flock-busy" => home_flock_busy(hosted),
         "lock-path" => lock_path(),
         "second-helper-busy" => second_helper_busy(hosted),
@@ -1021,9 +1408,10 @@ fn leaf_swap_impossible(hosted: &Hosted) {
     assert_eq!(read(&mine), PAYLOAD);
     assert_eq!(read(&pkg.join("data.tgz")), PAYLOAD);
 
-    // With nothing changed, the helper still removes exactly the entries.
-    let home = UnixHome::open_current().unwrap();
-    let report = launch_real(hosted, standard_targets(&home)).unwrap();
+    // With nothing changed, the helper still removes exactly the entries that
+    // the scan listed.
+    let snapshot = scan_home(&["bun"]);
+    let report = launch_scanned(hosted, &snapshot, &["bun"]).unwrap();
     assert!(report.all_removed(), "{report:?}");
     assert_eq!(read(&mine), PAYLOAD);
 }
@@ -1086,15 +1474,30 @@ fn user_owned_below_anchor(hosted: &Hosted) {
     assert_eq!(read(&data), PAYLOAD);
 }
 
-/// The helper refuses a request whose consent is missing, expired or does not
-/// cover every entry. Every manifest is otherwise valid and the digest matches.
+/// The helper refuses a request whose consent is missing, expired, from the
+/// future, does not cover every entry or was made for a different list. Every
+/// manifest is otherwise valid and its digest matches.
 fn consent_refusals(hosted: &Hosted) {
-    let home = UnixHome::open_current().unwrap();
-    let targets = standard_targets(&home);
+    let snapshot = scan_home(&["bun"]);
+    let (consent, targets) = Consent::grant(&snapshot, &Confirmation::Confirmed, &["bun"]).unwrap();
     let now = unix_now().unwrap();
+    // The scan listed `late.bin` along with the rest.
+    let late =
+        |entry: &SelectedEntry| entry.components.last().map(String::as_str) == Some("late.bin");
+    assert!(targets.iter().any(late), "{targets:?}");
+    let without_late: Vec<SelectedEntry> = targets
+        .iter()
+        .filter(|entry| !late(entry))
+        .cloned()
+        .collect();
+    let with = |consent: Consent, list: &[SelectedEntry]| {
+        let mut manifest = manifest_for(hosted, list.to_vec());
+        manifest.consent = consent;
+        manifest
+    };
 
     // Missing: the field is not there at all.
-    let valid = manifest_for(hosted, targets.clone());
+    let valid = with(consent.clone(), &targets);
     let mut value = serde_json::to_value(&valid).unwrap();
     value.as_object_mut().unwrap().remove("consent");
     let request = Request {
@@ -1109,26 +1512,104 @@ fn consent_refusals(hosted: &Hosted) {
         &CancellationToken::default(),
     ));
 
-    for consent in [
-        // Expired.
-        Consent::for_test(&["bun"], now - 2 * HALF_HOUR, now - 2 * HALF_HOUR),
-        Consent::for_test(&["bun"], now - HALF_HOUR - 30, now),
-        // From the future.
-        Consent::for_test(&["bun"], now + 7200, now + 7200),
-        // Does not cover the entries' item.
-        Consent::for_test(&["npm", "cargo"], now, now),
+    for (name, manifest) in [
+        (
+            "expired",
+            with(
+                Consent::for_test(&["bun"], &targets, now - 2 * HALF_HOUR, now - 2 * HALF_HOUR),
+                &targets,
+            ),
+        ),
+        (
+            "scanned too long ago",
+            with(
+                Consent::for_test(&["bun"], &targets, now - HALF_HOUR - 30, now),
+                &targets,
+            ),
+        ),
+        (
+            "from the future",
+            with(
+                Consent::for_test(&["bun"], &targets, now + 7200, now + 7200),
+                &targets,
+            ),
+        ),
+        (
+            "another item",
+            with(
+                Consent::for_test(&["npm", "cargo"], &targets, now, now),
+                &targets,
+            ),
+        ),
+        // An entry that appeared after the scan, under the approved item: the
+        // consent was made for the list without it.
+        (
+            "a late entry",
+            with(
+                Consent::for_test(&["bun"], &without_late, now, now),
+                &targets,
+            ),
+        ),
+        // An entry the user approved is left out.
+        (
+            "a missing entry",
+            with(
+                Consent::for_test(&["bun"], &targets, now, now),
+                &without_late,
+            ),
+        ),
+        // The same entries in another order.
+        (
+            "another order",
+            with(
+                Consent::for_test(&["bun"], &targets, now, now),
+                &targets.iter().rev().cloned().collect::<Vec<_>>(),
+            ),
+        ),
     ] {
-        let mut manifest = manifest_for(hosted, targets.clone());
-        manifest.consent = consent.clone();
         let result = launch_forged(hosted, &manifest);
         assert!(
             matches!(result, Err(HelperError::Consent(_))),
-            "{consent:?}: {result:?}"
+            "{name}: {result:?}"
         );
     }
     let cache = hosted.home.join(".bun/install/cache");
     assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
+    assert_eq!(read(&cache.join("late.bin")), PAYLOAD);
     assert_eq!(read(&cache.join("pkg/data.tgz")), PAYLOAD);
+}
+
+/// A consent record is good for one helper run. The first run removes the
+/// entries. Sending the same request again must be refused as a replay, and
+/// not as changed entries, which shows that the record is checked first.
+fn consent_replay(hosted: &Hosted) {
+    let snapshot = scan_home(&["bun"]);
+    let (consent, targets) = Consent::grant(&snapshot, &Confirmation::Confirmed, &["bun"]).unwrap();
+    let mut manifest = manifest_for(hosted, targets);
+    manifest.consent = consent;
+    let request = request_of(&manifest);
+    let send = || {
+        send_request(
+            &hosted.helper,
+            Launcher::Sudo,
+            launcher::Prompt::Never,
+            &request,
+            &CancellationToken::default(),
+        )
+    };
+    let report = send().unwrap();
+    assert!(report.all_removed(), "{report:?}");
+    let replay = send();
+    assert!(
+        matches!(
+            replay,
+            Err(HelperError::Consent("this consent was already used"))
+        ),
+        "{replay:?}"
+    );
+    let cache = hosted.home.join(".bun/install/cache");
+    assert!(!cache.join("top.bin").exists());
+    assert_eq!(read(&hosted.home.join("outside-sentinel.txt")), PAYLOAD);
 }
 
 /// A standard cleanup holds the home directory's flock, as the standard path
@@ -1136,15 +1617,18 @@ fn consent_refusals(hosted: &Hosted) {
 /// once the holder lets go.
 fn home_flock_busy(hosted: &Hosted) {
     let home = UnixHome::open_current().unwrap();
+    let snapshot = scan_home(&["bun"]);
     let held = home.lock_cleanup().unwrap();
-    let result = launch_real(hosted, standard_targets(&home));
+    let result = launch_scanned(hosted, &snapshot, &["bun"]);
     assert!(matches!(result, Err(HelperError::Busy)), "{result:?}");
     let cache = hosted.home.join(".bun/install/cache");
     assert_eq!(read(&cache.join("top.bin")), PAYLOAD);
     assert_eq!(read(&cache.join("pkg/data.tgz")), PAYLOAD);
 
+    // A busy refusal leaves the consent unused. Its holder lets go and the
+    // helper proceeds.
     drop(held);
-    let report = launch_real(hosted, standard_targets(&home)).unwrap();
+    let report = launch_scanned(hosted, &snapshot, &["bun"]).unwrap();
     assert!(report.all_removed(), "{report:?}");
     assert!(!cache.join("top.bin").exists());
     assert!(!cache.join("pkg").exists());

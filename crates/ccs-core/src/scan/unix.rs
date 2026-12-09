@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use super::{Candidate, Probe};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
+use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::{Platform, RootKey};
@@ -11,6 +14,8 @@ pub(super) struct Backend {
     home: UnixHome,
     platform: Platform,
     workers: usize,
+    /// For each completed approved item, the entries that only root can remove.
+    elevation: Mutex<BTreeMap<String, Candidates>>,
 }
 
 impl Backend {
@@ -23,7 +28,27 @@ impl Backend {
             home,
             platform,
             workers,
+            elevation: Mutex::default(),
         })
+    }
+
+    /// What the scan found that only root can remove, to seal into the snapshot.
+    pub(super) fn seal(&self) -> UnixEvidence {
+        let found = self
+            .elevation
+            .lock()
+            .map(|mut found| std::mem::take(&mut *found))
+            .unwrap_or_default();
+        UnixEvidence::from(found)
+    }
+
+    /// Remember the entries of a completed approved item that need elevation.
+    fn note_elevation(&self, item_id: &str, cancel: &CancellationToken) {
+        if let Some(found) = crate::unix_fs::elevated::collect(&self.home, item_id, cancel)
+            && let Ok(mut elevation) = self.elevation.lock()
+        {
+            elevation.insert(item_id.to_owned(), found);
+        }
     }
 
     pub(super) fn probe(
@@ -77,6 +102,9 @@ impl Backend {
         } else {
             ItemStatus::Missing
         };
+        if status == ItemStatus::Complete && !cancel.is_cancelled() {
+            self.note_elevation(&candidate.info.id, cancel);
+        }
         Probe {
             totals: report.totals,
             status,

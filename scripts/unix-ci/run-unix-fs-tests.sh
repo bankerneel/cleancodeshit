@@ -513,12 +513,24 @@ fx_root_file .bun/install/cache/mid/pkg/data.tgz
 run_scenario user-owned-below-anchor "$disposable_user" "$disposable_uid" "$disposable_home"
 assert_payload "$cache/mid/pkg/data.tgz"
 
-# Consent that is missing, expired, from the future or that does not cover the
-# entries is refused.
+# Consent that is missing, expired, from the future, that does not cover the
+# entries or that was made for a different list is refused. The scan lists
+# late.bin, so the scenario can leave it out of a consent or put it in a request
+# that the consent was not made for.
 fx_standard
+fx_root_file .bun/install/cache/late.bin
 run_scenario consent-refusals "$disposable_user" "$disposable_uid" "$disposable_home"
 assert_payload "$cache/top.bin"
+assert_payload "$cache/late.bin"
 assert_payload "$cache/pkg/data.tgz"
+
+# A consent record is good for one helper run: the same request sent twice is
+# refused the second time as a replay.
+fx_standard
+run_scenario consent-replay "$disposable_user" "$disposable_uid" "$disposable_home"
+assert_absent "$cache/top.bin"
+assert_absent "$cache/pkg"
+assert_payload "$home/outside-sentinel.txt"
 
 # A standard cleanup that holds the home directory's flock makes the helper
 # return Busy, and the helper proceeds once the holder lets go.
