@@ -388,6 +388,7 @@ fn powershell_parser_only_verifies_delimiters_without_execution() {
     );
     let verifier = r#"
         $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         $tokens = $null
         $errors = $null
         $ast = [System.Management.Automation.Language.Parser]::ParseInput(
