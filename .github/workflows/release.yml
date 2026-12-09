@@ -29,6 +29,53 @@ jobs:
           stage=$(mktemp -d)
           archive="$stage/cleancodeshit-$version.tar.gz"
           curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz" -o "$archive"
+          # The GitHub tarball is not byte-identical to a local git archive
+          # (gzip and tar headers differ), so verify content instead.
+          # Compare the extracted tree with a local archive of the tag
+          # (which applies export-ignore) and with git ls-tree blob hashes.
+          treeish=$GITHUB_REF_NAME
+          git rev-parse --verify "$treeish^{commit}" >/dev/null 2>&1 || treeish=$GITHUB_SHA
+          prefix="cleancodeshit-$version"
+          downloaded="$stage/downloaded"
+          local_tree="$stage/local"
+          mkdir -p "$downloaded" "$local_tree"
+          tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$downloaded"
+          test -d "$downloaded/$prefix"
+          git archive --format=tar --prefix="$prefix/" "$treeish" -o "$stage/local.tar"
+          tar --no-same-owner --no-same-permissions -xf "$stage/local.tar" -C "$local_tree"
+          test -d "$local_tree/$prefix"
+          (cd "$downloaded/$prefix" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort) > "$stage/downloaded.list"
+          (cd "$local_tree/$prefix" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort) > "$stage/local.list"
+          cmp "$stage/downloaded.list" "$stage/local.list"
+          while IFS= read -r path; do
+            meta=$(git ls-tree "$treeish" -- "$path")
+            mode=${meta%% *}
+            rest=${meta#* }
+            type=${rest%% *}
+            rest=${rest#* }
+            sha=${rest%% *}
+            sha=${sha%%$'\t'*}
+            file="$downloaded/$prefix/$path"
+            if [ "$type" != blob ]; then
+              printf 'Unexpected tree entry for %s: %s\n' "$path" "$meta" >&2
+              exit 1
+            fi
+            if [ "$mode" = 120000 ]; then
+              test -L "$file"
+              actual=$(printf %s "$(readlink "$file")" | git hash-object --stdin)
+            elif [ "$mode" = 100755 ] || [ "$mode" = 100644 ]; then
+              test -f "$file"
+              actual=$(git hash-object -- "$file")
+              if [ "$mode" = 100755 ]; then test -x "$file"; else test ! -x "$file"; fi
+            else
+              printf 'Unexpected mode for %s: %s\n' "$path" "$mode" >&2
+              exit 1
+            fi
+            if [ "$actual" != "$sha" ]; then
+              printf 'Blob hash mismatch for %s.\n' "$path" >&2
+              exit 1
+            fi
+          done < "$stage/local.list"
           bash packaging/aur/render.sh "$version" "$archive" > "$stage/PKGBUILD"
           useradd --create-home builder
           chown -R builder:builder "$stage"
@@ -122,9 +169,11 @@ jobs:
         with:
           repository: bankerneel/homebrew-tap
           path: tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
       - name: Update the formula from the release template
         if: steps.credentials.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           template=packaging/homebrew/cleancodeshit.rb.in
           archive="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
@@ -140,6 +189,54 @@ jobs:
           grep -Fq "assert_match \"cleancodeshit $version\"" "$template"
           grep -Fq '@TARBALL_SHA256@' "$template"
           curl -fsSL --retry 3 "$archive" -o "$RUNNER_TEMP/release.tar.gz"
+          # The GitHub tarball is not byte-identical to a local git archive
+          # (gzip and tar headers differ), so verify content instead.
+          # Compare the extracted tree with a local archive of the tag
+          # (which applies export-ignore) and with git ls-tree blob hashes.
+          treeish=$GITHUB_REF_NAME
+          git rev-parse --verify "$treeish^{commit}" >/dev/null 2>&1 || treeish=$GITHUB_SHA
+          prefix="cleancodeshit-$version"
+          verify_stage=$(mktemp -d)
+          downloaded="$verify_stage/downloaded"
+          local_tree="$verify_stage/local"
+          mkdir -p "$downloaded" "$local_tree"
+          tar --no-same-owner --no-same-permissions -xzf "$RUNNER_TEMP/release.tar.gz" -C "$downloaded"
+          test -d "$downloaded/$prefix"
+          git archive --format=tar --prefix="$prefix/" "$treeish" -o "$verify_stage/local.tar"
+          tar --no-same-owner --no-same-permissions -xf "$verify_stage/local.tar" -C "$local_tree"
+          test -d "$local_tree/$prefix"
+          (cd "$downloaded/$prefix" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort) > "$verify_stage/downloaded.list"
+          (cd "$local_tree/$prefix" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort) > "$verify_stage/local.list"
+          cmp "$verify_stage/downloaded.list" "$verify_stage/local.list"
+          while IFS= read -r path; do
+            meta=$(git ls-tree "$treeish" -- "$path")
+            mode=${meta%% *}
+            rest=${meta#* }
+            type=${rest%% *}
+            rest=${rest#* }
+            sha=${rest%% *}
+            sha=${sha%%$'\t'*}
+            file="$downloaded/$prefix/$path"
+            if [ "$type" != blob ]; then
+              printf 'Unexpected tree entry for %s: %s\n' "$path" "$meta" >&2
+              exit 1
+            fi
+            if [ "$mode" = 120000 ]; then
+              test -L "$file"
+              actual=$(printf %s "$(readlink "$file")" | git hash-object --stdin)
+            elif [ "$mode" = 100755 ] || [ "$mode" = 100644 ]; then
+              test -f "$file"
+              actual=$(git hash-object -- "$file")
+              if [ "$mode" = 100755 ]; then test -x "$file"; else test ! -x "$file"; fi
+            else
+              printf 'Unexpected mode for %s: %s\n' "$path" "$mode" >&2
+              exit 1
+            fi
+            if [ "$actual" != "$sha" ]; then
+              printf 'Blob hash mismatch for %s.\n' "$path" >&2
+              exit 1
+            fi
+          done < "$verify_stage/local.list"
           digest=$(sha256sum "$RUNNER_TEMP/release.tar.gz")
           sed "s/@TARBALL_SHA256@/${digest%% *}/g" "$template" > "$formula"
           cd tap
@@ -148,6 +245,7 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -- Formula/cleancodeshit.rb
           git commit -m "Update cleancodeshit to $GITHUB_REF_NAME"
+          gh auth setup-git --hostname github.com
           git push
 
   aur:
