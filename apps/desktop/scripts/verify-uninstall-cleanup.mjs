@@ -75,7 +75,7 @@ function verifyStatic() {
   );
   need(nsis.template === "./windows/installer.nsi", "bundle.windows.nsis.template must be ./windows/installer.nsi");
   need(
-    conf.bundle?.windows?.webviewInstallMode === "skip",
+    conf.bundle?.windows?.webviewInstallMode?.type === "skip",
     "bundle.windows.webviewInstallMode must be skip so no bootstrapper is downloaded or run",
   );
 
