@@ -157,6 +157,58 @@ if [[ ${CCS_UNIX_IMMUTABLE:-} == 1 ]]; then
     test "$(cat "$CCS_UNIX_FIXTURE_HOME/immutable")" = data
 fi
 
+bun_cache="$CCS_UNIX_FIXTURE_HOME/.bun/install/cache"
+mkdir -p -- "$bun_cache/.git" "$bun_cache/mounted" "$bun_cache/backup.sparsebundle"
+awk 'BEGIN { s=""; for (i=0;i<64;i++) s=s "aaaaaaaa"; for (i=0;i<16;i++) printf "%s", s }' > "$bun_cache/plain.bin"
+cp -- "$space/data" "$CCS_UNIX_FIXTURE_HOME/.bun/install/keep.txt"
+printf '[core]' > "$bun_cache/.git/config"
+cp -- "$space/data" "$bun_cache/image.iso"
+cp -- "$space/data" "$bun_cache/disk.dmg"
+cp -- "$space/data" "$bun_cache/backup.sparsebundle/sentinel.bin"
+sudo -n install -d -m 0755 "$bun_cache/root-owned"
+sudo -n install -m 0644 "$space/data" "$bun_cache/root-owned/file"
+
+export CCS_UNIX_FIXTURE_ROOT_MOUNT="$space/home-root-mount"
+root_mount_cache="$CCS_UNIX_FIXTURE_ROOT_MOUNT/.bun/install/cache"
+mkdir -m 700 -- "$CCS_UNIX_FIXTURE_ROOT_MOUNT"
+mkdir -p -- "$root_mount_cache"
+
+case $(uname -s) in
+    Linux)
+        sudo -n mount --bind "$space/bind-source" "$bun_cache/mounted"
+        sudo -n mount --bind "$space/bind-source" "$root_mount_cache"
+        if [[ ${CCS_UNIX_IMMUTABLE:-} == 1 ]]; then
+            cp -- "$space/data" "$bun_cache/immutable"
+            sudo -n chattr +i "$bun_cache/immutable"
+        fi
+        ;;
+    Darwin)
+        hdiutil create -size 16m -fs HFS+ -volname CCSBunFixture "$space/bun-fixture.dmg"
+        hdiutil attach -nobrowse -mountpoint "$bun_cache/mounted" "$space/bun-fixture.dmg"
+        hdiutil create -size 16m -fs HFS+ -volname CCSRootMount "$space/root-mount-fixture.dmg"
+        hdiutil attach -nobrowse -mountpoint "$root_mount_cache" "$space/root-mount-fixture.dmg"
+        trap 'hdiutil detach "$root_mount_cache" || true; hdiutil detach "$bun_cache/mounted" || true; hdiutil detach "$CCS_UNIX_FIXTURE_HOME/mounted" || true; cleanup' EXIT
+        cp -- "$space/data" "$bun_cache/mounted/keep"
+        cp -- "$space/data" "$root_mount_cache/keep"
+        cp -- "$space/data" "$bun_cache/immutable"
+        chflags uchg "$bun_cache/immutable"
+        ;;
+esac
+
+run_fixture live::unix::tests::hosted_live_clean_enforces_mounts_permissions_immutable_and_protections
+test ! -e "$bun_cache/plain.bin"
+test "$(cat "$CCS_UNIX_FIXTURE_HOME/.bun/install/keep.txt")" = data
+test "$(cat "$bun_cache/.git/config")" = '[core]'
+test "$(cat "$bun_cache/image.iso")" = data
+test "$(cat "$bun_cache/disk.dmg")" = data
+test "$(cat "$bun_cache/backup.sparsebundle/sentinel.bin")" = data
+test "$(cat "$bun_cache/mounted/keep")" = data
+test "$(cat "$root_mount_cache/keep")" = data
+test "$(cat "$bun_cache/root-owned/file")" = data
+if [[ ${CCS_UNIX_IMMUTABLE:-} == 1 ]]; then
+    test "$(cat "$bun_cache/immutable")" = data
+fi
+
 # ---------------------------------------------------------------------------
 # Elevated deletion. Everything below runs on the disposable hosted runner.
 #

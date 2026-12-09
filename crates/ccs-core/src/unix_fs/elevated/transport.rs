@@ -158,7 +158,7 @@ pub(super) fn verify_run_directory() -> HelperResult<OwnedFd> {
     let last_index = RUN_COMPONENTS.len() - 1;
     for (index, part) in RUN_COMPONENTS.iter().enumerate() {
         let name = component(OsStr::new(part))?;
-        directory = sys::directory(&directory, &name, false)?;
+        directory = sys::directory(&directory, &name, false, false)?;
         // macOS `/private/var/run` ships as 0775 `root:daemon`. Socket ownership
         // and kernel peer_uid (`0`) are verified separately before trusting it.
         let allow_group_write = cfg!(target_os = "macos") && index == last_index;

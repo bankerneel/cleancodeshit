@@ -250,7 +250,7 @@ impl Walk<'_> {
             .pinned
             .verify_root_controlled_parent(self.authority.principal, owner)
             .is_ok();
-        let listing = match directory.entries() {
+        let mut listing = match directory.entries() {
             Ok(listing) => listing,
             // A directory that the user cannot list holds entries that the scan
             // cannot name, so it stays.
@@ -258,7 +258,7 @@ impl Walk<'_> {
             Err(_) => return Err(Stop::Incomplete),
         };
         let mut everything = true;
-        for entry in listing {
+        for entry in listing.by_ref() {
             let entry = entry.map_err(|_| Stop::Incomplete)?;
             self.visited += 1;
             if self.visited > self.limits.visits {
@@ -275,7 +275,9 @@ impl Walk<'_> {
             components.pop();
             everything &= listed?;
         }
-        Ok(everything)
+        // The iterator leaves out `.git`, disk images, links and mount points.
+        // The directory cannot be emptied around them, so it is not listed.
+        Ok(everything && listing.skipped() == 0)
     }
 
     /// Handle one entry, whose name is the last of `components`. Returns whether

@@ -138,7 +138,7 @@ impl Consent {
         if item_ids.iter().any(|id| !complete(id)) {
             return Err(refused("an item was not completely scanned"));
         }
-        let targets = sealed.evidence().targets_for(item_ids)?;
+        let targets = sealed.evidence().elevation().targets_for(item_ids)?;
         let now = unix_now()?;
         let consent = Self {
             scan_id: snapshot.run_id().to_owned(),

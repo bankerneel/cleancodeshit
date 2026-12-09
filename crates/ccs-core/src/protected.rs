@@ -1,68 +1,102 @@
-//! Names that no cleanup removes, shared by the Unix adapters.
+//! Names that cleanup never sizes, enters or removes.
 //!
-//! A virtual disk image can hold a whole machine, and a `.git` directory holds
-//! history that no cache rule may delete. Matching is ASCII case-insensitive.
+//! `.git` directories and files hold repository metadata, and virtual disk
+//! images can hold entire operating systems. Matching is ASCII
+//! case-insensitive.
 
-/// Extensions of disk images and virtual machine disks.
-const DISK_IMAGE_EXTENSIONS: &[&str] = &[
-    "dmg",
-    "iso",
-    "img",
-    "qcow",
-    "qcow2",
-    "sparsebundle",
-    "sparseimage",
-    "vdi",
-    "vhd",
-    "vhdx",
-    "vmdk",
+/// Disk image extensions protected across Windows, macOS and Linux.
+pub(crate) const SHARED_DISK_IMAGE_EXTENSIONS: &[&str] = &[
+    "vhd", "vhdx", "avhd", "avhdx", "vmdk", "vdi", "qcow2", "iso",
 ];
 
-/// Whether `name` ends in a known disk image extension. A leading dot alone
-/// is a hidden file name, not an extension.
-pub(crate) fn is_disk_image(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(stem, extension)| {
-        !stem.is_empty()
-            && DISK_IMAGE_EXTENSIONS
+/// Additional disk image and bundle extensions protected on Linux and macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const UNIX_EXTRA_DISK_IMAGE_EXTENSIONS: &[&str] = &["dmg", "sparseimage", "sparsebundle"];
+
+/// Whether UTF-16 code units end in a dot followed by an extension from
+/// [`SHARED_DISK_IMAGE_EXTENSIONS`], compared ASCII case-insensitively.
+#[cfg(windows)]
+pub(crate) fn is_shared_disk_image_wide(name: &[u16]) -> bool {
+    const DOT: u16 = b'.' as u16;
+    let Some(dot) = name.iter().rposition(|&unit| unit == DOT) else {
+        return false;
+    };
+    let extension = &name[dot + 1..];
+    SHARED_DISK_IMAGE_EXTENSIONS.iter().any(|candidate| {
+        extension.len() == candidate.len()
+            && extension
                 .iter()
-                .any(|known| extension.eq_ignore_ascii_case(known))
+                .zip(candidate.bytes())
+                .all(|(&unit, byte)| {
+                    u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte))
+                })
     })
 }
 
-/// Whether a cleanup must never remove an entry with this name.
-pub(crate) fn is_protected_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".git") || is_disk_image(name)
+/// Whether raw Unix filename bytes end in a protected disk image extension,
+/// matched ASCII case-insensitively.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn is_unix_disk_image(name: &[u8]) -> bool {
+    let Some(dot) = name.iter().rposition(|&byte| byte == b'.') else {
+        return false;
+    };
+    let extension = &name[dot + 1..];
+    let matches_any = |list: &[&str]| {
+        list.iter()
+            .any(|candidate| extension.eq_ignore_ascii_case(candidate.as_bytes()))
+    };
+    matches_any(UNIX_EXTRA_DISK_IMAGE_EXTENSIONS) || matches_any(SHARED_DISK_IMAGE_EXTENSIONS)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn is_git_bytes(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b".git")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_disk_image, is_protected_name};
+    use super::SHARED_DISK_IMAGE_EXTENSIONS;
 
     #[test]
-    fn disk_images_and_git_are_protected_in_any_case() {
-        for name in ["a.dmg", "A.VHDX", "vm.qcow2", "x.sparsebundle", "d.iso"] {
-            assert!(is_disk_image(name), "{name}");
-            assert!(is_protected_name(name), "{name}");
-        }
-        for name in [".git", ".GIT", ".Git"] {
-            assert!(is_protected_name(name), "{name}");
-            assert!(!is_disk_image(name), "{name}");
-        }
+    fn shared_disk_image_list_matches_windows_and_unix_policy() {
+        assert_eq!(
+            SHARED_DISK_IMAGE_EXTENSIONS,
+            [
+                "vhd", "vhdx", "avhd", "avhdx", "vmdk", "vdi", "qcow2", "iso"
+            ]
+        );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn ordinary_names_are_not_protected() {
-        for name in [
-            "data.tgz",
-            "pkg-1.0.0.crate",
-            "dmg",
-            ".dmg",
-            "img",
-            "gitignore",
-            ".github",
-            "a.dmg.txt",
-        ] {
-            assert!(!is_protected_name(name), "{name}");
+    fn unix_disk_images_and_git_are_protected_in_any_case() {
+        use super::{is_git_bytes, is_unix_disk_image};
+
+        for ext in SHARED_DISK_IMAGE_EXTENSIONS {
+            assert!(is_unix_disk_image(format!("disk.{ext}").as_bytes()));
+            assert!(is_unix_disk_image(
+                format!("DISK.{}", ext.to_ascii_uppercase()).as_bytes()
+            ));
+            assert!(is_unix_disk_image(format!(".{ext}").as_bytes()));
         }
+        assert!(is_unix_disk_image(b"nonutf8-\xff.VHDX"));
+        assert!(!is_unix_disk_image(b"vhd"));
+        assert!(!is_unix_disk_image(b"disk.vhd.txt"));
+        assert!(!is_unix_disk_image(b"disk.qcow"));
+
+        for name in [
+            b"install.dmg".as_slice(),
+            b"INSTALL.DMG",
+            b"backup.sparseimage",
+            b"backup.sparsebundle",
+            b"backup.SPARSEBUNDLE",
+        ] {
+            assert!(is_unix_disk_image(name));
+        }
+
+        for name in [b".git".as_slice(), b".GIT", b".Git"] {
+            assert!(is_git_bytes(name));
+        }
+        assert!(!is_git_bytes(b".gitignore"));
     }
 }

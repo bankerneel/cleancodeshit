@@ -127,7 +127,7 @@ fn verify_root_controlled_inner(path: &Path, tool: bool) -> HelperResult<()> {
     require_root_directory(&directory)?;
     for name in parents {
         let name = component(OsStr::from_bytes(name))?;
-        directory = sys::directory(&directory, &name, false)?;
+        directory = sys::directory(&directory, &name, false, false)?;
         require_root_directory(&directory)?;
     }
     let leaf = component(OsStr::from_bytes(leaf))?;

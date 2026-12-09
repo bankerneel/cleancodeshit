@@ -16,6 +16,7 @@ use super::transport::{
 };
 use super::*;
 use crate::live::Sealed;
+use crate::live::unix::Evidence;
 use crate::run::{Confirmation, ScanSnapshot};
 
 pub(super) const PAYLOAD: &[u8] = b"ccs-elevation-payload";
@@ -130,8 +131,9 @@ fn unqualified_routes_return_typed_refusals() {
     // A scan with no sealed elevation evidence for the item is refused before
     // any launch tool starts. So is a cancelled request.
     let cancel = CancellationToken::default();
-    let snapshot = ScanSnapshot::new("scan-1".to_owned(), Vec::new())
-        .with_sealed(Sealed::new(UnixEvidence::default()));
+    let snapshot = ScanSnapshot::new("scan-1".to_owned(), Vec::new()).with_sealed(Sealed::new(
+        Evidence::for_elevation_test(UnixEvidence::default()),
+    ));
     for launcher in [
         Launcher::Sudo,
         Launcher::Pkexec,

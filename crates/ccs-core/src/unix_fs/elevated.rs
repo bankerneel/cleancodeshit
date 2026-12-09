@@ -100,7 +100,7 @@ use super::{
     PinnedDirectory, RemoveError, UnixHome, changed_if_missing, component, sys,
 };
 use crate::elevated_delete::{HelperError, HelperResult};
-use crate::protected::is_protected_name;
+use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, Confirmation, ScanSnapshot};
 use crate::{ActionId, Catalog, Platform, Risk, RootKey};
 
@@ -246,6 +246,11 @@ const SCOPES: &[Scope] = &[
     },
 ];
 
+/// Names that no cleanup removes: `.git` and disk images.
+fn is_protected_name(name: &str) -> bool {
+    is_git_bytes(name.as_bytes()) || is_unix_disk_image(name.as_bytes())
+}
+
 fn current_platform() -> Platform {
     if cfg!(target_os = "macos") {
         Platform::Macos
@@ -379,13 +384,19 @@ fn verified_parent(home: &UnixHome, target: &SelectedEntry) -> super::Result<(Di
     let device = pinned.identity.device;
     for (name, expected) in parents.iter().zip(expected_parents) {
         let name = component(OsStr::new(name))?;
-        pinned = PinnedDirectory::open(&pinned, name, true, Some(*expected))
+        pinned = PinnedDirectory::open(&pinned, name, true, Some(*expected), false)
             .map_err(changed_if_missing)?;
         if pinned.identity.device != device {
             return Err(FsError::MountBoundary);
         }
     }
-    Ok((Directory { pinned }, component(OsStr::new(leaf))?))
+    Ok((
+        Directory {
+            pinned,
+            cancel: None,
+        },
+        component(OsStr::new(leaf))?,
+    ))
 }
 
 /// The home must sit on a known local filesystem. Everything below it is

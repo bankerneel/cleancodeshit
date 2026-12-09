@@ -834,26 +834,13 @@ fn filename(name: &OsStr) -> Result<Vec<u16>> {
 /// lists or deletes these. Every name goes through [`validate_name`], so the
 /// enumeration, the open-by-name entry points and the scoped elevated helper
 /// all refuse exactly this list.
-const DISK_IMAGE_EXTENSIONS: &[&str] = &[
-    "vhd", "vhdx", "avhd", "avhdx", "vmdk", "vdi", "qcow2", "iso",
-];
+#[cfg(test)]
+const DISK_IMAGE_EXTENSIONS: &[&str] = crate::protected::SHARED_DISK_IMAGE_EXTENSIONS;
 
 /// Whether the name ends in a disk image extension, compared as ASCII without
 /// regard to case. A name that is only the extension counts too.
 fn is_disk_image(name: &[u16]) -> bool {
-    let Some(dot) = name.iter().rposition(|&unit| unit == DOT) else {
-        return false;
-    };
-    let extension = &name[dot + 1..];
-    DISK_IMAGE_EXTENSIONS.iter().any(|candidate| {
-        extension.len() == candidate.len()
-            && extension
-                .iter()
-                .zip(candidate.bytes())
-                .all(|(&unit, byte)| {
-                    u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&byte))
-                })
-    })
+    crate::protected::is_shared_disk_image_wide(name)
 }
 
 fn validate_name(name: &[u16]) -> Result<()> {

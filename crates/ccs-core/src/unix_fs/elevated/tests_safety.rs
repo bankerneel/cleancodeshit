@@ -27,6 +27,7 @@ use super::tests::{
 };
 use super::transport::{FrameReader, RUN_DIRECTORY};
 use super::*;
+use crate::live::unix::Evidence;
 use crate::live::{MAX_SNAPSHOT_AGE, Sealed};
 use crate::run::{Confirmation, ItemInfo, ItemStatus, ScanSnapshot, ScannedItem, Totals};
 use crate::unix_fs::BirthTime;
@@ -429,7 +430,8 @@ fn evidence() -> UnixEvidence {
 }
 
 fn sealed_snapshot() -> ScanSnapshot {
-    ScanSnapshot::new("scan-1".to_owned(), scan_items()).with_sealed(Sealed::new(evidence()))
+    ScanSnapshot::new("scan-1".to_owned(), scan_items())
+        .with_sealed(Sealed::new(Evidence::for_elevation_test(evidence())))
 }
 
 #[test]
@@ -498,8 +500,9 @@ fn consent_is_granted_only_from_a_fresh_sealed_scan_with_an_explicit_answer() {
     ));
     // A scan older than the snapshot cap is stale.
     if let Some(old) = Instant::now().checked_sub(MAX_SNAPSHOT_AGE + Duration::from_secs(1)) {
-        let stale = ScanSnapshot::new("scan-1".to_owned(), scan_items())
-            .with_sealed(Sealed::created_at(evidence(), old));
+        let stale = ScanSnapshot::new("scan-1".to_owned(), scan_items()).with_sealed(
+            Sealed::created_at(Evidence::for_elevation_test(evidence()), old),
+        );
         assert!(matches!(
             Consent::grant(&stale, &Confirmation::Confirmed, &["bun"]),
             Err(HelperError::Consent(_))
@@ -507,8 +510,9 @@ fn consent_is_granted_only_from_a_fresh_sealed_scan_with_an_explicit_answer() {
     }
     // Aged evidence carries its age into the record.
     if let Some(older) = Instant::now().checked_sub(Duration::from_secs(600)) {
-        let aged = ScanSnapshot::new("scan-1".to_owned(), scan_items())
-            .with_sealed(Sealed::created_at(evidence(), older));
+        let aged = ScanSnapshot::new("scan-1".to_owned(), scan_items()).with_sealed(
+            Sealed::created_at(Evidence::for_elevation_test(evidence()), older),
+        );
         let (consent, _) = Consent::grant(&aged, &Confirmation::Confirmed, &["bun"]).unwrap();
         assert!(consent.scanned_at + 590 <= consent.confirmed_at);
     }
