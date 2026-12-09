@@ -366,18 +366,30 @@ function runInstaller(installer, args, label, timeout = 180000) {
 // runner's own token is elevated, and the installer refuses CurrentUser
 // mode while elevated, so per-user scenarios must start unelevated. The
 // fresh AllUsers install also starts basic-token to exercise the elevated
-// relaunch inside the installer.
+// relaunch inside the installer. runas needs the program as one command
+// string and does not propagate the child exit code, so an inner PowerShell
+// records the exit code in a marker file for the fixture to check. Fixture
+// and installer paths contain no spaces or single quotes (asserted where
+// the fixture paths are built), so single-quoting them here is lossless.
 function runBasicToken(program, args, label, timeout = 180000) {
-  const result = spawnSync("runas.exe", ["/trustlevel:0x20000", program, ...args], {
+  const markerDir = process.env.RUNNER_TEMP || process.env.TEMP;
+  need(markerDir, `${label}: RUNNER_TEMP or TEMP is required for the basic-token marker`);
+  const marker = join(markerDir, "ccs-basic-token-exit.txt");
+  try { unlinkSync(marker); } catch { /* absent is fine */ }
+  const script = `$p = Start-Process -FilePath '${program}' -ArgumentList '${args.join(" ")}' -Wait -PassThru; [System.IO.File]::WriteAllText('${marker}', [string]$p.ExitCode)`;
+  const command = `powershell.exe -NoProfile -NonInteractive -Command "${script}"`;
+  const result = spawnSync("runas.exe", ["/trustlevel:0x20000", command], {
     encoding: "utf8",
     timeout,
     windowsHide: true,
   });
   need(
-    result.status === 0,
-    `${label} failed (status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}): ${result.stdout ?? ""}${result.stderr ?? ""}`,
+    existsSync(marker),
+    `${label}: basic-token launch left no exit marker (runas status ${result.status}, signal ${result.signal}, error ${result.error?.message ?? "none"}): ${result.stdout ?? ""}${result.stderr ?? ""}`,
   );
-  return result;
+  const code = Number.parseInt(readFileSync(marker, "utf8").trim(), 10);
+  need(code === 0, `${label} failed with exit code ${code} under a basic token`);
+  return { status: code };
 }
 
 function regExists(key) {
