@@ -711,6 +711,25 @@ Var CCSChainRoot
   ${EndIf}
 !macroend
 
+; Lowercases the named variable in place via CharLowerBuffW on a copied
+; buffer. Used instead of StrFunc's StrCase, whose generated call is not
+; available in the uninstaller context. Clobbers $R0-$R5 and $0-$2.
+!macro CCS_LOWER_INPLACE VARNAME
+  StrLen $R1 ${VARNAME}
+  System::Alloc 4096
+  Pop $R5
+  ${If} $R5 <> 0
+    ${If} $R1 > 0
+      StrCpy $R0 ${VARNAME}
+      System::Call "kernel32::lstrcpyW(p R5, w R0) i .r0"
+      System::Call "user32::CharLowerBuffW(p R5, i R1) i .r0"
+      System::Call "*$R5(&w1024 .r0)"
+      StrCpy ${VARNAME} $0
+    ${EndIf}
+    System::Free $R5
+  ${EndIf}
+!macroend
+
 ; Runs at the top of un.onInit after SetContext (so the 64-bit registry view
 ; is active for x86_64/arm64 before any HKLM read) and before
 ; MULTIUSER_UNINIT or any deletion. Scope comes from this executable's own
@@ -741,10 +760,16 @@ Var CCSChainRoot
     StrCpy $CCSFlagDeleteAppData "1"
   ${EndIf}
   StrCpy $CCSFlagHasUnderscoreEquals "0"
-  ${StrStr} $R0 $CMDLINE "_?="
-  ${If} $R0 != ""
-    StrCpy $CCSFlagHasUnderscoreEquals "1"
-  ${EndIf}
+  StrLen $R0 $CMDLINE
+  IntOp $1 0
+  ${While} $1 < $R0
+    StrCpy $R2 $CMDLINE 3 $1
+    ${If} $R2 == "_?="
+      StrCpy $CCSFlagHasUnderscoreEquals "1"
+      ${Break}
+    ${EndIf}
+    IntOp $1 $1 + 1
+  ${EndWhile}
 
   ; Scope determination: own directory against the registered machine
   ; install directory (HKLM manufacturer/product default value), read in
@@ -754,12 +779,12 @@ Var CCSChainRoot
   StrCpy $CCSIsMachineScope "0"
   ${If} $CCSMachineDir != ""
     StrCpy $CCSMachineDirLower $CCSMachineDir
-    ${StrCase} $CCSMachineDirLower $CCSMachineDirLower "L"
+    !insertmacro CCS_LOWER_INPLACE $CCSMachineDirLower
     StrCpy $CCSExeDirLower $EXEDIR
-    ${StrCase} $CCSExeDirLower $CCSExeDirLower "L"
+    !insertmacro CCS_LOWER_INPLACE $CCSExeDirLower
     ${If} $CCSExeDirLower == $CCSMachineDirLower
       StrCpy $CCSPfProduct "$PROGRAMFILES64\${PRODUCTNAME}"
-      ${StrCase} $CCSPfProduct $CCSPfProduct "L"
+      !insertmacro CCS_LOWER_INPLACE $CCSPfProduct
       StrLen $R0 $CCSPfProduct
       StrCpy $R1 $CCSMachineDirLower $R0
       ${If} $R1 == $CCSPfProduct
