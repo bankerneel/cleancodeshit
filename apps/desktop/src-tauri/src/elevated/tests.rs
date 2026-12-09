@@ -61,11 +61,13 @@ impl FakeRunner {
                 }],
                 too_many: false,
                 expired: false,
+                remaining_secs: 1800,
                 retry_enabled: true,
                 retry_disabled_reason: None,
                 manual_powershell_command:
                     r"Remove-Item -LiteralPath 'C:\Users\alice\.bun\install\cache\blocked.bin'"
                         .to_owned(),
+                directory_omitted_count: 0,
             }),
             launches: Mutex::new(Vec::new()),
             outcome: Arc::new(Mutex::new(outcome)),
@@ -440,4 +442,144 @@ fn powershell_parser_only_verifies_delimiters_without_execution() {
         .map(str::to_owned)
         .collect();
     assert_eq!(parsed_lines, adversarial_paths);
+}
+
+#[test]
+fn manual_elevated_commands_verifies_active_scan_and_expiration_at_copy_time() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let mut runner = FakeRunner::new("scan-1", "clean-per-user", Ok(complete_report()));
+    {
+        let preview = runner.preview.as_mut().unwrap();
+        preview.retry_enabled = false;
+        preview.retry_disabled_reason = Some(
+            "administrator retry requires installing Clean Code Shit for all users".to_owned(),
+        );
+        preview.directory_omitted_count = 1;
+        preview.remaining_secs = 900;
+    }
+    store.store_runner("clean-per-user", runner);
+
+    let fresh = build_manual_commands(&scans, &store, "clean-per-user").unwrap();
+    assert_eq!(fresh.directory_omitted_count, 1);
+    assert_eq!(fresh.remaining_secs, 900);
+    assert!(fresh.command.contains("Remove-Item -LiteralPath"));
+
+    // Mark the held preview expired after opening the result: copy-time check rejects.
+    let scans_exp = Scans::default();
+    scans_exp.store(FakeScan {
+        id: "scan-2".to_owned(),
+    });
+    let store_exp = ElevatedStore::default();
+    let mut exp_runner = FakeRunner::new("scan-2", "clean-expired", Ok(complete_report()));
+    exp_runner.preview.as_mut().unwrap().retry_enabled = false;
+    store_exp.store_runner("clean-expired", exp_runner);
+    assert!(build_manual_commands(&scans_exp, &store_exp, "clean-expired").is_ok());
+
+    let store_stale = ElevatedStore::default();
+    let mut stale_runner = FakeRunner::new("scan-2", "clean-stale", Ok(complete_report()));
+    {
+        let preview = stale_runner.preview.as_mut().unwrap();
+        preview.retry_enabled = false;
+        preview.expired = true;
+    }
+    store_stale.store_runner("clean-stale", stale_runner);
+    assert_eq!(
+        build_manual_commands(&scans_exp, &store_stale, "clean-stale"),
+        Err(ElevatedError::Expired)
+    );
+    assert_eq!(
+        build_manual_commands(&scans_exp, &store_stale, "clean-stale"),
+        Err(ElevatedError::AlreadyRetired)
+    );
+
+    // Rescan retires manual copy as soon as the scan snapshot changes.
+    scans_exp.store(FakeScan {
+        id: "scan-3".to_owned(),
+    });
+    assert_eq!(
+        build_manual_commands(&scans_exp, &store_exp, "clean-expired"),
+        Err(ElevatedError::NotAvailable)
+    );
+}
+
+#[test]
+fn cross_account_refusal_keeps_resealed_manual_commands_until_expired() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let runner = FakeRunner::new(
+        "scan-1",
+        "clean-cross",
+        Err(ElevatedError::CrossAccountRefused {
+            message: "administrator prompt used a different Windows account".to_owned(),
+            manual_commands: None,
+        }),
+    );
+    store.store_runner("clean-cross", runner);
+
+    let err = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-cross".to_owned(),
+            confirmed: true,
+            typed_confirmation: None,
+        },
+    )
+    .unwrap_err();
+    match err {
+        ElevatedError::CrossAccountRefused {
+            manual_commands: Some(manual),
+            ..
+        } => {
+            assert_eq!(manual.clean_run_id, "clean-cross");
+            assert!(manual.command.contains("blocked.bin"));
+        }
+        other => panic!("expected CrossAccountRefused with manual commands, got {other:?}"),
+    }
+    assert!(build_manual_commands(&scans, &store, "clean-cross").is_ok());
+
+    // If the snapshot expires before cross-account cleanup finishes, return Expired cleanly.
+    let expired_store = ElevatedStore::default();
+    let mut expired_runner = FakeRunner::new(
+        "scan-1",
+        "clean-cross-exp",
+        Err(ElevatedError::CrossAccountRefused {
+            message: "administrator prompt used a different Windows account".to_owned(),
+            manual_commands: None,
+        }),
+    );
+    let shared_outcome = Arc::clone(&expired_runner.outcome);
+    expired_runner.preview.as_mut().unwrap().expired = false;
+    expired_store.store_runner("clean-cross-exp", expired_runner);
+    drop(shared_outcome);
+    assert_eq!(
+        run_retry_sync(
+            &scans,
+            &expired_store,
+            RetryElevatedRequest {
+                clean_run_id: "clean-cross-exp".to_owned(),
+                confirmed: true,
+                typed_confirmation: None,
+            },
+        )
+        .unwrap_err(),
+        ElevatedError::CrossAccountRefused {
+            message: "administrator prompt used a different Windows account".to_owned(),
+            manual_commands: Some(ManualElevatedCommands {
+                clean_run_id: "clean-cross-exp".to_owned(),
+                command:
+                    r"Remove-Item -LiteralPath 'C:\Users\alice\.bun\install\cache\blocked.bin'"
+                        .to_owned(),
+                directory_omitted_count: 0,
+                remaining_secs: 1800,
+            }),
+        }
+    );
 }

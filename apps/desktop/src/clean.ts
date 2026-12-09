@@ -516,7 +516,10 @@ class Sheet {
 
     if (elevated) {
       const noticeKey = elevated.stage === "confirm" ? "" : (elevated.notice ?? "");
-      const elevatedKey = `${elevated.stage}:${elevated.cancelling}:${noticeKey}:${elevated.preview?.clean_run_id ?? ""}:${elevated.report?.status ?? ""}:${elevated.failure?.kind ?? ""}`;
+      const manualKey = elevated.failure?.kind === "cross_account_refused"
+        ? `${elevated.failure.manual_commands?.command.length ?? 0}`
+        : "";
+      const elevatedKey = `${elevated.stage}:${elevated.cancelling}:${noticeKey}:${elevated.preview?.clean_run_id ?? ""}:${elevated.preview?.expired ?? false}:${elevated.report?.status ?? ""}:${elevated.failure?.kind ?? ""}:${manualKey}`;
       if (elevatedKey !== this.lastElevatedKey) {
         const previousStage = this.lastElevatedStage;
         this.lastElevatedKey = elevatedKey;
@@ -527,6 +530,7 @@ class Sheet {
           onTypeConfirm: value => this.controller.typeElevated(value),
           onSubmitConfirm: () => void this.controller.confirmElevated(),
           onCancelRun: () => this.controller.cancelElevated(),
+          onCopyCommand: () => this.controller.copyManualElevatedCommand(),
         });
         if (previousStage !== null && previousStage !== elevated.stage) {
           this.elevatedMount.focusTarget?.focus({ preventScroll: true });

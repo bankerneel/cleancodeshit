@@ -22,6 +22,7 @@ import {
 } from "../src/clean-elevated.ts";
 import type {
   ElevatedRetryPreview,
+  ManualElevatedCommands,
   RetryElevatedReport,
   RetryElevatedRequest,
 } from "../src/clean-elevated.ts";
@@ -104,11 +105,17 @@ function cleanReportWithElevated(
 
 const flush = () => new Promise<void>(done => setImmediate(done));
 
-function elevatedHarness() {
+function elevatedHarness(options: {
+  manualHandler?: (cleanRunId: string) => Promise<ManualElevatedCommands>;
+} = {}) {
   const states: FlowState[] = [];
   const retryRequests: RetryElevatedRequest[] = [];
   const cancelElevatedCalls: string[] = [];
+  const manualCalls: string[] = [];
   const clock = { now: 10_000 };
+  let nextTimerId = 1;
+  const timers = new Map<number, { fireAt: number; callback: () => void }>();
+  const clearedTimers: number[] = [];
   let finishRetry: (report: RetryElevatedReport) => void = () => {};
   let failRetry: (error: unknown) => void = () => {};
   let finishClean: (report: CleanReport) => void = () => {};
@@ -127,11 +134,36 @@ function elevatedHarness() {
     cancelElevated: async cleanRunId => {
       cancelElevatedCalls.push(cleanRunId);
     },
+    manualElevatedCommands: async cleanRunId => {
+      manualCalls.push(cleanRunId);
+      if (options.manualHandler) {
+        return options.manualHandler(cleanRunId);
+      }
+      return {
+        clean_run_id: cleanRunId,
+        command: "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked.dat'",
+        directory_omitted_count: 1,
+        remaining_secs: 1200,
+      };
+    },
   };
 
   const controller = new CleanController(
     api,
-    { runId: () => "clean-run-1", now: () => clock.now },
+    {
+      runId: () => "clean-run-1",
+      now: () => clock.now,
+      setTimer: (callback, delayMs) => {
+        const id = nextTimerId++;
+        timers.set(id, { fireAt: clock.now + delayMs, callback });
+        return id;
+      },
+      clearTimer: handle => {
+        const id = handle as number;
+        timers.delete(id);
+        clearedTimers.push(id);
+      },
+    },
     state => states.push(state),
   );
 
@@ -140,6 +172,18 @@ function elevatedHarness() {
     states,
     retryRequests,
     cancelElevatedCalls,
+    manualCalls,
+    timers,
+    clearedTimers,
+    advanceTimeAndFire: (deltaMs: number) => {
+      clock.now += deltaMs;
+      for (const [id, timer] of Array.from(timers.entries())) {
+        if (timer.fireAt <= clock.now) {
+          timers.delete(id);
+          timer.callback();
+        }
+      }
+    },
     clock,
     finishClean: (report: CleanReport) => finishClean(report),
     finishRetry: (report: RetryElevatedReport) => finishRetry(report),
@@ -488,86 +532,87 @@ test("elevated errors separate retryable busy/run_in_progress from fatal/expired
   assert.equal(h.controller.elevatedState?.failure?.kind, "expired");
 });
 
-test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UAC decline, and outcomes", async () => {
-  interface MockElement {
-    tagName: string;
-    className: string;
-    textContent: string;
-    id: string;
-    tabIndex: number;
-    disabled: boolean;
-    hidden: boolean;
-    value: string;
-    type: string;
-    autocomplete: string;
-    spellcheck: boolean;
-    htmlFor: string;
-    dataset: Record<string, string>;
-    attrs: Record<string, string>;
-    children: (MockElement | string)[];
-    listeners: Record<string, ((event?: unknown) => void)[]>;
-    setAttribute(name: string, value: string): void;
-    append(...nodes: (MockElement | string)[]): void;
-    replaceChildren(...nodes: (MockElement | string)[]): void;
-    addEventListener(type: string, fn: (event?: unknown) => void): void;
-    click(): void;
-  }
+interface MockElement {
+  tagName: string;
+  className: string;
+  textContent: string;
+  id: string;
+  tabIndex: number;
+  disabled: boolean;
+  hidden: boolean;
+  value: string;
+  type: string;
+  autocomplete: string;
+  spellcheck: boolean;
+  htmlFor: string;
+  dataset: Record<string, string>;
+  attrs: Record<string, string>;
+  children: (MockElement | string)[];
+  listeners: Record<string, ((event?: unknown) => void)[]>;
+  setAttribute(name: string, value: string): void;
+  append(...nodes: (MockElement | string)[]): void;
+  replaceChildren(...nodes: (MockElement | string)[]): void;
+  addEventListener(type: string, fn: (event?: unknown) => void): void;
+  click(): void;
+}
 
-  function createMockElement(tagName: string): MockElement {
-    const node: MockElement = {
-      tagName: tagName.toUpperCase(),
-      className: "",
-      textContent: "",
-      id: "",
-      tabIndex: 0,
-      disabled: false,
-      hidden: false,
-      value: "",
-      type: "",
-      autocomplete: "",
-      spellcheck: false,
-      htmlFor: "",
-      dataset: {},
-      attrs: {},
-      children: [],
-      listeners: {},
-      setAttribute(name: string, value: string) {
-        this.attrs[name] = value;
-      },
-      append(...nodes: (MockElement | string)[]) {
-        this.children.push(...nodes);
-      },
-      replaceChildren(...nodes: (MockElement | string)[]) {
-        this.children = [...nodes];
-      },
-      addEventListener(type: string, fn: (event?: unknown) => void) {
-        this.listeners[type] ??= [];
-        this.listeners[type].push(fn);
-      },
-      click() {
-        for (const fn of this.listeners.click ?? []) fn();
-      },
-    };
-    return node;
-  }
+function createMockElement(tagName: string): MockElement {
+  const node: MockElement = {
+    tagName: tagName.toUpperCase(),
+    className: "",
+    textContent: "",
+    id: "",
+    tabIndex: 0,
+    disabled: false,
+    hidden: false,
+    value: "",
+    type: "",
+    autocomplete: "",
+    spellcheck: false,
+    htmlFor: "",
+    dataset: {},
+    attrs: {},
+    children: [],
+    listeners: {},
+    setAttribute(name: string, value: string) {
+      this.attrs[name] = value;
+    },
+    append(...nodes: (MockElement | string)[]) {
+      this.children.push(...nodes);
+    },
+    replaceChildren(...nodes: (MockElement | string)[]) {
+      this.children = [...nodes];
+    },
+    addEventListener(type: string, fn: (event?: unknown) => void) {
+      this.listeners[type] ??= [];
+      this.listeners[type].push(fn);
+    },
+    click() {
+      for (const fn of this.listeners.click ?? []) fn();
+    },
+  };
+  return node;
+}
 
-  function collectText(node: MockElement | string): string {
-    if (typeof node === "string") return node;
-    const own = node.textContent;
-    const nested = node.children.map(collectText).join(" ");
-    return `${own} ${nested}`.trim();
-  }
+function collectText(node: MockElement | string): string {
+  if (typeof node === "string") return node;
+  const own = node.textContent;
+  const nested = node.children.map(collectText).join(" ");
+  return `${own} ${nested}`.trim();
+}
 
-  function findByText(node: MockElement, text: string): MockElement | null {
-    if (node.textContent === text) return node;
-    for (const child of node.children) {
-      if (typeof child !== "string") {
-        const hit = findByText(child, text);
-        if (hit) return hit;
-      }
+function findByText(node: MockElement, text: string): MockElement | null {
+  if (node.textContent === text) return node;
+  for (const child of node.children) {
+    if (typeof child !== "string") {
+      const hit = findByText(child, text);
+      if (hit) return hit;
     }
-    return null;
   }
+  return null;
+}
+
+test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UAC decline, and outcomes", async () => {
 
   const prevDocument = (globalThis as { document?: unknown }).document;
   (globalThis as { document?: unknown }).document = {
@@ -668,6 +713,188 @@ test("renderElevatedPanel builds accessible DOM for retry list, confirm step, UA
     const expiredText = collectText(container);
     assert.match(expiredText, /older than 30 minutes, so manual removal commands are omitted/i);
     assert.doesNotMatch(expiredText, /Remove-Item/);
+  } finally {
+    (globalThis as { document?: unknown }).document = prevDocument;
+  }
+});
+
+test("open per-user result expires on timer and verifies backend freshness at copy time", async () => {
+  let backendExpired = false;
+  const h = elevatedHarness({
+    manualHandler: async cleanRunId => {
+      if (backendExpired) {
+        throw { kind: "expired", message: "Scan expired." };
+      }
+      return {
+        clean_run_id: cleanRunId,
+        command: "Remove-Item -LiteralPath 'C:\\Users\\alice\\fresh-verified.dat'",
+        directory_omitted_count: 1,
+        remaining_secs: 900,
+      };
+    },
+  });
+
+  h.controller.open("scan-1", [safeItem], h.clock.now + 1_800_000);
+  h.controller.type("clean");
+  const cleaning = h.controller.confirm();
+  h.finishClean({
+    run_id: "clean-run-1",
+    completed: true,
+    cancelled: false,
+    freed_bytes: 0,
+    unsized_removals: 0,
+    items: [],
+    elevated: preview({ retry_enabled: false, remaining_secs: 1800, directory_omitted_count: 1 }),
+  });
+  await cleaning;
+
+  assert.equal(h.timers.size, 1);
+  assert.equal(h.controller.elevatedState?.preview?.expired, false);
+  const copied = await h.controller.copyManualElevatedCommand();
+  assert.equal(copied, "Remove-Item -LiteralPath 'C:\\Users\\alice\\fresh-verified.dat'");
+  assert.deepEqual(h.manualCalls, ["clean-run-1"]);
+
+  // If the backend now considers the snapshot expired, copy refuses and expires UI state.
+  backendExpired = true;
+  const rejected = await h.controller.copyManualElevatedCommand();
+  assert.equal(rejected, null);
+  assert.equal(h.controller.elevatedState?.preview?.expired, true);
+  assert.equal(h.controller.elevatedState?.preview?.manual_powershell_command, "");
+
+  // Separately verify wall-clock timer automatically expires an open per-user result.
+  const h2 = elevatedHarness();
+  h2.controller.open("scan-1", [safeItem], h2.clock.now + 1_800_000);
+  h2.controller.type("clean");
+  const cleaning2 = h2.controller.confirm();
+  h2.finishClean({
+    run_id: "clean-run-1",
+    completed: true,
+    cancelled: false,
+    freed_bytes: 0,
+    unsized_removals: 0,
+    items: [],
+    elevated: preview({ retry_enabled: false, remaining_secs: 600 }),
+  });
+  await cleaning2;
+  assert.equal(h2.controller.elevatedState?.preview?.expired, false);
+  h2.advanceTimeAndFire(600_000);
+  assert.equal(h2.controller.elevatedState?.preview?.expired, true);
+  assert.equal(h2.controller.elevatedState?.preview?.manual_powershell_command, "");
+
+  // Close clears any pending expiry timer.
+  h2.controller.close();
+  assert.equal(h2.timers.size, 0);
+});
+
+test("cross-account refusal renders shared non-expired manual fallback with caveats and expires on timer", async () => {
+  const prevDocument = (globalThis as { document?: unknown }).document;
+  (globalThis as { document: unknown }).document = {
+    createElement: (tag: string) => createMockElement(tag),
+  };
+
+  try {
+    const clipboardWrites: string[] = [];
+    const prevNavigator = (globalThis as { navigator?: unknown }).navigator;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async (text: string) => {
+            clipboardWrites.push(text);
+          },
+        },
+      },
+    });
+
+    try {
+      const h = elevatedHarness({
+        manualHandler: async cleanRunId => ({
+          clean_run_id: cleanRunId,
+          command: "Remove-Item -LiteralPath 'C:\\Users\\alice\\fresh-cross.dat'",
+          directory_omitted_count: 1,
+          remaining_secs: 600,
+        }),
+      });
+      h.controller.open("scan-1", [safeItem], h.clock.now + 1_800_000);
+      const cleaning = h.controller.confirm();
+      h.finishClean({
+        run_id: "clean-run-1",
+        completed: true,
+        cancelled: false,
+        freed_bytes: 0,
+        unsized_removals: 0,
+        items: [],
+        elevated: preview({ retry_enabled: true, remaining_secs: 1800, directory_omitted_count: 1 }),
+      });
+      await cleaning;
+
+      h.controller.openElevatedConfirm();
+      const retrying = h.controller.confirmElevated();
+      h.failRetry({
+        kind: "cross_account_refused",
+        message: "Administrator approval used a different Windows account.",
+        manual_commands: {
+          clean_run_id: "clean-run-1",
+          command: "Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked.dat'",
+          directory_omitted_count: 1,
+          remaining_secs: 600,
+        },
+      });
+      await retrying;
+
+      const elevated = h.controller.elevatedState;
+      assert(elevated);
+      assert.equal(elevated.stage, "failed");
+      assert.equal(elevated.failure?.kind, "cross_account_refused");
+
+      const container = createMockElement("section");
+      assert.equal(h.controller.current.phase, "result");
+      const summary = h.controller.current.summary;
+      renderElevatedPanel(container as unknown as HTMLElement, summary, elevated, {
+        onOpenConfirm: () => h.controller.openElevatedConfirm(),
+        onCancelConfirm: () => h.controller.cancelElevatedConfirm(),
+        onTypeConfirm: v => h.controller.typeElevated(v),
+        onSubmitConfirm: () => void h.controller.confirmElevated(),
+        onCancelRun: () => h.controller.cancelElevated(),
+        onCopyCommand: () => h.controller.copyManualElevatedCommand(),
+      });
+
+      const rendered = collectText(container);
+      assert.match(rendered, /different Windows account/i);
+      assert.match(rendered, /locked\.dat/);
+      assert.match(rendered, /dir-denied/);
+      assert.match(rendered, /Directory entry is omitted from manual PowerShell commands/i);
+      assert.match(rendered, /no sealed file-identity, reparse-point, or attribute guarantee/i);
+      assert.match(rendered, /Remove-Item -LiteralPath 'C:\\Users\\alice\\.cargo\\registry\\locked\.dat'/);
+
+      const copyBtn = findByText(container, "Copy PowerShell command");
+      assert(copyBtn);
+      copyBtn.click();
+      await flush();
+      assert.deepEqual(h.manualCalls, ["clean-run-1"]);
+      assert.deepEqual(clipboardWrites, ["Remove-Item -LiteralPath 'C:\\Users\\alice\\fresh-cross.dat'"]);
+
+      // Advancing past 600s expires the cross-account manual commands too.
+      h.advanceTimeAndFire(600_000);
+      const afterExpire = h.controller.elevatedState!;
+      assert.equal(afterExpire.preview?.expired, true);
+      assert.equal(afterExpire.preview?.manual_powershell_command, "");
+      renderElevatedPanel(container as unknown as HTMLElement, summary, afterExpire, {
+        onOpenConfirm: () => h.controller.openElevatedConfirm(),
+        onCancelConfirm: () => h.controller.cancelElevatedConfirm(),
+        onTypeConfirm: v => h.controller.typeElevated(v),
+        onSubmitConfirm: () => void h.controller.confirmElevated(),
+        onCancelRun: () => h.controller.cancelElevated(),
+        onCopyCommand: () => h.controller.copyManualElevatedCommand(),
+      });
+      assert.equal(findByText(container, "Copy PowerShell command"), null);
+      assert.doesNotMatch(collectText(container), /Remove-Item/);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: prevNavigator,
+      });
+    }
   } finally {
     (globalThis as { document?: unknown }).document = prevDocument;
   }

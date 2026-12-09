@@ -1,6 +1,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { CleanApi } from "./clean-controller.ts";
-import type { RetryElevatedReport, RetryElevatedRequest } from "./clean-elevated.ts";
+import type {
+  ManualElevatedCommands, RetryElevatedReport, RetryElevatedRequest,
+} from "./clean-elevated.ts";
 import type { CleanPlan, CleanReport, CleanRequest } from "./clean-flow.ts";
 import type { RunEvent } from "./events.ts";
 
@@ -44,4 +46,7 @@ export const tauriCleanApi: CleanApi = {
   },
 
   cancelElevated: cleanRunId => invoke<void>("cancel_elevated", { cleanRunId }),
+
+  manualElevatedCommands: cleanRunId =>
+    invoke<ManualElevatedCommands>("manual_elevated_commands", { cleanRunId }),
 };

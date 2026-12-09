@@ -104,6 +104,7 @@ pub struct ElevatedPreview {
     pub total_bytes: u64,
     pub too_many: bool,
     pub expired: bool,
+    pub remaining_secs: u64,
 }
 
 impl SealedElevation {
@@ -136,13 +137,16 @@ impl SealedElevation {
         let total_bytes = entries
             .iter()
             .fold(0u64, |sum, entry| sum.saturating_add(entry.estimated_bytes));
-        let expired = Instant::now().saturating_duration_since(self.scanned_at) > MAX_SNAPSHOT_AGE;
+        let elapsed = Instant::now().saturating_duration_since(self.scanned_at);
+        let expired = elapsed > MAX_SNAPSHOT_AGE;
+        let remaining_secs = MAX_SNAPSHOT_AGE.saturating_sub(elapsed).as_secs();
         ElevatedPreview {
             scan_id: self.scan_id.clone(),
             entries,
             total_bytes,
             too_many: self.too_many,
             expired,
+            remaining_secs,
         }
     }
 }

@@ -17,6 +17,13 @@ export interface ElevatedTargetEntry {
   estimated_bytes: number;
 }
 
+export interface ManualElevatedCommands {
+  clean_run_id: string;
+  command: string;
+  directory_omitted_count: number;
+  remaining_secs: number;
+}
+
 export interface ElevatedRetryPreview {
   scan_id: string;
   clean_run_id: string;
@@ -25,9 +32,11 @@ export interface ElevatedRetryPreview {
   entries: ElevatedTargetEntry[];
   too_many: boolean;
   expired: boolean;
+  remaining_secs?: number;
   retry_enabled: boolean;
   retry_disabled_reason: string | null;
   manual_powershell_command: string;
+  directory_omitted_count?: number;
 }
 
 export interface RetryElevatedRequest {
@@ -66,6 +75,7 @@ export interface ElevatedFailure {
   message: string;
   retryable: boolean;
   rescan: boolean;
+  manual_commands?: ManualElevatedCommands | null;
 }
 
 export type ElevatedRetryStage = "unavailable" | "ready" | "confirm" | "running" | "done" | "failed";
@@ -131,13 +141,48 @@ export function elevatedConfirmReady(state: ElevatedRetryState, hasDanger: boole
 }
 
 export function expireElevatedPreview(state: ElevatedRetryState): ElevatedRetryState {
-  if (!state.preview || state.preview.expired) return state;
+  if (!state.preview) return state;
+  const alreadyExpired = state.preview.expired
+    && state.preview.manual_powershell_command === ""
+    && (state.failure?.kind !== "cross_account_refused" || state.failure.manual_commands === null);
+  if (alreadyExpired) return state;
+  const failure: ElevatedFailure | null = state.failure?.kind === "cross_account_refused"
+    ? {
+      ...state.failure,
+      manual_commands: null,
+    }
+    : state.failure;
   return {
     ...state,
+    stage: state.stage === "confirm" ? "ready" : state.stage,
+    typed: "",
+    notice: null,
+    failure,
     preview: {
       ...state.preview,
       expired: true,
+      remaining_secs: 0,
       manual_powershell_command: "",
+    },
+  };
+}
+
+export function applyManualCommands(
+  state: ElevatedRetryState,
+  manual: ManualElevatedCommands,
+): ElevatedRetryState {
+  if (!state.preview) return state;
+  const failure: ElevatedFailure | null = state.failure?.kind === "cross_account_refused"
+    ? { ...state.failure, manual_commands: manual }
+    : state.failure;
+  return {
+    ...state,
+    failure,
+    preview: {
+      ...state.preview,
+      manual_powershell_command: manual.command,
+      directory_omitted_count: manual.directory_omitted_count,
+      remaining_secs: manual.remaining_secs,
     },
   };
 }
@@ -247,6 +292,20 @@ export function elevatedErrorFrom(error: unknown): ElevatedFailure {
           retryable: false,
           rescan: true,
         };
+      case "cross_account_refused": {
+        const manualRaw = raw.manual_commands;
+        const manual = typeof manualRaw === "object" && manualRaw !== null
+          && typeof (manualRaw as Record<string, unknown>).command === "string"
+          ? manualRaw as ManualElevatedCommands
+          : null;
+        return {
+          kind,
+          message: backendMessage ?? "The Windows prompt used a different administrator account. Automatic elevation requires the signing-in account.",
+          retryable: false,
+          rescan: false,
+          manual_commands: manual,
+        };
+      }
       case "refused":
       case "helper_failed":
         return {
@@ -284,8 +343,17 @@ export function applyElevatedFailure(state: ElevatedRetryState, error: unknown):
       failure: null,
     };
   }
+  const preview = state.preview && failure.kind === "cross_account_refused" && failure.manual_commands
+    ? {
+      ...state.preview,
+      manual_powershell_command: failure.manual_commands.command,
+      directory_omitted_count: failure.manual_commands.directory_omitted_count,
+      remaining_secs: failure.manual_commands.remaining_secs,
+    }
+    : state.preview;
   return {
     ...state,
+    preview,
     stage: "failed",
     cancelling: false,
     typed: "",
@@ -426,7 +494,7 @@ export interface ElevatedDomActions {
   onTypeConfirm: (value: string) => void;
   onSubmitConfirm: () => void;
   onCancelRun: () => void;
-  onCopyCommand?: (command: string) => Promise<void> | void;
+  onCopyCommand?: (command: string) => Promise<string | null | void> | string | null | void;
 }
 
 export interface ElevatedMount {
@@ -459,6 +527,106 @@ function renderEntryPreviewList(entries: readonly ElevatedTargetEntry[], ariaLab
     list.append(item);
   }
   return list;
+}
+
+function appendManualFallbackNodes(
+  nodes: HTMLElement[],
+  preview: ElevatedRetryPreview,
+  command: string,
+  actions: ElevatedDomActions,
+): void {
+  const dirCount = preview.directory_omitted_count
+    ?? preview.entries.filter(entry => entry.kind === "directory").length;
+  if (dirCount > 0) {
+    nodes.push(
+      makeEl(
+        "p",
+        "sheet-hint",
+        `${pluralCount(dirCount, "directory entry is", "directory entries are")} omitted from manual PowerShell commands because removing a directory manually could affect unreviewed child entries.`,
+      ),
+    );
+  }
+
+  if (preview.expired) {
+    nodes.push(
+      makeEl(
+        "p",
+        "sheet-hint",
+        "This scan is older than 30 minutes, so manual removal commands are omitted. Click Done to start a new scan.",
+      ),
+    );
+    return;
+  }
+
+  if (preview.too_many) {
+    nodes.push(
+      makeEl(
+        "p",
+        "sheet-hint",
+        `Only the first ${preview.entries.length} of ${preview.total_entries} denied entries are listed here.`,
+      ),
+    );
+  }
+
+  if (!command) return;
+
+  const cmdBox = makeEl("div", "sheet-admin-command");
+  const cmdHeading = makeEl(
+    "p",
+    "sheet-hint",
+    "Run these exact file commands in an Administrator PowerShell window:",
+  );
+  const unsealedNote = makeEl(
+    "p",
+    "sheet-hint",
+    "Manual commands run by path only and carry no sealed file-identity, reparse-point, or attribute guarantee. Verify each path before running.",
+  );
+  const pre = makeEl("pre", "sheet-powershell");
+  pre.tabIndex = 0;
+  pre.setAttribute("aria-label", "Administrator PowerShell commands");
+  const code = makeEl("code", "", command);
+  pre.append(code);
+
+  const copyRow = makeEl("div", "sheet-admin-actions");
+  const copyStatus = makeEl("span", "sheet-hint sheet-copy-status", "");
+  copyStatus.setAttribute("role", "status");
+  copyStatus.setAttribute("aria-live", "polite");
+  const copyBtn = makeEl("button", "sheet-copy-ps", "Copy PowerShell command");
+  copyBtn.type = "button";
+  copyBtn.addEventListener("click", () => {
+    copyBtn.disabled = true;
+    void (async () => {
+      try {
+        let toCopy = command;
+        if (actions.onCopyCommand) {
+          const result = await actions.onCopyCommand(command);
+          if (result === null) {
+            copyStatus.textContent = "This scan has expired; manual commands were cleared.";
+            return;
+          }
+          if (typeof result === "string") {
+            toCopy = result;
+          } else {
+            copyStatus.textContent = "Copied command to clipboard.";
+            return;
+          }
+        }
+        if (globalThis.navigator?.clipboard?.writeText) {
+          await globalThis.navigator.clipboard.writeText(toCopy);
+          copyStatus.textContent = "Copied command to clipboard.";
+        } else {
+          copyStatus.textContent = "Clipboard unavailable; copy the command above manually.";
+        }
+      } catch {
+        copyStatus.textContent = "Could not access clipboard; copy the command above manually.";
+      } finally {
+        copyBtn.disabled = false;
+      }
+    })();
+  });
+  copyRow.append(copyStatus, copyBtn);
+  cmdBox.append(cmdHeading, unsealedNote, pre, copyRow);
+  nodes.push(cmdBox);
 }
 
 /**
@@ -509,83 +677,7 @@ export function renderElevatedPanel(
         "One-click administrator retry is disabled unless Clean Code Shit is installed for all users inside Program Files.",
       );
       nodes.push(installNote);
-
-      const dirCount = preview.entries.filter(entry => entry.kind === "directory").length;
-      if (dirCount > 0) {
-        nodes.push(
-          makeEl(
-            "p",
-            "sheet-hint",
-            `${pluralCount(dirCount, "directory entry is", "directory entries are")} omitted from manual PowerShell commands because removing a directory manually could affect unreviewed child entries.`,
-          ),
-        );
-      }
-
-      if (preview.expired) {
-        nodes.push(
-          makeEl(
-            "p",
-            "sheet-hint",
-            "This scan is older than 30 minutes, so manual removal commands are omitted. Click Done to start a new scan.",
-          ),
-        );
-      } else {
-        if (preview.too_many) {
-          nodes.push(
-            makeEl(
-              "p",
-              "sheet-hint",
-              `Only the first ${preview.entries.length} of ${preview.total_entries} denied entries are listed here.`,
-            ),
-          );
-        }
-
-        if (preview.manual_powershell_command) {
-          const cmdBox = makeEl("div", "sheet-admin-command");
-          const cmdHeading = makeEl(
-            "p",
-            "sheet-hint",
-            "Run these exact file commands in an Administrator PowerShell window:",
-          );
-          const unsealedNote = makeEl(
-            "p",
-            "sheet-hint",
-            "Manual commands run by path only and carry no sealed file-identity, reparse-point, or attribute guarantee. Verify each path before running.",
-          );
-          const pre = makeEl("pre", "sheet-powershell");
-          pre.tabIndex = 0;
-          pre.setAttribute("aria-label", "Administrator PowerShell commands");
-          const code = makeEl("code", "", preview.manual_powershell_command);
-          pre.append(code);
-
-          const copyRow = makeEl("div", "sheet-admin-actions");
-          const copyStatus = makeEl("span", "sheet-hint sheet-copy-status", "");
-          copyStatus.setAttribute("role", "status");
-          copyStatus.setAttribute("aria-live", "polite");
-          const copyBtn = makeEl("button", "sheet-copy-ps", "Copy PowerShell command");
-          copyBtn.type = "button";
-          copyBtn.addEventListener("click", () => {
-            void (async () => {
-              try {
-                if (actions.onCopyCommand) {
-                  await actions.onCopyCommand(preview.manual_powershell_command);
-                } else if (globalThis.navigator?.clipboard?.writeText) {
-                  await globalThis.navigator.clipboard.writeText(preview.manual_powershell_command);
-                } else {
-                  copyStatus.textContent = "Clipboard unavailable; copy the command above manually.";
-                  return;
-                }
-                copyStatus.textContent = "Copied command to clipboard.";
-              } catch {
-                copyStatus.textContent = "Could not access clipboard; copy the command above manually.";
-              }
-            })();
-          });
-          copyRow.append(copyStatus, copyBtn);
-          cmdBox.append(cmdHeading, unsealedNote, pre, copyRow);
-          nodes.push(cmdBox);
-        }
-      }
+      appendManualFallbackNodes(nodes, preview, preview.manual_powershell_command, actions);
 
       container.replaceChildren(...nodes);
       return { dangerInput: null, submitButton: null, noticeElement: notice, focusTarget: null };
@@ -765,6 +857,25 @@ export function renderElevatedPanel(
   }
 
   const failure = state.failure;
+  if (failure?.kind === "cross_account_refused") {
+    const panel = makeEl("div", "sheet-admin-panel");
+    const alertBox = makeEl("div", "sheet-notice sheet-admin-failed", failure.message);
+    alertBox.setAttribute("role", "alert");
+    alertBox.tabIndex = -1;
+    const nodes: HTMLElement[] = [alertBox];
+    if (state.preview) {
+      nodes.push(
+        renderEntryPreviewList(state.preview.entries, "Files waiting for administrator cleanup"),
+      );
+      const fallbackCommand = failure.manual_commands?.command
+        ?? state.preview.manual_powershell_command;
+      appendManualFallbackNodes(nodes, state.preview, fallbackCommand, actions);
+    }
+    panel.append(...nodes);
+    container.replaceChildren(panel);
+    return { dangerInput: null, submitButton: null, noticeElement: alertBox, focusTarget: alertBox };
+  }
+
   const alertBox = makeEl(
     "div",
     "sheet-notice sheet-admin-failed",

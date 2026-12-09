@@ -34,6 +34,15 @@ pub(crate) struct ElevatedTargetEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub(crate) struct ManualElevatedCommands {
+    pub clean_run_id: String,
+    pub command: String,
+    pub directory_omitted_count: usize,
+    pub remaining_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) struct ElevatedRetryPreview {
     pub scan_id: String,
     pub clean_run_id: String,
@@ -42,9 +51,11 @@ pub(crate) struct ElevatedRetryPreview {
     pub entries: Vec<ElevatedTargetEntry>,
     pub too_many: bool,
     pub expired: bool,
+    pub remaining_secs: u64,
     pub retry_enabled: bool,
     pub retry_disabled_reason: Option<String>,
     pub manual_powershell_command: String,
+    pub directory_omitted_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -182,9 +193,19 @@ pub(crate) enum ElevatedError {
     RunInProgress,
     ConfirmationRequired,
     Expired,
-    ConsentRefused { message: String },
-    Refused { message: String },
-    HelperFailed { message: String },
+    ConsentRefused {
+        message: String,
+    },
+    CrossAccountRefused {
+        message: String,
+        manual_commands: Option<ManualElevatedCommands>,
+    },
+    Refused {
+        message: String,
+    },
+    HelperFailed {
+        message: String,
+    },
     WorkerFailed,
 }
 
@@ -206,6 +227,11 @@ impl ElevateRunner for CoreElevateRunner {
     fn preview(&self, clean_run_id: &str) -> Option<ElevatedRetryPreview> {
         let preview = self.result.elevated_preview()?;
         let trust = admin_retry_trust();
+        let directory_omitted_count = preview
+            .entries
+            .iter()
+            .filter(|entry| entry.kind != EntryKind::File)
+            .count();
         let manual_powershell_command = format_powershell_remove_entries(
             preview
                 .entries
@@ -235,9 +261,11 @@ impl ElevateRunner for CoreElevateRunner {
             entries,
             too_many: preview.too_many,
             expired: preview.expired,
+            remaining_secs: preview.remaining_secs,
             retry_enabled: trust.retry_enabled,
             retry_disabled_reason: trust.reason,
             manual_powershell_command,
+            directory_omitted_count,
         })
     }
 
@@ -420,6 +448,11 @@ fn map_helper_error(error: HelperError) -> Result<RetryElevatedReport, ElevatedE
         HelperError::Refused(msg) => {
             if msg == Refusal::Busy.describe() {
                 Err(ElevatedError::Busy)
+            } else if msg == Refusal::CrossAccount.describe() {
+                Err(ElevatedError::CrossAccountRefused {
+                    message: msg.to_owned(),
+                    manual_commands: None,
+                })
             } else {
                 Err(ElevatedError::Refused {
                     message: msg.to_owned(),
@@ -526,20 +559,13 @@ impl<R: ElevateRunner> ElevatedStore<R> {
     }
 }
 
-fn prepare_retry<S: Scanned, R: ElevateRunner>(
+fn inspect_active_preview<'a, S: Scanned, R: ElevateRunner>(
+    guard: &'a mut Option<HeldClean<R>>,
     scans: &crate::clean::Scans<S>,
-    store: &ElevatedStore<R>,
-    request: &RetryElevatedRequest,
-) -> Result<(Arc<R>, CancellationToken), ElevatedError> {
-    if !cfg!(windows) && !cfg!(test) {
-        return Err(ElevatedError::Unsupported);
-    }
-    if !request.confirmed {
-        return Err(ElevatedError::ConfirmationRequired);
-    }
-    let mut guard = store.0.lock().map_err(|_| ElevatedError::WorkerFailed)?;
+    clean_run_id: &str,
+) -> Result<(&'a mut HeldClean<R>, ElevatedRetryPreview), ElevatedError> {
     let held = guard.as_mut().ok_or(ElevatedError::NotAvailable)?;
-    if held.clean_run_id != request.clean_run_id {
+    if held.clean_run_id != clean_run_id {
         return Err(ElevatedError::NotAvailable);
     }
     if held.retired {
@@ -557,6 +583,22 @@ fn prepare_retry<S: Scanned, R: ElevateRunner>(
         held.retired = true;
         return Err(ElevatedError::Expired);
     }
+    Ok((held, preview))
+}
+
+fn prepare_retry<S: Scanned, R: ElevateRunner>(
+    scans: &crate::clean::Scans<S>,
+    store: &ElevatedStore<R>,
+    request: &RetryElevatedRequest,
+) -> Result<(Arc<R>, CancellationToken), ElevatedError> {
+    if !cfg!(windows) && !cfg!(test) {
+        return Err(ElevatedError::Unsupported);
+    }
+    if !request.confirmed {
+        return Err(ElevatedError::ConfirmationRequired);
+    }
+    let mut guard = store.0.lock().map_err(|_| ElevatedError::WorkerFailed)?;
+    let (held, preview) = inspect_active_preview(&mut guard, scans, &request.clean_run_id)?;
     if !preview.retry_enabled {
         return Err(ElevatedError::Refused {
             message: preview.retry_disabled_reason.unwrap_or_else(|| {
@@ -593,7 +635,8 @@ fn finish_retry<R: ElevateRunner>(
             Err(
                 ElevatedError::Busy
                 | ElevatedError::ConfirmationRequired
-                | ElevatedError::RunInProgress,
+                | ElevatedError::RunInProgress
+                | ElevatedError::CrossAccountRefused { .. },
             ) => true,
             Err(_) => false,
         };
@@ -621,9 +664,48 @@ fn run_retry_sync<S: Scanned, R: ElevateRunner>(
         return Err(ElevatedError::ConfirmationRequired);
     };
     let (runner, cancel) = prepare_retry(scans, store, &request)?;
-    let outcome = runner.launch(&confirmation, &cancel);
+    let mut outcome = runner.launch(&confirmation, &cancel);
     finish_retry(store, &clean_run_id, &outcome);
+    if let Err(ElevatedError::CrossAccountRefused { message, .. }) = outcome {
+        let manual_commands = build_manual_commands(scans, store, &clean_run_id)?;
+        outcome = Err(ElevatedError::CrossAccountRefused {
+            message,
+            manual_commands: Some(manual_commands),
+        });
+    }
     outcome
+}
+
+fn build_manual_commands<S: Scanned, R: ElevateRunner>(
+    scans: &crate::clean::Scans<S>,
+    store: &ElevatedStore<R>,
+    clean_run_id: &str,
+) -> Result<ManualElevatedCommands, ElevatedError> {
+    if !cfg!(windows) && !cfg!(test) {
+        return Err(ElevatedError::Unsupported);
+    }
+    let mut guard = store.0.lock().map_err(|_| ElevatedError::WorkerFailed)?;
+    let (_held, preview) = inspect_active_preview(&mut guard, scans, clean_run_id)?;
+    let command = if preview.expired {
+        String::new()
+    } else {
+        preview.manual_powershell_command
+    };
+    Ok(ManualElevatedCommands {
+        clean_run_id: clean_run_id.to_owned(),
+        command,
+        directory_omitted_count: preview.directory_omitted_count,
+        remaining_secs: preview.remaining_secs,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn manual_elevated_commands(
+    scans: State<'_, SealedScans>,
+    elevated: State<'_, SealedElevated>,
+    clean_run_id: String,
+) -> Result<ManualElevatedCommands, ElevatedError> {
+    build_manual_commands(scans.inner(), elevated.inner(), &clean_run_id)
 }
 
 #[tauri::command]

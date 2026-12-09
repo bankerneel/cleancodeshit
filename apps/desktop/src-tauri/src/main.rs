@@ -320,6 +320,7 @@ fn main() -> ExitCode {
             clean::clean,
             clean::cancel_clean,
             elevated::retry_elevated,
+            elevated::manual_elevated_commands,
             elevated::cancel_elevated,
             mark_linux_gate_phase,
             finish_linux_gate,

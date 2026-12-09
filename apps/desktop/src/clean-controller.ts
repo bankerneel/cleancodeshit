@@ -2,12 +2,13 @@
 // tests can use a fake that never deletes anything.
 import type { RunEvent } from "./events.ts";
 import {
-  applyElevatedFailure, applyElevatedReport, cancelElevatedConfirm, elevatedConfirmReady,
-  elevatedNeedsDangerWord, expireElevatedPreview, initialElevatedState, markElevatedCancelling,
-  mergeElevatedIntoResult, openElevatedConfirm, startElevatedRetry, typeElevatedConsent,
+  applyElevatedFailure, applyElevatedReport, applyManualCommands, cancelElevatedConfirm,
+  elevatedConfirmReady, elevatedErrorFrom, elevatedNeedsDangerWord, expireElevatedPreview,
+  initialElevatedState, markElevatedCancelling, mergeElevatedIntoResult, openElevatedConfirm,
+  startElevatedRetry, typeElevatedConsent,
 } from "./clean-elevated.ts";
 import type {
-  ElevatedRetryState, RetryElevatedReport, RetryElevatedRequest,
+  ElevatedRetryState, ManualElevatedCommands, RetryElevatedReport, RetryElevatedRequest,
 } from "./clean-elevated.ts";
 import {
   consentFor, consentReady, failureFrom, idle, reduce, staleFailure,
@@ -22,17 +23,22 @@ export interface CleanApi {
   cancel(runId: string): Promise<void>;
   retryElevated?(request: RetryElevatedRequest): Promise<RetryElevatedReport>;
   cancelElevated?(cleanRunId: string): Promise<void>;
+  manualElevatedCommands?(cleanRunId: string): Promise<ManualElevatedCommands>;
 }
 
 export interface CleanEnv {
   runId(): string;
   now(): number;
+  setTimer?(callback: () => void, delayMs: number): unknown;
+  clearTimer?(handle: unknown): void;
 }
 
 export class CleanController {
   private state: FlowState = idle;
   private scanId = "";
   private expiresAt: number | null = null;
+  private elevatedExpiresAt: number | null = null;
+  private expiryTimer: unknown = null;
   private cancelRetried = false;
 
   private readonly api: CleanApi;
@@ -70,10 +76,71 @@ export class CleanController {
     if (this.state !== previous) this.onChange(this.state, previous);
   }
 
+  private clearExpiryTimer(): void {
+    if (this.expiryTimer === null) return;
+    if (this.env.clearTimer) {
+      this.env.clearTimer(this.expiryTimer);
+    } else {
+      clearTimeout(this.expiryTimer as ReturnType<typeof setTimeout>);
+    }
+    this.expiryTimer = null;
+  }
+
+  private computeElevatedDeadline(elevated: ElevatedRetryState | null | undefined): number | null {
+    const preview = elevated?.preview;
+    if (!preview || preview.expired) return null;
+    const now = this.env.now();
+    const fromPreview = preview.remaining_secs !== undefined
+      ? now + Math.max(0, preview.remaining_secs) * 1000
+      : Number.POSITIVE_INFINITY;
+    if (this.expiresAt !== null) {
+      return Math.min(this.expiresAt, fromPreview);
+    }
+    return Number.isFinite(fromPreview) ? fromPreview : null;
+  }
+
+  private isElevatedExpired(now: number): boolean {
+    if (this.expiresAt !== null && now >= this.expiresAt) return true;
+    return this.elevatedExpiresAt !== null && now >= this.elevatedExpiresAt;
+  }
+
+  private armExpiryTimer(): void {
+    this.clearExpiryTimer();
+    const state = this.state;
+    if (state.phase !== "result" || !state.elevated?.preview || state.elevated.preview.expired) {
+      return;
+    }
+    if (this.elevatedExpiresAt === null) return;
+    const delay = this.elevatedExpiresAt - this.env.now();
+    if (delay <= 0) {
+      this.expireOpenResult();
+      return;
+    }
+    const fire = () => {
+      this.expiryTimer = null;
+      this.expireOpenResult();
+    };
+    this.expiryTimer = this.env.setTimer
+      ? this.env.setTimer(fire, delay)
+      : setTimeout(fire, delay);
+  }
+
+  private expireOpenResult(): void {
+    this.clearExpiryTimer();
+    const state = this.state;
+    if (state.phase !== "result" || !state.elevated) return;
+    const next = expireElevatedPreview(state.elevated);
+    if (next !== state.elevated) {
+      this.dispatch({ type: "elevated", elevated: next });
+    }
+  }
+
   // `expiresAt` is a wall-clock time from the plan. The backend enforces the
   // same limit, so this only saves a round trip.
   open(scanId: string, candidates: readonly CleanCandidate[], expiresAt: number | null): void {
     if (this.state.phase === "running" || candidates.length === 0) return;
+    this.clearExpiryTimer();
+    this.elevatedExpiresAt = null;
     this.scanId = scanId;
     this.expiresAt = expiresAt;
     this.dispatch({ type: "open", candidates });
@@ -112,7 +179,10 @@ export class CleanController {
         }
         this.dispatch({ type: "events", events });
       });
-      this.dispatch({ type: "finished", report, elevated: initialElevatedState(report.elevated ?? null) });
+      const elevated = initialElevatedState(report.elevated ?? null);
+      this.elevatedExpiresAt = this.computeElevatedDeadline(elevated);
+      this.dispatch({ type: "finished", report, elevated });
+      this.armExpiryTimer();
     } catch (error) {
       this.dispatch({ type: "failed", failure: failureFrom(error) });
     }
@@ -159,7 +229,8 @@ export class CleanController {
       });
       return;
     }
-    if (this.expiresAt !== null && this.env.now() >= this.expiresAt) {
+    if (this.isElevatedExpired(this.env.now())) {
+      this.clearExpiryTimer();
       this.dispatch({
         type: "elevated",
         elevated: applyElevatedFailure(expireElevatedPreview(state.elevated), { kind: "expired" }),
@@ -187,10 +258,68 @@ export class CleanController {
     } catch (error) {
       const current = this.state;
       if (current.phase !== "result" || !current.elevated) return;
+      const failed = applyElevatedFailure(current.elevated, error);
       this.dispatch({
         type: "elevated",
-        elevated: applyElevatedFailure(current.elevated, error),
+        elevated: failed,
       });
+      if (failed.failure?.kind === "cross_account_refused" && failed.failure.manual_commands) {
+        const manualExpiry = this.env.now() + Math.max(0, failed.failure.manual_commands.remaining_secs) * 1000;
+        this.elevatedExpiresAt = this.elevatedExpiresAt !== null
+          ? Math.min(this.elevatedExpiresAt, manualExpiry)
+          : manualExpiry;
+        this.armExpiryTimer();
+      }
+    }
+  }
+
+  async copyManualElevatedCommand(): Promise<string | null> {
+    const state = this.state;
+    if (state.phase !== "result" || !state.elevated?.preview) return null;
+    if (this.isElevatedExpired(this.env.now()) || state.elevated.preview.expired) {
+      this.expireOpenResult();
+      return null;
+    }
+    const cleanRunId = state.elevated.preview.clean_run_id;
+    const fetcher = this.api.manualElevatedCommands;
+    if (!fetcher) return null;
+    try {
+      const fresh = await fetcher(cleanRunId);
+      const current = this.state;
+      if (
+        current.phase !== "result"
+        || !current.elevated?.preview
+        || current.elevated.preview.clean_run_id !== cleanRunId
+      ) {
+        return null;
+      }
+      const freshExpiry = this.env.now() + Math.max(0, fresh.remaining_secs) * 1000;
+      this.elevatedExpiresAt = this.elevatedExpiresAt !== null
+        ? Math.min(this.elevatedExpiresAt, freshExpiry)
+        : freshExpiry;
+      if (this.isElevatedExpired(this.env.now())) {
+        this.expireOpenResult();
+        return null;
+      }
+      this.dispatch({
+        type: "elevated",
+        elevated: applyManualCommands(current.elevated, fresh),
+      });
+      this.armExpiryTimer();
+      return fresh.command || null;
+    } catch (error) {
+      const current = this.state;
+      if (current.phase !== "result" || !current.elevated) return null;
+      const failure = elevatedErrorFrom(error);
+      if (
+        failure.kind === "expired"
+        || failure.kind === "already_retired"
+        || failure.kind === "not_available"
+      ) {
+        this.expireOpenResult();
+        return null;
+      }
+      throw error;
     }
   }
 
@@ -208,6 +337,8 @@ export class CleanController {
   }
 
   close(): void {
+    this.clearExpiryTimer();
+    this.elevatedExpiresAt = null;
     this.dispatch({ type: "close" });
   }
 }
