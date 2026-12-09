@@ -306,7 +306,7 @@ function makeItem(id: string, mib: number, overrides: Partial<ReviewItemLike> = 
 test("review list: 20+ cleanable rows toggle by mouse, label and Space, blocked rows explain themselves", () => {
   const blockedReasons: [string, string, string][] = [
     ["blocked-safe-1", "safe", "entry filter pending; whole-root deletion is not verified for this item"],
-    ["blocked-safe-2", "safe", "npx cache location depends on npm config; enabled after the shared npm cache discovery lands"],
+    ["blocked-safe-2", "safe", "npx cleanup is not supported yet"],
     ["blocked-safe-3", "safe", "npm is not installed"],
     ["blocked-safe-4", "safe", "inventory only"],
     ["blocked-safe-5", "safe", "active application check pending"],

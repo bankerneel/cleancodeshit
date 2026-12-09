@@ -95,6 +95,11 @@ const WHOLE_ROOT_WINDOWS: &[&str] = &[
     "playwright",
 ];
 
+/// Why `npx` stays disabled on Linux and macOS: the scan cannot guarantee
+/// its derived root matches the cache a terminal npm run would use, so the
+/// item is unavailable there. Windows keeps its reviewed fixed default.
+pub(crate) const NPX_UNSUPPORTED_REASON: &str = "npx cleanup is not supported yet";
+
 /// Linux direct-deletion items whose catalog root is removed whole-root.
 const WHOLE_ROOT_LINUX: &[&str] = &[
     "bun",
@@ -310,10 +315,8 @@ pub(crate) fn skip_reason(
             if !must_close.is_empty() {
                 return Some("active application check pending");
             }
-            if matches!(platform, Platform::Linux | Platform::Macos) && id == "npx" {
-                return Some(
-                    "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
-                );
+            if id == "npx" && platform != Platform::Windows {
+                return Some(NPX_UNSUPPORTED_REASON);
             }
             if !whole_root_items(platform).contains(&id) {
                 return Some(
@@ -1051,18 +1054,19 @@ mod tests {
         );
         assert!(skip_reason(Platform::Linux, "xcode", ActionId::RemoveEntries, none).is_some());
         assert!(skip_reason(Platform::Linux, "cocoapods", ActionId::RemoveEntries, none).is_some());
-        for platform in [Platform::Linux, Platform::Macos] {
-            assert_eq!(
-                skip_reason(platform, "npx", ActionId::RemoveEntries, none),
-                Some(
-                    "npx cache location depends on npm config; enabled after the shared npm cache discovery lands"
-                )
-            );
-        }
+        // `npx` is whole-root on Windows only. On Linux and macOS it stays
+        // blocked with the static reason, whatever a scan might resolve.
         assert_eq!(
             skip_reason(Platform::Windows, "npx", ActionId::RemoveEntries, none),
             None
         );
+        for platform in [Platform::Linux, Platform::Macos] {
+            assert_eq!(
+                skip_reason(platform, "npx", ActionId::RemoveEntries, none),
+                Some(NPX_UNSUPPORTED_REASON),
+                "{platform}: npx"
+            );
+        }
     }
 
     #[test]

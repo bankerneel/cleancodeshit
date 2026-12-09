@@ -138,6 +138,13 @@ impl Backend {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
         }
+        // `npx` is not supported on Linux or macOS in this build: the scan
+        // cannot guarantee a derived `_npx` root matches the cache a
+        // terminal npm run would use, so the item is statically unavailable
+        // and no npm process is launched for it.
+        if candidate.info.id == "npx" {
+            return Probe::unavailable(crate::live::NPX_UNSUPPORTED_REASON);
+        }
         let paths = match paths(candidate, self.platform, configured) {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
@@ -306,9 +313,7 @@ fn paths(
         return Err("transcript filename filters pending");
     }
     if id == "npx" {
-        return Err(
-            "npx cache location depends on npm config; enabled after the shared npm cache discovery lands",
-        );
+        return Err(crate::live::NPX_UNSUPPORTED_REASON);
     }
     if matches!(
         id,

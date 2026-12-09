@@ -236,14 +236,13 @@ const SCOPES: &[Scope] = &[
         base: &[".npm", "_cacache"],
         shape: Shape::AtOrBelow,
     },
-    Scope {
-        item_id: "npx",
-        action: ActionId::RemoveEntries,
-        root: RootKey::NpmCache,
-        catalog_path: "_npx",
-        base: &[".npm", "_npx"],
-        shape: Shape::AtOrBelow,
-    },
+    // No `npx` scope, on purpose. On Linux and macOS `npx` is not cleanable
+    // in this build, because its real root depends on npm configuration the
+    // scan cannot reproduce exactly. If it is ever enabled, a scope here
+    // would approve only the default `~/.npm/_npx` and could seal or
+    // authorize entries for a root the scan did not measure. So `npx` stays
+    // out of elevated collection and authorization alike: no scope, no
+    // candidates, no consent, no elevated run.
 ];
 
 /// Names that no cleanup removes: `.git` and disk images.

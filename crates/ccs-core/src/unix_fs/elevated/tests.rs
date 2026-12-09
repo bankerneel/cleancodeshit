@@ -232,8 +232,6 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
         ),
         sample_entry("npm", &[".npm", "_cacache"], EntryKind::Directory),
         sample_entry("npm", &[".npm", "_cacache", "content"], EntryKind::File),
-        sample_entry("npx", &[".npm", "_npx"], EntryKind::Directory),
-        sample_entry("npx", &[".npm", "_npx", "hash"], EntryKind::Directory),
     ];
     for target in valid_targets {
         let manifest = sample_manifest(uid, home, vec![target]);
@@ -315,6 +313,10 @@ fn manifest_validation_enforces_bounds_scope_risk_and_order() {
             EntryKind::File,
         ),
         ("npm", &[".npm", "_cacache"], EntryKind::File),
+        // `npx` has no elevated scope at all (see SCOPES), so even a
+        // well-formed default-root entry is refused.
+        ("npx", &[".npm", "_npx"], EntryKind::Directory),
+        ("npx", &[".npm", "_npx", "hash"], EntryKind::Directory),
         ("npx", &[".npm", "_npx"], EntryKind::File),
         (
             "bun",
@@ -1183,8 +1185,11 @@ fn leaf_dir_replaced(hosted: &Hosted) {
 
 fn mount_point(hosted: &Hosted) {
     let home = UnixHome::open_current().unwrap();
-    let plain = SelectedEntry::describe(&home, "npx", &[".npm", "_npx", "plain.txt"]).unwrap();
-    let mount = hosted.home.join(".npm/_npx/mnt");
+    // The mount sits under the approved `bun` cache scope, so the request
+    // reaches the mount guard instead of being refused at scope validation.
+    let plain =
+        SelectedEntry::describe(&home, "bun", &[".bun", "install", "cache", "plain.txt"]).unwrap();
+    let mount = hosted.home.join(".bun/install/cache/mnt");
     let mounted = fs::metadata(&mount).unwrap();
     let mount_identity = FileIdentity {
         device: mounted.dev(),
@@ -1192,8 +1197,13 @@ fn mount_point(hosted: &Hosted) {
     };
     // The mount point itself, then a file that lives inside the mount.
     let mount_entry = SelectedEntry {
-        item_id: "npx".to_owned(),
-        components: vec![".npm".to_owned(), "_npx".to_owned(), "mnt".to_owned()],
+        item_id: "bun".to_owned(),
+        components: vec![
+            ".bun".to_owned(),
+            "install".to_owned(),
+            "cache".to_owned(),
+            "mnt".to_owned(),
+        ],
         parents: plain.parents.clone(),
         entry: EntryMetadata {
             identity: mount_identity,
@@ -1207,10 +1217,11 @@ fn mount_point(hosted: &Hosted) {
     let mut inside_parents = plain.parents.clone();
     inside_parents.push(mount_identity);
     let inside_entry = SelectedEntry {
-        item_id: "npx".to_owned(),
+        item_id: "bun".to_owned(),
         components: vec![
-            ".npm".to_owned(),
-            "_npx".to_owned(),
+            ".bun".to_owned(),
+            "install".to_owned(),
+            "cache".to_owned(),
             "mnt".to_owned(),
             "inside.txt".to_owned(),
         ],
@@ -1233,7 +1244,10 @@ fn mount_point(hosted: &Hosted) {
         assert_refused(launch_forged(hosted, &manifest_for(hosted, targets)));
     }
     // A refused request removes nothing, including its valid entries.
-    assert_eq!(read(&hosted.home.join(".npm/_npx/plain.txt")), PAYLOAD);
+    assert_eq!(
+        read(&hosted.home.join(".bun/install/cache/plain.txt")),
+        PAYLOAD
+    );
     assert_eq!(read(&mount.join("inside.txt")), PAYLOAD);
 }
 
