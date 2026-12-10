@@ -1270,12 +1270,11 @@ FunctionEnd
   ; loop guard is a bounded component counter compared with kernel IntCmp;
   ; remaining-path emptiness is tested with StrCmp. Loop state lives in
   ; named vars saved around each validation macro expansion.
-  ; Sentinel-terminated remainder: ~ marks the current component start, so
-  ; offsets stay literal (-2 for the separator char). All StrCpy operands
-  ; are literals.
-  StrCpy $CCSChainRest "~$CCSChainPath"
-  StrCpy $CCSChainRest $CCSChainRest 0 4
-  StrCpy $CCSChainRest "~$CCSChainRest"
+  ; Remainder after the drive prefix, walked one character at a time.
+  ; Every StrCpy maxlen/offset operand below is a literal, as makensis
+  ; requires. $CCSChainRest holds the not-yet-consumed remainder and
+  ; $CCSChainPrefix the validated prefix built so far.
+  StrCpy $CCSChainRest $CCSChainPath 0 3
   StrCpy $CCSChainIndex "0"
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
@@ -1283,16 +1282,24 @@ FunctionEnd
     StrCpy $CCSChainSaveRest $CCSChainRest
   .CCSChainFind:
     StrCpy $CCSChainChar $CCSChainRest 1 -2
-    StrCmp $CCSChainChar "~" .CCSChainLast
+    StrCmp $CCSChainChar "" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
-    ; Shift one char into the prefix accumulator and drop it from rest.
+    ; Append the char to the prefix and drop it from the remainder by
+    ; rebuilding the remainder char by char (literal offsets only).
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    StrCpy $CCSChainRest $CCSChainRest 0 2
-    StrCpy $CCSChainRest "~$CCSChainRest"
+    StrCpy $R2 $CCSChainRest 0 1
+    StrCpy $CCSChainRest ""
+    StrLen $R3 $R2
+    StrCpy $R4 "0"
+  .CCSChainShift:
+    IntCmp $R4 $R3 .CCSChainShiftDone
+    StrCpy $R5 $R2 1 $R4
+    StrCpy $CCSChainRest "$CCSChainRest$R5"
+    IntOp $R4 $R4 + 1
+    Goto .CCSChainShift
+  .CCSChainShiftDone:
     Goto .CCSChainFind
   .CCSChainFound:
-    StrCpy $CCSChainRest $CCSChainRest 0 2
-    StrCpy $CCSChainRest "~$CCSChainRest"
     Goto .CCSChainValidate
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
