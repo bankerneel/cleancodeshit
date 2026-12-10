@@ -254,7 +254,7 @@ export function cleanReasonText(input: CleanReasonInput): string {
       // One sentence on what to do next. The card title already says the
       // item needs administrator rights and the row shows its size, so
       // neither is repeated here.
-      return "Still on disk. Remove these files by hand, or sign in with administrator rights and scan again.";
+      return "Still on disk because another account owns these files, usually from an install that ran with administrator rights. Remove them by hand with administrator rights, then scan again.";
     case "skipped":
       return "Skipped. Nothing was removed from this item.";
     case "failed":

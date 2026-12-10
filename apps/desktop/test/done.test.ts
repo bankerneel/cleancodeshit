@@ -46,7 +46,7 @@ test("done totals reconcile: freed is selected minus held, skipped and failed", 
   assert.equal(summary.attention[0].sizeText, "776 MB");
   assert.deepEqual(summary.attention[0].paths, ["~/cargo/registry"]);
   assert.equal(summary.attention[0].pathsOmitted, 2);
-  assert.match(summary.attention[0].reasonText, /Remove these files by hand/);
+  assert.match(summary.attention[0].reasonText, /Remove them by hand with administrator rights/);
   assert.deepEqual(summary.allRows.map(item => item.statusText), [
     "Done", "Done", "Needs admin", "Skipped", "Failed",
   ]);
@@ -94,7 +94,7 @@ test("done attention reasons are plain and never carry backend detail", () => {
     dryRun: false,
   });
   assert.equal(summary.attention[0].sizeText, "at least 776 MB");
-  assert.match(summary.attention[0].reasonText, /Remove these files by hand/);
+  assert.match(summary.attention[0].reasonText, /Remove them by hand with administrator rights/);
   for (const item of summary.attention) {
     assert(!/pending|catalog|\$\{|_|\/\w+\//.test(item.reasonText), item.reasonText);
   }

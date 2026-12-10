@@ -1423,6 +1423,7 @@ export class Desktop {
         return line;
       }));
     }
+    setText(byId("ready-count"), `${plural(plan.rows.length, "item")}, ${formatDecimalSize(plan.totalBytes)}`);
     const button = byId<HTMLButtonElement>("ready-flush");
     if (this.countdown.active) {
       button.textContent = this.countdown.label;
