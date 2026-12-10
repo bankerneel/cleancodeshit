@@ -1293,13 +1293,39 @@ FunctionEnd
   ; Remainder after the drive prefix: drop the first three chars by
   ; consuming a scratch copy one literal-offset char at a time.
   StrCpy $CCSChainRest $CCSChainPath
-  ; Drop the first three chars (drive prefix) with three-operand copies.
-  StrCpy $R1 $CCSChainRest -1
-  StrCpy $CCSChainRest $R1
-  StrCpy $R1 $CCSChainRest -1
-  StrCpy $CCSChainRest $R1
-  StrCpy $R1 $CCSChainRest -1
-  StrCpy $CCSChainRest $R1
+  ; Drop the first three chars (drive prefix) by reversing twice and
+  ; consuming the reversed tail three chars at a time.
+  StrCpy $R0 ""
+  StrCpy $R1 $CCSChainRest
+  .CCSChainRev1:
+    StrCpy $R2 $R1 -1
+    StrCmp $R2 "" .CCSChainRev1Done
+    StrCpy $R0 "$R0$R2"
+    StrCpy $R1 $R1 -1
+    Goto .CCSChainRev1
+  .CCSChainRev1Done:
+    StrCpy $CCSChainRest $R0
+    StrCpy $R0 ""
+    StrCpy $R1 $CCSChainRest
+  .CCSChainDrop3:
+    StrCmp $R1 "" .CCSChainDrop3Done
+    StrCpy $R4 $R1 -1
+    StrCmp $R4 "" .CCSChainDrop3Done
+    StrCpy $R0 "$R0$R4"
+    StrCpy $R1 $R1 -1
+    Goto .CCSChainDrop3
+  .CCSChainDrop3Done:
+    StrCpy $CCSChainRest $R0
+    StrCpy $R0 ""
+    StrCpy $R1 $CCSChainRest
+  .CCSChainRev2:
+    StrCpy $R2 $R1 -1
+    StrCmp $R2 "" .CCSChainRev2Done
+    StrCpy $R0 "$R0$R2"
+    StrCpy $R1 $R1 -1
+    Goto .CCSChainRev2
+  .CCSChainRev2Done:
+    StrCpy $CCSChainRest $R0
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
     StrCpy $CCSChainSavePrefix $CCSChainPrefix
@@ -1309,12 +1335,14 @@ FunctionEnd
     StrCmp $CCSChainChar "" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    StrCpy $R1 $CCSChainRest -1
+    StrCpy $R1 $CCSChainRest
+    StrCpy $R1 $R1 -1
     StrCpy $CCSChainRest $R1
     Goto .CCSChainFind
   .CCSChainFound:
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
-    StrCpy $R1 $CCSChainRest -1
+    StrCpy $R1 $CCSChainRest
+    StrCpy $R1 $R1 -1
     StrCpy $CCSChainRest $R1
     Goto .CCSChainValidate
   .CCSChainLast:
