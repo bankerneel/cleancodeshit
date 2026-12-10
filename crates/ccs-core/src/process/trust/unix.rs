@@ -221,6 +221,18 @@ impl Walk {
     }
 }
 
+/// Holds a file open for reading for the length of a launch. Unix has no
+/// sharing mode to refuse a concurrent writer with, so this only keeps a
+/// read handle held; the Windows half refuses a launch when the file is
+/// already open for writing.
+pub(super) fn pin_file(path: &Path) -> Result<fs::File, String> {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    fs::File::open(path).map_err(|_| format!("{name} could not be opened to hold it unchanged"))
+}
+
 pub(super) fn check_directory(dir: &Path) -> Result<(), String> {
     let canonical =
         fs::canonicalize(dir).map_err(|_| "the folder cannot be inspected".to_owned())?;

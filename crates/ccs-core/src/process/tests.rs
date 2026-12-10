@@ -149,6 +149,7 @@ fn log_invocation(cfg: &HashMap<String, String>) {
         for key in [
             "PATH",
             "PATHEXT",
+            "NODE_PATH",
             "CCS_SAFE_KEEP",
             "CCS_BLOCKED_SECRET",
             "CARGO_HOME",
@@ -736,6 +737,42 @@ fn cancellation_kills_entire_process_tree() {
             "grandchild lock should be released after cancellation"
         );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_program_open_for_writing_by_another_program_is_refused() {
+    // The program file is held open with read-only sharing for the launch,
+    // after the access checks. A copy already open for writing cannot be
+    // held that way, so the launch is refused before anything runs.
+    let dir = temp_dir();
+    let exe = dir.path().join("tool.exe");
+    fs::copy(fake_binary(), &exe).unwrap();
+    let log = dir.path().join("never.log");
+    let _writer = fs::OpenOptions::new()
+        .write(true)
+        .open(&exe)
+        .expect("open the copied program for writing");
+    let spec = ProcessSpec {
+        executable: exe,
+        args: vec![],
+        env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
+        timeout: Duration::from_secs(5),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
+    };
+    let error = run(&spec, &CancellationToken::default()).unwrap_err();
+    assert!(
+        matches!(error, ProcessError::UntrustedExecutable(_)),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("open for writing by another program"),
+        "{error}"
+    );
+    assert!(!log.exists(), "the refused tool ran");
 }
 
 #[cfg(windows)]

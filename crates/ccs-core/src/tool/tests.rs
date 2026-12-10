@@ -1952,6 +1952,91 @@ fn e2e_windows_npx_uses_the_default_cache_and_requires_a_directory() {
     assert_eq!(fs::read(real.join("tool.js")).unwrap(), b"tool");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_running_tool_binary_cannot_be_replaced_while_it_runs() {
+    // The program file is held open with read-only sharing for the length
+    // of a launch (see `process::run`), so while the first, locked attempt
+    // is running the binary cannot be renamed away and replaced. The
+    // attempt that follows therefore still sees the binary the scan saw,
+    // and the run proceeds through the help check to the forced retry.
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache").join("uv");
+    fs::create_dir_all(&cache).unwrap();
+    let uv = setup.install_fake(
+        "uv",
+        &[
+            ("mode", "uv"),
+            ("uv_lock", "1"),
+            ("empty_dir", &cache.to_string_lossy()),
+        ],
+    );
+    let env = setup
+        .env()
+        .with_var("UV_CACHE_DIR", cache.as_os_str())
+        .with_var("CLEANCODESHIT_UV_LOCK_TIMEOUT", "2");
+    let target = resolve_tool_target(
+        ToolAction::UvCachePrune,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
+
+    // Try to replace the file once the first (locked) attempt is running,
+    // and report whether the rename went through.
+    let log = setup.log.clone();
+    let swap_dir = setup.dir.path().join("swap");
+    let replaced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapper = {
+        let uv = uv.clone();
+        let replaced = replaced.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if fs::read_to_string(&log).is_ok_and(|text| text.contains("ARGS=")) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fs::create_dir_all(&swap_dir).unwrap();
+            let replacement = swap_dir.join("uv-new");
+            let _ = fs::copy(&uv, &replacement);
+            if fs::rename(&uv, swap_dir.join("uv-old")).is_ok() {
+                let _ = fs::rename(&replacement, &uv);
+                replaced.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+    };
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![
+            measured(8192, 1),
+            measured(8192, 1),
+            measured(8192, 1),
+            measured(0, 0),
+        ]),
+    );
+    swapper.join().unwrap();
+    assert!(
+        !replaced.load(std::sync::atomic::Ordering::SeqCst),
+        "the running binary was replaced under the launch"
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    let logged = fs::read_to_string(&setup.log).unwrap();
+    let launches = logged.lines().filter(|l| l.starts_with("ARGS=")).count();
+    assert_eq!(
+        launches, 3,
+        "first attempt, help check and forced retry may run:\n{logged}"
+    );
+}
+
+// On Unix a running binary can still be renamed, so the identity recheck
+// before the next launch is what refuses it there.
+#[cfg(unix)]
 #[test]
 fn uv_binary_swapped_during_the_lock_wait_is_refused_before_help_and_force() {
     let setup = FakeToolSetup::new();
@@ -3015,41 +3100,27 @@ fn shim_parser_accepts_the_stock_npm_and_pnpm_forms() {
         sibling: true,
         fallback: true,
         target: target.to_owned(),
-        node_path: None,
-    };
-    let expected_node_path = |target: &str, node_path: &str| ShimLaunch {
-        sibling: true,
-        fallback: true,
-        target: target.to_owned(),
-        node_path: Some(node_path.to_owned()),
     };
     let npm_target = expected(r"node_modules\npm\bin\npm-cli.js");
     assert_eq!(parse_cmd_shim(MODERN_SHIM_TEXT), Ok(npm_target.clone()));
     assert_eq!(parse_cmd_shim(NPM6_CMD_SHIM), Ok(npm_target.clone()));
-    assert_eq!(parse_cmd_shim(MODERN_CURRENT_SHIM_TEXT), Ok(npm_target));
-    let pnpm_target = expected(r"..\node_modules\pnpm\bin\pnpm.cjs");
-    assert_eq!(parse_cmd_shim(PNPM_CMD_SHIM), Ok(pnpm_target));
     assert_eq!(
-        parse_cmd_shim(PNPM_NODE_PATH_CMD_SHIM),
-        Ok(expected_node_path(
-            r"..\node_modules\pnpm\bin\pnpm.cjs",
-            r"%~dp0\node_modules\pnpm\bin\node_modules;%~dp0\node_modules"
-        ))
+        parse_cmd_shim(MODERN_CURRENT_SHIM_TEXT),
+        Ok(npm_target.clone())
     );
+    let pnpm_target = expected(r"..\node_modules\pnpm\bin\pnpm.cjs");
+    assert_eq!(parse_cmd_shim(PNPM_CMD_SHIM), Ok(pnpm_target.clone()));
+    assert_eq!(parse_cmd_shim(PNPM_NODE_PATH_CMD_SHIM), Ok(pnpm_target));
     // The NODE_PATH forms of the npm generators carry one extra
-    // `@SET NODE_PATH=...` line right after `CALL :find_dp0`.
+    // `@SET NODE_PATH=...` line right after `CALL :find_dp0`. The parser
+    // accepts those stock forms and drops the configured value: the shim
+    // is never executed, so nothing it would set reaches the child.
     for text in [MODERN_SHIM_TEXT, MODERN_CURRENT_SHIM_TEXT] {
         let with_node_path = text.replace(
             "CALL :find_dp0\r\n",
             "CALL :find_dp0\r\n@SET NODE_PATH=%~dp0\\node_modules\\npm\\bin\\node_modules;%~dp0\\node_modules\r\n",
         );
-        assert_eq!(
-            parse_cmd_shim(&with_node_path),
-            Ok(expected_node_path(
-                r"node_modules\npm\bin\npm-cli.js",
-                r"%~dp0\node_modules\npm\bin\node_modules;%~dp0\node_modules"
-            ))
-        );
+        assert_eq!(parse_cmd_shim(&with_node_path), Ok(npm_target.clone()));
     }
     // The target script path is the one part that differs between the
     // stock shims for npm, npx and pnpm.
@@ -3176,34 +3247,157 @@ fn a_shim_with_a_drive_rooted_remainder_is_refused_in_a_trusted_bin_dir() {
 
 #[cfg(windows)]
 #[test]
-fn a_shim_whose_node_path_directory_is_untrusted_is_refused_and_names_it() {
+fn a_node_path_shim_runs_node_directly_and_the_child_gets_no_node_path() {
+    // The npm NODE_PATH form of the stock shim. Its configured NODE_PATH
+    // folders do not even exist here: they are never checked and never
+    // used, because the verified node is run directly with the script
+    // instead of running the shim through cmd.exe, and no NODE_PATH from
+    // the user's environment is passed to the child either.
     let setup = FakeToolSetup::new();
     setup.install_fake("node", &[]);
-    // The pnpm NODE_PATH form: its script is one folder above the shim
-    // folder, and its configured NODE_PATH entries are the two folders
-    // below the shim folder.
-    let script_dir = setup
-        .dir
-        .path()
-        .join("node_modules")
-        .join("pnpm")
-        .join("bin");
-    fs::create_dir_all(&script_dir).unwrap();
-    fs::write(script_dir.join("pnpm.cjs"), "// fake cli\n").unwrap();
-    let node_path_dir = setup
-        .bin
-        .join("node_modules")
-        .join("pnpm")
-        .join("bin")
-        .join("node_modules");
-    fs::create_dir_all(&node_path_dir).unwrap();
-    fs::write(setup.bin.join("pnpm.cmd"), PNPM_NODE_PATH_CMD_SHIM).unwrap();
+    let script = write_stock_npm_script(&setup);
+    let cache = setup.home.join(".npm").join("_cacache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("blob.bin"), vec![0x5Au8; 4096]).unwrap();
+    fs::write(
+        script.with_extension("cfg"),
+        format!("mode=npm\nempty_dir={}\n", cache.display()),
+    )
+    .unwrap();
+    let shim = MODERN_CMD_SHIM
+        .replace("SCRIPT", r"node_modules\npm\bin\npm-cli.js")
+        .replace(
+            "CALL :find_dp0\r\n",
+            "CALL :find_dp0\r\n@SET NODE_PATH=%~dp0\\node_modules\\npm\\bin\\node_modules;%~dp0\\node_modules\r\n",
+        );
+    fs::write(setup.bin.join("npm.cmd"), &shim).unwrap();
+    let canary = setup.home.join("canary-modules");
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&setup.bin]))
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str())
+        .with_var("NODE_PATH", canary.as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+    let spec = evidence(target, ToolAction::NpmCacheClean, ".npm/_cacache");
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(0, 0)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    let logged = fs::read_to_string(&setup.log).unwrap();
+    assert!(!logged.contains("ENV:NODE_PATH"), "{logged}");
+    assert!(!logged.contains("canary-modules"), "{logged}");
+}
+
+#[test]
+fn the_child_environment_never_carries_node_path() {
+    // At the environment-builder level, on every platform: a NODE_PATH in
+    // the user's environment is not passed to the child.
+    let setup = FakeToolSetup::new();
+    let canary = setup.home.join("canary-modules");
+    let env = setup.env().with_var("NODE_PATH", canary.as_os_str());
+    let search = SearchPath::new(&env, &[]);
+    let child_env = minimal_child_env(&env, None, false, &search);
+    assert!(
+        !child_env
+            .iter()
+            .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("NODE_PATH")),
+        "{child_env:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_batch_wrapper_for_any_other_tool_is_refused_with_a_reason() {
+    // Only npm and pnpm batch shims are supported, and only in their stock
+    // forms. A `.cmd` or `.bat` standing in for any other tool starts a
+    // program this check cannot name, whatever the wrapper contains.
+    for (action, base) in [
+        (ToolAction::UvCachePrune, "uv"),
+        (ToolAction::GoCacheClean, "go"),
+    ] {
+        let setup = FakeToolSetup::new();
+        fs::write(
+            setup.bin.join(format!("{base}.cmd")),
+            "@echo off\r\necho hi\r\n",
+        )
+        .unwrap();
+        let env = ToolEnv::for_test(setup.home.clone())
+            .with_var("PATH", path_of(&[&setup.bin]))
+            .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+        let target = resolve_tool_target(
+            action,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let reason = target.resolved_tool.unwrap_err();
+        assert!(
+            reason.contains(&format!(
+                "{base} is installed through a script wrapper this version cannot check"
+            )),
+            "{base}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn scoop_shim_parser_accepts_only_one_quoted_path_line() {
+    let win = r#""C:\apps\uv.exe""#;
+    assert_eq!(
+        parse_scoop_shim(format!("path = {win}\r\n").as_bytes()),
+        Ok(PathBuf::from(r"C:\apps\uv.exe"))
+    );
+    assert_eq!(
+        parse_scoop_shim(format!("  path={win}  ").as_bytes()),
+        Ok(PathBuf::from(r"C:\apps\uv.exe"))
+    );
+    // An args line, any other key, a duplicate path, an unquoted or
+    // relative path, trailing text, and non-UTF-8 bytes are all refused.
+    for bytes in [
+        format!("path = {win}\nargs = \"--force\"\n").into_bytes(),
+        format!("path = {win}\nenv = \"A=1\"\n").into_bytes(),
+        format!("path = {win}\npath = {win}\n").into_bytes(),
+        b"path = C:\\apps\\uv.exe\n".to_vec(),
+        b"path = \"apps\\uv.exe\"\n".to_vec(),
+        format!("path = {win} extra\n").into_bytes(),
+        vec![0xff, 0xfe, b'p'],
+        Vec::new(),
+    ] {
+        assert!(parse_scoop_shim(&bytes).is_err(), "{bytes:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_scoop_shim_is_checked_against_the_program_it_names() {
+    let setup = FakeToolSetup::new();
+    let apps = setup.dir.path().join("apps");
+    let target_prog = setup.install_fake_in(&apps, "uv", &[]);
+    setup.install_fake("uv", &[]);
+    let shim_file = setup.bin.join("uv.shim");
+    let write_shim = |text: &str| fs::write(&shim_file, text).unwrap();
+    // Scoop writes the plain drive path; the canonical temp path carries a
+    // `\\?\` prefix the strict parser does not accept, so strip it here.
+    let target_text = target_prog.to_string_lossy();
+    let target_plain = target_text.strip_prefix(r"\\?\").unwrap_or(&target_text);
+    let good = format!("path = \"{target_plain}\"\r\n");
+    write_shim(&good);
     let resolve = || {
         let env = ToolEnv::for_test(setup.home.clone())
             .with_var("PATH", path_of(&[&setup.bin]))
             .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
         resolve_tool_target(
-            ToolAction::PnpmStorePrune,
+            ToolAction::UvCachePrune,
             current_platform(),
             &env,
             &CancellationToken::default(),
@@ -3212,10 +3406,25 @@ fn a_shim_whose_node_path_directory_is_untrusted_is_refused_and_names_it() {
         .resolved_tool
     };
     assert!(resolve().is_ok(), "{:?}", resolve());
-    make_untrusted_dir(&node_path_dir);
+
+    write_shim(&format!("{good}args = \"cache prune\"\r\n"));
     let reason = resolve().unwrap_err();
-    assert!(reason.contains("NODE_PATH"), "{reason}");
-    assert!(reason.contains("node_modules"), "{reason}");
+    assert!(reason.contains("shim"), "{reason}");
+    assert!(reason.contains("arguments"), "{reason}");
+
+    write_shim(&format!("{good}env = \"A=1\"\r\n"));
+    let reason = resolve().unwrap_err();
+    assert!(reason.contains("shim"), "{reason}");
+
+    fs::write(&shim_file, [0xff_u8, 0x00, b'p']).unwrap();
+    let reason = resolve().unwrap_err();
+    assert!(reason.contains("shim"), "{reason}");
+
+    write_shim(&good);
+    assert!(resolve().is_ok(), "{:?}", resolve());
+    make_file_untrusted(&target_prog);
+    let reason = resolve().unwrap_err();
+    assert!(reason.contains("uv.exe"), "{reason}");
     assert!(reason.contains("refused"), "{reason}");
 }
 
@@ -3244,15 +3453,9 @@ fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_e
             "{name}"
         );
         assert!(accepted.sibling && accepted.fallback, "{name}");
-        if name.contains("node-path") {
-            assert_eq!(
-                accepted.node_path.as_deref(),
-                Some(r"%~dp0\node_modules\tool\bin\node_modules;%~dp0\node_modules"),
-                "{name}"
-            );
-        } else {
-            assert_eq!(accepted.node_path, None, "{name}");
-        }
+        // NODE_PATH fixtures parse to the same launch shape as the plain
+        // forms: the configured value is not kept, because the shim is
+        // never executed and its `NODE_PATH` lines never run.
 
         let normalized = text.replace("\r\n", "\n");
         let mut lines: Vec<&str> = normalized.split('\n').collect();

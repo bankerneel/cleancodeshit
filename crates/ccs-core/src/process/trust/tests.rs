@@ -417,12 +417,12 @@ mod linux_acl {
 #[cfg(windows)]
 mod windows_policy {
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use crate::process::tests::temp_dir;
 
-    use super::super::{check_ancestor_chain, check_directory, check_executable};
+    use super::super::{check_directory, check_executable};
 
     fn grant(path: &Path, sid: &str, rights: &str, inherit: &str) {
         let status = Command::new("icacls")
@@ -504,14 +504,16 @@ mod windows_policy {
     }
 
     #[test]
-    fn append_on_a_grandparent_does_not_refuse_a_program() {
-        // The shape of the volume root: on a folder above the one holding
-        // the program, adding a sub-folder alone (append) does not let
-        // another account replace what is below it. The walks below also
-        // pass through the volume root, whose own access list carries that
-        // append entry for Authenticated Users and an inherit-only modify
-        // entry, neither of which counts against the root. An ordinary
-        // per-user tool folder under such a grandparent stays trusted.
+    fn add_file_and_append_on_a_grandparent_do_not_refuse_a_program() {
+        // The shape of the volume root and of `ProgramData`: on a folder
+        // above the one holding the program, adding a file or a sub-folder
+        // does not let another account replace what is below it, so those
+        // rights alone do not refuse. The walks below also pass through the
+        // volume root, whose own access list carries an append entry for
+        // Authenticated Users and an inherit-only modify entry, neither of
+        // which counts against the root. An ordinary per-user tool folder
+        // under such a grandparent stays trusted, as does a `PATH` folder
+        // judged the same way.
         let root = temp_dir();
         let grandparent = root.path().join("grandparent");
         let bin = grandparent.join("parent").join("bin");
@@ -521,16 +523,97 @@ mod windows_policy {
         check_directory(&bin).unwrap();
         check_executable(&exe).unwrap();
 
-        grant(&grandparent, AUTHENTICATED_USERS, "(AD)", "");
+        grant(&grandparent, AUTHENTICATED_USERS, "(WD,AD)", "");
+        grant(&grandparent, USERS, "(WD,AD)", "");
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+    }
+
+    #[test]
+    fn add_file_on_the_folder_holding_the_program_is_refused() {
+        // The holding folder (and a folder kept on the child `PATH`) keeps
+        // the full change-rights rule: a new file made there can be found
+        // first by the next lookup, so add-file for another account refuses
+        // there even though the same right on a grandparent does not.
+        let dir = temp_dir();
+        let exe = dir.path().join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        check_directory(dir.path()).unwrap();
+        check_executable(&exe).unwrap();
+
+        grant(dir.path(), USERS, "(WD)", "");
+        let reason = check_executable(&exe).unwrap_err();
+        assert!(reason.contains("folder holding the program"), "{reason}");
+        assert!(reason.contains("can be changed by"), "{reason}");
+        let reason = check_directory(dir.path()).unwrap_err();
+        assert!(reason.contains("the folder can be changed by"), "{reason}");
+    }
+
+    /// A substituted drive letter removed again on drop.
+    struct SubstDrive(char);
+
+    impl SubstDrive {
+        fn create(target: &Path) -> Option<Self> {
+            for letter in ['X', 'Y', 'Z', 'W', 'V', 'U', 'T', 'S'] {
+                if Path::new(&format!("{letter}:\\")).exists() {
+                    continue;
+                }
+                let made = Command::new("subst")
+                    .arg(format!("{letter}:"))
+                    .arg(target)
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if made && Path::new(&format!("{letter}:\\")).exists() {
+                    return Some(Self(letter));
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for SubstDrive {
+        fn drop(&mut self) {
+            let _ = Command::new("subst")
+                .arg(format!("{}:", self.0))
+                .arg("/D")
+                .status();
+        }
+    }
+
+    #[test]
+    fn a_program_on_a_substituted_drive_is_refused() {
+        let root = temp_dir();
+        let bin = root.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
         check_directory(&bin).unwrap();
         check_executable(&exe).unwrap();
 
-        // An inherit-only modify entry does not count against the folder it
-        // sits on (the volume root carries one for Authenticated Users).
-        // Judged as a folder above a program, the grandparent stays trusted
-        // even with both entries on it.
-        grant(&grandparent, EVERYONE, "(M)", "(IO)(OI)(CI)");
-        check_ancestor_chain(&grandparent).unwrap();
+        // `subst` needs the plain target path, not the extended form a
+        // canonical temp path carries.
+        let target_text = root.path().to_string_lossy();
+        let target_plain = target_text
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&target_text)
+            .to_owned();
+        let Some(drive) = SubstDrive::create(Path::new(&target_plain)) else {
+            // No free drive letter on this runner; the refusal this test
+            // asserts cannot be set up here.
+            return;
+        };
+        let letter = drive.0;
+        let subst_exe = PathBuf::from(format!(r"{letter}:\bin\tool.exe"));
+        let subst_bin = PathBuf::from(format!(r"{letter}:\bin"));
+        let reason = check_executable(&subst_exe).unwrap_err();
+        assert!(reason.contains("network or substituted drive"), "{reason}");
+        assert!(reason.contains("does not run tools from"), "{reason}");
+        // A substituted folder is dropped from the child `PATH` the same
+        // way, through the folder check.
+        let reason = check_directory(&subst_bin).unwrap_err();
+        assert!(reason.contains("network or substituted drive"), "{reason}");
+        drop(drive);
+        assert!(!Path::new(&format!("{letter}:\\")).exists());
     }
 }
 

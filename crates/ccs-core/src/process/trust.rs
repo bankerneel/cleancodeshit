@@ -39,21 +39,27 @@
 //!   exception on their own.
 //!   Files with the setuid or setgid bit are refused on macOS and Linux, and
 //!   on Linux so are files with a `security.capability` extended attribute.
-//! - **Windows.** The file and its parent folder must be owned by the
-//!   invoking user, SYSTEM, Administrators or TrustedInstaller, and their
-//!   access lists must not grant write, append, delete, change-permission or
-//!   take-ownership rights to any other SID (Everyone, Users and
-//!   Authenticated Users included). Deny entries are ignored, which is
-//!   conservative. Every folder above the parent, up to the volume root, is
-//!   judged the same way for ownership, with no allow entry for write,
-//!   delete, delete-child, change-permission or take-ownership for another
-//!   principal: adding a sub-folder alone (append) does not count at those
-//!   levels, which is what lets the volume root pass with the access list it
-//!   normally carries, and an inherit-only entry does not count against the
-//!   folder it sits on. The same rule covers a folder kept on the child
-//!   `PATH`, every interpreter a shim or script starts, and the folders
-//!   above the private scratch base, judged before anything is created by
-//!   `check_ancestor_chain`.
+//! - **Windows.** The file, its parent folder and every folder kept on the
+//!   child `PATH` must be owned by the invoking user, SYSTEM,
+//!   Administrators or TrustedInstaller, and their access lists must not
+//!   grant write, append, delete, change-permission or take-ownership
+//!   rights to any other SID (Everyone, Users and Authenticated Users
+//!   included), trusted accounts aside. Deny entries are ignored, which is
+//!   conservative. Every folder above the parent (or above a `PATH`
+//!   folder), up to the volume root, is judged the same way for ownership,
+//!   but there only rights that can remove, rename or re-permission what
+//!   is below count: delete, delete-child, change-permission,
+//!   take-ownership and generic-all. Adding a file or a sub-folder to an
+//!   ancestor does not count, which is what lets the volume root and
+//!   `ProgramData` pass with the add rights they normally grant broad
+//!   principals, and an inherit-only entry does not count against the
+//!   folder it sits on. The scratch base uses the same split in
+//!   `check_ancestor_chain`: the deepest existing folder keeps the full
+//!   rule, folders above it count removal rights only. A program,
+//!   interpreter, script or shim target must also sit on a genuine local
+//!   volume, by the same volume test that pins a home: a substituted
+//!   drive, a mapped network drive or a UNC path is refused, and such a
+//!   folder is dropped from the child `PATH`.
 //!
 //! # Accepted residue
 //!
@@ -62,10 +68,14 @@
 //!   that are not in those files, so a group that looks private can have
 //!   another member. A terminal run is exposed to the same group.
 //!
-//! Checks work on paths, so a replacement between the check and the spawn is
-//! not excluded. The callers keep a file-identity comparison and call this
-//! again immediately before each spawn; the remaining window is documented in
-//! the design notes.
+//! After the checks pass, the program file and, where a launch has one,
+//! its interpreter, script or shim target are held open read-only (on
+//! Windows with read-only sharing) until the tool exits, so they cannot be
+//! opened for writing or replaced under the launch; a file already open
+//! for writing refuses the launch. Folder handles are not pinned that
+//! way. The callers also keep a file-identity comparison and call this
+//! again immediately before each spawn; the remaining window for folders
+//! is documented in the design notes.
 
 use std::path::Path;
 
@@ -135,10 +145,11 @@ pub(crate) fn check_private_directory(dir: &Path) -> Result<(), String> {
 }
 
 /// Checks an existing folder that will hold the private scratch base and every
-/// folder above it (Windows): no reparse point, and no write, delete,
-/// delete-child, change-permission or take-ownership right for a principal
-/// other than the user, SYSTEM, Administrators or a trusted account. Run it
-/// before anything is created, with a handle held on `dir`.
+/// folder above it (Windows): no reparse point, the full change-rights rule
+/// on the folder itself, and removal or re-permission rights only above it,
+/// for no principal other than the user, SYSTEM, Administrators or a
+/// trusted account. Run it before anything is created, with a handle held
+/// on `dir`.
 #[cfg(windows)]
 pub(crate) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
     imp::check_ancestor_chain(dir)
@@ -149,4 +160,12 @@ pub(crate) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
 /// at their call sites, so a folder above any of them is judged too.
 pub(crate) fn check_executable(path: &Path) -> Result<(), String> {
     imp::check_executable(path)
+}
+
+/// Opens a file that a launch will run and holds it for the length of the
+/// run. On Windows the handle carries read-only sharing, so another
+/// program cannot open the file for writing or delete it while the tool
+/// runs, and a file already open for writing refuses the launch.
+pub(crate) fn pin_file(path: &Path) -> Result<std::fs::File, String> {
+    imp::pin_file(path)
 }

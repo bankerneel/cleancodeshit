@@ -13,8 +13,10 @@
 //!   fresh, empty directory made under a verified private base (see
 //!   [`scratch`]) and removed afterwards through the handle that made it.
 //! - The executable must pass [`trust`] immediately before it is spawned: no
-//!   other account can write to it or to the folders above it, and it carries
-//!   no setuid, setgid or file-capability privilege.
+//!   other account can write to it or to the folder holding it, remove or
+//!   re-permission the folders above that one, and it carries no setuid,
+//!   setgid or file-capability privilege. On Windows it is then held open
+//!   with read-only sharing until the tool exits.
 //! - On Linux the child sets `PR_SET_NO_NEW_PRIVS` before `exec`, so nothing it
 //!   starts can gain privilege either.
 //! - The tool runs in its own process group (Unix) or a Job Object (Windows)
@@ -160,6 +162,11 @@ pub(crate) fn run(
     ensure_standard_user()?;
     validate_spec(spec)?;
     trust::check_executable(&spec.executable).map_err(ProcessError::UntrustedExecutable)?;
+    // Hold the program file open read-only (read-only sharing on Windows)
+    // until the tool exits, so it cannot be opened for writing or replaced
+    // under the launch. A file already open for writing refuses here.
+    let _program_pin =
+        trust::pin_file(&spec.executable).map_err(ProcessError::UntrustedExecutable)?;
     let workdir = PrivateDir::create(&spec.scratch).map_err(ProcessError::Spawn)?;
 
     #[cfg(windows)]

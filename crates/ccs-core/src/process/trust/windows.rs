@@ -63,18 +63,17 @@ const CHANGE_RIGHTS: u32 = FILE_WRITE_DATA
     | GENERIC_ALL
     | GENERIC_WRITE;
 
-/// Rights that let a principal replace, remove or re-permission a folder on
-/// the way to something else: write (add a file), delete, delete a child,
-/// change the access list, take ownership. Adding a sub-folder alone is not
-/// one: the root of a volume lets Authenticated Users do that, and it cannot
-/// replace a folder that already exists.
-const ANCESTOR_RIGHTS: u32 = FILE_WRITE_DATA
-    | FILE_DELETE_CHILD
-    | DELETE
-    | WRITE_DAC
-    | WRITE_OWNER
-    | GENERIC_ALL
-    | GENERIC_WRITE;
+/// Rights that let a principal remove, rename or re-permission a folder on
+/// the way to something else: delete, delete a child, change the access
+/// list, take ownership, and generic all (which maps to all of those).
+/// Adding a file or a sub-folder to such a folder cannot replace what is
+/// already below it, and some folders every machine carries grant exactly
+/// that to broad principals (Users may add files under the volume root and
+/// under `ProgramData`), so write, append and generic write do not count
+/// above the folder holding the program. Generic write maps only to
+/// write, append, extended attributes and attributes, none of which
+/// removes or re-permissions anything, so it does not count here either.
+const ANCESTOR_RIGHTS: u32 = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
 
 const TRUSTED_INSTALLER_SID: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
@@ -653,10 +652,12 @@ fn folders_above(folder: &Path) -> impl Iterator<Item = &Path> {
 /// [`ANCESTOR_RIGHTS`], under the same allowed principals and owner rule as
 /// the object itself: the user, SYSTEM, Administrators, TrustedInstaller,
 /// and the accounts listed in `CLEANCODESHIT_TRUSTED_ACCOUNTS` count, and
-/// every level must be owned by one of those. Adding a sub-folder alone
-/// (append) does not count at these levels, which is what lets the volume
-/// root pass with its usual access list, and an inherit-only entry does not
-/// count against the folder it sits on (see `for_each_allow`).
+/// every level must be owned by one of those. Only rights that can remove,
+/// rename or re-permission what is below count at these levels: adding a
+/// file or a sub-folder to an ancestor does not, which is what lets the
+/// volume root and `ProgramData` pass with the add rights they normally
+/// grant broad principals. An inherit-only entry does not count against
+/// the folder it sits on (see `for_each_allow`).
 fn check_folders_above(allowed: &Allowed, folder: &Path, what: &str) -> Result<(), String> {
     for level in folders_above(folder) {
         check_object_with(allowed, level, what, ANCESTOR_RIGHTS)?;
@@ -695,11 +696,14 @@ pub(super) fn reject_reparse_points(path: &Path) -> Result<(), String> {
 
 /// Checks an existing folder that will hold the scratch base, and every
 /// folder above it up to the volume root: no link or junction at any level
-/// (judged on the path as written, before it is resolved), and no allow entry
-/// for write, delete, delete-child, change-permission or take-ownership to a
-/// principal other than the user, SYSTEM, Administrators, TrustedInstaller or a
-/// trusted account. Every level must be owned by one of those too. The caller
-/// holds a handle on the folder, so it cannot be replaced after this returns.
+/// (judged on the path as written, before it is resolved). The folder itself
+/// keeps the full change-rights rule, because a new file or folder made in
+/// it is what the run then holds and uses. Every folder above it counts
+/// only removal and re-permission rights (see [`ANCESTOR_RIGHTS`]). At every
+/// level the owner must be the user, SYSTEM, Administrators,
+/// TrustedInstaller or a trusted account, and no other principal may hold
+/// the rights that count there. The caller holds a handle on the folder, so
+/// it cannot be replaced after this returns.
 pub(super) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
     reject_reparse_points(dir).map_err(|reason| format!("a folder above the home: {reason}"))?;
     let allowed = Allowed::current()?;
@@ -707,13 +711,28 @@ pub(super) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
         &allowed,
         dir,
         "folder above the scratch base",
-        ANCESTOR_RIGHTS,
+        CHANGE_RIGHTS,
     )?;
     check_folders_above(&allowed, dir, "folder above the scratch base")
 }
 
+/// Refuses a path that is not on a genuine local volume (a substituted
+/// drive, a mapped network drive or a UNC path), by the same volume test
+/// the filesystem adapter pins a home with. Tools are run only from local
+/// volumes.
+fn check_local_volume(path: &Path, what: &str) -> Result<(), String> {
+    if crate::windows_fs::on_local_volume(path) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the {what} is not on a local volume: it is on a network or substituted drive, which this version does not run tools from"
+        ))
+    }
+}
+
 pub(super) fn check_directory(dir: &Path) -> Result<(), String> {
     reject_reparse_points(dir).map_err(|reason| format!("the folder: {reason}"))?;
+    check_local_volume(dir, "folder")?;
     let allowed = Allowed::current()?;
     check_object_with(&allowed, dir, "folder", CHANGE_RIGHTS)?;
     check_folders_above(&allowed, dir, "folder above the folder")
@@ -723,6 +742,7 @@ pub(super) fn check_executable(path: &Path) -> Result<(), String> {
     // The path as written, never a canonical form. In particular the
     // immediate parent must be a real folder, not a junction.
     reject_reparse_points(path).map_err(|reason| format!("the program: {reason}"))?;
+    check_local_volume(path, "program")?;
     let allowed = Allowed::current()?;
     check_object_with(&allowed, path, "program file", CHANGE_RIGHTS)?;
     if let Some(parent) = path.parent() {
@@ -735,6 +755,39 @@ pub(super) fn check_executable(path: &Path) -> Result<(), String> {
         check_folders_above(&allowed, parent, "folder above the program")?;
     }
     Ok(())
+}
+
+/// Opens a file for reading with read-only sharing and holds the handle:
+/// while it is held, no other process can open the file for writing or
+/// delete it. Used for the program file, an interpreter and any script a
+/// launch runs, after the access checks and until the tool exits. A
+/// sharing violation means another program already holds the file open for
+/// writing (or with write access), so the launch is refused.
+pub(super) fn pin_file(path: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    // SAFETY of the share mode is a policy choice, not a memory one: read
+    // access with FILE_SHARE_READ allows other readers and refuses writers
+    // and deleters while the handle lives.
+    match fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+    {
+        Ok(file) => Ok(file),
+        Err(error) if error.raw_os_error() == Some(32) => {
+            // ERROR_SHARING_VIOLATION: another open handle conflicts with
+            // holding this file read-only.
+            Err(format!("{name} is open for writing by another program"))
+        }
+        Err(_) => Err(format!("{name} could not be opened to hold it unchanged")),
+    }
 }
 
 /// The strict check for the private scratch folders the runner makes for
@@ -780,26 +833,30 @@ mod tests {
     };
 
     #[test]
-    fn ancestor_rights_cover_replacement_but_not_append_alone() {
-        // Replacing, removing or re-permitting a folder on the way to a
-        // program counts at every level above the folder holding it.
+    fn ancestor_rights_cover_removal_but_not_adding() {
+        // Removing or re-permitting a folder on the way to a program counts
+        // at every level above the folder holding it. Generic all maps to
+        // all of those rights, so it counts too.
         for rights in [
-            FILE_WRITE_DATA,
             FILE_DELETE_CHILD,
             DELETE,
             WRITE_DAC,
             WRITE_OWNER,
             GENERIC_ALL,
-            GENERIC_WRITE,
         ] {
             assert_ne!(ANCESTOR_RIGHTS & rights, 0, "{rights:#x}");
         }
-        // Adding a sub-folder alone does not count above the holder: the
-        // volume root lets Authenticated Users do that by default. It still
-        // counts on the program file and the folder holding it, through
-        // CHANGE_RIGHTS.
-        assert_eq!(ANCESTOR_RIGHTS & FILE_APPEND_DATA, 0);
-        assert_ne!(CHANGE_RIGHTS & FILE_APPEND_DATA, 0);
+        // Adding a file or a sub-folder to an ancestor does not count: it
+        // cannot replace what is below it, and folders such as the volume
+        // root and `ProgramData` grant it to broad principals by default.
+        // Generic write maps only to adding and attributes, so it does not
+        // count above the holder either. All three still count on the
+        // program file and the folder holding it, through CHANGE_RIGHTS,
+        // because a new file there can be found first.
+        for rights in [FILE_WRITE_DATA, FILE_APPEND_DATA, GENERIC_WRITE] {
+            assert_eq!(ANCESTOR_RIGHTS & rights, 0, "{rights:#x}");
+            assert_ne!(CHANGE_RIGHTS & rights, 0, "{rights:#x}");
+        }
         assert_eq!(CHANGE_RIGHTS | ANCESTOR_RIGHTS, CHANGE_RIGHTS);
     }
 
