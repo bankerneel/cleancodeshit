@@ -135,7 +135,7 @@ jobs:
         run: |
           set -eu
           if [ "$RUNNER_OS" = Linux ]; then export APPIMAGE_EXTRACT_AND_RUN=1; fi
-          npm run tauri -- build --ci --verbose --target "$CCS_TARGET" --bundles "$CCS_BUNDLES" -- --locked
+          npm run tauri -- build --ci --target "$CCS_TARGET" --bundles "$CCS_BUNDLES" -- --locked
       - name: Verify macOS signature and target architecture
         if: runner.os == 'macOS'
         shell: bash
