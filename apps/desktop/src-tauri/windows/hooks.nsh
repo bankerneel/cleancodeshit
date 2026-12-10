@@ -1291,7 +1291,9 @@ FunctionEnd
     !insertmacro CCS_CLOSE_HANDLE $R1
     Goto .CCSChainRestore
   .CCSChainRootCheck:
-    GetTempFileName $CCSChainPrefix $R0
+    ; The drive root alone ("C:") is not an openable path; validate "C:\\"
+    ; built from the first three characters of the full path.
+    StrCpy $CCSChainPrefix $CCSChainPath 3
     !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
     !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}" Ace12)
     !insertmacro CCS_CLOSE_HANDLE $R1
