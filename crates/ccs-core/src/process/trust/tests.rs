@@ -417,12 +417,12 @@ mod linux_acl {
 #[cfg(windows)]
 mod windows_policy {
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use crate::process::tests::temp_dir;
 
-    use super::super::{check_directory, check_executable};
+    use super::super::{check_directory, check_executable, check_executable_pinned};
 
     fn grant(path: &Path, sid: &str, rights: &str, inherit: &str) {
         let status = Command::new("icacls")
@@ -501,6 +501,172 @@ mod windows_policy {
         grant(&exe2, EVERYONE, "(WDAC)", "");
         assert!(check_executable(&exe2).is_err());
         drop(exe);
+    }
+
+    #[test]
+    fn add_file_and_append_on_a_grandparent_do_not_refuse_a_program() {
+        // The shape of the volume root and of `ProgramData`: on a folder
+        // above the one holding the program, adding a file or a sub-folder
+        // does not let another account replace what is below it, so those
+        // rights alone do not refuse. The walks below also pass through the
+        // volume root, whose own access list carries an append entry for
+        // Authenticated Users and an inherit-only modify entry, neither of
+        // which counts against the root. An ordinary per-user tool folder
+        // under such a grandparent stays trusted, as does a `PATH` folder
+        // judged the same way.
+        let root = temp_dir();
+        let grandparent = root.path().join("grandparent");
+        let bin = grandparent.join("parent").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+
+        grant(&grandparent, AUTHENTICATED_USERS, "(WD,AD)", "");
+        grant(&grandparent, USERS, "(WD,AD)", "");
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+    }
+
+    #[test]
+    fn add_file_on_the_folder_holding_the_program_is_refused() {
+        // The holding folder (and a folder kept on the child `PATH`) keeps
+        // the full change-rights rule: a new file made there can be found
+        // first by the next lookup, so add-file for another account refuses
+        // there even though the same right on a grandparent does not.
+        let dir = temp_dir();
+        let exe = dir.path().join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        check_directory(dir.path()).unwrap();
+        check_executable(&exe).unwrap();
+
+        grant(dir.path(), USERS, "(WD)", "");
+        let reason = check_executable(&exe).unwrap_err();
+        assert!(reason.contains("folder holding the program"), "{reason}");
+        assert!(reason.contains("can be changed by"), "{reason}");
+        let reason = check_directory(dir.path()).unwrap_err();
+        assert!(reason.contains("the folder can be changed by"), "{reason}");
+    }
+
+    /// Serializes the substituted-drive fixtures: drive letters are
+    /// session-wide, so two parallel tests must not claim letters at once.
+    static SUBST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A substituted drive letter removed again on drop.
+    struct SubstDrive(char);
+
+    impl SubstDrive {
+        fn create(target: &Path) -> Option<Self> {
+            for letter in ['X', 'Y', 'Z', 'W', 'V', 'U', 'T', 'S'] {
+                if Path::new(&format!("{letter}:\\")).exists() {
+                    continue;
+                }
+                let made = Command::new("subst")
+                    .arg(format!("{letter}:"))
+                    .arg(target)
+                    .status()
+                    .is_ok_and(|status| status.success());
+                if made && Path::new(&format!("{letter}:\\")).exists() {
+                    return Some(Self(letter));
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for SubstDrive {
+        fn drop(&mut self) {
+            let _ = Command::new("subst")
+                .arg(format!("{}:", self.0))
+                .arg("/D")
+                .status();
+        }
+    }
+
+    #[test]
+    fn a_program_on_a_substituted_drive_is_refused() {
+        let _subst_guard = SUBST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let root = temp_dir();
+        let bin = root.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+
+        // `subst` needs the plain target path, not the extended form a
+        // canonical temp path carries.
+        let target_text = root.path().to_string_lossy();
+        let target_plain = target_text
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&target_text)
+            .to_owned();
+        let Some(drive) = SubstDrive::create(Path::new(&target_plain)) else {
+            // No free drive letter on this runner; the refusal this test
+            // asserts cannot be set up here.
+            return;
+        };
+        let letter = drive.0;
+        let subst_exe = PathBuf::from(format!(r"{letter}:\bin\tool.exe"));
+        let subst_bin = PathBuf::from(format!(r"{letter}:\bin"));
+        let reason = check_executable(&subst_exe).unwrap_err();
+        assert!(reason.contains("network or substituted drive"), "{reason}");
+        assert!(reason.contains("does not run tools from"), "{reason}");
+        // A substituted folder is dropped from the child `PATH` the same
+        // way, through the folder check.
+        let reason = check_directory(&subst_bin).unwrap_err();
+        assert!(reason.contains("network or substituted drive"), "{reason}");
+        drop(drive);
+        assert!(!Path::new(&format!("{letter}:\\")).exists());
+    }
+
+    #[test]
+    fn a_substituted_alias_to_a_volume_root_is_refused() {
+        let _subst_guard = SUBST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        // Even a substitution pointing at a volume root itself is refused:
+        // the volume-root handle test alone would see that volume and
+        // pass, so the drive letter's device target is checked explicitly.
+        if !Path::new(r"C:\Windows\System32\icacls.exe").is_file() {
+            return;
+        }
+        let Some(drive) = SubstDrive::create(Path::new(r"C:\")) else {
+            return;
+        };
+        let letter = drive.0;
+        let aliased_exe = PathBuf::from(format!(r"{letter}:\Windows\System32\icacls.exe"));
+        let reason = check_executable(&aliased_exe).unwrap_err();
+        assert!(reason.contains("network or substituted drive"), "{reason}");
+        let aliased_dir = PathBuf::from(format!(r"{letter}:\Windows"));
+        let reason = check_directory(&aliased_dir).unwrap_err();
+        assert!(reason.contains("network or substituted drive"), "{reason}");
+        drop(drive);
+        assert!(!Path::new(&format!("{letter}:\\")).exists());
+    }
+
+    #[test]
+    fn the_pinned_handle_verdict_describes_the_pinned_file_not_the_path() {
+        // Pin a trusted file by handle (a plain open here, so the fixture
+        // can still rename it), then replace what the path names with an
+        // untrusted file. The path check now refuses, while the pinned
+        // check on the held handle still passes: its verdict came from
+        // the handle, not from a fresh lookup by path.
+        let dir = temp_dir();
+        let exe = dir.path().join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        check_executable(&exe).unwrap();
+        let pinned = fs::File::open(&exe).unwrap();
+
+        let aside = dir.path().join("tool-old.exe");
+        fs::rename(&exe, &aside).unwrap();
+        let fresh = dir.path().join("tool-new.exe");
+        fs::write(&fresh, b"MZ").unwrap();
+        grant(&fresh, USERS, "(M)", "");
+        fs::rename(&fresh, &exe).unwrap();
+
+        assert!(check_executable(&exe).is_err());
+        check_executable_pinned(&exe, &pinned).unwrap();
+        drop(pinned);
     }
 }
 
@@ -670,9 +836,20 @@ mod windows_trusted_accounts {
     /// Adds an allow entry for a raw SID with the Win32 security calls,
     /// because `icacls` refuses a SID that maps to no account and that is
     /// exactly the case under test (the unnamed account of a removed sandbox
-    /// user). The existing entries, inherited ones included, are kept.
-    #[allow(unsafe_code)]
+    /// user). The existing entries, inherited ones included, are kept. The
+    /// entry inherits to containers and objects below, as
+    /// [`grant_raw_sid`] does.
     fn grant_raw_sid(path: &Path, sid: &str, mask: u32) {
+        grant_raw_sid_with_inheritance(path, sid, mask, 3);
+    }
+
+    /// [`grant_raw_sid`] with chosen inheritance flags (`EXPLICIT_ACCESS_W`
+    /// `grfInheritance`: 1 object, 2 container, 8 inherit-only). Zero puts
+    /// the entry on `path` only, with nothing propagated to the folders
+    /// below it, which is how a test tells an entry on one folder apart
+    /// from the same entry materialized on every folder under it.
+    #[allow(unsafe_code)]
+    fn grant_raw_sid_with_inheritance(path: &Path, sid: &str, mask: u32, inheritance: u32) {
         use std::ffi::c_void;
         use std::os::windows::ffi::OsStrExt;
         use std::ptr::null_mut;
@@ -714,8 +891,7 @@ mod windows_trusted_accounts {
         let entry = EXPLICIT_ACCESS_W {
             grfAccessPermissions: mask,
             grfAccessMode: GRANT_ACCESS,
-            // Container and object inherit, so the entry covers files created below.
-            grfInheritance: 3,
+            grfInheritance: inheritance,
             Trustee: TRUSTEE_W {
                 pMultipleTrustee: null_mut(),
                 MultipleTrusteeOperation: 0,
@@ -931,6 +1107,50 @@ mod windows_trusted_accounts {
         let exe = dir.path().join("tool.exe");
         fs::write(&exe, b"MZ").unwrap();
         check_directory(dir.path()).unwrap();
+        check_executable(&exe).unwrap();
+        not_trusting();
+    }
+
+    #[test]
+    fn delete_child_on_a_grandparent_refuses_the_program_until_the_account_is_trusted() {
+        // FILE_DELETE_CHILD on a folder two levels above the program: with
+        // it another local account could delete the folder holding the
+        // program and put its own in its place. The folder holding the
+        // program and the program file carry no such entry, so the refusal
+        // has to come from the grandparent.
+        const DELETE_CHILD: u32 = 0x0000_0040;
+        let sandbox = local_sid(4243);
+        not_trusting();
+        let root = temp_dir();
+        let grandparent = root.path().join("grandparent");
+        let bin = grandparent.join("parent").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        // An ordinary per-user tool folder is trusted.
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+
+        // No inheritance flags: the entry sits on the grandparent only and
+        // is not propagated onto the folders or the file below it.
+        grant_raw_sid_with_inheritance(&grandparent, &sandbox, DELETE_CHILD, 0);
+
+        let reason = check_executable(&exe).unwrap_err();
+        assert!(reason.contains("folder above the program"), "{reason}");
+        assert!(reason.contains(&sandbox), "{reason}");
+        assert!(reason.contains("can be changed by"), "{reason}");
+        assert!(
+            reason.contains("CLEANCODESHIT_TRUSTED_ACCOUNTS"),
+            "{reason}"
+        );
+        // A folder kept for the child PATH is judged the same way.
+        let reason = check_directory(&bin).unwrap_err();
+        assert!(reason.contains("folder above the folder"), "{reason}");
+        assert!(reason.contains(&sandbox), "{reason}");
+
+        // Listing the account treats it like the user at every level.
+        trusting(&sandbox);
+        check_directory(&bin).unwrap();
         check_executable(&exe).unwrap();
         not_trusting();
     }

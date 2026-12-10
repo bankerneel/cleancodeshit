@@ -39,34 +39,47 @@
 //!   exception on their own.
 //!   Files with the setuid or setgid bit are refused on macOS and Linux, and
 //!   on Linux so are files with a `security.capability` extended attribute.
-//! - **Windows.** The file and its parent folder must be owned by the
-//!   invoking user, SYSTEM, Administrators or TrustedInstaller, and their
-//!   access lists must not grant write, append, delete, change-permission or
-//!   take-ownership rights to any other SID (Everyone, Users and
-//!   Authenticated Users included). Deny entries are ignored, which is
-//!   conservative. For a tool, folders higher up are not inspected, because
-//!   the root of a volume normally lets Authenticated Users create folders.
-//!   The folders above the private scratch base are judged separately, before
-//!   anything is created, by `check_ancestor_chain`: no reparse point, and no
-//!   write, delete, delete-child, change-permission or take-ownership right for
-//!   another principal (adding a sub-folder alone does not count).
+//! - **Windows.** The file, its parent folder and every folder kept on the
+//!   child `PATH` must be owned by the invoking user, SYSTEM,
+//!   Administrators or TrustedInstaller, and their access lists must not
+//!   grant write, append, delete, change-permission or take-ownership
+//!   rights to any other SID (Everyone, Users and Authenticated Users
+//!   included), trusted accounts aside. Deny entries are ignored, which is
+//!   conservative. Every folder above the parent (or above a `PATH`
+//!   folder), up to the volume root, is judged the same way for ownership,
+//!   but there only rights that can remove, rename or re-permission what
+//!   is below count: delete, delete-child, change-permission,
+//!   take-ownership and generic-all. Adding a file or a sub-folder to an
+//!   ancestor does not count, which is what lets the volume root and
+//!   `ProgramData` pass with the add rights they normally grant broad
+//!   principals, and an inherit-only entry does not count against the
+//!   folder it sits on. The scratch base uses the same split in
+//!   `check_ancestor_chain`: the deepest existing folder keeps the full
+//!   rule, folders above it count removal rights only. A program,
+//!   interpreter or script must also sit on a genuine local volume, by the
+//!   same volume test that pins a home, with substituted drives refused
+//!   explicitly by their device target even at a volume root: a mapped
+//!   network drive or a UNC path is refused too, and such a folder is
+//!   dropped from the child `PATH`.
 //!
 //! # Accepted residue
 //!
-//! - **Windows grandparent replacement.** An account that may delete or
-//!   replace a folder two or more levels above the tool (for example by
-//!   holding delete-child on a grandparent) can swap the whole subtree. Only
-//!   the file and its parent are inspected, as above. A user running the same
-//!   command in a terminal is exposed to the same replacement.
 //! - **NSS group exclusivity.** The private-group test reads local files.
 //!   Directory services behind NSS (LDAP, SSSD) can add members or records
 //!   that are not in those files, so a group that looks private can have
 //!   another member. A terminal run is exposed to the same group.
 //!
-//! Checks work on paths, so a replacement between the check and the spawn is
-//! not excluded. The callers keep a file-identity comparison and call this
-//! again immediately before each spawn; the remaining window is documented in
-//! the design notes.
+//! For every file a launch relies on (the program file, an interpreter,
+//! a script, the shim file itself), the pin comes first on Windows: the
+//! file is opened by path with read-only sharing, its owner and access
+//! verdict is read from that handle (`GetSecurityInfo` by handle) together
+//! with the reparse check on the handle, any shim text is parsed from the
+//! same handle, and the handles stay open until the tool exits before the
+//! launch proceeds by the same path. No path-based check of such a file
+//! runs after it is pinned. Folder handles are not pinned that way. The
+//! callers also keep a file-identity comparison and call this again
+//! immediately before each spawn; the remaining window for folders is
+//! documented in the design notes.
 
 use std::path::Path;
 
@@ -89,8 +102,8 @@ use unix as imp;
 #[cfg(windows)]
 use windows as imp;
 
-/// Checks a folder that may hold tools, for example a `PATH` entry. The error
-/// is a short reason without any path in it.
+/// Checks a folder that may hold tools, for example a `PATH` entry, and every
+/// folder above it. The error is a short reason without any path in it.
 pub(crate) fn check_directory(dir: &Path) -> Result<(), String> {
     imp::check_directory(dir)
 }
@@ -136,16 +149,44 @@ pub(crate) fn check_private_directory(dir: &Path) -> Result<(), String> {
 }
 
 /// Checks an existing folder that will hold the private scratch base and every
-/// folder above it (Windows): no reparse point, and no write, delete,
-/// delete-child, change-permission or take-ownership right for a principal
-/// other than the user, SYSTEM, Administrators or a trusted account. Run it
-/// before anything is created, with a handle held on `dir`.
+/// folder above it (Windows): no reparse point, the full change-rights rule
+/// on the folder itself, and removal or re-permission rights only above it,
+/// for no principal other than the user, SYSTEM, Administrators or a
+/// trusted account. Run it before anything is created, with a handle held
+/// on `dir`.
 #[cfg(windows)]
 pub(crate) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
     imp::check_ancestor_chain(dir)
 }
 
-/// Checks one executable file and the folder it lives in.
+/// Checks one executable file, the folder it lives in, and every folder
+/// above that one. Interpreter and shim targets go through this same check
+/// at their call sites, so a folder above any of them is judged too.
 pub(crate) fn check_executable(path: &Path) -> Result<(), String> {
     imp::check_executable(path)
+}
+
+/// Opens a file that a launch will run and holds it for the length of the
+/// run. On Windows the handle carries read-only sharing, so another
+/// program cannot open the file for writing or delete it while the tool
+/// runs, and a file already open for writing refuses the launch.
+pub(crate) fn pin_file(path: &Path) -> Result<std::fs::File, String> {
+    imp::pin_file(path)
+}
+
+/// The owner and access check for one pinned file, read from its handle
+/// (Windows): the verdict describes the pinned object, not whatever the
+/// path names by the time a path-based lookup would run.
+#[cfg(windows)]
+pub(crate) fn check_pinned_file(file: &std::fs::File, what: &str) -> Result<(), String> {
+    imp::check_pinned_file(file, what)
+}
+
+/// [`check_executable`] for a program file already pinned by handle
+/// (Windows): pin first, then this check, then launch by the same path
+/// while holding the handle. The folders above the file are still judged
+/// by path; only the file's own verdict comes from the handle.
+#[cfg(windows)]
+pub(crate) fn check_executable_pinned(path: &Path, file: &std::fs::File) -> Result<(), String> {
+    imp::check_executable_pinned(path, file)
 }

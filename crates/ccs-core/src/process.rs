@@ -13,8 +13,11 @@
 //!   fresh, empty directory made under a verified private base (see
 //!   [`scratch`]) and removed afterwards through the handle that made it.
 //! - The executable must pass [`trust`] immediately before it is spawned: no
-//!   other account can write to it or to the folders above it, and it carries
-//!   no setuid, setgid or file-capability privilege.
+//!   other account can write to it or to the folder holding it, remove or
+//!   re-permission the folders above that one, and it carries no setuid,
+//!   setgid or file-capability privilege. On Windows it is pinned first
+//!   (read-only sharing) and its verdict is read from that handle, then
+//!   held until the tool exits.
 //! - On Linux the child sets `PR_SET_NO_NEW_PRIVS` before `exec`, so nothing it
 //!   starts can gain privilege either.
 //! - The tool runs in its own process group (Unix) or a Job Object (Windows)
@@ -123,6 +126,12 @@ pub(crate) struct ProcessSpec {
     pub max_capture_bytes: usize,
     /// Where the child's private working directory is made.
     pub scratch: ScratchBase,
+    /// Files a launch relies on beyond the program file itself (an
+    /// interpreter, a script, the shim file), already pinned by handle
+    /// before their checks. They stay open until the child handle has
+    /// signalled exit, even past a stop deadline on Windows (see
+    /// `windows::run`).
+    pub pins: Vec<Arc<std::fs::File>>,
 }
 
 /// Returns `true` when `path` is a Windows `.cmd` or `.bat` batch shim.
@@ -159,15 +168,52 @@ pub(crate) fn run(
 ) -> Result<ProcessExit, ProcessError> {
     ensure_standard_user()?;
     validate_spec(spec)?;
-    trust::check_executable(&spec.executable).map_err(ProcessError::UntrustedExecutable)?;
+    // Pin first, then check: the program file is held open read-only
+    // (read-only sharing on Windows) before its verdict is read from the
+    // handle, and held until the tool exits, so it cannot be opened for
+    // writing or replaced under the launch. A file already open for
+    // writing refuses at the pin. The path handed to `Command` below is
+    // exactly the path that was pinned.
+    let (pinned_path, program_pin) =
+        pin_program_file(&spec.executable).map_err(ProcessError::UntrustedExecutable)?;
+    debug_assert_eq!(pinned_path, spec.executable);
+    let _program_pin = Arc::new(program_pin);
+    // The spec pins are held for the whole run on every platform (their
+    // retention past a stop deadline is Windows-only, in `windows::run`).
+    let held_pins = spec.pins.clone();
     let workdir = PrivateDir::create(&spec.scratch).map_err(ProcessError::Spawn)?;
 
     #[cfg(windows)]
-    let result = windows::run(spec, workdir.path(), cancel);
+    let result = {
+        let mut pins = held_pins;
+        pins.push(Arc::clone(&_program_pin));
+        windows::run(spec, workdir.path(), cancel, &pins)
+    };
+    #[cfg(not(windows))]
+    let _ = &held_pins;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let result = unix::run(spec, workdir.path(), cancel);
     drop(workdir);
     result
+}
+
+/// Pins the program file and checks it. On Windows the pin comes first
+/// and the file verdict is read from the pinned handle; on Unix there is
+/// no sharing mode to pin with (see `trust::pin_file`), so the path check
+/// runs and the read handle is held for the length of the run.
+fn pin_program_file(path: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    let pinned_path = path.to_path_buf();
+    #[cfg(windows)]
+    {
+        let file = trust::pin_file(path)?;
+        trust::check_executable_pinned(path, &file)?;
+        Ok((pinned_path, file))
+    }
+    #[cfg(not(windows))]
+    {
+        trust::check_executable(path)?;
+        Ok((pinned_path, trust::pin_file(path)?))
+    }
 }
 
 fn validate_spec(spec: &ProcessSpec) -> Result<(), ProcessError> {
@@ -196,6 +242,26 @@ fn validate_spec(spec: &ProcessSpec) -> Result<(), ProcessError> {
             ));
         }
         validate_batch_args(&spec.args)?;
+    }
+    // On Windows every launched program must end in `.exe`: the standard
+    // library's process spawning would otherwise append `.exe` and probe
+    // for it before launching a path without one, which could run a
+    // different file than the one pinned and checked here (a `node.com`
+    // launch could become a `node.com.exe` launch).
+    #[cfg(windows)]
+    if !spec
+        .executable
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        let tool = spec.executable.file_name().map_or_else(
+            || spec.executable.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        return Err(ProcessError::InvalidExecutable(format!(
+            "{tool} must be a .exe program"
+        )));
     }
     Ok(())
 }

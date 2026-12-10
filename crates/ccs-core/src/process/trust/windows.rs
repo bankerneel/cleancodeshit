@@ -16,7 +16,8 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     PolicyAccountDomainInformation,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW, GetSecurityInfo,
+    SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
@@ -63,18 +64,17 @@ const CHANGE_RIGHTS: u32 = FILE_WRITE_DATA
     | GENERIC_ALL
     | GENERIC_WRITE;
 
-/// Rights that let a principal replace, remove or re-permission a folder that
-/// holds the scratch base: write (add a file), delete, delete a child, change
-/// the access list, take ownership. Adding a sub-folder alone is not one: the
-/// root of a volume lets Authenticated Users do that, and it cannot replace a
-/// folder that already exists.
-const ANCESTOR_RIGHTS: u32 = FILE_WRITE_DATA
-    | FILE_DELETE_CHILD
-    | DELETE
-    | WRITE_DAC
-    | WRITE_OWNER
-    | GENERIC_ALL
-    | GENERIC_WRITE;
+/// Rights that let a principal remove, rename or re-permission a folder on
+/// the way to something else: delete, delete a child, change the access
+/// list, take ownership, and generic all (which maps to all of those).
+/// Adding a file or a sub-folder to such a folder cannot replace what is
+/// already below it, and some folders every machine carries grant exactly
+/// that to broad principals (Users may add files under the volume root and
+/// under `ProgramData`), so write, append and generic write do not count
+/// above the folder holding the program. Generic write maps only to
+/// write, append, extended attributes and attributes, none of which
+/// removes or re-permissions anything, so it does not count here either.
+const ANCESTOR_RIGHTS: u32 = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
 
 const TRUSTED_INSTALLER_SID: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
@@ -519,6 +519,37 @@ impl Descriptor {
         Ok(Self { block, owner, dacl })
     }
 
+    /// Reads the descriptor of the exact object `file` is a handle on, by
+    /// handle rather than by path, so the verdict describes the pinned
+    /// file even if the path is later repointed.
+    fn read_handle(file: &fs::File) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+
+        let mut owner: *mut c_void = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut block: *mut c_void = null_mut();
+        // SAFETY: `file` is a live handle owned by the caller for the whole
+        // check, the group and SACL outputs are not requested, and the
+        // owner, DACL and descriptor outputs are writable. On success they
+        // point into `block`, which Drop frees.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle().cast(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut block,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err("permissions cannot be read".to_owned());
+        }
+        Ok(Self { block, owner, dacl })
+    }
+
     /// Whether the access list is protected from inheritance.
     fn dacl_is_protected(&self) -> bool {
         let mut control = 0u16;
@@ -607,14 +638,36 @@ impl Drop for Descriptor {
 /// Fails when `path` is owned by, or grants change rights to, a principal
 /// outside the allowed set. The reasons name the principal and its SID and say
 /// whether it can be added to `CLEANCODESHIT_TRUSTED_ACCOUNTS`.
-fn check_object(path: &Path, what: &str) -> Result<(), String> {
-    check_object_rights(path, what, CHANGE_RIGHTS)
+fn check_object_with(
+    allowed: &Allowed,
+    path: &Path,
+    what: &str,
+    rights: u32,
+) -> Result<(), String> {
+    let descriptor = Descriptor::read(path).map_err(|reason| format!("the {what} {reason}"))?;
+    check_descriptor(allowed, &descriptor, what, rights)
 }
 
-/// [`check_object`] with the set of rights that count as change rights.
-fn check_object_rights(path: &Path, what: &str, rights: u32) -> Result<(), String> {
-    let allowed = Allowed::current()?;
-    let descriptor = Descriptor::read(path).map_err(|reason| format!("the {what} {reason}"))?;
+/// [`check_object_with`] for a file already pinned by handle: the verdict
+/// comes from `Descriptor::read_handle` on that handle, not from a fresh
+/// lookup by path.
+fn check_object_with_handle(
+    allowed: &Allowed,
+    file: &fs::File,
+    what: &str,
+    rights: u32,
+) -> Result<(), String> {
+    let descriptor =
+        Descriptor::read_handle(file).map_err(|reason| format!("the {what} {reason}"))?;
+    check_descriptor(allowed, &descriptor, what, rights)
+}
+
+fn check_descriptor(
+    allowed: &Allowed,
+    descriptor: &Descriptor,
+    what: &str,
+    rights: u32,
+) -> Result<(), String> {
     if descriptor.owner.is_null() || !allowed.contains(descriptor.owner) {
         let who = if descriptor.owner.is_null() {
             "no one".to_owned()
@@ -641,6 +694,30 @@ fn check_object_rights(path: &Path, what: &str, rights: u32) -> Result<(), Strin
         }
         Ok(())
     })
+}
+
+/// Every folder strictly above `folder`, up to and including the volume
+/// root. For `C:\a\b` this is `C:\a` and then `C:\`; for the root itself it
+/// is empty.
+fn folders_above(folder: &Path) -> impl Iterator<Item = &Path> {
+    folder.ancestors().skip(1)
+}
+
+/// Checks every folder above `folder` up to the volume root with
+/// [`ANCESTOR_RIGHTS`], under the same allowed principals and owner rule as
+/// the object itself: the user, SYSTEM, Administrators, TrustedInstaller,
+/// and the accounts listed in `CLEANCODESHIT_TRUSTED_ACCOUNTS` count, and
+/// every level must be owned by one of those. Only rights that can remove,
+/// rename or re-permission what is below count at these levels: adding a
+/// file or a sub-folder to an ancestor does not, which is what lets the
+/// volume root and `ProgramData` pass with the add rights they normally
+/// grant broad principals. An inherit-only entry does not count against
+/// the folder it sits on (see `for_each_allow`).
+fn check_folders_above(allowed: &Allowed, folder: &Path, what: &str) -> Result<(), String> {
+    for level in folders_above(folder) {
+        check_object_with(allowed, level, what, ANCESTOR_RIGHTS)?;
+    }
+    Ok(())
 }
 
 /// Refuses a path with a reparse point (a junction, a symbolic link, a mount
@@ -674,33 +751,154 @@ pub(super) fn reject_reparse_points(path: &Path) -> Result<(), String> {
 
 /// Checks an existing folder that will hold the scratch base, and every
 /// folder above it up to the volume root: no link or junction at any level
-/// (judged on the path as written, before it is resolved), and no allow entry
-/// for write, delete, delete-child, change-permission or take-ownership to a
-/// principal other than the user, SYSTEM, Administrators, TrustedInstaller or a
-/// trusted account. Every level must be owned by one of those too. The caller
-/// holds a handle on the folder, so it cannot be replaced after this returns.
+/// (judged on the path as written, before it is resolved). The folder itself
+/// keeps the full change-rights rule, because a new file or folder made in
+/// it is what the run then holds and uses. Every folder above it counts
+/// only removal and re-permission rights (see [`ANCESTOR_RIGHTS`]). At every
+/// level the owner must be the user, SYSTEM, Administrators,
+/// TrustedInstaller or a trusted account, and no other principal may hold
+/// the rights that count there. The caller holds a handle on the folder, so
+/// it cannot be replaced after this returns.
 pub(super) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
     reject_reparse_points(dir).map_err(|reason| format!("a folder above the home: {reason}"))?;
-    for level in dir.ancestors() {
-        check_object_rights(level, "folder above the scratch base", ANCESTOR_RIGHTS)?;
+    let allowed = Allowed::current()?;
+    check_object_with(
+        &allowed,
+        dir,
+        "folder above the scratch base",
+        CHANGE_RIGHTS,
+    )?;
+    check_folders_above(&allowed, dir, "folder above the scratch base")
+}
+
+/// Refuses a path that is not on a genuine local volume (a substituted
+/// drive, a mapped network drive or a UNC path), by the same volume test
+/// the filesystem adapter pins a home with. Tools are run only from local
+/// volumes.
+fn check_local_volume(path: &Path, what: &str) -> Result<(), String> {
+    if crate::windows_fs::on_local_volume(path) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the {what} is not on a local volume: it is on a network or substituted drive, which this version does not run tools from"
+        ))
     }
-    Ok(())
 }
 
 pub(super) fn check_directory(dir: &Path) -> Result<(), String> {
     reject_reparse_points(dir).map_err(|reason| format!("the folder: {reason}"))?;
-    check_object(dir, "folder")
+    check_local_volume(dir, "folder")?;
+    let allowed = Allowed::current()?;
+    check_object_with(&allowed, dir, "folder", CHANGE_RIGHTS)?;
+    check_folders_above(&allowed, dir, "folder above the folder")
 }
 
 pub(super) fn check_executable(path: &Path) -> Result<(), String> {
     // The path as written, never a canonical form. In particular the
     // immediate parent must be a real folder, not a junction.
     reject_reparse_points(path).map_err(|reason| format!("the program: {reason}"))?;
-    check_object(path, "program file")?;
+    check_local_volume(path, "program")?;
+    let allowed = Allowed::current()?;
+    check_object_with(&allowed, path, "program file", CHANGE_RIGHTS)?;
     if let Some(parent) = path.parent() {
-        check_object(parent, "folder holding the program")?;
+        check_object_with(
+            &allowed,
+            parent,
+            "folder holding the program",
+            CHANGE_RIGHTS,
+        )?;
+        check_folders_above(&allowed, parent, "folder above the program")?;
     }
     Ok(())
+}
+
+/// Opens a file for reading with read-only sharing and holds the handle:
+/// while it is held, no other process can open the file for writing or
+/// delete it. The handle is opened on the file itself
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`), so a link at `path` is pinned as the
+/// link and then refused by the handle reparse check, never followed.
+/// Used for the program file, an interpreter and any script a launch runs,
+/// before that file's owner and access checks (which then read the pinned
+/// handle) and until the tool exits. A sharing violation means another
+/// program already holds the file open for writing (or with write
+/// access), so the launch is refused.
+pub(super) fn pin_file(path: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    // SAFETY of the share mode is a policy choice, not a memory one: read
+    // access with FILE_SHARE_READ allows other readers and refuses writers
+    // and deleters while the handle lives.
+    match fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => Ok(file),
+        Err(error) if error.raw_os_error() == Some(32) => {
+            // ERROR_SHARING_VIOLATION: another open handle conflicts with
+            // holding this file read-only.
+            Err(format!("{name} is open for writing by another program"))
+        }
+        Err(_) => Err(format!("{name} could not be opened to hold it unchanged")),
+    }
+}
+
+/// Refuses a pinned file that is itself a link or junction, judged on the
+/// handle (opened with `FILE_FLAG_OPEN_REPARSE_POINT`, so the link itself
+/// is the object) rather than by a fresh lookup through the path.
+fn check_handle_not_reparse(file: &fs::File, what: &str) -> Result<(), String> {
+    let reparse = file
+        .metadata()
+        .map(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .map_err(|_| format!("the {what}: the path cannot be inspected"))?;
+    if reparse {
+        return Err(format!(
+            "the {what}: the path goes through a link or junction"
+        ));
+    }
+    Ok(())
+}
+
+/// The owner and access check for one pinned file, read from its handle:
+/// change rights for no principal outside the allowed set.
+pub(super) fn check_pinned_file(file: &fs::File, what: &str) -> Result<(), String> {
+    check_handle_not_reparse(file, what)?;
+    let allowed = Allowed::current()?;
+    check_object_with_handle(&allowed, file, what, CHANGE_RIGHTS)
+}
+
+/// [`check_executable`] for a program file already pinned by handle: the
+/// file's own reparse and access verdicts come from the handle, the
+/// folders above it (which are not pinned) are judged by path as before,
+/// and there is no separate path-based check of the file after the pin.
+/// The caller keeps `file` until the following launch exits and launches
+/// by the same `path`.
+pub(super) fn check_executable_pinned(path: &Path, file: &fs::File) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("the program: the path is not absolute".to_owned());
+    }
+    check_handle_not_reparse(file, "program")?;
+    let Some(parent) = path.parent() else {
+        return Err("the program: the path is not absolute".to_owned());
+    };
+    reject_reparse_points(parent).map_err(|reason| format!("the program: {reason}"))?;
+    check_local_volume(path, "program")?;
+    let allowed = Allowed::current()?;
+    check_object_with_handle(&allowed, file, "program file", CHANGE_RIGHTS)?;
+    check_object_with(
+        &allowed,
+        parent,
+        "folder holding the program",
+        CHANGE_RIGHTS,
+    )?;
+    check_folders_above(&allowed, parent, "folder above the program")
 }
 
 /// The strict check for the private scratch folders the runner makes for
@@ -734,4 +932,58 @@ pub(super) fn check_private_directory(dir: &Path) -> Result<(), String> {
             ))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        ANCESTOR_RIGHTS, CHANGE_RIGHTS, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD,
+        FILE_WRITE_DATA, GENERIC_ALL, GENERIC_WRITE, WRITE_DAC, WRITE_OWNER, folders_above,
+    };
+
+    #[test]
+    fn ancestor_rights_cover_removal_but_not_adding() {
+        // Removing or re-permitting a folder on the way to a program counts
+        // at every level above the folder holding it. Generic all maps to
+        // all of those rights, so it counts too.
+        for rights in [
+            FILE_DELETE_CHILD,
+            DELETE,
+            WRITE_DAC,
+            WRITE_OWNER,
+            GENERIC_ALL,
+        ] {
+            assert_ne!(ANCESTOR_RIGHTS & rights, 0, "{rights:#x}");
+        }
+        // Adding a file or a sub-folder to an ancestor does not count: it
+        // cannot replace what is below it, and folders such as the volume
+        // root and `ProgramData` grant it to broad principals by default.
+        // Generic write maps only to adding and attributes, so it does not
+        // count above the holder either. All three still count on the
+        // program file and the folder holding it, through CHANGE_RIGHTS,
+        // because a new file there can be found first.
+        for rights in [FILE_WRITE_DATA, FILE_APPEND_DATA, GENERIC_WRITE] {
+            assert_eq!(ANCESTOR_RIGHTS & rights, 0, "{rights:#x}");
+            assert_ne!(CHANGE_RIGHTS & rights, 0, "{rights:#x}");
+        }
+        assert_eq!(CHANGE_RIGHTS | ANCESTOR_RIGHTS, CHANGE_RIGHTS);
+    }
+
+    #[test]
+    fn folders_above_run_to_the_volume_root_and_skip_the_folder_itself() {
+        let collected: Vec<PathBuf> = folders_above(Path::new(r"C:\a\b\c"))
+            .map(Path::to_path_buf)
+            .collect();
+        assert_eq!(
+            collected,
+            vec![
+                PathBuf::from(r"C:\a\b"),
+                PathBuf::from(r"C:\a"),
+                PathBuf::from(r"C:\"),
+            ]
+        );
+        assert_eq!(folders_above(Path::new(r"C:\")).count(), 0);
+    }
 }

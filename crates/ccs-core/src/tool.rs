@@ -46,13 +46,20 @@
 //!   Corepack fetches and runs package manager versions the cleaner never
 //!   verified.
 //! - **Filtered `PATH`.** The child gets exactly the filtered `PATH` the
-//!   resolver searched, in the same order, so `env` shebang lookup and the
-//!   `cmd.exe` search see the folders the resolver saw. On Windows a `.cmd`
-//!   shim also prefers the `node.exe` next to it; without one, `node` must be
-//!   the first match on the filtered `PATH` and pass the policy, or the shim
-//!   is refused. On Unix a `#!` interpreter is resolved by the same first-match
-//!   rule and followed to the interpreter that will really execute, which gets
-//!   the setuid, setgid and capability checks.
+//!   resolver searched, in the same order, so `env` shebang lookup sees the
+//!   folders the resolver saw. On Windows a recognised npm or pnpm `.cmd`
+//!   shim is never executed: the verified `node` it names (the `node.exe`
+//!   next to it, or the first match on the filtered `PATH`) is run directly
+//!   with the shim's script, and `NODE_PATH` is never passed to a child.
+//!   Any other `.cmd` or `.bat` tool is refused as a script wrapper this
+//!   version cannot check, and any program or `node.exe` with a sibling
+//!   `.shim` file is refused as a Scoop shim, which this version does not
+//!   support for these tools. The shim file, program file, interpreter
+//!   and script are pinned first and held open read-only for the run on
+//!   Windows, with their verdicts read from the pinned handles. On Unix a
+//!   `#!` interpreter is resolved by the same
+//!   first-match rule and followed to the interpreter that will really
+//!   execute, which gets the setuid, setgid and capability checks.
 //! - **No new privileges.** On Linux the child sets `PR_SET_NO_NEW_PRIVS`
 //!   before `exec`.
 //!
@@ -354,6 +361,50 @@ pub(crate) struct ResolvedBinary {
     pub identity: ToolFileIdentity,
 }
 
+/// How a resolved binary will actually be launched, as decided by the
+/// interpreter check. For most tools this is the binary itself. For a
+/// recognised npm or pnpm `.cmd` shim on Windows it is instead the
+/// verified `node` executable run directly with the shim's script as its
+/// first argument, so no `cmd.exe` shim runs and nothing it would set
+/// (`NODE_PATH`, a trimmed `PATHEXT`) enters the child environment. The
+/// shim file, interpreter and script are pinned by handle during the
+/// check (pin first, then the handle verdict) and those handles are held
+/// here for the length of the run; the program file itself is held by
+/// `process::run`.
+#[derive(Debug, Default)]
+struct LaunchPlan {
+    // Held, never read: keeping the handles open for the length of the
+    // run is the whole purpose, and they close when the plan drops.
+    #[allow(dead_code)]
+    pins: Vec<std::sync::Arc<fs::File>>,
+    node: Option<(PathBuf, PathBuf)>,
+}
+
+impl LaunchPlan {
+    fn plain() -> Self {
+        Self::default()
+    }
+
+    /// The executable and arguments a launch actually runs for `binary`
+    /// with `args`: the node-and-script form for a recognised shim, the
+    /// binary itself otherwise.
+    fn executable_and_args(
+        &self,
+        binary: &ResolvedBinary,
+        args: Vec<OsString>,
+    ) -> (PathBuf, Vec<OsString>) {
+        match &self.node {
+            Some((node, script)) => {
+                let mut out = Vec::with_capacity(args.len() + 1);
+                out.push(script.clone().into_os_string());
+                out.extend(args);
+                (node.clone(), out)
+            }
+            None => (binary.path.clone(), args),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ResolvedToolTarget {
     /// Home-relative path components of the argument root when distinct from
@@ -526,16 +577,20 @@ fn discover_npm_cache(
     if is_batch_script(&binary.path) && validate_batch_args(&args).is_err() {
         return Ok(None);
     }
-    if check_interpreter(ToolAction::NpmCacheClean, binary, env, search).is_err() {
+    let Ok(plan) = check_interpreter(ToolAction::NpmCacheClean, binary, env, search) else {
         return Ok(None);
-    }
+    };
+    // `plan` holds the pinned shim, node and script handles until this
+    // discovery launch exits.
+    let (executable, args) = plan.executable_and_args(binary, args.to_vec());
     let spec = ProcessSpec {
-        executable: binary.path.clone(),
-        args: args.to_vec(),
+        executable,
+        args,
         env: minimal_child_env(env, None, false, search),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: env.scratch_base(),
+        pins: plan.pins,
     };
     let result = match process::run(&spec, cancel) {
         Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
@@ -580,7 +635,8 @@ fn resolve_pnpm_target(
                 binary,
                 env,
                 &search,
-            ),
+            )
+            .map(|(binary, _plan)| binary),
             Err(reason) => Err(reason),
         };
         (fallback, validated)
@@ -591,7 +647,8 @@ fn resolve_pnpm_target(
             binary,
             env,
             &search,
-        );
+        )
+        .map(|(binary, _plan)| binary);
         match checked {
             Ok(binary) => {
                 let store_raw = discover_pnpm_store(&binary, &abs_arg_path, env, &search, cancel)?;
@@ -647,15 +704,19 @@ fn discover_pnpm_store(
     {
         return Err(TargetError::Unavailable(error.to_string()));
     }
-    check_interpreter(ToolAction::PnpmStorePrune, binary, env, search)
+    let plan = check_interpreter(ToolAction::PnpmStorePrune, binary, env, search)
         .map_err(TargetError::Unavailable)?;
+    // `plan` holds the pinned shim, node and script handles until this
+    // discovery launch exits.
+    let (executable, args) = plan.executable_and_args(binary, args);
     let spec = ProcessSpec {
-        executable: binary.path.clone(),
+        executable,
         args,
         env: minimal_child_env(env, None, false, search),
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: env.scratch_base(),
+        pins: plan.pins,
     };
     match process::run(&spec, cancel) {
         Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
@@ -724,18 +785,21 @@ fn resolve_and_validate_tool(
 ) -> Result<ResolvedBinary, String> {
     let search = SearchPath::new(env, forbidden_roots);
     let binary = search.resolve(action.binary_name(), env)?;
-    check_launchable(action, abs_arg_path, binary, env, &search)
+    // The scan keeps the binary; the launch plan is recomputed and checked
+    // again immediately before every launch.
+    check_launchable(action, abs_arg_path, binary, env, &search).map(|(binary, _plan)| binary)
 }
 
-/// Final per-launch checks on a resolved binary: batch arguments on Windows
-/// and the interpreter the program needs.
+/// Final per-launch checks on a resolved binary: batch arguments on Windows,
+/// the interpreter the program needs, and how the launch will actually run
+/// (see [`LaunchPlan`]).
 fn check_launchable(
     action: ToolAction,
     abs_arg_path: &Path,
     binary: ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
-) -> Result<ResolvedBinary, String> {
+) -> Result<(ResolvedBinary, LaunchPlan), String> {
     if action == ToolAction::PnpmStorePrune && is_corepack_shim(&binary) {
         return Err(COREPACK_REASON.to_owned());
     }
@@ -745,8 +809,8 @@ fn check_launchable(
             return Err(error.to_string());
         }
     }
-    check_interpreter(action, &binary, env, search)?;
-    Ok(binary)
+    let plan = check_interpreter(action, &binary, env, search)?;
+    Ok((binary, plan))
 }
 
 /// Why a `pnpm` that is really a Corepack shim is never launched. Corepack
@@ -1369,37 +1433,38 @@ struct ShimLaunch {
     /// The target script path relative to the shim folder, with the
     /// `%dp0%\` or `%~dp0\` prefix removed.
     target: String,
-    /// The configured `NODE_PATH` value of a stock template that carries
-    /// one, exactly as captured (entries still joined with `;`).
-    node_path: Option<String>,
 }
 
 /// The largest shim read. The stock shims are well under 1 KiB.
 #[cfg(windows)]
 const MAX_SHIM_BYTES: usize = 16 * 1024;
 
-/// Parses the exact `.cmd` templates the real generators write for a
-/// no-argument `node` shebang: npm's `cmd-shim` in its current form, in
-/// the 4.1.0 form and in the 2.0.0 form, and pnpm's `@pnpm/cmd-shim`
-/// (published as `@zkochan/cmd-shim`), each with and without a configured
-/// `NODE_PATH` where the generator supports one. Anything else is refused
+/// Parses only the exact `.cmd` templates current npm and pnpm generate
+/// for a no-argument `node` shebang: npm's `cmd-shim` in its current form
+/// and pnpm's `@pnpm/cmd-shim` (published as `@zkochan/cmd-shim`), each
+/// with and without a configured `NODE_PATH` where the generator supports
+/// one. Older generator forms are refused, as is any variant that uses
+/// `%dp0%` without the template defining it. Anything else is refused
 /// as "unrecognised command shim".
 ///
 /// The comparison is line by line against the templates below, after
-/// normalising only line endings. The quoted target script argument
-/// (`{SCRIPT}`) and a configured `NODE_PATH` value (`{NODE_PATH}`) are the
-/// parts that differ between installations: every `{SCRIPT}` capture in
-/// one shim must be byte-equal, and every `{NODE_PATH}` capture must be
-/// byte-equal, or the shim is refused. Any extra, missing, reordered or
-/// edited line is refused, so the text of the file cannot hide a second
-/// program, an unconditional launch or a different `node`: the stock
-/// control flow (`IF EXIST` the sibling `node.exe`, else `node` from
-/// `PATH`) is the only flow an accepted shim can have. The committed
-/// fixtures under `tests/fixtures/cmd-shim/` are the generated outputs
-/// these templates were ported from, and a unit test holds the parser to
-/// them.
+/// normalising only line endings, and the whole text must match except
+/// the target script path: every `{SCRIPT}` capture in one shim must be
+/// byte-equal and must start with the one prefix the template itself
+/// defines, and every `{NODE_PATH}` capture must be byte-equal, or the
+/// shim is refused. Any extra, missing, reordered or edited line is
+/// refused, so the text of the file cannot hide a second program, an
+/// unconditional launch or a different `node`: the stock control flow
+/// (`IF EXIST` the sibling `node.exe`, else `node` from `PATH`) is the
+/// only flow an accepted shim can have. The committed fixtures under
+/// `tests/fixtures/cmd-shim/` are generated outputs of the current and
+/// older generators; a unit test holds the parser to the current ones
+/// and expects the older ones refused.
 #[cfg(any(windows, test))]
 fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
+    if !text.is_ascii() {
+        return Err("unrecognised command shim");
+    }
     const SCRIPT: &str = "{SCRIPT}";
     const NODE_PATH: &str = "{NODE_PATH}";
 
@@ -1444,59 +1509,6 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         "",
         "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\"  {SCRIPT} %*",
     ];
-    // npm cmd-shim 4.1.0 form: `PATHEXT` trimmed inside the `ELSE`
-    // branch and a plain launch line.
-    const NPM_4_1_0: &[&str] = &[
-        "@ECHO off",
-        "GOTO start",
-        ":find_dp0",
-        "SET dp0=%~dp0",
-        "EXIT /b",
-        ":start",
-        "SETLOCAL",
-        "CALL :find_dp0",
-        "",
-        "IF EXIST \"%dp0%\\node.exe\" (",
-        "  SET \"_prog=%dp0%\\node.exe\"",
-        ") ELSE (",
-        "  SET \"_prog=node\"",
-        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
-        ")",
-        "",
-        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  {SCRIPT} %*",
-    ];
-    const NPM_4_1_0_NODE_PATH: &[&str] = &[
-        "@ECHO off",
-        "GOTO start",
-        ":find_dp0",
-        "SET dp0=%~dp0",
-        "EXIT /b",
-        ":start",
-        "SETLOCAL",
-        "CALL :find_dp0",
-        "@SET NODE_PATH={NODE_PATH}",
-        "",
-        "IF EXIST \"%dp0%\\node.exe\" (",
-        "  SET \"_prog=%dp0%\\node.exe\"",
-        ") ELSE (",
-        "  SET \"_prog=node\"",
-        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
-        ")",
-        "",
-        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  {SCRIPT} %*",
-    ];
-    // npm cmd-shim 2.0.0 form: the sibling is launched directly in the
-    // `IF EXIST` branch and bare `node` in the `ELSE` branch, with no
-    // trailing newline after the last line in the generated file.
-    const NPM_2_0_0: &[&str] = &[
-        "@IF EXIST \"%~dp0\\node.exe\" (",
-        "  \"%~dp0\\node.exe\"  {SCRIPT} %*",
-        ") ELSE (",
-        "  @SETLOCAL",
-        "  @SET PATHEXT=%PATHEXT:;.JS;=;%",
-        "  node  {SCRIPT} %*",
-        ")",
-    ];
     // @pnpm/cmd-shim form without a configured NODE_PATH: both branches
     // launch the same target directly.
     const PNPM_PLAIN: &[&str] = &[
@@ -1525,14 +1537,17 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         "  node  {SCRIPT} %*",
         ")",
     ];
-    const TEMPLATES: &[&[&str]] = &[
-        NPM_CURRENT,
-        NPM_CURRENT_NODE_PATH,
-        NPM_4_1_0,
-        NPM_4_1_0_NODE_PATH,
-        NPM_2_0_0,
-        PNPM_PLAIN,
-        PNPM_NODE_PATH,
+    // Only the exact templates current npm and pnpm generate, each with
+    // the script prefix its own text defines: npm's current form sets
+    // `dp0` to `%~dp0` and then uses `%dp0%\`; pnpm's uses the `%~dp0\`
+    // builtin `cmd.exe` supplies for every script. Older generator forms
+    // are refused as unrecognised, including any variant that uses
+    // `%dp0%` without defining it.
+    const TEMPLATES: &[(&[&str], &str)] = &[
+        (NPM_CURRENT, "%dp0%\\"),
+        (NPM_CURRENT_NODE_PATH, "%dp0%\\"),
+        (PNPM_PLAIN, "%~dp0\\"),
+        (PNPM_NODE_PATH, "%~dp0\\"),
     ];
 
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1542,11 +1557,11 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         lines.pop();
     }
 
-    // The rest of the script argument after its `%dp0%\` or `%~dp0\`
-    // prefix, or `None` when the value is not such a quoted argument or
-    // carries a command separator. The remainder must be relative as
-    // cmd.exe expands it after the shim folder: it may not start with a
-    // separator, be empty, contain a colon (a drive letter or an
+    // The rest of the script argument after the one prefix this template
+    // itself defines (`prefix`), or `None` when the value is not such a
+    // quoted argument or carries a command separator. The remainder must
+    // be relative as it expands after the shim folder: it may not start
+    // with a separator, be empty, contain a colon (a drive letter or an
     // alternate stream) or a UNC prefix, or contain an empty or `.`
     // component. A run of leading `..` components is allowed (the stock
     // fixtures' `..\node_modules\...` form); a `..` after any other
@@ -1554,12 +1569,10 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
     // `check_shim_interpreter` refuses a leading run that escapes the
     // package root. Returning the remainder as written matters: joining
     // it with `Path::join` would read a leading separator as
-    // drive-rooted, which is not the file cmd.exe runs.
-    fn script_rest(value: &str) -> Option<&str> {
+    // drive-rooted, which is not the file the template names.
+    fn script_rest<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
         let inner = value.strip_prefix('"')?.strip_suffix('"')?;
-        let rest = inner
-            .strip_prefix("%dp0%\\")
-            .or_else(|| inner.strip_prefix("%~dp0\\"))?;
+        let rest = inner.strip_prefix(prefix)?;
         if rest.is_empty()
             || rest.starts_with(['\\', '/'])
             || rest.contains(['"', '&', '|', '<', '>', '^', '%', '!', ':'])
@@ -1588,7 +1601,7 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
             && !value.contains(['"', '&', '|', '<', '>', '^', '!'])
     };
 
-    for template in TEMPLATES {
+    for (template, script_prefix) in TEMPLATES {
         if template.len() != lines.len() {
             continue;
         }
@@ -1621,7 +1634,7 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
                 break;
             };
             if is_script {
-                let Some(rest) = script_rest(value) else {
+                let Some(rest) = script_rest(value, script_prefix) else {
                     matched = false;
                     break;
                 };
@@ -1647,11 +1660,14 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
             // Every stock template tests for the sibling `node.exe` first
             // and falls back to `node` on `PATH`, and every launch branch
             // names the same target script.
+            // The configured `NODE_PATH` capture is checked for sameness
+            // across a template's lines above and then dropped: the shim
+            // is never executed, so nothing it would set reaches the child.
+            let _ = node_path;
             return Ok(ShimLaunch {
                 sibling: true,
                 fallback: true,
                 target: rest.to_owned(),
-                node_path: node_path.map(ToOwned::to_owned),
             });
         }
     }
@@ -1705,6 +1721,19 @@ fn append_under_shim_dir(shim_dir: &Path, remainder: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The refusal for a program installed through a Scoop shim: a sibling
+/// file with the same name and a `.shim` extension marks the executable
+/// as a Scoop shim launcher, whose real target and arguments this version
+/// does not check. Scoop installs of the supported tools are therefore
+/// not supported in this version, for the tool itself and for a `node.exe`
+/// chosen for npm or pnpm alike.
+#[cfg(windows)]
+fn scoop_refusal(path: &Path, tool: &str) -> Option<String> {
+    path.with_extension("shim").is_file().then(|| {
+        format!("{tool} is installed through a Scoop shim, which this version cannot check")
+    })
+}
+
 /// Checks the interpreter a Windows `.cmd` shim of `npm` or `pnpm` will start.
 ///
 /// Only the shim forms [`parse_cmd_shim`] knows are supported. Each is
@@ -1713,48 +1742,64 @@ fn append_under_shim_dir(shim_dir: &Path, remainder: &str) -> Option<PathBuf> {
 /// - When the shim runs `node.exe` beside itself (`%~dp0` or `%dp0%`, the way
 ///   the stock npm and pnpm shims do) and that file exists, that explicit path
 ///   is what runs first. It must pass the trust policy.
-/// - Otherwise `node` is looked up by `cmd.exe` in the working directory,
-///   which is an empty private folder, and then along `PATH` in `PATHEXT`
-///   order. Both are the effective values this launch built and passes to the
-///   child, so the first match there is what runs. It must exist and pass the
-///   policy, or the shim is refused. The match must also be a native
-///   executable (`node.exe`, or `node.com` when `PATHEXT` lists `.com`
-///   before `.exe`): a batch wrapper is refused rather than followed,
-///   because what it starts was never checked.
+/// - Otherwise `node` is the first match on the search path this launch
+///   built, in effective `PATHEXT` order (the lookup `cmd.exe` would do
+///   from the empty private working directory, then along the child's
+///   `PATH`). It must exist and pass the
+///   policy, or the shim is refused. The match must also end in `.exe`:
+///   a batch wrapper or a `node.com` match is refused rather than
+///   followed, because what process spawning would run for such a path
+///   was never the pinned match.
 ///
 /// The script the shim hands to `node` is code the launch will run, so it
 /// must pass the same trust policy as an executable: the file itself and
 /// every ancestor folder, with no reparse point on the way. Its path is
 /// the validated relative remainder appended to the shim folder exactly
-/// as cmd.exe expands it, bounded to the package root above. A stock
-/// template that sets `NODE_PATH` is checked the same way, directory by
-/// directory, before launch.
+/// as `cmd.exe` expands it, bounded to the package root above.
 ///
-/// Anything that is not a `.cmd` or `.bat` shim of `npm` or `pnpm` passes.
+/// On success the plan runs the verified `node` directly with that script
+/// as its first argument instead of running the `.cmd` shim through
+/// `cmd.exe`: the shim text is only a template this check applies. No
+/// `NODE_PATH` from the user's environment is passed to the child (see
+/// `minimal_child_env`), and a stock template's own `NODE_PATH` lines
+/// never run, so the child never receives a `NODE_PATH` this launch did
+/// not build.
 #[cfg(windows)]
 fn check_shim_interpreter(
-    action: ToolAction,
     binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
-) -> Result<(), String> {
+) -> Result<LaunchPlan, String> {
     use std::io::Read;
-
-    if !is_batch_script(&binary.path)
-        || !matches!(
-            action,
-            ToolAction::NpmCacheClean | ToolAction::PnpmStorePrune
-        )
-    {
-        return Ok(());
-    }
     let name = binary.path.file_name().map_or_else(
         || "the tool".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     );
+    // Pin first, then check: the shim file is opened with read-only
+    // sharing, its verdict is read from that handle, and its text is
+    // parsed from the same handle. The handle stays in the launch plan
+    // until the tool exits.
+    let shim_pin =
+        trust::pin_file(&binary.path).map_err(|reason| format!("{name} was refused: {reason}"))?;
+    trust::check_pinned_file(&shim_pin, "program file")
+        .map_err(|reason| format!("{name} was refused: {reason}"))?;
+    // The stock templates expand their own folder variables into
+    // unquoted `SET` lines, so a shim folder whose path carries a `cmd`
+    // metacharacter would change how the template itself expands. Such a
+    // folder is refused like any other unsupported shim form.
+    if binary.path.parent().is_some_and(|dir| {
+        dir.to_string_lossy()
+            .chars()
+            .any(|ch| "&|<>^%!()\"".contains(ch))
+    }) {
+        return Err(format!(
+            "{name} was refused: its form is not supported (unrecognised command shim)"
+        ));
+    }
     let mut head = Vec::new();
-    let read = fs::File::open(&binary.path)
-        .and_then(|file| file.take(MAX_SHIM_BYTES as u64 + 1).read_to_end(&mut head));
+    let read = (&shim_pin)
+        .take(MAX_SHIM_BYTES as u64 + 1)
+        .read_to_end(&mut head);
     if read.is_err() {
         return Err(format!("{name} cannot be read to check what it starts"));
     }
@@ -1769,127 +1814,135 @@ fn check_shim_interpreter(
     // judged like an executable before any interpreter is accepted. It
     // is built by appending the validated relative remainder to the shim
     // folder, exactly as cmd.exe expands it, never by `Path::join`.
-    if let Some(shim_dir) = binary.path.parent() {
-        let Some(script) = append_under_shim_dir(shim_dir, &launch.target) else {
-            return Err(format!(
-                "{name} was refused: the script it starts ({}) is not a relative path inside the shim's package root",
-                launch.target
-            ));
-        };
-        let script_name = script.file_name().map_or_else(
-            || launch.target.clone(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        if !script.is_file() {
-            return Err(format!(
-                "{name} was refused: the script it starts ({script_name}) does not exist"
-            ));
-        }
-        let refused = |reason: String| {
-            format!("the script {script_name} that {name} starts was refused: {reason}")
-        };
-        trust::check_executable(&script).map_err(refused)?;
-        if let Some(parent) = script.parent() {
-            trust::check_ancestor_chain(parent).map_err(refused)?;
-        }
-    }
-    // A configured NODE_PATH puts module folders on node's search path
-    // for this launch, so every entry is judged like a folder a tool
-    // could be replaced through: the directory and every ancestor, with
-    // no reparse point and no write for another account. Entries are
-    // `%dp0%`-relative (appended exactly as cmd expands them) or
-    // absolute paths; any other variable expansion is not modelled and
-    // is refused, naming the entry.
-    if let (Some(configured), Some(shim_dir)) = (launch.node_path.as_deref(), binary.path.parent())
-    {
-        for entry in configured.split(';') {
-            let refused = |reason: String| {
-                format!(
-                    "{name} was refused: a NODE_PATH directory ({entry}) it sets was refused: {reason}"
-                )
-            };
-            let remainder = entry
-                .strip_prefix("%dp0%\\")
-                .or_else(|| entry.strip_prefix("%~dp0\\"));
-            let dir = if let Some(rest) = remainder {
-                append_under_shim_dir(shim_dir, rest).ok_or_else(|| {
-                    refused("it is not a relative path inside the shim's package root".to_owned())
-                })?
-            } else if entry.contains('%') {
-                return Err(refused(
-                    "it contains a variable this check cannot expand".to_owned(),
-                ));
-            } else {
-                let candidate = Path::new(entry);
-                if entry.is_empty() || !candidate.is_absolute() {
-                    return Err(refused("it is empty or relative".to_owned()));
-                }
-                candidate.to_path_buf()
-            };
-            if !dir.is_dir() {
-                return Err(refused("it does not exist or is not a folder".to_owned()));
-            }
-            trust::check_ancestor_chain(&dir).map_err(refused)?;
-        }
-    }
-    if launch.sibling
-        && let Some(shim_dir) = binary.path.parent()
-    {
-        let sibling = shim_dir.join("node.exe");
-        if sibling.is_file() {
-            return trust::check_executable(&sibling)
-                .map_err(|reason| format!("node.exe next to {name} was refused: {reason}"));
-        }
-    }
-    if !launch.fallback {
+    let Some(shim_dir) = binary.path.parent() else {
         return Err(format!(
-            "{name} was refused: it needs the node.exe next to it, which is missing"
+            "{name} was refused: the script it starts ({}) is not a relative path inside the shim's package root",
+            launch.target
+        ));
+    };
+    let Some(script) = append_under_shim_dir(shim_dir, &launch.target) else {
+        return Err(format!(
+            "{name} was refused: the script it starts ({}) is not a relative path inside the shim's package root",
+            launch.target
+        ));
+    };
+    let script_name = script.file_name().map_or_else(
+        || launch.target.clone(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    if !script.is_file() {
+        return Err(format!(
+            "{name} was refused: the script it starts ({script_name}) does not exist"
         ));
     }
-    let resolved = search
-        .resolve("node", env)
-        .map_err(|reason| format!("{name} needs node, but {reason}"))?;
-    // A batch wrapper would start a second, unchecked program, so the
-    // first match must be a native executable: `node.exe`, or `node.com`
-    // when the effective PATHEXT lists `.com` before `.exe`.
-    let extension = resolved
-        .path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase());
-    let pathext = windows_allowed_pathext(env);
-    let position = |ext: &str| {
-        pathext
-            .iter()
-            .position(|item| item.eq_ignore_ascii_case(ext))
+    let refused = |reason: String| {
+        format!("the script {script_name} that {name} starts was refused: {reason}")
     };
-    let native = match extension.as_deref() {
-        Some("exe") => true,
-        Some("com") => match (position(".com"), position(".exe")) {
-            (Some(com), Some(exe)) => com < exe,
-            (Some(_), None) => true,
-            _ => false,
-        },
-        _ => false,
+    // Pin first, then check (as for the shim file): the script verdict
+    // comes from its pinned handle, the folders above it by path.
+    let script_pin = trust::pin_file(&script).map_err(refused)?;
+    trust::check_executable_pinned(&script, &script_pin).map_err(refused)?;
+
+    // Which `node` runs: the `node.exe` beside the shim when that file
+    // exists (the stock templates test for it first), otherwise the first
+    // `node` on the search path this launch built, in effective PATHEXT
+    // order, which is the lookup the child environment itself would do.
+    let sibling = shim_dir.join("node.exe");
+    let (node, node_pin) = if launch.sibling && sibling.is_file() {
+        let pin = trust::pin_file(&sibling)
+            .map_err(|reason| format!("node.exe next to {name} was refused: {reason}"))?;
+        if let Some(reason) = scoop_refusal(&sibling, "node") {
+            return Err(reason);
+        }
+        trust::check_executable_pinned(&sibling, &pin)
+            .map_err(|reason| format!("node.exe next to {name} was refused: {reason}"))?;
+        (sibling, pin)
+    } else {
+        if !launch.fallback {
+            return Err(format!(
+                "{name} was refused: it needs the node.exe next to it, which is missing"
+            ));
+        }
+        let resolved = search
+            .resolve("node", env)
+            .map_err(|reason| format!("{name} needs node, but {reason}"))?;
+        // Pin first, then the Scoop and handle verdicts (as for the sibling).
+        let pin = trust::pin_file(&resolved.path)
+            .map_err(|reason| format!("{name} needs node, but {reason}"))?;
+        if let Some(reason) = scoop_refusal(&resolved.path, "node") {
+            return Err(reason);
+        }
+        // Only a `.exe` match is launched: process spawning probes for an
+        // appended `.exe` before a path without that ending (a `node.com`
+        // launch could become a `node.com.exe` launch), which would run a
+        // file other than the pinned match. A batch wrapper would start a
+        // second, unchecked program and is refused by the same rule.
+        let is_exe = resolved
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            return Err("node must be a .exe program".to_owned());
+        }
+        trust::check_executable_pinned(&resolved.path, &pin)
+            .map_err(|reason| format!("{name} needs node, but {reason}"))?;
+        (resolved.path, pin)
     };
-    if !native {
-        return Err(format!(
-            "{name} needs node, but node must be a native executable (the first match is {})",
-            resolved.path.display()
-        ));
-    }
-    Ok(())
+    Ok(LaunchPlan {
+        pins: vec![
+            std::sync::Arc::new(shim_pin),
+            std::sync::Arc::new(script_pin),
+            std::sync::Arc::new(node_pin),
+        ],
+        node: Some((node, script)),
+    })
 }
 
 /// Checks the interpreter a resolved program starts, so privilege or a swap
-/// cannot come in through it.
+/// cannot come in through it, and decides how the launch actually runs.
+///
+/// Only the recognised npm and pnpm batch shims are supported as batch
+/// wrappers, and they are launched as a verified `node` run directly with
+/// their script (see `check_shim_interpreter`). Any other `.cmd` or `.bat`
+/// program is a script wrapper whose real program this check cannot name,
+/// so it is refused. Any program with a sibling `.shim` file is a Scoop
+/// shim, which this version does not support for any tool (see
+/// `scoop_refusal`).
 #[cfg(windows)]
 fn check_interpreter(
     action: ToolAction,
     binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
-) -> Result<(), String> {
-    check_shim_interpreter(action, binary, env, search)
+) -> Result<LaunchPlan, String> {
+    if let Some(reason) = scoop_refusal(&binary.path, action.binary_name()) {
+        return Err(reason);
+    }
+    if is_batch_script(&binary.path) {
+        if matches!(
+            action,
+            ToolAction::NpmCacheClean | ToolAction::PnpmStorePrune
+        ) {
+            return check_shim_interpreter(binary, env, search);
+        }
+        return Err(format!(
+            "{} is installed through a script wrapper this version cannot check",
+            action.binary_name()
+        ));
+    }
+    // Every other program launched on Windows must end in `.exe` (see
+    // `process::validate_spec`): spawning a path without that ending
+    // would let the standard library probe for a different file.
+    if !binary
+        .path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(format!("{} must be a .exe program", action.binary_name()));
+    }
+    Ok(LaunchPlan::plain())
 }
 
 /// The most interpreters followed from one program (a script whose
@@ -1905,19 +1958,21 @@ const MAX_INTERPRETER_DEPTH: usize = 4;
 /// launch's search path, which is the lookup `env` does in the child. The
 /// interpreter that will actually execute is the one checked, including its
 /// setuid, setgid and capability bits, and it is followed in turn when it is
-/// a script too. Native programs have no interpreter.
+/// a script too. Native programs have no interpreter. The kernel runs
+/// the checked interpreter itself, so the launch plan is plain on Unix.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_interpreter(
     _action: ToolAction,
     binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
-) -> Result<(), String> {
+) -> Result<LaunchPlan, String> {
     let program = binary.path.file_name().map_or_else(
         || "the tool".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     );
-    check_script_chain(&program, &binary.canonical, env, search, 0)
+    check_script_chain(&program, &binary.canonical, env, search, 0)?;
+    Ok(LaunchPlan::plain())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2217,6 +2272,12 @@ fn minimal_child_env(
     if let Some(path) = search.path_var() {
         push("PATH", path);
     }
+    // `NODE_PATH` is deliberately never added, on any platform: npm and
+    // pnpm do not need a value from the user's environment, and a value
+    // set here would put module folders this launch never checked on the
+    // child's search path. Recognised Windows shims are run as a direct
+    // `node` invocation (see `LaunchPlan`), so nothing a shim template
+    // would set reaches the child either.
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -2411,7 +2472,7 @@ pub(crate) fn run_tool_cleanup(
 
     // Revalidate the tool executable on PATH before anything else.
     let current_tool = match revalidate_tool(spec, expected_tool, env, &launch_search(spec, env)) {
-        Ok(tool) => tool,
+        Ok((tool, _plan)) => tool,
         Err(reason) => return ItemReport::skipped(reason),
     };
 
@@ -2647,7 +2708,7 @@ fn launch_target(
     spec: &ToolEvidenceSpec,
     env: &ToolEnv,
     search: &SearchPath,
-) -> Result<ResolvedBinary, String> {
+) -> Result<(ResolvedBinary, LaunchPlan), String> {
     let binary = search.resolve(spec.action.binary_name(), env)?;
     check_launchable(spec.action, &spec.abs_arg_path, binary, env, search)
 }
@@ -2660,15 +2721,15 @@ fn revalidate_tool(
     expected: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
-) -> Result<ResolvedBinary, String> {
-    let current = launch_target(spec, env, search)?;
+) -> Result<(ResolvedBinary, LaunchPlan), String> {
+    let (current, plan) = launch_target(spec, env, search)?;
     if current.canonical != expected.canonical || current.identity != expected.identity {
         return Err(format!(
             "{} changed since the scan; scan again",
             spec.action.binary_name()
         ));
     }
-    Ok(current)
+    Ok((current, plan))
 }
 
 /// What a finished run reports, with no raw tool output in it.
@@ -2860,7 +2921,7 @@ impl ToolRun<'_> {
         // One search path for this launch: it validates the tool and the
         // interpreter, and it is the `PATH` the child receives.
         let search = launch_search(self.spec, self.env);
-        let current = revalidate_tool(self.spec, self.expected, self.env, &search)
+        let (current, plan) = revalidate_tool(self.spec, self.expected, self.env, &search)
             .map_err(ToolExecError::Refused)?;
         if current.path != binary.path {
             return Err(ToolExecError::Refused(format!(
@@ -2868,6 +2929,9 @@ impl ToolRun<'_> {
                 self.spec.action.binary_name()
             )));
         }
+        // `plan` holds the pinned shim, node and script handles (pinned
+        // before their checks, in the interpreter check above) until the
+        // tool exits.
         // npm prunes its logs directory on start. Give it an empty private one.
         let logs_dir = if self.spec.action == ToolAction::NpmCacheClean {
             let dir = PrivateDir::create(&self.env.scratch_base())
@@ -2877,13 +2941,15 @@ impl ToolRun<'_> {
         } else {
             None
         };
+        let (executable, args) = plan.executable_and_args(&current, args);
         let proc_spec = ProcessSpec {
-            executable: current.path.clone(),
+            executable,
             args,
             env: minimal_child_env(self.env, binding, c_locale, &search),
             timeout,
             max_capture_bytes: MAX_OUTPUT_BYTES,
             scratch: self.env.scratch_base(),
+            pins: plan.pins,
         };
         let result = process::run(&proc_spec, self.cancel).map_err(map_process_error);
         drop(logs_dir);
