@@ -975,7 +975,11 @@ Var CCSChainSaveRoot
     ${EndIf}
     Goto .CCSChainLoop
   .CCSChainDone:
+  ; The leaf was already validated at its separator; only validate a
+  ; trailing component that no separator closed.
+  StrCpy $R0 $CCSChainPrefix "" -1
   ${If} $CCSChainPrefix != ""
+  ${AndIf} $R0 != "\\"
     !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
     !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
     !insertmacro CCS_CLOSE_HANDLE $R1
