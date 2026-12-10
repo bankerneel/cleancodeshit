@@ -204,7 +204,7 @@ Var CCSCheckFailMode
   ${EndIf}
   StrCpy $3 $2 4
   ${If} $3 == "\\?\"
-    StrCpy $2 $2 0 4
+    StrCpy $2 $2 "" 4
   ${EndIf}
   ${If} $2 != "$R0"
     !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing redirected or renamed AllUsers path."
@@ -1293,9 +1293,9 @@ FunctionEnd
   ; Remainder after the drive prefix: drop the first three chars by
   ; consuming a scratch copy one literal-offset char at a time.
   StrCpy $CCSChainRest $CCSChainPath
-  StrCpy $CCSChainRest $CCSChainRest 0 1
-  StrCpy $CCSChainRest $CCSChainRest 0 1
-  StrCpy $CCSChainRest $CCSChainRest 0 1
+  StrCpy $CCSChainRest $CCSChainRest "" 1
+  StrCpy $CCSChainRest $CCSChainRest "" 1
+  StrCpy $CCSChainRest $CCSChainRest "" 1
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
     StrCpy $CCSChainSavePrefix $CCSChainPrefix
@@ -1305,11 +1305,11 @@ FunctionEnd
     StrCmp $CCSChainChar "" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    StrCpy $CCSChainRest $CCSChainRest 0 1
+    StrCpy $CCSChainRest $CCSChainRest "" 1
     Goto .CCSChainFind
   .CCSChainFound:
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
-    StrCpy $CCSChainRest $CCSChainRest 0 1
+    StrCpy $CCSChainRest $CCSChainRest "" 1
     Goto .CCSChainValidate
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
