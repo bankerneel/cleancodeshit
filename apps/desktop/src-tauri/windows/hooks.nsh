@@ -1117,7 +1117,16 @@ FunctionEnd
       StrCpy $CCSPfProduct "$PROGRAMFILES64\${PRODUCTNAME}"
       !insertmacro CCS_LOWER_INPLACE $CCSPfProduct
       StrLen $R0 $CCSPfProduct
-      StrCpy $R1 $CCSMachineDirLower $R0
+      ; Prefix-compare the first $R0 chars (variable maxlen is not allowed).
+      StrCpy $R1 ""
+      StrCpy $R4 "0"
+      .CCSHandleMachinePrefix:
+        IntCmp $R4 $R0 .CCSHandleMachinePrefixDone
+        StrCpy $R5 $CCSMachineDirLower 1 $R4
+        StrCpy $R1 "$R1$R5"
+        IntOp $R4 $R4 + 1
+        Goto .CCSHandleMachinePrefix
+      .CCSHandleMachinePrefixDone:
       ${If} $R1 == $CCSPfProduct
         StrCpy $R2 $CCSMachineDirLower 1 $R0
         StrLen $R3 $CCSMachineDirLower
@@ -1287,13 +1296,12 @@ FunctionEnd
     ; Append the char to the prefix and drop it from the remainder by
     ; rebuilding the remainder char by char (literal offsets only).
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    StrCpy $R2 $CCSChainRest 0 1
+    StrCpy $R2 $CCSChainRest
     StrCpy $CCSChainRest ""
-    StrLen $R3 $R2
     StrCpy $R4 "0"
   .CCSChainShift:
-    IntCmp $R4 $R3 .CCSChainShiftDone
     StrCpy $R5 $R2 1 $R4
+    StrCmp $R5 "" .CCSChainShiftDone
     StrCpy $CCSChainRest "$CCSChainRest$R5"
     IntOp $R4 $R4 + 1
     Goto .CCSChainShift
