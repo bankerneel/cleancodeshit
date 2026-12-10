@@ -52,15 +52,8 @@ Var CCSFlagDeleteAppData
 Var CCSFlagHasUnderscoreEquals
 Var CCSChainPath
 Var CCSChainPrefix
-Var CCSChainIndex
-Var CCSChainLen
 Var CCSChainChar
-Var CCSChainRoot
-Var CCSChainSaveIndex
-Var CCSChainSavePrefix
-Var CCSChainSaveRoot
-Var CCSChainSaveRest
-Var CCSChainSaveIndex2
+Var CCSChainRest
 Var CCSUnderscoreRest
 Var CCSCheckOwner
 Var CCSCheckProtected
@@ -1098,7 +1091,7 @@ FunctionEnd
     IntCmp $1 $R0 .CCSUnderscoreDone .CCSUnderscoreDone
     StrCpy $R2 $CCSUnderscoreRest 3
     StrCmp $R2 "_?=" .CCSUnderscoreFound
-    StrCpy $CCSUnderscoreRest $CCSUnderscoreRest -1
+    StrCpy $CCSUnderscoreRest $CCSUnderscoreRest "" 1
     IntOp $1 $1 + 1
     Goto .CCSUnderscoreScan
   .CCSUnderscoreFound:
@@ -1127,10 +1120,10 @@ FunctionEnd
       StrCpy $R6 $CCSMachineDirLower
       .CCSHandleMachinePrefix:
         IntCmp $R4 $R0 .CCSHandleMachinePrefixDone
-        StrCpy $R5 $R6 -1
+        StrCpy $R5 $R6 1
         StrCmp $R5 "" .CCSHandleMachinePrefixDone
         StrCpy $R1 "$R1$R5"
-        StrCpy $R6 $R6 -1
+        StrCpy $R6 $R6 "" 1
         IntOp $R4 $R4 + 1
         Goto .CCSHandleMachinePrefix
       .CCSHandleMachinePrefixDone:
@@ -1282,73 +1275,44 @@ FunctionEnd
   !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
   !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}" Ace11)
   !insertmacro CCS_CLOSE_HANDLE $R1
-  ; Remainder after the drive prefix. Every copy below is two-operand:
-  ; reverse into a scratch string (last char via -1 maxlen), drop the
-  ; drive-prefix tail, reverse back, then walk components head-first.
-  StrCpy $R0 ""
-  StrCpy $R1 $CCSChainPath
-  .CCSChainRev1:
-    StrCpy $R2 $R1 -1
-    StrCmp $R2 "" .CCSChainRev1Done
-    StrCpy $R0 "$R0$R2"
-    StrCpy $R4 $R1 -1
-    StrCpy $R1 $R4
-    Goto .CCSChainRev1
-  .CCSChainRev1Done:
-    StrCpy $CCSChainRest $R0
-    StrCpy $R0 ""
-    StrCpy $R1 $CCSChainRest
-  .CCSChainDrop3:
-    StrCmp $R1 "" .CCSChainDrop3Done
-    StrCpy $R4 $R1 -1
-    StrCmp $R4 "" .CCSChainDrop3Done
-    StrCpy $R0 "$R0$R4"
-    StrCpy $R5 $R1 -1
-    StrCpy $R1 $R5
-    Goto .CCSChainDrop3
-  .CCSChainDrop3Done:
-    StrCpy $CCSChainRest $R0
-    StrCpy $R0 ""
-    StrCpy $R1 $CCSChainRest
-  .CCSChainRev2:
-    StrCpy $R2 $R1 -1
-    StrCmp $R2 "" .CCSChainRev2Done
-    StrCpy $R0 "$R0$R2"
-    StrCpy $R4 $R1 -1
-    StrCpy $R1 $R4
-    Goto .CCSChainRev2
-  .CCSChainRev2Done:
-    StrCpy $CCSChainRest $R0
+  ; Remainder after the drive prefix, walked one component at a time.
+  ; Drop the first three chars with literal-offset copies (a negative
+  ; maxlen truncates from the end in NSIS, so it cannot drop from the
+  ; front), then consume the remainder from the front the same way.
+  ; Each completed component prefix is validated before its trailing
+  ; separator is appended, because the exact final-path check rejects
+  ; a trailing separator on non-root paths.
+  StrCpy $CCSChainRest $CCSChainPath
+  StrCpy $R1 $CCSChainRest "" 1
+  StrCpy $R1 $R1 "" 1
+  StrCpy $R1 $R1 "" 1
+  StrCpy $CCSChainRest $R1
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
-    StrCpy $CCSChainSavePrefix $CCSChainPrefix
-    StrCpy $CCSChainSaveRest $CCSChainRest
   .CCSChainFind:
-    StrCpy $CCSChainChar $CCSChainRest -2
+    StrCpy $CCSChainChar $CCSChainRest 1
     StrCmp $CCSChainChar "" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    StrCpy $R1 $CCSChainRest
-    StrCpy $R1 $R1 -1
+    StrCpy $R1 $CCSChainRest "" 1
     StrCpy $CCSChainRest $R1
     Goto .CCSChainFind
   .CCSChainFound:
+    !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
+    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace12)
+    !insertmacro CCS_CLOSE_HANDLE $R1
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
-    StrCpy $R1 $CCSChainRest
-    StrCpy $R1 $R1 -1
+    StrCpy $R1 $CCSChainRest "" 1
     StrCpy $CCSChainRest $R1
-    Goto .CCSChainValidate
+    Goto .CCSChainLoop
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
     StrCpy $CCSChainRest ""
-  .CCSChainValidate:
     !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
     !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace12)
     !insertmacro CCS_CLOSE_HANDLE $R1
     Goto .CCSChainLoop
   .CCSChainFinished:
-  StrCpy $CCSChainPrefix "$CCSChainSavePrefix"
-  StrCpy $CCSChainRest $CCSChainSaveRest
 !macroend
 
 ; Validates a preexisting AllUsers install before anything may touch the
