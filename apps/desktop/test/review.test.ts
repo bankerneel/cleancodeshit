@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  DOCKER_TEXT, INCLUDE_STALE_TEXT, KNOWN_RAW_REASONS, NOT_SUPPORTED_TEXT, STALE_TEXT,
-  buildReviewRows, classifyReviewItem, countReviewItems, mapReason, presetSelectionIds,
+  DOCKER_TEXT, KNOWN_RAW_REASONS, NOT_SUPPORTED_TEXT, STALE_TEXT,
+  buildReviewRows, classifyReviewItem, countReviewItems, mapReason, presetSelectionIds, reviewItemVisible,
 } from "../src/review.ts";
 import type { ReviewItemLike } from "../src/review.ts";
 
@@ -125,8 +125,8 @@ test("classification separates cleanable rows, explained rows and hidden rows", 
   });
   assert.equal(classifyReviewItem(noTool, opts).reasonText, "npm is not installed");
   const stale = item("stale", { kind: "stale" });
-  // Sample stale folders are selectable once the person opts in.
-  assert.equal(classifyReviewItem(stale, opts).reasonText, INCLUDE_STALE_TEXT);
+  // Stale folders are not offered for selection yet, in plain words.
+  assert.equal(classifyReviewItem(stale, opts).reasonText, STALE_TEXT);
   assert.equal(classifyReviewItem(stale, { ...opts, includeStale: true }).cleanable, true);
   // Plan-only mode ignores the selectable flag, as the presets always have.
   assert.equal(classifyReviewItem(blocked, { ...opts, interactive: false }).cleanable, true);
@@ -156,6 +156,29 @@ test("review rows put cleanable rows first in each group and hide empty groups",
   assert.deepEqual(rows.map(row => "risk" in row ? `group:${row.risk}:${row.count}` : row.info.id), [
     "group:safe:2", "ready-safe", "blocked-safe", "group:caution:1", "ready-caution",
   ]);
+});
+
+test("zero-size and unmeasured items are hidden from counts, totals inputs and presets", () => {
+  const zero = item("zero", { totals: { logical_bytes: 0, allocated_bytes: 0, entries: 0 } });
+  assert.equal(reviewItemVisible(zero, classifyReviewItem(zero, opts)), false);
+  assert.equal(reviewItemVisible(item("ready"), classifyReviewItem(item("ready"), opts)), true);
+  const unmeasured = item("gone", {
+    status: "unavailable",
+    totals: { logical_bytes: 0, allocated_bytes: null, entries: 0 },
+    info: { id: "gone", group: "g", label: "gone", risk: "safe", selectable: false },
+    detail: "Unavailable",
+  });
+  assert.equal(reviewItemVisible(unmeasured, classifyReviewItem(unmeasured, opts)), false);
+  // A blocked item with a real size stays, with its plain reason.
+  const blockedSized = item("blocked-sized", {
+    info: { id: "blocked-sized", group: "g", label: "blocked-sized", risk: "safe", selectable: false },
+    reason: "inventory only",
+  });
+  assert.equal(reviewItemVisible(blockedSized, classifyReviewItem(blockedSized, opts)), true);
+  assert.deepEqual(countReviewItems([item("ready"), zero, unmeasured, blockedSized], opts), {
+    ready: 1, found: 2, notCleanable: 1,
+  });
+  assert.deepEqual(presetSelectionIds([item("safe"), zero], "all", true), ["safe"]);
 });
 
 test("presets select cleanable safe and caution items by id, never danger or stale", () => {

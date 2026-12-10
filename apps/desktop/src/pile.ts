@@ -120,6 +120,12 @@ export class Pile {
     return this.vortexT >= 0;
   }
 
+  // The last real layout size. A hidden band (the review step) keeps its
+  // pieces and size, so the pile is intact when the clean step shows it again.
+  get size(): { width: number; height: number } {
+    return { width: this.width, height: this.height };
+  }
+
   get animating(): boolean {
     return this.running || this.flushing;
   }
@@ -158,6 +164,8 @@ export class Pile {
   resize(width: number, height: number): void {
     const w = Math.max(0, Math.floor(width));
     const h = Math.max(0, Math.floor(height));
+    // A collapsed band keeps the last layout instead of clearing the pile.
+    if (!w || !h) return;
     const ratio = Math.min(2, window.devicePixelRatio || 1);
     // Cap the raster workload on large windows and software renderers.
     const scale = w * h ? Math.min(ratio, Math.sqrt(1_100_000 / (w * h))) : ratio;

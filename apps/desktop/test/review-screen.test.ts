@@ -1,0 +1,571 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ReviewScreen } from "../src/review-screen.ts";
+import type { ReviewElements } from "../src/review-screen.ts";
+import type { ReviewGroup } from "../src/space-map.ts";
+import { computeTotals } from "../src/totals.ts";
+import type { TotalRow } from "../src/totals.ts";
+
+// A small DOM shim in the style of review-dom.test.ts: enough for the
+// production review screen, its virtual list, slice paths and bin. All
+// rendering, geometry and selection logic under test is production code.
+type AnyElement = ShimElement;
+
+function matchesCompound(el: AnyElement, compound: string): boolean {
+  let rest = compound;
+  const tag = rest.match(/^[a-zA-Z][a-zA-Z0-9-]*/);
+  if (tag) {
+    if (el.tagName !== tag[0].toUpperCase()) return false;
+    rest = rest.slice(tag[0].length);
+  }
+  while (rest.length) {
+    if (rest.startsWith(".")) {
+      const match = rest.match(/^\.([a-zA-Z0-9_-]+)/);
+      if (!match || !el._classes.has(match[1])) return false;
+      rest = rest.slice(match[0].length);
+    } else if (rest.startsWith(":not(")) {
+      const close = rest.indexOf(")");
+      if (close < 0 || matchesCompound(el, rest.slice(5, close))) return false;
+      rest = rest.slice(close + 1);
+    } else if (rest.startsWith(":disabled")) {
+      if (!el.disabled) return false;
+      rest = rest.slice(":disabled".length);
+    } else if (rest.startsWith("[")) {
+      const close = rest.indexOf("]");
+      const inner = rest.slice(1, close).trim();
+      const caret = inner.indexOf("^=");
+      const eq = inner.indexOf("=");
+      if (caret >= 0) {
+        const name = inner.slice(0, caret).trim();
+        const value = inner.slice(eq + 1).trim().replace(/^"|"$/g, "");
+        const actual = name.startsWith("data-")
+          ? (el.dataset[name.slice(5)] ?? el.getAttribute(name))
+          : el.getAttribute(name);
+        if (!actual?.startsWith(value)) return false;
+      } else if (eq >= 0) {
+        const name = inner.slice(0, eq).trim();
+        const value = inner.slice(eq + 1).trim().replace(/^"|"$/g, "");
+        const actual = name.startsWith("data-")
+          ? (el.dataset[name.slice(5)] ?? el.getAttribute(name))
+          : el.getAttribute(name);
+        if (actual !== value) return false;
+      } else if (inner === "hidden" ? !el.hidden : el.getAttribute(inner) === null) {
+        return false;
+      }
+      rest = rest.slice(close + 1);
+    } else return false;
+  }
+  return true;
+}
+
+function matchesChain(el: AnyElement, parts: string[]): boolean {
+  if (!matchesCompound(el, parts[parts.length - 1])) return false;
+  let ancestor: AnyElement | null = el.parentNode;
+  let index = parts.length - 2;
+  while (index >= 0 && ancestor) {
+    if (matchesCompound(ancestor, parts[index])) index--;
+    ancestor = ancestor.parentNode;
+  }
+  return index < 0;
+}
+
+class ShimElement {
+  readonly tagName: string;
+  children: AnyElement[] = [];
+  parentNode: AnyElement | null = null;
+  _text = "";
+  _attrs = new Map<string, string>();
+  _classes = new Set<string>();
+  _id = "";
+  style: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  listeners = new Map<string, ((event: any) => void)[]>();
+  hidden = false;
+  disabled = false;
+  checked = false;
+  type = "";
+  tabIndex = 0;
+  clientHeight = 0;
+  clientWidth = 0;
+  scrollTop = 0;
+
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase();
+  }
+
+  get id(): string { return this._id; }
+  set id(value: string) {
+    this._id = value;
+    if (value) this._attrs.set("id", value);
+  }
+
+  get className(): string { return [...this._classes].join(" "); }
+  set className(value: string) {
+    this._classes = new Set(String(value).split(/\s+/).filter(Boolean));
+  }
+
+  get classList() {
+    const classes = this._classes;
+    return {
+      add: (...names: string[]) => names.forEach(name => classes.add(name)),
+      remove: (...names: string[]) => names.forEach(name => classes.delete(name)),
+      contains: (name: string) => classes.has(name),
+      toggle: (name: string, force?: boolean) => {
+        const on = force === undefined ? !classes.has(name) : force;
+        if (on) classes.add(name);
+        else classes.delete(name);
+        return on;
+      },
+    };
+  }
+
+  get textContent(): string {
+    return this._text + this.children.map(child => child.textContent).join("");
+  }
+  set textContent(value: string) {
+    this._text = String(value);
+    for (const child of this.children) child.parentNode = null;
+    this.children = [];
+  }
+
+  append(...nodes: AnyElement[]): void {
+    for (const node of nodes) this.insertBefore(node, null);
+  }
+
+  insertBefore(node: AnyElement, ref: AnyElement | null): void {
+    if (node.parentNode) node.remove();
+    node.parentNode = this;
+    if (!ref) this.children.push(node);
+    else {
+      const at = this.children.indexOf(ref);
+      if (at < 0) this.children.push(node);
+      else this.children.splice(at, 0, node);
+    }
+  }
+
+  replaceChildren(...nodes: AnyElement[]): void {
+    for (const child of this.children) child.parentNode = null;
+    this.children = [];
+    this.append(...nodes);
+  }
+
+  remove(): void {
+    if (!this.parentNode) return;
+    const at = this.parentNode.children.indexOf(this);
+    if (at >= 0) this.parentNode.children.splice(at, 1);
+    this.parentNode = null;
+  }
+
+  contains(other: AnyElement | null): boolean {
+    for (let node: AnyElement | null = other; node; node = node.parentNode) {
+      if (node === this) return true;
+    }
+    return false;
+  }
+
+  closest(selector: string): AnyElement | null {
+    for (let node: AnyElement | null = this; node; node = node.parentNode) {
+      if (matchesCompound(node, selector)) return node;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector: string): AnyElement[] {
+    const parts = selector.trim().split(/\s+/);
+    const found: AnyElement[] = [];
+    const walk = (el: AnyElement) => {
+      for (const child of el.children) {
+        if (matchesChain(child, parts)) found.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return found;
+  }
+
+  querySelector(selector: string): AnyElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  setAttribute(name: string, value: string): void {
+    this._attrs.set(name, String(value));
+    if (name === "id") this._id = value;
+    if (name === "hidden") this.hidden = true;
+    if (name.startsWith("data-")) this.dataset[name.slice(5)] = String(value);
+  }
+
+  getAttribute(name: string): string | null {
+    if (name.startsWith("data-")) return this.dataset[name.slice(5)] ?? this._attrs.get(name) ?? null;
+    return this._attrs.get(name) ?? null;
+  }
+
+  removeAttribute(name: string): void {
+    this._attrs.delete(name);
+    if (name === "id") this._id = "";
+    if (name === "hidden") this.hidden = false;
+    if (name.startsWith("data-")) delete this.dataset[name.slice(5)];
+  }
+
+  addEventListener(type: string, fn: (event: any) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+
+  dispatchEvent(event: any): boolean {
+    event.target ??= this;
+    for (const fn of [...(this.listeners.get(event.type) ?? [])]) fn(event);
+    return true;
+  }
+
+  focus(): void {
+    shimDocument.activeElement = this;
+  }
+
+  click(): void {
+    if (this.disabled) return;
+    if (this.tagName === "INPUT" && this.type === "checkbox") {
+      this.focus();
+      this.checked = !this.checked;
+      this.dispatchEvent({ type: "click", target: this });
+      this.dispatchEvent({ type: "change", target: this });
+      return;
+    }
+    this.focus();
+    this.dispatchEvent({ type: "click", target: this });
+  }
+}
+
+const shimBody = new ShimElement("body");
+const shimDocument: any = {
+  body: shimBody,
+  activeElement: shimBody,
+  createElement: (tag: string) => new ShimElement(tag),
+  createElementNS: (_ns: string, tag: string) => new ShimElement(tag),
+  getElementById: (id: string): AnyElement | null => {
+    let found: AnyElement | null = null;
+    const walk = (el: AnyElement) => {
+      if (found) return;
+      if (el._id === id) { found = el; return; }
+      for (const child of el.children) walk(child);
+    };
+    walk(shimBody);
+    return found;
+  },
+};
+
+let rafQueue: ((time: number) => void)[] = [];
+function flushFrames(): void {
+  while (rafQueue.length) {
+    const cb = rafQueue.shift()!;
+    cb(performance.now());
+  }
+}
+
+const globals = globalThis as any;
+globals.document = shimDocument;
+globals.Element = ShimElement;
+globals.HTMLElement = ShimElement;
+globals.ResizeObserver = class {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+};
+globals.requestAnimationFrame = (cb: (time: number) => void) => {
+  rafQueue.push(cb);
+  return rafQueue.length;
+};
+globals.cancelAnimationFrame = (id: number) => { rafQueue[id - 1] = undefined as any; };
+
+const MB = 1_000_000;
+
+function makeGroups(): ReviewGroup[] {
+  return [
+    {
+      categoryId: "build", name: "Build caches", index: 0, found: 2876 * MB, canBeFreed: 776 * MB,
+      items: [
+        { id: "gradle", label: "Gradle caches", bytes: 2100 * MB, cleanable: false, caution: true, danger: false, reasonText: "Not supported in this version yet" },
+        { id: "cargo", label: "Cargo registry cache", bytes: 776 * MB, cleanable: true, caution: false, danger: false, reasonText: null },
+      ],
+    },
+    {
+      categoryId: "packages", name: "Package managers", index: 1, found: 3500 * MB, canBeFreed: 3500 * MB,
+      items: [
+        { id: "pnpm", label: "pnpm store, unused packages", bytes: 2400 * MB, cleanable: true, caution: true, danger: false, reasonText: null },
+        { id: "npm", label: "npm cache", bytes: 1100 * MB, cleanable: true, caution: false, danger: false, reasonText: null },
+      ],
+    },
+    {
+      categoryId: "agents", name: "AI agent logs", index: 2, found: 1403 * MB, canBeFreed: 1403 * MB,
+      items: [
+        { id: "claude_history", label: "Claude Code session transcripts", bytes: 1200 * MB, cleanable: true, caution: false, danger: true, reasonText: null },
+        { id: "opencode_logs", label: "OpenCode logs", bytes: 203 * MB, cleanable: true, caution: false, danger: false, reasonText: null },
+      ],
+    },
+  ];
+}
+
+function makeScreen() {
+  const el = (tag: string) => shimDocument.createElement(tag) as AnyElement;
+  const root = el("section");
+  const svg = el("svg");
+  const listViewport = el("div");
+  listViewport.clientHeight = 34 * 20;
+  listViewport.clientWidth = 470;
+  const elements: ReviewElements = {
+    root,
+    svg: svg as any,
+    chartBox: el("div"),
+    spaceMap: el("div"),
+    crumbAll: el("button") as any,
+    crumbCurrent: el("span"),
+    capName: el("span"),
+    capSize: el("span"),
+    capDetail: el("p"),
+    sideTitle: el("h1"),
+    sideSize: el("span"),
+    sideSub: el("p"),
+    listViewport,
+    binEl: el("div"),
+    bowl: el("div"),
+    bowlCount: el("div"),
+    binHint: el("p"),
+    binTotal: el("span"),
+    chipsEl: el("div"),
+    flushBtn: el("button") as any,
+    dialSafe: el("button") as any,
+    dialAll: el("button") as any,
+    dialSafeSize: el("span"),
+    dialAllSize: el("span"),
+  };
+  root.append(svg, listViewport);
+  shimBody.append(root);
+  const groups = makeGroups();
+  const allItems = groups.flatMap(group => group.items.map(item => ({ group, item })));
+  const safeIds = new Set(allItems.filter(({ item }) =>
+    item.cleanable && !item.caution && !item.danger).map(({ item }) => item.id));
+  const allIds = new Set(allItems.filter(({ item }) =>
+    item.cleanable && !item.danger).map(({ item }) => item.id));
+  let selected = new Set<string>(safeIds);
+  let focus: string | null = null;
+  let hover: string | null = null;
+  let flushes = 0;
+  const sameAs = (ids: ReadonlySet<string>) =>
+    ids.size === selected.size && [...ids].every(id => selected.has(id));
+
+  const screen = new ReviewScreen(elements, {
+    onToggleItem: (id, checked) => {
+      if (checked) selected.add(id);
+      else selected.delete(id);
+      render();
+    },
+    onPreset: preset => {
+      selected = new Set(preset === "safe" ? safeIds : allIds);
+      render();
+    },
+    onZoom: categoryId => {
+      focus = categoryId;
+      hover = null;
+      render();
+    },
+    onHover: key => { hover = key; },
+    onFlush: () => { flushes++; },
+  });
+
+  function render(): void {
+    const rows: TotalRow[] = allItems.map(({ group, item }) => ({
+      id: item.id,
+      category: group.categoryId,
+      bytes: item.bytes,
+      cleanable: item.cleanable,
+      selected: selected.has(item.id),
+      presetSafe: safeIds.has(item.id),
+      presetAll: allIds.has(item.id),
+    }));
+    const safeOn = sameAs(safeIds);
+    screen.render({
+      groups,
+      totals: computeTotals(rows),
+      selectedIds: selected,
+      focusCategory: focus,
+      hoverKey: hover,
+      dark: true,
+      safeOn,
+      allOn: !safeOn && sameAs(allIds),
+      flushDisabled: selected.size === 0,
+      liveNote: "",
+    });
+    flushFrames();
+  }
+
+  const rowByLabel = (label: string): AnyElement => {
+    const row = listViewport.querySelectorAll("[data-index]")
+      .find(node => node.textContent.includes(label));
+    assert(row, `row for ${label} should be mounted`);
+    return row;
+  };
+  const sliceByItem = (id: string): AnyElement => {
+    const path = svg.querySelectorAll("path")
+      .find(node => node.getAttribute("data-item-id") === id);
+    assert(path, `slice for ${id} should exist`);
+    return path;
+  };
+
+  return {
+    elements, groups, safeIds, allIds, render, rowByLabel, sliceByItem,
+    get selected() { return selected; },
+    get focus() { return focus; },
+    get flushes() { return flushes; },
+  };
+}
+
+test("bin adds by checkbox and removes by chip, with totals that reconcile", () => {
+  const h = makeScreen();
+  h.render();
+  assert.equal(h.elements.bowlCount.textContent, "3", "Safe preset starts in the bin");
+  assert.equal(h.elements.binTotal.textContent, "2.1 GB");
+  assert.equal(h.elements.flushBtn.textContent, "Flush 2.1 GB");
+
+  const cargoBox = h.rowByLabel("Cargo registry cache").querySelector("input")!;
+  assert.equal(cargoBox.checked, true);
+  cargoBox.click();
+  flushFrames();
+  assert.equal(h.selected.has("cargo"), false);
+  assert.equal(h.elements.bowlCount.textContent, "2");
+
+  // Space on a focused checkbox toggles it back in.
+  const again = h.rowByLabel("Cargo registry cache").querySelector("input")!;
+  again.focus();
+  assert.equal(shimDocument.activeElement, again);
+  again.click();
+  flushFrames();
+  assert.equal(h.selected.has("cargo"), true);
+  assert.equal(h.elements.bowlCount.textContent, "3");
+
+  // The chip for the bin's largest item takes it back out.
+  const chip = h.elements.chipsEl.querySelectorAll("button")
+    .find(node => node.getAttribute("aria-label")?.includes("OpenCode logs"));
+  assert(chip, "OpenCode logs chip should be in the bin");
+  chip.click();
+  flushFrames();
+  assert.equal(h.selected.has("opencode_logs"), false);
+  assert.equal(h.elements.binTotal.textContent, "1.9 GB");
+});
+
+test("blocked rows have no usable checkbox and the caption explains them", () => {
+  const h = makeScreen();
+  h.render();
+  const row = h.rowByLabel("Gradle caches");
+  assert.equal(row.getAttribute("draggable"), "false");
+  assert.equal(row.querySelector(".rv-check")!.hidden, true, "blocked rows hide their checkbox label");
+  assert.equal(row.querySelector(".rv-hatch")!.hidden, false, "blocked rows show the hatch square");
+  assert(!row.textContent.includes("pending"), row.textContent);
+  row.dispatchEvent({ type: "mouseenter" });
+  assert.equal(h.elements.capDetail.textContent, "Not supported in this version yet");
+  const before = new Set(h.selected);
+  h.sliceByItem("gradle").click();
+  flushFrames();
+  assert.deepEqual(h.selected, before, "clicking a blocked slice changes nothing");
+});
+
+test("slices toggle by click and by keyboard, categories zoom, Escape goes back", () => {
+  const h = makeScreen();
+  h.render();
+  // npm starts in the Safe preset, so the first click takes it out.
+  h.sliceByItem("npm").click();
+  flushFrames();
+  assert.equal(h.selected.has("npm"), false);
+  h.sliceByItem("npm").click();
+  flushFrames();
+  assert.equal(h.selected.has("npm"), true);
+
+  const pnpmSlice = h.sliceByItem("pnpm");
+  assert.equal(pnpmSlice.getAttribute("tabindex"), "0", "slices are focusable");
+  assert.match(pnpmSlice.getAttribute("aria-label") ?? "", /pnpm store/);
+  assert.equal(h.selected.has("pnpm"), false, "pnpm starts outside the Safe preset");
+  pnpmSlice.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  flushFrames();
+  assert.equal(h.selected.has("pnpm"), true, "Enter toggles the slice on");
+  h.sliceByItem("pnpm").dispatchEvent({ type: "keydown", key: " ", preventDefault() {} });
+  flushFrames();
+  assert.equal(h.selected.has("pnpm"), false, "Space toggles the slice back off");
+
+  const category = h.elements.svg.querySelectorAll("path")
+    .find(node => node.getAttribute("data-slice-key") === "c:packages");
+  assert(category, "category slice should exist");
+  category.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  flushFrames();
+  assert.equal(h.focus, "packages");
+  assert.equal(h.elements.crumbCurrent.textContent, "Package managers");
+  assert.equal(h.elements.crumbAll.hidden, false);
+  assert.equal(
+    h.elements.listViewport.querySelectorAll(".rv-cat").filter(node => !node.hidden).length, 0,
+    "zoomed list hides the redundant category header row");
+  assert.equal(h.elements.sideSub.textContent, "3.5 GB can be cleaned",
+    "subtitle drops zero parts when zoomed");
+
+  h.elements.root.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  flushFrames();
+  assert.equal(h.focus, null);
+  assert.equal(h.elements.crumbCurrent.textContent, "All caches");
+  assert(h.elements.listViewport.querySelectorAll(".rv-cat").some(node => !node.hidden),
+    "category headers return when zoom is cleared");
+});
+
+test("list subtitle says why ALL is smaller when risky items exist", () => {
+  const h = makeScreen();
+  h.render();
+  assert.equal(
+    h.elements.sideSub.textContent,
+    "5.7 GB can be cleaned, 2.1 GB not yet. 1.2 GB of it is risky, so pick those yourself.",
+  );
+});
+
+test("dial presets select by id and never include danger, and report pressed state", () => {
+  const h = makeScreen();
+  h.render();
+  assert.equal(h.elements.flushBtn.textContent, "Flush 2.1 GB");
+  h.elements.dialAll.click();
+  flushFrames();
+  assert.deepEqual(h.selected, h.allIds);
+  assert.equal(h.selected.has("claude_history"), false, "All never includes danger");
+  assert.equal(h.elements.dialAll.getAttribute("aria-pressed"), "true");
+  assert.equal(h.elements.dialSafe.getAttribute("aria-pressed"), "false");
+
+  h.elements.dialSafe.click();
+  flushFrames();
+  assert.deepEqual(h.selected, h.safeIds);
+  assert.equal(h.selected.has("pnpm"), false, "Safe excludes caution");
+  assert.equal(h.elements.dialSafe.getAttribute("aria-pressed"), "true");
+});
+
+test("dropping a row on the bin adds it, dropping a blocked row does not", () => {
+  const h = makeScreen();
+  h.render();
+  const drop = (id: string) => h.elements.binEl.dispatchEvent({
+    type: "drop",
+    preventDefault() {},
+    dataTransfer: { getData: () => id },
+  });
+  drop("pnpm");
+  flushFrames();
+  assert.equal(h.selected.has("pnpm"), true);
+  drop("gradle");
+  flushFrames();
+  assert.equal(h.selected.has("gradle"), false);
+});
+
+test("hovering a slice and a row writes the caption and clears on leave", () => {
+  const h = makeScreen();
+  h.render();
+  h.sliceByItem("pnpm").dispatchEvent({ type: "mouseenter" });
+  assert.equal(h.elements.capName.textContent, "pnpm store, unused packages");
+  assert.equal(h.elements.capSize.textContent, "2.4 GB");
+  assert.match(h.elements.capDetail.textContent, /Downloads again when needed/);
+
+  h.sliceByItem("gradle").dispatchEvent({ type: "mouseenter" });
+  assert.equal(h.elements.capDetail.textContent, "Not supported in this version yet");
+
+  h.sliceByItem("gradle").dispatchEvent({ type: "mouseleave" });
+  assert.equal(h.elements.capName.textContent, "Click a cache to put it in the flush bin");
+});

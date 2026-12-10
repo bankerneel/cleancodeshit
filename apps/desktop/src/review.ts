@@ -17,7 +17,6 @@ export const NOT_SUPPORTED_TEXT = "Not supported in this version yet";
 export const DOCKER_TEXT = "Docker cleanup comes in a later version";
 export const STALE_TEXT = "Project folders are cleaned in a later version";
 export const SCAN_AGAIN_TEXT = "Scan again to clean this item";
-export const INCLUDE_STALE_TEXT = "Include stale folders above to select this item";
 export const INCOMPLETE_TEXT = "Scanning did not finish for this item";
 
 export function platformGenericText(platform: ReasonPlatform | undefined): string {
@@ -162,10 +161,10 @@ export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions):
   if (opts.withReason === false) {
     return { cleanable: false, hidden: item.status === "unavailable" && !raw, reasonText: null };
   }
-  // Sample stale folders are cleanable once the person opts in above. That is
-  // the only blocker, so say so instead of a backend reason.
+  // Stale folders are not offered for selection yet. Say so in plain words
+  // instead of a backend reason.
   if (item.kind === "stale" && !opts.includeStale && item.status === "complete" && selectableOk) {
-    return { cleanable: false, hidden: false, reasonText: INCLUDE_STALE_TEXT };
+    return { cleanable: false, hidden: false, reasonText: STALE_TEXT };
   }
   const mapped = mapReason(raw, { id: item.info.id, platform: opts.platform });
   if (mapped.hidden) return { cleanable: false, hidden: true, reasonText: null };
@@ -178,6 +177,13 @@ export interface ReviewCounts {
   notCleanable: number;
 }
 
+// The review shows only items with a real measurement. An item measured
+// at zero bytes, or with no measurement at all, has nothing to clean and
+// appears in neither the chart nor the list, and in no total.
+export function reviewItemVisible(item: ReviewItemLike, row: ClassifiedRow): boolean {
+  return !row.hidden && measured(item.totals) > 0;
+}
+
 export function countReviewItems(
   items: Iterable<ReviewItemLike>, opts: ClassifyOptions,
 ): ReviewCounts {
@@ -186,7 +192,7 @@ export function countReviewItems(
   for (const item of items) {
     if (item.cleaned) continue;
     const row = classifyReviewItem(item, opts);
-    if (row.hidden) continue;
+    if (!reviewItemVisible(item, row)) continue;
     found++;
     if (row.cleanable) ready++;
   }
@@ -230,13 +236,14 @@ export function buildReviewRows(
 /* ---------- presets ---------- */
 
 // The IDs a Safe or All preset selects. Danger and stale items are never in
-// a preset, matching isPresetItem.
+// a preset, matching isPresetItem. Items measured at zero bytes have
+// nothing to clean, so a preset never selects them either.
 export function presetSelectionIds(
   items: Iterable<ReviewItemLike>, preset: "safe" | "all", interactive: boolean,
 ): string[] {
   const ids: string[] = [];
   for (const item of items) {
-    if (item.status === "complete" && !item.cleaned
+    if (item.status === "complete" && !item.cleaned && measured(item.totals) > 0
       && isPresetItem(item.info, preset, !interactive)) ids.push(item.info.id);
   }
   return ids;

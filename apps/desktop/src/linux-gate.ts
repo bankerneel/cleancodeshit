@@ -187,9 +187,68 @@ function checked(id: string, value: boolean): void {
 function checkLayoutAndBrand(): void {
   assert(document.title === "Clean Code Shit", "Window title is not Clean Code Shit.");
   const credit = "Created by Neel Banker, based on real-life usage.";
-  assert(document.querySelector(".credit")?.textContent?.includes(credit), "Rail credit line is missing.");
+  assert(document.querySelector(".credit")?.textContent?.includes(credit), "Credit line is missing.");
   assert(byId("about").textContent?.includes(credit), "About credit line is missing.");
 
+  // Summary chips, filters and the stale row are opaque, so a label can never show through them.
+  for (const selector of [".stats li", ".legend .lg", ".stale", ".preview", ".term"]) {
+    for (const element of document.querySelectorAll(selector)) {
+      assert(isOpaqueColor(getComputedStyle(element).backgroundColor), `${selector} has a see-through background.`);
+    }
+  }
+
+  const band = byId("band").getBoundingClientRect();
+  assert(band.width > 0 && band.height > 0, "Pile band has no visible area.");
+  const selectors = innerWidth > 760 ? [".top", "#preview-view", ".rail", ".stage", ".term"] : [".top", "#preview-view"];
+  for (const selector of selectors) {
+    const box = document.querySelector(selector)?.getBoundingClientRect();
+    assert(box && band.top >= box.bottom - 0.5, `Pile band overlaps ${selector}.`);
+  }
+  // Keep-out zone: every visible control, chip, checkbox and summary stays outside the pile band.
+  const shell = byId("preview-view").getBoundingClientRect();
+  const zones = ["button", "input", ".stats li", ".dual", ".stale", ".preview", ".note", ".metric"]
+    .flatMap(selector => [...document.querySelectorAll(selector)])
+    .filter(element => !element.closest("[hidden]"))
+    .map(element => intersection(element.getBoundingClientRect(), shell))
+    .filter((box): box is Box => box !== null);
+  assert(zones.length > 8, "The keep-out check found too few controls.");
+  const bandBox: Box = band;
+  assert(keepOutViolations([bandBox], zones, 0).length === 0, "A control, chip, checkbox or summary overlaps the pile band.");
+}
+
+function checkPostScanUi(desktop: Desktop): number {
+  assert(desktop.pile.visibleCount > 0, "The pile did not populate after the scan.");
+  // The band is hidden on the review step, so pieces are checked against
+  // the pile's last real layout size instead of the collapsed band.
+  const pileSize = desktop.pile.size;
+  for (const rect of desktop.pile.rectangles()) {
+    assert(
+      rect.x >= -0.5 && rect.y >= -0.5 && rect.x + rect.w <= pileSize.width + 0.5 && rect.y + rect.h <= pileSize.height + 0.5,
+      `Pile piece ${rect.id} escaped the protected band.`,
+    );
+  }
+  assert(byId("disk-used").textContent?.startsWith("Sample disk:"), "Disk meter did not label sample data.");
+  assert(byId("disk-reclaim").textContent !== "", "Reclaimable disk share was not reported.");
+  const junkWidth = parseFloat(byId("seg-junk").style.width || "0");
+  assert(junkWidth > 0, "Reclaimable hazard bar has zero width after scan.");
+
+  const termLog = byId("term-log");
+  assert(termLog.childElementCount > 0 && termLog.childElementCount <= 200, "Terminal log count is out of bounds.");
+  assert(!byId("term-summary").hidden, "Terminal summary stayed hidden after scan.");
+
+  assert(!byId("review-view").hidden && !desktop.reviewScreen.list.viewport.hidden, "Review screen did not open after the scan.");
+
+  byId("log-open").click();
+  assert(!byId("log-drawer").hidden, "Log drawer did not open.");
+  byId("log-close").click();
+  assert(byId("log-drawer").hidden, "Log drawer did not close.");
+
+  const categorySlice = document.querySelector('path[data-slice-key^="c:"]');
+  assert(categorySlice, "Category slice is missing from the space map.");
+  categorySlice.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  assert(byId("crumb-current").textContent !== "All caches", "Category slice did not zoom in.");
+  byId("crumb-all").click();
+  assert(byId("crumb-current").textContent === "All caches", "Breadcrumb did not leave the category.");
   const face = document.querySelector(".dual__in")?.getBoundingClientRect();
   const safeRect = byId("safe").getBoundingClientRect();
   const allRect = byId("all").getBoundingClientRect();
@@ -222,64 +281,6 @@ function checkLayoutAndBrand(): void {
   const safeShift = (safeWord.left + safeWord.right) / 2 - (safeRect.left + safeRect.right) / 2;
   const allShift = (allWord.left + allWord.right) / 2 - (allRect.left + allRect.right) / 2;
   assert(Math.abs(safeShift + allShift) <= 1, "SAFE and ALL labels are not mirrored about the divider.");
-
-  // Summary chips, filters and the stale row are opaque, so a label can never show through them.
-  for (const selector of [".stats li", ".legend .lg", ".stale", ".preview", ".term"]) {
-    for (const element of document.querySelectorAll(selector)) {
-      assert(isOpaqueColor(getComputedStyle(element).backgroundColor), `${selector} has a see-through background.`);
-    }
-  }
-
-  const band = byId("band").getBoundingClientRect();
-  assert(band.width > 0 && band.height > 0, "Pile band has no visible area.");
-  const selectors = innerWidth > 760 ? [".top", "#preview-view", ".rail", ".stage", ".term"] : [".top", "#preview-view"];
-  for (const selector of selectors) {
-    const box = document.querySelector(selector)?.getBoundingClientRect();
-    assert(box && band.top >= box.bottom - 0.5, `Pile band overlaps ${selector}.`);
-  }
-  // Keep-out zone: every visible control, chip, checkbox and summary stays outside the pile band.
-  const shell = byId("preview-view").getBoundingClientRect();
-  const zones = ["button", "input", ".stats li", ".dual", ".stale", ".preview", ".note", ".metric"]
-    .flatMap(selector => [...document.querySelectorAll(selector)])
-    .filter(element => !element.closest("[hidden]"))
-    .map(element => intersection(element.getBoundingClientRect(), shell))
-    .filter((box): box is Box => box !== null);
-  assert(zones.length > 8, "The keep-out check found too few controls.");
-  const bandBox: Box = band;
-  assert(keepOutViolations([bandBox], zones, 0).length === 0, "A control, chip, checkbox or summary overlaps the pile band.");
-}
-
-function checkPostScanUi(desktop: Desktop): number {
-  const band = byId("band").getBoundingClientRect();
-  assert(desktop.pile.visibleCount > 0, "The pile did not populate after the scan.");
-  for (const rect of desktop.pile.rectangles()) {
-    assert(
-      rect.x >= -0.5 && rect.y >= -0.5 && rect.x + rect.w <= band.width + 0.5 && rect.y + rect.h <= band.height + 0.5,
-      `Pile piece ${rect.id} escaped the protected band.`,
-    );
-  }
-  assert(byId("disk-used").textContent?.startsWith("Sample disk:"), "Disk meter did not label sample data.");
-  assert(byId("disk-reclaim").textContent !== "", "Reclaimable disk share was not reported.");
-  const junkWidth = parseFloat(byId("seg-junk").style.width || "0");
-  assert(junkWidth > 0, "Reclaimable hazard bar has zero width after scan.");
-
-  const termLog = byId("term-log");
-  assert(termLog.childElementCount > 0 && termLog.childElementCount <= 200, "Terminal log count is out of bounds.");
-  assert(!byId("term-summary").hidden, "Terminal summary stayed hidden after scan.");
-
-  const toggle = byId("details-toggle");
-  assert(toggle.getAttribute("aria-expanded") === "true" && !desktop.list.viewport.hidden, "Details view did not start open for the gate.");
-  toggle.click();
-  assert(toggle.getAttribute("aria-expanded") === "false" && desktop.list.viewport.hidden, "Details toggle did not close the list.");
-  toggle.click();
-  assert(toggle.getAttribute("aria-expanded") === "true" && !desktop.list.viewport.hidden, "Details toggle did not reopen the list.");
-
-  const cautionChip = document.querySelector<HTMLButtonElement>('.legend [data-kind="caution"]');
-  assert(cautionChip, "Caution filter chip is missing.");
-  cautionChip.click();
-  assert(cautionChip.getAttribute("aria-pressed") === "false", "Risk filter chip did not toggle off.");
-  cautionChip.click();
-  assert(cautionChip.getAttribute("aria-pressed") === "true", "Risk filter chip did not toggle back on.");
   return junkWidth;
 }
 
@@ -287,35 +288,28 @@ async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promis
   const primary = byId<HTMLButtonElement>("primary");
   primary.click();
   await desktop.settled();
-  assert(!byId("review").hidden && !desktop.list.viewport.hidden, "The review list did not open.");
+  assert(!byId("review-view").hidden && !desktop.reviewScreen.list.viewport.hidden, "The review screen did not open.");
   checked("simple", simpleRendering);
   assert(!desktop.pile.animating && desktop.pile.visibleCount > 0, "The static fallback kept animating or emptied the pile.");
   checked("dry-run", false);
-  byId("clear").click();
+  // Reset to the Safe preset through the dial. It never includes danger.
+  byId("safe").click();
 
-  // Move through the same virtual list with the keyboard until an available danger row is focused.
-  const viewport = desktop.list.viewport;
-  viewport.focus();
-  viewport.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
-  let checkbox: HTMLInputElement | undefined;
-  for (let i = 0; i < 40; i++) {
-    if (document.activeElement instanceof HTMLInputElement && document.activeElement.type === "checkbox") {
-      checkbox = document.activeElement;
-      break;
-    }
-    document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
-  }
-  assert(checkbox, "The virtual list could not focus a danger item.");
-  checkbox.click();
-  assert(!byId("confirmation").hidden && primary.disabled, "Danger confirmation did not block the simulation.");
+  // Toggle a cleanable danger item with the keyboard on its slice. The
+  // exact-word confirmation must block the flush until it is typed.
+  const dangerSlice = document.querySelector('path[data-danger="true"][data-cleanable="true"]');
+  assert(dangerSlice, "No cleanable danger slice to toggle.");
+  dangerSlice.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  const flush = byId<HTMLButtonElement>("flush");
+  assert(!byId("confirmation").hidden && flush.disabled, "Danger confirmation did not block the flush.");
   const input = byId<HTMLInputElement>("danger");
   input.value = "Yes";
   input.dispatchEvent(new Event("input"));
-  assert(primary.disabled, "Danger confirmation accepted an uppercase letter.");
+  assert(flush.disabled, "Danger confirmation accepted an uppercase letter.");
   input.value = "yes";
   input.dispatchEvent(new Event("input"));
-  assert(!primary.disabled, "Danger confirmation rejected the exact text.");
-  primary.click();
+  assert(!flush.disabled, "Danger confirmation rejected the exact text.");
+  flush.click();
   assert(!byId("clean").hidden && !desktop.flushing && !desktop.pile.animating, "The fallback started the vortex or skipped the progress screen.");
   await desktop.settled();
   assert(!byId("result").hidden && !desktop.flushing && !desktop.pile.animating, "The fallback did not reach the results without a vortex.");
@@ -435,7 +429,7 @@ export async function runGate(
       let cleanInput: Promise<InputTiming> | undefined;
       // The flush vortex runs on the pile canvas, so it is sampled through the pile's own state.
       report.vortex = await measure(() => desktop.flushing, () => {
-        cleanInput = measureInput(clickPrimary, () => desktop.flushing && preview.dataset.phase === "clean");
+        cleanInput = measureInput(() => byId("flush").click(), () => desktop.flushing && preview.dataset.phase === "clean");
       });
       await desktop.settled();
       assert(cleanInput, "The cleanup did not collect an input sample.");

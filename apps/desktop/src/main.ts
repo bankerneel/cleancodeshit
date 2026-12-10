@@ -2,12 +2,17 @@ import { invoke } from "@tauri-apps/api/core";
 import type { CleanOutcome, ItemInfo, ItemStatus, RunEvent, Totals } from "./events.ts";
 import { LiveClean } from "./clean.ts";
 import { liveRunId, scanLive } from "./live.ts";
-import { gateCatalog, replayClean, replayScan, sampleDiskFree, sampleDiskTotal } from "./mock.ts";
+import { categoryIndex, categoryOf } from "./categories.ts";
+import { gateCatalog, isPresetItem, replayClean, replayScan, sampleDiskFree, sampleDiskTotal } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
 import { Pile } from "./pile.ts";
+import { ReviewScreen } from "./review-screen.ts";
+import type { ReviewGroup } from "./space-map.ts";
+import { computeTotals, formatDecimalSize, formatDiskUsed } from "./totals.ts";
+import type { ReviewTotals, TotalRow } from "./totals.ts";
 import type { PileEntry } from "./pile.ts";
 import {
-  buildReviewRows, classifyReviewItem, createReviewRow, detectPlatform, presetSelectionIds,
+  classifyReviewItem, createReviewRow, detectPlatform, presetSelectionIds, reviewItemVisible,
 } from "./review.ts";
 import type { ReasonPlatform, ReviewItemLike, ReviewRow } from "./review.ts";
 import { Terminal } from "./terminal.ts";
@@ -94,9 +99,8 @@ export class Desktop {
   private readonly simple = byId<HTMLInputElement>("simple");
   private readonly primary = byId<HTMLButtonElement>("primary");
   private readonly cancel = byId<HTMLButtonElement>("cancel");
-  private readonly safeButton = byId<HTMLButtonElement>("safe");
-  private readonly allButton = byId<HTMLButtonElement>("all");
-  private readonly staleBox = byId<HTMLInputElement>("include-stale");
+  readonly reviewScreen: ReviewScreen;
+  private readonly colorPreference = matchMedia("(prefers-color-scheme: light)");
   private readonly detailsToggle = byId<HTMLButtonElement>("details-toggle");
   private readonly chips = new Map<Kind, HTMLButtonElement>();
   private phase: Phase = "scan";
@@ -110,7 +114,11 @@ export class Desktop {
   private typedNeeded = false;
   private includeStale = false;
   private detailsOpen = false;
-  private hover: Preset | null = null;
+  private focusCategory: string | null = null;
+  private hoverKey: string | null = null;
+  private currentTotals: ReviewTotals = computeTotals([]);
+  private presetSafeIds = new Set<string>();
+  private presetAllIds = new Set<string>();
   private lastAction: Promise<void> = Promise.resolve();
   private recountTimer = 0;
   private pileIds = new Set<string>();
@@ -137,10 +145,48 @@ export class Desktop {
   private allocatedUnknown = 0;
 
   private readonly isSelected = (id: string): boolean => this.selectedIds.has(id);
-  private readonly isSafePreview = (id: string): boolean => this.previews(id, "safe");
-  private readonly isAllPreview = (id: string): boolean => this.previews(id, "all");
 
   constructor(private readonly catalog: SampleItem[] | null, gate = false, paths: Record<string, string> = {}) {
+    this.reviewScreen = new ReviewScreen({
+      root: byId("review-view"),
+      svg: byId("space-svg"),
+      chartBox: byId("chart-box"),
+      spaceMap: byId("space-map"),
+      crumbAll: byId<HTMLButtonElement>("crumb-all"),
+      crumbCurrent: byId("crumb-current"),
+      capName: byId("cap-name"),
+      capSize: byId("cap-size"),
+      capDetail: byId("cap-detail"),
+      sideTitle: byId("side-title"),
+      sideSize: byId("side-size"),
+      sideSub: byId("side-sub"),
+      listViewport: byId("review-items"),
+      binEl: byId("bin"),
+      bowl: byId("bin-bowl"),
+      bowlCount: byId("bin-count"),
+      binHint: byId("bin-hint"),
+      binTotal: byId("bin-total"),
+      chipsEl: byId("bin-chips"),
+      flushBtn: byId<HTMLButtonElement>("flush"),
+      dialSafe: byId<HTMLButtonElement>("safe"),
+      dialAll: byId<HTMLButtonElement>("all"),
+      dialSafeSize: byId("safe-sub"),
+      dialAllSize: byId("all-sub"),
+    }, {
+      onToggleItem: (id, checked) => {
+        if (checked) this.selectedIds.add(id);
+        else this.selectedIds.delete(id);
+        this.updateSelection();
+      },
+      onPreset: preset => this.preset(preset),
+      onZoom: categoryId => {
+        this.focusCategory = categoryId;
+        this.hoverKey = null;
+        this.renderReview();
+      },
+      onHover: key => { this.hoverKey = key; },
+      onFlush: () => this.flushFromBin(),
+    });
     this.detailed = catalog === null || gate;
     this.live = catalog === null ? new LiveClean({ onRescan: () => { this.lastAction = this.scan(); } }) : null;
     for (const [id, text] of Object.entries(paths)) this.paths.set(id, text);
@@ -154,7 +200,6 @@ export class Desktop {
       this.primary.textContent = "Start sample scan";
       this.diskTotal = sampleDiskTotal;
       this.diskFree = sampleDiskFree;
-      byId("stale-note").textContent = "Opt in only. Not in Safe or All.";
     } else {
       byId("preview-label").textContent = "Scans are read only. Nothing is removed until you review a scan and confirm.";
       byId("subtitle").textContent = "Check supported cache and log locations in your home.";
@@ -162,24 +207,40 @@ export class Desktop {
       for (const step of document.querySelectorAll<HTMLElement>("[data-step=clean], [data-step=result]")) {
         step.hidden = true;
       }
-      // The core has no explicit project scan yet, so there is nothing to include or pick.
-      this.staleBox.disabled = true;
-      byId("stale-note").textContent = "Needs a project scan. Not built yet.";
-      byId("pick-folder").title = "Stale folders need an explicit project scan and a native folder picker. Neither is in this build.";
     }
     this.bandWidth = byId("band").clientWidth || window.innerWidth;
     this.primary.addEventListener("click", () => {
       this.lastAction = this.catalog && this.phase === "review" ? this.clean() : this.scan();
     });
     this.cancel.addEventListener("click", () => this.run?.control.abort());
-    this.bindPlanButton(this.safeButton, "safe");
-    this.bindPlanButton(this.allButton, "all");
-    byId("clear").addEventListener("click", () => this.preset("clear"));
-    this.danger.addEventListener("input", () => this.updateConfirmation());
+    this.danger.addEventListener("input", () => {
+      this.updateConfirmation();
+      this.renderReview();
+    });
     this.dry.addEventListener("change", () => this.updateSelection());
     this.simple.addEventListener("change", () => this.updateMotion());
     this.mediaPreference.addEventListener("change", () => this.updateMotion());
-    this.staleBox.addEventListener("change", () => this.toggleStale());
+    this.applyTheme();
+    this.colorPreference.addEventListener("change", () => this.applyTheme());
+    byId("log-open").addEventListener("click", () => this.setLogOpen(byId("log-drawer").hidden as boolean));
+    byId("log-close").addEventListener("click", () => this.setLogOpen(false));
+    byId("more-open").addEventListener("click", () => this.setMoreOpen(byId("more-menu").hidden as boolean));
+    byId("scan-again").addEventListener("click", () => {
+      this.setMoreOpen(false);
+      this.lastAction = this.scan();
+    });
+    document.addEventListener("click", event => {
+      const menu = byId("more-menu");
+      if (menu.hidden || !(event.target instanceof Element)) return;
+      if (!menu.contains(event.target) && !byId("more-open").contains(event.target)) {
+        this.setMoreOpen(false);
+      }
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+      if (!byId("log-drawer").hidden) this.setLogOpen(false);
+      else if (!byId("more-menu").hidden) this.setMoreOpen(false, true);
+    });
     this.detailsToggle.addEventListener("click", () => this.setDetails(!this.detailsOpen));
     for (const chip of document.querySelectorAll<HTMLButtonElement>(".legend [data-kind]")) {
       const kind = chip.dataset.kind as Kind;
@@ -228,41 +289,31 @@ export class Desktop {
     this.pile.setStatic(this.reducedMotion);
   }
 
-  private bindPlanButton(button: HTMLButtonElement, preset: "safe" | "all"): void {
-    let pressedTimer = 0;
-    button.addEventListener("click", () => {
-      button.classList.add("pressed");
-      if (pressedTimer) clearTimeout(pressedTimer);
-      pressedTimer = window.setTimeout(() => {
-        pressedTimer = 0;
-        button.classList.remove("pressed");
-      }, 260);
-      this.preset(preset);
-    });
-    const hover = (on: boolean) => {
-      this.hover = on ? preset : null;
-      this.applyMark();
-    };
-    button.addEventListener("pointerenter", () => hover(true), { passive: true });
-    button.addEventListener("pointerleave", () => hover(false), { passive: true });
-    button.addEventListener("focus", () => hover(true));
-    button.addEventListener("blur", () => hover(false));
+  private applyTheme(): void {
+    document.body.dataset.theme = this.colorPreference.matches ? "light" : "dark";
+    if (this.phase === "review") this.renderReview();
   }
 
-  private previews(id: string, preset: "safe" | "all"): boolean {
-    const item = this.items.get(id);
-    if (item === undefined || item.status !== "complete" || item.cleaned) return false;
-    // The same test as the preset selection, read from the cached kind: the pile mark
-    // callback runs for every chip on every animated frame.
-    if (item.kind !== "safe" && !(preset === "all" && item.kind === "caution")) return false;
-    return !this.interactive || item.info.selectable;
+  private setLogOpen(open: boolean): void {
+    const drawer = byId("log-drawer");
+    drawer.hidden = !open;
+    byId("log-open").setAttribute("aria-expanded", String(open));
+    if (open) byId("log-close").focus({ preventScroll: true });
+    else if (drawer.contains(document.activeElement)) {
+      byId("log-open").focus({ preventScroll: true });
+    }
   }
 
-  // The pile shows the plan: a hovered preset first, otherwise the current selection.
+  private setMoreOpen(open: boolean, restoreFocus = false): void {
+    byId("more-menu").hidden = !open;
+    byId("more-open").setAttribute("aria-expanded", String(open));
+    if (!open && restoreFocus) byId("more-open").focus({ preventScroll: true });
+  }
+
+  // The pile shows the current selection. The dial presets only change the
+  // selection itself, so there is no separate hover preview to paint.
   private applyMark(): void {
-    if (this.hover && this.phase === "review") {
-      this.pile.setMark(this.hover === "safe" ? this.isSafePreview : this.isAllPreview, .18);
-    } else if (this.selectedIds.size) {
+    if (this.selectedIds.size) {
       this.pile.setMark(this.isSelected, .4);
     } else {
       this.pile.setMark(null);
@@ -293,18 +344,24 @@ export class Desktop {
   private setPhase(phase: Phase, title: string, subtitle: string): void {
     this.phase = phase;
     byId("preview-view").dataset.phase = phase;
+    document.body.dataset.phase = phase;
     const heading = byId("title");
     heading.textContent = title;
-    if (!byId("preview-view").hidden) heading.focus({ preventScroll: true });
+    if (!byId("preview-view").hidden && phase !== "review") heading.focus({ preventScroll: true });
     byId("subtitle").textContent = subtitle;
     document.querySelectorAll<HTMLElement>("[data-step]").forEach(step => {
       if (step.dataset.step === phase) step.setAttribute("aria-current", "step");
       else step.removeAttribute("aria-current");
     });
-    // Live mode has no sample clean or result screen. It shows the review toolbar once a cleanup can run.
-    for (const screen of ["review", "clean", "result"]) {
-      byId(screen).hidden = phase !== screen || !(this.catalog || (screen === "review" && this.live?.active));
+    // The review step is the space map and flush bin. The legacy screens
+    // keep the scan, clean and result steps, and the pile band is hidden
+    // while reviewing so the list takes the full height.
+    for (const screen of ["clean", "result"]) {
+      byId(screen).hidden = phase !== screen;
     }
+    byId("legacy-wrap").hidden = phase === "review";
+    byId("review-view").hidden = phase !== "review";
+    byId("band").hidden = phase === "review";
     this.syncViewport();
     this.list.viewport.setAttribute("aria-label", `${phase} items`);
     byId("selection").hidden = phase !== "review";
@@ -393,8 +450,8 @@ export class Desktop {
     if (event.operation === "scan") {
       this.terminal.write(`scan done: ${plural(this.measuredCount(), "item")} found, ${this.missing} not found`, "tot");
       this.terminal.setSummary([
-        ["tot", `Safe ${formatBytes(this.safePlan.bytes)}`],
-        ["", `All ${formatBytes(this.allPlan.bytes)}`],
+        ["tot", `Safe ${formatDecimalSize(this.safePlan.bytes)}`],
+        ["", `All ${formatDecimalSize(this.allPlan.bytes)}`],
       ]);
     } else {
       this.terminal.write(`${this.dry.checked ? "dry run" : "simulation"} done, freed ${formatBytes(this.freed)}`, "tot");
@@ -432,16 +489,31 @@ export class Desktop {
     this.largest = undefined;
     this.largestSize = 0;
     const planOnly = !this.interactive;
+    const totalRows: TotalRow[] = [];
+    const safeIds = new Set<string>();
+    const allIds = new Set<string>();
     for (const item of this.items.values()) {
       if (item.cleaned) continue;
       // The review header counts, from the same classification the rows use.
-      // Reason text is not needed here, so the mapping is skipped in this pass.
       const row = classifyReviewItem(item, {
-        interactive: !planOnly, includeStale: this.includeStale, platform: this.platform, withReason: false,
+        interactive: !planOnly, includeStale: this.includeStale, platform: this.platform,
       });
-      if (!row.hidden) {
+      if (reviewItemVisible(item, row)) {
         this.foundCount++;
         if (row.cleanable) this.readyCount++;
+        const presetSafe = item.status === "complete" && isPresetItem(item.info, "safe", planOnly);
+        const presetAll = item.status === "complete" && isPresetItem(item.info, "all", planOnly);
+        if (presetSafe) safeIds.add(item.info.id);
+        if (presetAll) allIds.add(item.info.id);
+        totalRows.push({
+          id: item.info.id,
+          category: categoryOf(item.info.id).id,
+          bytes: measured(item.totals),
+          cleanable: row.cleanable,
+          selected: this.selectedIds.has(item.info.id),
+          presetSafe,
+          presetAll,
+        });
       }
       const size = measured(item.totals);
       if (item.status === "complete" && (planOnly || item.info.selectable)) {
@@ -467,6 +539,9 @@ export class Desktop {
         this.largestSize = size;
       }
     }
+    this.presetSafeIds = safeIds;
+    this.presetAllIds = allIds;
+    this.currentTotals = computeTotals(totalRows);
     this.renderSummary();
     this.renderDisk();
   }
@@ -506,7 +581,6 @@ export class Desktop {
       : this.phase === "review" && this.items.size
         ? `${this.readyCount} of ${plural(this.foundCount, "item")} ready to clean`
         : this.items.size ? plural(this.measuredCount(), "item") + " found" : "0 items");
-    this.safeButton.disabled = this.allButton.disabled = !ready;
     setText(byId("stat-largest"), this.largest
       ? `Largest ${this.largest.info.label} ${formatBytes(measured(this.largest.totals))}`
       : scanning ? "Measuring..." : ready ? "Nothing found" : "No scan yet");
@@ -518,19 +592,15 @@ export class Desktop {
         setText(byId("announcer"), announcement.text);
       }
     }
-    setText(byId("safe-sub"), ready ? formatBytes(this.safePlan.bytes) : scanning ? "Scanning" : "Scan first");
-    setText(byId("all-sub"), ready ? formatBytes(this.allPlan.bytes) : scanning ? "Scanning" : "Scan first");
-    this.safeButton.title = ready ? plural(this.safePlan.count, "item") : "";
-    this.allButton.title = ready ? `${plural(this.allPlan.count, "item")}. Safe and caution items, excluding stale projects.` : "";
   }
 
-  // Reclaimable is what the All plan would reach. It sits inside the used space.
+  // The yellow share is what can be freed from this scan. It sits inside
+  // the used space, and the pill beside it uses the same total.
   private renderDisk(): void {
-    const reclaim = this.allPlan.bytes;
+    const reclaim = this.currentTotals.canBeFreed;
     const total = this.diskTotal;
     const free = this.diskFree;
     const bar = byId("disk");
-    const noun = this.catalog ? "Sample disk" : "Disk";
     if (total === null || free === null) {
       bar.classList.add("disk--unknown");
       setText(byId("disk-used"), "Disk size unavailable");
@@ -541,11 +611,13 @@ export class Desktop {
       const shares = diskShares(total, used, reclaim);
       setWidth(byId("seg-used"), shares.system);
       setWidth(byId("seg-junk"), shares.reclaimable);
-      const text = `${noun}: ${formatBytes(used)} used of ${formatBytes(total)}`;
+      const text = this.catalog
+        ? `Sample disk: ${formatDiskUsed(used, total)}`
+        : formatDiskUsed(used, total);
       setText(byId("disk-used"), text);
-      byId("disk-bar").setAttribute("aria-label", `${text}. ${formatBytes(reclaim)} reclaimable.`);
+      byId("disk-bar").setAttribute("aria-label", `${text}. ${formatDecimalSize(reclaim)} can be freed.`);
     }
-    setText(byId("disk-reclaim"), reclaim > 0 ? `${formatBytes(reclaim)} reclaimable` : "");
+    setText(byId("disk-reclaim"), reclaim > 0 ? `${formatDecimalSize(reclaim)} can be freed` : "");
   }
 
   private async loadDisk(): Promise<void> {
@@ -566,16 +638,7 @@ export class Desktop {
     else this.filter.add(kind);
     this.chips.get(kind)?.setAttribute("aria-pressed", String(this.filter.has(kind)));
     this.refreshPile();
-    if (this.phase === "review") this.list.setRows(this.reviewRows());
-  }
-
-  // Stale folders stay opt in: this only lets a person select them one by one.
-  private toggleStale(): void {
-    this.includeStale = this.staleBox.checked;
-    if (!this.includeStale) {
-      for (const item of this.items.values()) if (item.kind === "stale") this.selectedIds.delete(item.info.id);
-    }
-    this.updateSelection();
+    if (this.phase === "review") this.renderReview();
   }
 
   private selectedItems(): Item[] {
@@ -689,13 +752,6 @@ export class Desktop {
     this.scheduleRecount();
   };
 
-  private reviewRows(): Row[] {
-    return buildReviewRows(this.items.values(), {
-      showKinds: kinds.filter(kind => this.filter.has(kind)),
-      interactive: this.interactive, includeStale: this.includeStale, platform: this.platform,
-    });
-  }
-
   private async scan(): Promise<void> {
     if (this.run) return;
     this.items.clear();
@@ -708,7 +764,8 @@ export class Desktop {
     byId("empty-state").hidden = true;
     this.scanBytes = 0;
     this.missing = 0;
-    this.hover = null;
+    this.focusCategory = null;
+    this.hoverKey = null;
     this.allocatedSum = this.allocatedKnown = this.allocatedUnknown = 0;
     this.terminal.clear();
     this.recount();
@@ -743,7 +800,8 @@ export class Desktop {
       this.setPhase("review", sample ? "Review sample items" : "Review scan results",
         sample ? "All selects available safe and caution items. Select danger items individually."
           : "Sizes cover measured entries in the supported locations.");
-      this.list.setRows(this.reviewRows());
+      this.list.setRows([]);
+      this.renderReview();
       this.endRun(sample ? "Preview cleanup" : "Scan again");
       this.recount();
       byId("empty-state").hidden = this.measuredCount() > 0;
@@ -796,7 +854,90 @@ export class Desktop {
       id: item.info.id, label: item.info.label, group: item.info.group,
       risk: item.info.risk, bytes: measured(item.totals),
     })));
+    this.recount();
+    this.renderReview();
     this.list.invalidate(true);
+  }
+
+  private reviewGroups(): ReviewGroup[] {
+    const byCategory = new Map<string, ReviewGroup>();
+    for (const item of this.items.values()) {
+      if (item.cleaned) continue;
+      const row = classifyReviewItem(item, {
+        interactive: this.interactive, includeStale: this.includeStale, platform: this.platform,
+      });
+      if (!reviewItemVisible(item, row)) continue;
+      const category = categoryOf(item.info.id);
+      let group = byCategory.get(category.id);
+      if (!group) {
+        group = {
+          categoryId: category.id,
+          name: category.name,
+          index: categoryIndex(category.id),
+          items: [],
+          found: 0,
+          canBeFreed: 0,
+        };
+        byCategory.set(category.id, group);
+      }
+      const bytes = measured(item.totals);
+      group.items.push({
+        id: item.info.id,
+        label: item.info.label,
+        bytes,
+        cleanable: row.cleanable,
+        caution: item.kind === "caution",
+        danger: item.kind === "danger",
+        reasonText: row.reasonText,
+      });
+      group.found += bytes;
+      if (row.cleanable) group.canBeFreed += bytes;
+    }
+    const groups = [...byCategory.values()].sort((a, b) => a.index - b.index);
+    for (const group of groups) {
+      group.items.sort((a, b) => b.bytes - a.bytes || a.id.localeCompare(b.id));
+    }
+    return groups;
+  }
+
+  private renderReview(): void {
+    if (this.phase !== "review") return;
+    const sameAs = (ids: ReadonlySet<string>) =>
+      ids.size === this.selectedIds.size && [...ids].every(id => this.selectedIds.has(id));
+    const safeOn = sameAs(this.presetSafeIds);
+    let flushDisabled: boolean;
+    let liveNote = "";
+    if (this.catalog) {
+      flushDisabled = this.primary.disabled;
+    } else {
+      const button = document.getElementById("live-clean") as HTMLButtonElement | null;
+      flushDisabled = !button || button.disabled;
+      const note = document.getElementById("live-clean-note")?.textContent ?? "";
+      liveNote = note === "Select items to clean." ? "" : note;
+    }
+    this.reviewScreen.render({
+      groups: this.reviewGroups(),
+      totals: this.currentTotals,
+      selectedIds: this.selectedIds,
+      focusCategory: this.focusCategory,
+      hoverKey: this.hoverKey,
+      dark: !this.colorPreference.matches,
+      safeOn,
+      allOn: !safeOn && sameAs(this.presetAllIds),
+      flushDisabled,
+      liveNote,
+    });
+  }
+
+  // The Flush button opens the existing confirmation and clean flow for
+  // the current mode: the sample clean, or the live cleanup sheet.
+  private flushFromBin(): void {
+    if (this.catalog) {
+      if (!this.primary.disabled) this.primary.click();
+      return;
+    }
+    const button = document.getElementById("live-clean") as HTMLButtonElement | null;
+    if (button && !button.disabled) button.click();
   }
 
   private updateConfirmation(): void {
@@ -879,6 +1020,10 @@ function showAbout(show: boolean): void {
   byId("preview-view").hidden = show;
   byId("about").hidden = !show;
   byId("about-open").setAttribute("aria-expanded", String(show));
+  if (show) {
+    byId("more-menu").hidden = true;
+    byId("more-open").setAttribute("aria-expanded", "false");
+  }
   byId(show ? "about-title" : "about-open").focus();
 }
 

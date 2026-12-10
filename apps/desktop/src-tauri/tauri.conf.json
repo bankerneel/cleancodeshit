@@ -15,10 +15,10 @@
       {
         "label": "main",
         "title": "Clean Code Shit",
-        "width": 990,
-        "height": 760,
-        "minWidth": 620,
-        "minHeight": 560
+        "width": 1280,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600
       }
     ],
     "security": {
