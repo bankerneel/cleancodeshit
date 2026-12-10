@@ -432,35 +432,35 @@ FunctionEnd
   IntCmp $0 1 +15
   IntCmp $0 2 +14
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Failed reading owner or DACL from verified AllUsers handle."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory reading DACL control flags."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "GetSecurityDescriptorControl failed on verified handle."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unprotected DACL on AllUsers target."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Could not decode owner SID from verified handle."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Untrusted owner SID during AllUsers install."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory reading ACL size information."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "GetAclInformation failed on verified handle."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "GetAce failed on verified handle."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unexpected ACE type on AllUsers target."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing truncated ACE on AllUsers target."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing invalid ACE SID on AllUsers target."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Could not decode ACE SID on verified handle."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Untrusted writable ACE SID during AllUsers install."
-  Goto CCS_SecMapped
+  Goto CCS_SecMapped${LABELSFFIX}
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Unexpected explicit ACE SID on AllUsers target."
-  CCS_SecMapped:
+  CCS_SecMapped${LABELSFFIX}:
 !macroend
 
 !macro CCS_VALIDATE_ROOT_AND_ANCESTORS FAIL_MODE
