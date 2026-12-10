@@ -50,6 +50,14 @@ Var CCSOrigInstDir
 Var CCSFlagUpdate
 Var CCSFlagDeleteAppData
 Var CCSFlagHasUnderscoreEquals
+Var CCSFlagReloaded
+Var CCSIsBoundMachine
+Var CCSFinalInstalled
+Var CCSFinalRunning
+Var CCSFinalOrigDir
+Var CCSFinalRegDir
+Var CCSFinalTempDir
+Var CCSFinalOrigImage
 Var CCSChainPath
 Var CCSChainPrefix
 Var CCSChainChar
@@ -73,6 +81,40 @@ Var CCSCheckFailMode
     System::Call "kernel32::CloseHandle(p ${HANDLE_REG})"
   ${EndIf}
   StrCpy ${HANDLE_REG} 0
+!macroend
+
+; Non-failing canonical path probe for scope binding: opens PATH by
+; handle (no reparse following beyond the open flags CCS_OPEN_HANDLE_AT
+; uses) and writes the GetFinalPathNameByHandleW result, without the
+; \\?\ prefix, into OUTVAR. Any failure (missing path, access denied,
+; overlong result) leaves OUTVAR empty instead of aborting, so scope
+; logic can treat an empty result as "not bound". Clobbers $R0-$R5
+; and $0-$3; callers must not rely on those across a call.
+!macro CCS_TRY_FINAL_PATH PATH OUTVAR
+  StrCpy ${OUTVAR} ""
+  StrCpy $R0 "${PATH}"
+  StrCpy $R1 0
+  System::Call "kernel32::CreateFileW(w R0, i 0x00020080, i 7, p 0, i 3, i 0x02200000, p 0) p .R1"
+  ${If} $R1 <> 0
+  ${AndIf} $R1 <> -1
+    System::Alloc 2048
+    Pop $R5
+    ${If} $R5 <> 0
+      System::Call "kernel32::GetFinalPathNameByHandleW(p R1, p R5, i 1024, i 0) i .r0"
+      ${If} $0 > 0
+      ${AndIf} $0 < 1024
+        System::Call "*$R5(&w1024 .r2)"
+        StrCpy $3 $2 4
+        ${If} $3 == "\\?\"
+          StrCpy $2 $2 "" 4
+        ${EndIf}
+        StrCpy ${OUTVAR} $2
+      ${EndIf}
+      System::Free $R5
+    ${EndIf}
+    System::Call "kernel32::CloseHandle(p R1)"
+  ${EndIf}
+  StrCpy $R1 0
 !macroend
 
 ; Emits one stage line to the install log (DetailPrint). Deliberately no
@@ -252,7 +294,22 @@ CCS_SecDoOwner:
   Goto CCS_SecOwnerOk
 CCS_SecOwnerOk:
   StrCmp $R5 0 CCS_SecFailOwnerDecode
-  System::Call "*$R5(&w128 .r6)"
+  ; Bounded copy: the SID string is LocalFree-owned and shorter than any
+  ; fixed read, so measure it and copy exactly that many wide chars plus
+  ; the terminator into our own buffer before reading or freeing.
+  System::Call "kernel32::lstrlenW(p R5) i .R7"
+  IntOp $R7 $R7 + 1
+  IntCmp $R7 1024 +2
+  StrCpy $R7 1024
+  System::Alloc 4096
+  Pop $R8
+  ${If} $R8 = 0
+    System::Call "kernel32::LocalFree(p R5)"
+    Goto CCS_SecFailOwnerDecode
+  ${EndIf}
+  System::Call "kernel32::lstrcpynW(p R8, p R5, i R7) i .r0"
+  System::Call "*$R8(&w1024 .r6)"
+  System::Free $R8
   System::Call "kernel32::LocalFree(p R5)"
   StrCmp $6 "S-1-5-18" CCS_SecSkipOwner
   StrCmp $6 "S-1-5-32-544" CCS_SecSkipOwner
@@ -263,9 +320,12 @@ CCS_SecSkipOwner:
   Pop $R5
   StrCmp $R5 0 CCS_SecFailAllocAcl
   System::Call "advapi32::GetAclInformation(p R3, p R5, i 12, i 2) i .r0"
-  IntCmp $0 0 CCS_SecFailAclInfo
-  System::Call "*$R5(i .r8, i, i)"
+  StrCpy $R7 $0
+  ${If} $R7 <> 0
+    System::Call "*$R5(i .r8, i, i)"
+  ${EndIf}
   System::Free $R5
+  IntCmp $R7 0 CCS_SecFailAclInfo
   StrCmp $CCSCheckRootAppend "1" CCS_SecRootMask
   StrCpy $R6 0x520D0156
   Goto CCS_SecMaskDone
@@ -308,7 +368,19 @@ CCS_SecAceBody:
   Goto CCS_SecAceSidDecoded
 CCS_SecAceSidDecoded:
   StrCmp $3 0 CCS_SecFailAceSidDecode
-  System::Call "*$3(&w128 .r6)"
+  System::Call "kernel32::lstrlenW(p r3) i .R7"
+  IntOp $R7 $R7 + 1
+  IntCmp $R7 1024 +2
+  StrCpy $R7 1024
+  System::Alloc 4096
+  Pop $R8
+  ${If} $R8 = 0
+    System::Call "kernel32::LocalFree(p r3)"
+    Goto CCS_SecFailAceSidDecode
+  ${EndIf}
+  System::Call "kernel32::lstrcpynW(p R8, p r3, i R7) i .r0"
+  System::Call "*$R8(&w1024 .r6)"
+  System::Free $R8
   System::Call "kernel32::LocalFree(p r3)"
   StrCmp $6 "S-1-5-18" CCS_SecAceNext
   StrCmp $6 "S-1-5-32-544" CCS_SecAceNext
@@ -321,7 +393,19 @@ CCS_SecStrictBody:
   Goto CCS_SecStrictDecoded
 CCS_SecStrictDecoded:
   StrCmp $3 0 CCS_SecFailAceSidDecode
-  System::Call "*$3(&w128 .r6)"
+  System::Call "kernel32::lstrlenW(p r3) i .R7"
+  IntOp $R7 $R7 + 1
+  IntCmp $R7 1024 +2
+  StrCpy $R7 1024
+  System::Alloc 4096
+  Pop $R8
+  ${If} $R8 = 0
+    System::Call "kernel32::LocalFree(p r3)"
+    Goto CCS_SecFailAceSidDecode
+  ${EndIf}
+  System::Call "kernel32::lstrcpynW(p R8, p r3, i R7) i .r0"
+  System::Call "*$R8(&w1024 .r6)"
+  System::Free $R8
   System::Call "kernel32::LocalFree(p r3)"
   IntOp $0 $4 & $R6
   IntCmp $0 0 CCS_SecStrictAllowed
@@ -456,7 +540,19 @@ un.CCS_SecDoOwner:
   Goto un.CCS_SecOwnerOk
 un.CCS_SecOwnerOk:
   StrCmp $R5 0 un.CCS_SecFailOwnerDecode
-  System::Call "*$R5(&w128 .r6)"
+  System::Call "kernel32::lstrlenW(p R5) i .R7"
+  IntOp $R7 $R7 + 1
+  IntCmp $R7 1024 +2
+  StrCpy $R7 1024
+  System::Alloc 4096
+  Pop $R8
+  ${If} $R8 = 0
+    System::Call "kernel32::LocalFree(p R5)"
+    Goto un.CCS_SecFailOwnerDecode
+  ${EndIf}
+  System::Call "kernel32::lstrcpynW(p R8, p R5, i R7) i .r0"
+  System::Call "*$R8(&w1024 .r6)"
+  System::Free $R8
   System::Call "kernel32::LocalFree(p R5)"
   StrCmp $6 "S-1-5-18" un.CCS_SecSkipOwner
   StrCmp $6 "S-1-5-32-544" un.CCS_SecSkipOwner
@@ -467,9 +563,12 @@ un.CCS_SecSkipOwner:
   Pop $R5
   StrCmp $R5 0 un.CCS_SecFailAllocAcl
   System::Call "advapi32::GetAclInformation(p R3, p R5, i 12, i 2) i .r0"
-  IntCmp $0 0 un.CCS_SecFailAclInfo
-  System::Call "*$R5(i .r8, i, i)"
+  StrCpy $R7 $0
+  ${If} $R7 <> 0
+    System::Call "*$R5(i .r8, i, i)"
+  ${EndIf}
   System::Free $R5
+  IntCmp $R7 0 un.CCS_SecFailAclInfo
   StrCmp $CCSCheckRootAppend "1" un.CCS_SecRootMask
   StrCpy $R6 0x520D0156
   Goto un.CCS_SecMaskDone
@@ -512,7 +611,19 @@ un.CCS_SecAceBody:
   Goto un.CCS_SecAceSidDecoded
 un.CCS_SecAceSidDecoded:
   StrCmp $3 0 un.CCS_SecFailAceSidDecode
-  System::Call "*$3(&w128 .r6)"
+  System::Call "kernel32::lstrlenW(p r3) i .R7"
+  IntOp $R7 $R7 + 1
+  IntCmp $R7 1024 +2
+  StrCpy $R7 1024
+  System::Alloc 4096
+  Pop $R8
+  ${If} $R8 = 0
+    System::Call "kernel32::LocalFree(p r3)"
+    Goto un.CCS_SecFailAceSidDecode
+  ${EndIf}
+  System::Call "kernel32::lstrcpynW(p R8, p r3, i R7) i .r0"
+  System::Call "*$R8(&w1024 .r6)"
+  System::Free $R8
   System::Call "kernel32::LocalFree(p r3)"
   StrCmp $6 "S-1-5-18" un.CCS_SecAceNext
   StrCmp $6 "S-1-5-32-544" un.CCS_SecAceNext
@@ -525,7 +636,19 @@ un.CCS_SecStrictBody:
   Goto un.CCS_SecStrictDecoded
 un.CCS_SecStrictDecoded:
   StrCmp $3 0 un.CCS_SecFailAceSidDecode
-  System::Call "*$3(&w128 .r6)"
+  System::Call "kernel32::lstrlenW(p r3) i .R7"
+  IntOp $R7 $R7 + 1
+  IntCmp $R7 1024 +2
+  StrCpy $R7 1024
+  System::Alloc 4096
+  Pop $R8
+  ${If} $R8 = 0
+    System::Call "kernel32::LocalFree(p r3)"
+    Goto un.CCS_SecFailAceSidDecode
+  ${EndIf}
+  System::Call "kernel32::lstrcpynW(p R8, p r3, i R7) i .r0"
+  System::Call "*$R8(&w1024 .r6)"
+  System::Free $R8
   System::Call "kernel32::LocalFree(p r3)"
   IntOp $0 $4 & $R6
   IntCmp $0 0 un.CCS_SecStrictAllowed
@@ -957,24 +1080,14 @@ FunctionEnd
 !macro NSIS_HOOK_ONINIT_EARLY
   ; Correct registry view (64-bit on x64/arm64) before any HKLM read below.
   !insertmacro SetContext
-  !insertmacro CCS_REQUIRE_WEBVIEW2_RUNTIME
   !insertmacro CCS_DETECT_ELEVATION
-  ${If} $CCSInstallerElevated == "1"
-    ClearErrors
-    ${GetOptions} $CMDLINE "/CurrentUser" $R0
-    ${IfNot} ${Errors}
-      !insertmacro CCS_LOG_STAGE "stage oninit: refusing elevated CurrentUser install before initialization reads"
-      ${If} ${Silent}
-      ${OrIf} $PassiveMode = 1
-        !insertmacro WriteErrorToConsole "Refusing a per-user install from an elevated installer. Run the installer without administrator rights to install for the current user, or choose All users.$\n"
-      ${Else}
-        MessageBox MB_ICONSTOP "Refusing a per-user install from an elevated installer.$\r$\nRun the installer without administrator rights to install for the current user, or choose All users."
-      ${EndIf}
-      Abort
-    ${EndIf}
-  ${Else}
+  ; Silent gate first: an unelevated silent run headed for AllUsers exits
+  ; 740 before the WebView2 preflight and before any TEMP write, having
+  ; written nothing. The decision below only reads the command line and,
+  ; for automated runs, the registry install-mode values.
+  StrCpy $R9 "0"
+  ${If} $CCSInstallerElevated != "1"
     ; Not elevated: decide whether this run is headed for AllUsers.
-    StrCpy $R9 "0"
     ClearErrors
     ${GetOptions} $CMDLINE "/AllUsers" $R0
     ${IfNot} ${Errors}
@@ -1019,13 +1132,30 @@ FunctionEnd
         ${EndIf}
       ${EndIf}
     ${EndIf}
+    ; Silent runs never relaunch: an unelevated silent AllUsers install
+    ; exits 740 (ERROR_ELEVATION_REQUIRED) having written nothing.
     ${If} $R9 == "1"
-      ; Silent runs never relaunch: an unelevated silent AllUsers install
-      ; exits 740 (ERROR_ELEVATION_REQUIRED) having written nothing.
+    ${AndIf} ${Silent}
+      !insertmacro WriteErrorToConsole "Silent all-users installs need an elevated caller. Run the installer from an elevated prompt, or use an interactive install.$\n"
+      System::Call "kernel32::ExitProcess(i 740)"
+    ${EndIf}
+  ${EndIf}
+  !insertmacro CCS_REQUIRE_WEBVIEW2_RUNTIME
+  ${If} $CCSInstallerElevated == "1"
+    ClearErrors
+    ${GetOptions} $CMDLINE "/CurrentUser" $R0
+    ${IfNot} ${Errors}
+      !insertmacro CCS_LOG_STAGE "stage oninit: refusing elevated CurrentUser install before initialization reads"
       ${If} ${Silent}
-        !insertmacro WriteErrorToConsole "Silent all-users installs need an elevated caller. Run the installer from an elevated prompt, or use an interactive install.$\n"
-        System::Call "kernel32::ExitProcess(i 740)"
+      ${OrIf} $PassiveMode = 1
+        !insertmacro WriteErrorToConsole "Refusing a per-user install from an elevated installer. Run the installer without administrator rights to install for the current user, or choose All users.$\n"
+      ${Else}
+        MessageBox MB_ICONSTOP "Refusing a per-user install from an elevated installer.$\r$\nRun the installer without administrator rights to install for the current user, or choose All users."
       ${EndIf}
+      Abort
+    ${EndIf}
+  ${Else}
+    ${If} $R9 == "1"
       ClearErrors
       ${GetOptions} $CMDLINE "/CCSReloaded" $R0
       ${IfNot} ${Errors}
@@ -1086,6 +1216,16 @@ FunctionEnd
     StrCpy $PassiveMode 1
   ${EndIf}
   StrCpy $CCSOrigInstDir $INSTDIR
+  ; The reload marker is read from the ORIGINAL command line here, before
+  ; any argument rebuilding below (the rebuilt form intentionally drops
+  ; it). A marked invocation that is still unelevated must never request
+  ; elevation again.
+  StrCpy $CCSFlagReloaded "0"
+  ClearErrors
+  ${GetOptions} $CMDLINE "/CCSReloaded" $R0
+  ${IfNot} ${Errors}
+    StrCpy $CCSFlagReloaded "1"
+  ${EndIf}
   ; Recognized flags from the original command line, kept across rebuilds.
   StrCpy $CCSFlagUpdate "0"
   ClearErrors
@@ -1124,25 +1264,84 @@ FunctionEnd
     StrCpy $CCSFlagHasUnderscoreEquals "1"
   .CCSUnderscoreDone:
 
-  ; Scope determination: the original install directory ($INSTDIR as set
-  ; by _?= or by NSIS temp-copy handling, saved above) against the
-  ; registered machine install directory (HKLM manufacturer/product
-  ; default value), read in the 64-bit view. Comparing $INSTDIR rather
-  ; than $EXEDIR keeps a genuine installed uninstaller copied to TEMP
-  ; in machine scope, and puts a copy running elsewhere but pointed at
-  ; the machine directory (via _?=) in machine scope too, where it
-  ; refuses or relaunches only the verified installed copy instead of
-  ; uninstalling the machine install as per-user. Machine scope
-  ; additionally requires the registered directory to be the Program
-  ; Files product directory or nested in it.
+  ; Scope determination by image binding first, directory equality
+  ; second. Machine scope requires the running image to BE the
+  ; registered machine install's uninstaller: the canonical final path
+  ; of $EXEPATH (opened by handle, never string-compared forms) must
+  ; equal the canonical final path of uninstall.exe in the registered
+  ; machine directory (HKLM manufacturer/product default value, read
+  ; in the 64-bit view). The one exception is an NSIS TEMP child: when
+  ; NSIS copies the uninstaller to TEMP (started without _?=), the
+  ; running image lives under the canonical TEMP directory and the
+  ; original image at $INSTDIR\uninstall.exe is the installed one.
+  ; Machine scope additionally requires the canonical original install
+  ; directory to equal the canonical registered machine directory and
+  ; the registered directory to be the Program Files product directory
+  ; or nested in it. An unbound image pointed at the registered
+  ; machine directory (for example a per-user uninstaller launched
+  ; with _?= set to it, elevated or not) refuses and touches nothing.
   ReadRegStr $CCSMachineDir HKLM "${MANUPRODUCTKEY}" ""
   StrCpy $CCSIsMachineScope "0"
+  StrCpy $CCSIsBoundMachine "0"
   ${If} $CCSMachineDir != ""
     StrCpy $CCSMachineDirLower $CCSMachineDir
     !insertmacro CCS_LOWER_INPLACE $CCSMachineDirLower
-    StrCpy $CCSExeDirLower $CCSOrigInstDir
-    !insertmacro CCS_LOWER_INPLACE $CCSExeDirLower
-    ${If} $CCSExeDirLower == $CCSMachineDirLower
+    !insertmacro CCS_TRY_FINAL_PATH "$CCSMachineDir\uninstall.exe" $CCSFinalInstalled
+    !insertmacro CCS_TRY_FINAL_PATH "$EXEPATH" $CCSFinalRunning
+    !insertmacro CCS_TRY_FINAL_PATH "$CCSOrigInstDir\uninstall.exe" $CCSFinalOrigImage
+    !insertmacro CCS_TRY_FINAL_PATH "$CCSOrigInstDir" $CCSFinalOrigDir
+    !insertmacro CCS_TRY_FINAL_PATH "$CCSMachineDir" $CCSFinalRegDir
+    !insertmacro CCS_TRY_FINAL_PATH "$TEMP" $CCSFinalTempDir
+    !insertmacro CCS_LOWER_INPLACE $CCSFinalInstalled
+    !insertmacro CCS_LOWER_INPLACE $CCSFinalRunning
+    !insertmacro CCS_LOWER_INPLACE $CCSFinalOrigImage
+    !insertmacro CCS_LOWER_INPLACE $CCSFinalOrigDir
+    !insertmacro CCS_LOWER_INPLACE $CCSFinalRegDir
+    !insertmacro CCS_LOWER_INPLACE $CCSFinalTempDir
+    ${If} $CCSFinalInstalled != ""
+      ${If} $CCSFinalRunning == $CCSFinalInstalled
+        StrCpy $CCSIsBoundMachine "1"
+      ${ElseIf} $CCSFinalOrigImage == $CCSFinalInstalled
+        ${If} $CCSFinalTempDir != ""
+          StrLen $R0 $CCSFinalTempDir
+          StrCpy $R1 ""
+          StrCpy $R4 "0"
+          StrCpy $R6 $CCSFinalRunning
+          .CCSHandleTempPrefix:
+            IntCmp $R4 $R0 .CCSHandleTempPrefixDone
+            StrCpy $R5 $R6 1
+            StrCmp $R5 "" .CCSHandleTempPrefixDone
+            StrCpy $R1 "$R1$R5"
+            StrCpy $R6 $R6 "" 1
+            IntOp $R4 $R4 + 1
+            Goto .CCSHandleTempPrefix
+          .CCSHandleTempPrefixDone:
+          ${If} $R1 == $CCSFinalTempDir
+            StrCpy $R2 $R6 1
+            ${If} $R2 == '\'
+              StrCpy $CCSIsBoundMachine "1"
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    ${If} $CCSFinalOrigDir != ""
+    ${AndIf} $CCSFinalOrigDir == $CCSFinalRegDir
+    ${AndIf} $CCSIsBoundMachine == "0"
+      !insertmacro CCS_LOG_STAGE "stage unoninit: running image is not the installed machine uninstaller, refusing"
+      ${If} ${Silent}
+        !insertmacro WriteErrorToConsole "Run the uninstaller from Settings, Apps.$\n"
+        System::Call "kernel32::ExitProcess(i 740)"
+      ${EndIf}
+      ${If} $PassiveMode = 1
+        !insertmacro WriteErrorToConsole "Run the uninstaller from Settings, Apps.$\n"
+      ${Else}
+        MessageBox MB_ICONSTOP "Run the uninstaller from Settings, Apps."
+      ${EndIf}
+      Abort
+    ${EndIf}
+    ${If} $CCSIsBoundMachine == "1"
+    ${AndIf} $CCSFinalOrigDir == $CCSFinalRegDir
       StrCpy $CCSPfProduct "$PROGRAMFILES64\${PRODUCTNAME}"
       !insertmacro CCS_LOWER_INPLACE $CCSPfProduct
       StrLen $R0 $CCSPfProduct
@@ -1199,9 +1398,7 @@ FunctionEnd
         !insertmacro WriteErrorToConsole "Silent all-users uninstalls need an elevated caller. Run the uninstaller from Settings, Apps.$\n"
         System::Call "kernel32::ExitProcess(i 740)"
       ${EndIf}
-      ClearErrors
-      ${GetOptions} $CMDLINE "/CCSReloaded" $R0
-      ${IfNot} ${Errors}
+      ${If} $CCSFlagReloaded == "1"
         !insertmacro CCS_LOG_STAGE "stage unoninit: relaunched uninstaller is still not elevated, refusing AllUsers uninstall"
         ${If} $PassiveMode = 1
           !insertmacro WriteErrorToConsole "Run the uninstaller from Settings, Apps.$\n"
@@ -1384,9 +1581,11 @@ FunctionEnd
       ${AndIf} $PreviousInstallDir != "$PROGRAMFILES64\${PRODUCTNAME}"
         !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing tampered prior AllUsers install location."
       ${EndIf}
+      ; Only the explicitly quoted installed path is trusted. An unquoted
+      ; legacy UninstallString is refused here instead of being passed
+      ; through to stock maintenance for ExecWait.
       ${If} $ExistingUninstallString != ""
       ${AndIf} $ExistingUninstallString != "$\"$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe$\""
-      ${AndIf} $ExistingUninstallString != "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe"
         !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing untrusted prior AllUsers uninstaller command."
       ${EndIf}
 

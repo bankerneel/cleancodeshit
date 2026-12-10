@@ -169,8 +169,14 @@ function verifyStatic() {
     [/\$APPDATA\b|\$LOCALAPPDATA\b|\$PROFILE\b|\$DOCUMENTS\b|\$DESKTOP\b/i, "a user folder variable"],
     [/\/T\b/i, "recursive /T"],
   ]) need(!pattern.test(installBody), `hooks.nsh install hooks use ${why}`);
-  // No $TEMP use at all: the elevated installer must not write log files.
-  need(code.split("$TEMP").length - 1 === 0, "hooks must not use $TEMP");
+  // No $TEMP writes: the elevated installer must not write log files. The
+  // single read-only use is the canonical TEMP probe for uninstaller
+  // scope binding (CCS_TRY_FINAL_PATH), which only opens the directory.
+  const tempUses = code.split("\n").filter((line) => line.includes("$TEMP"));
+  need(
+    tempUses.length === 1 && tempUses[0].includes('CCS_TRY_FINAL_PATH "$TEMP"'),
+    "hooks must not use $TEMP except the read-only canonical temp probe",
+  );
   need(
     installBody.includes("CreateFileW")
       && installBody.includes("GetFileInformationByHandle")
@@ -227,6 +233,10 @@ function verifyStatic() {
     installBody.includes("*$R5(i .r1, i, i, i, i, i, i, i, i, i, i .r2)"),
     "handle metadata must read nNumberOfLinks at BY_HANDLE_FILE_INFORMATION offset 40",
   );
+  need(
+    !code.includes("&w128") && code.includes("lstrcpynW"),
+    "SID strings must be copied with bounded exact-length reads, not fixed 256-byte reads",
+  );
   const validateExistingIdx = code.indexOf("!macro CCS_VALIDATE_EXISTING_INSTALL");
   need(validateExistingIdx >= 0, "hooks.nsh lacks CCS_VALIDATE_EXISTING_INSTALL");
   const findWixIdx = code.indexOf("Call FindWixInstall", validateExistingIdx);
@@ -234,6 +244,14 @@ function verifyStatic() {
   need(
     findWixIdx >= 0 && wixCheckIdx > findWixIdx,
     "existing-install validation must run FindWixInstall before checking $WixSearchResult",
+  );
+  need(
+    code.includes('ExistingUninstallString != "$\\"'),
+    "maintenance validation must accept only the explicitly quoted installed uninstaller path",
+  );
+  need(
+    !code.includes('ExistingUninstallString != "$PROGRAMFILES64'),
+    "an unquoted legacy UninstallString must be refused, never passed to maintenance ExecWait",
   );
   const multiuserInitIdx = templateCode.indexOf("!insertmacro MULTIUSER_INIT");
   const onInitHookIdx = templateCode.indexOf("!insertmacro NSIS_HOOK_ONINIT\n");
@@ -267,6 +285,16 @@ function verifyStatic() {
   need(
     webviewCheckIdx >= 0 && webviewCheckIdx < earlyMacroIdx,
     "WebView2 runtime check must be defined for the early .onInit gate",
+  );
+  const earlyBody = code.slice(earlyMacroIdx, code.indexOf("!macroend", earlyMacroIdx));
+  need(
+    earlyBody.indexOf("ExitProcess(i 740)") >= 0
+      && earlyBody.indexOf("ExitProcess(i 740)") < earlyBody.indexOf("CCS_REQUIRE_WEBVIEW2_RUNTIME"),
+    "silent unelevated AllUsers installs must exit 740 before the WebView2 preflight",
+  );
+  need(
+    templateCode.includes("QuietUninstallString") && templateCode.includes("/S _?=$INSTDIR"),
+    "QuietUninstallString must use the quoted installed uninstaller with /S and _?= install dir",
   );
   need(code.includes("!macro CCS_DETECT_ELEVATION"), "hooks.nsh lacks token elevation detection");
   need(code.includes("GetTokenInformation") && code.includes("i 20"), "elevation detection must read TokenElevation (class 20)");
@@ -322,6 +350,14 @@ function verifyStatic() {
   need(
     unMacro.includes("ExitProcess(i 740)"),
     "silent machine uninstalls must exit 740 instead of relaunching",
+  );
+  need(
+    code.includes("!macro CCS_TRY_FINAL_PATH") && unMacro.includes("CCS_TRY_FINAL_PATH"),
+    "machine scope must bind by canonical final paths from opened handles",
+  );
+  need(
+    unMacro.includes("CCSIsBoundMachine") && unMacro.includes("$CCSFlagReloaded"),
+    "machine scope must require image binding and read the reload marker from the original command line",
   );
   const unOnInitIdx = templateCode.indexOf("Function un.onInit");
   const unSetContextIdx = templateCode.indexOf("!insertmacro SetContext", unOnInitIdx);
@@ -994,6 +1030,23 @@ function verifyFixture(installer) {
     need(existsSync(pmExe), "coexist: machine install missing after per-user install");
     need(regExistsPerUser(), "coexist: per-user registration missing");
     need(regExists(HKLM_REG_KEY), "coexist: machine registration missing");
+
+    // An elevated per-user uninstaller pointed at the machine directory
+    // with _?= is not the installed machine uninstaller (image binding by
+    // canonical final path), so it must refuse and touch nothing.
+    const elevatedUnbound = spawnSync(join(installDir, "uninstall.exe"), ["/S", `_?=${perMachineDir}`], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    need(
+      elevatedUnbound.status !== 0,
+      `coexist: elevated per-user uninstaller pointed at machine dir did not refuse (${elevatedUnbound.status})`,
+    );
+    need(
+      existsSync(pmExe) && existsSync(join(installDir, "cleancodeshit-desktop.exe")),
+      "coexist: unbound elevated per-user uninstaller touched an install",
+    );
+    console.log("ok elevated-peruser-unbound-refused (machine dir pointer)");
 
     // Nested registered path: an untrusted intermediate ancestor must stop
     // the elevation gate before anything is relaunched or removed.
