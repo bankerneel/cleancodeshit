@@ -1014,7 +1014,7 @@ roots = [{ root = "npm_cache", path = "_npx", overrides = ["npm_config_cache"] }
 
 [windows.docs]
 section = "Windows planning group: package, build and browser caches"
-path = '%LOCALAPPDATA%\npm-cache\_npx. The npm cache setting or npm_config_cache can select another approved root inside the home'
+path = '%LOCALAPPDATA%\npm-cache\_npx'
 action = 'Remove the whole _npx downloaded-tool folder with everything in it, as the Bash cleaner does with rm -rf'
 sources = [
   { label = "npm cache", url = "https://docs.npmjs.com/cli/v11/commands/npm-cache" },

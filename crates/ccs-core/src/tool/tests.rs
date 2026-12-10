@@ -1797,6 +1797,161 @@ fn npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone() 
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn e2e_unix_npx_is_unavailable_and_no_npm_is_launched() {
+    let setup = FakeToolSetup::new();
+    let cancel = CancellationToken::default();
+    let custom_npm = setup.home.join("custom-npm");
+    let npx_file = populate_cache_file(&custom_npm.join("_npx"), "tool.js", 4096);
+    // A working fake npm is on PATH and would happily report the custom
+    // cache. The `npx` scan must still not launch it: the item is statically
+    // unavailable on this platform, with nothing bound.
+    setup.install_fake(
+        "npm",
+        &[
+            ("mode", "npm"),
+            ("npm_config_cache", &custom_npm.to_string_lossy()),
+        ],
+    );
+    let env = setup.env();
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &env, &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some("npx cleanup is not supported yet"),
+        "{item:?}"
+    );
+    let blockers: std::collections::HashMap<_, _> = snapshot.live_blockers().into_iter().collect();
+    assert_eq!(
+        blockers.get("npx"),
+        Some(&Some("npx cleanup is not supported yet".to_owned()))
+    );
+    let sealed = snapshot.sealed().expect("the scan seals its evidence");
+    assert!(
+        sealed.evidence().elevation().candidates("npx").is_none(),
+        "no elevated candidates may be sealed for npx"
+    );
+    assert!(
+        !setup.log.exists(),
+        "no npm process may be launched for the npx item"
+    );
+    assert_eq!(fs::read(&npx_file).unwrap(), vec![0x5Au8; 4096]);
+}
+
+#[cfg(windows)]
+#[test]
+fn e2e_windows_npx_uses_the_default_cache_and_requires_a_directory() {
+    let cancel = CancellationToken::default();
+    // The reviewed Windows behaviour: the fixed default root, no discovery.
+    let setup = FakeToolSetup::new();
+    let npx_file = populate_cache_file(
+        &setup.home.join("AppData/Local/npm-cache/_npx"),
+        "tool.js",
+        4096,
+    );
+    let decoy = populate_cache_file(&setup.home.join("custom-npm/_npx"), "decoy.txt", 4096);
+    let env = setup.env();
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &env, &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Complete, "{item:?}");
+    assert_eq!(item.totals.logical_bytes, 4096, "{item:?}");
+    let (result, _) = e2e_clean(
+        &setup.home,
+        &snapshot,
+        &env,
+        crate::run::Selection::Ids(vec!["npx".to_owned()]),
+        crate::run::Confirmation::Confirmed,
+        &cancel,
+    );
+    let row = &result.unwrap().items[0];
+    assert_eq!(row.outcome, CleanOutcome::Cleaned, "{row:?}");
+    assert!(!npx_file.exists(), "default _npx file should be removed");
+    assert_eq!(fs::read(&decoy).unwrap(), vec![0x5Au8; 4096]);
+
+    // A regular file at the default root binds nothing on Windows either.
+    let setup = FakeToolSetup::new();
+    let root = setup.home.join("AppData/Local/npm-cache");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("_npx"), b"keep me").unwrap();
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &setup.env(), &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some("npx cache location is not a directory"),
+        "{item:?}"
+    );
+    assert_eq!(fs::read(root.join("_npx")).unwrap(), b"keep me");
+
+    // A symlink at the default root is unavailable too, not incomplete, and
+    // its target is untouched.
+    let setup = FakeToolSetup::new();
+    let root = setup.home.join("AppData/Local/npm-cache");
+    let real = setup.home.join("real-tools");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("tool.js"), b"tool").unwrap();
+    std::os::windows::fs::symlink_dir(&real, root.join("_npx")).unwrap();
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &setup.env(), &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some("npx cache location is not a directory"),
+        "{item:?}"
+    );
+    assert_eq!(fs::read(real.join("tool.js")).unwrap(), b"tool");
+
+    // A junction at the default root is the same: unavailable, target intact.
+    // Native separators matter here: `mklink` reads a `/` in a path as a
+    // switch separator when cmd hands it the command line.
+    let setup = FakeToolSetup::new();
+    let root = setup.home.join("AppData").join("Local").join("npm-cache");
+    let real = setup.home.join("real-tools");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("tool.js"), b"tool").unwrap();
+    let link = root.join("_npx");
+    let made = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&real)
+        .output()
+        .expect("run mklink for the junction fixture");
+    assert!(made.status.success(), "{made:?}");
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &setup.env(), &cancel);
+    let item = snapshot
+        .items()
+        .iter()
+        .find(|i| i.info.id == "npx")
+        .unwrap();
+    assert_eq!(item.status, crate::run::ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some("npx cache location is not a directory"),
+        "{item:?}"
+    );
+    assert_eq!(fs::read(real.join("tool.js")).unwrap(), b"tool");
+}
+
 #[test]
 fn uv_binary_swapped_during_the_lock_wait_is_refused_before_help_and_force() {
     let setup = FakeToolSetup::new();

@@ -14,10 +14,8 @@ test("backend reasons map to the plain words the owner was promised", () => {
     mapReason("entry filter pending; whole-root deletion is not verified for this item").text,
     NOT_SUPPORTED_TEXT,
   );
-  assert.equal(
-    mapReason("npx cache location depends on npm config; enabled after the shared npm cache discovery lands").text,
-    NOT_SUPPORTED_TEXT,
-  );
+  assert.equal(mapReason("npx cleanup is not supported yet").text, NOT_SUPPORTED_TEXT);
+  assert.equal(mapReason("npx cache location is not a directory").text, "The npx cache is not a folder");
   assert.equal(mapReason("Docker cleanup requires endpoint discovery and pinning").text, DOCKER_TEXT);
   assert.equal(mapReason("stale artifact cleanup needs project verification first").text, STALE_TEXT);
   assert.equal(mapReason("npm is not installed").text, "npm is not installed");

@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::io;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::{Candidate, Probe};
@@ -89,10 +90,24 @@ impl Backend {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
         }
+        // `npx` keeps its reviewed Windows behaviour: the fixed default
+        // `%LOCALAPPDATA%\npm-cache\_npx` root from `paths`, with no npm
+        // discovery launch on this platform.
         let paths = match self.paths(candidate) {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
         };
+        self.probe_paths(candidate, direct, paths, cancel, progress)
+    }
+
+    fn probe_paths(
+        &self,
+        candidate: &Candidate<'_>,
+        direct: bool,
+        paths: Vec<PathBuf>,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+    ) -> Probe {
         let mut report = Report::default();
         let mut found = false;
         let mut bindings = Vec::new();
@@ -100,8 +115,27 @@ impl Backend {
             if cancel.is_cancelled() {
                 break;
             }
+            // The `npx` root must be a real directory. A symlink or junction
+            // there is unavailable (not merely incomplete) and binds
+            // nothing, as is a regular file. The attribute test is
+            // FILE_ATTRIBUTE_REPARSE_POINT, which also catches junctions
+            // whose file type reports as a directory.
+            if candidate.info.id == "npx"
+                && let Ok(meta) = std::fs::symlink_metadata(self.home.profile().join(&path))
+                && (meta.file_type().is_symlink()
+                    || meta.file_attributes() & 0x400 != 0
+                    || !meta.file_type().is_dir())
+            {
+                return Probe::unavailable("npx cache location is not a directory");
+            }
             match resolve(self.home.root(), &path) {
                 Ok((target, binding)) => {
+                    // The `npx` root must be a directory: a regular file (or
+                    // anything else the resolver binds as a file) leaves the
+                    // item unavailable with nothing bound.
+                    if candidate.info.id == "npx" && matches!(target, Target::File(_)) {
+                        return Probe::unavailable("npx cache location is not a directory");
+                    }
                     found = true;
                     bindings.push(binding);
                     match target {
@@ -296,6 +330,22 @@ impl Backend {
     }
 
     fn base(&self, root: RootKey) -> Result<PathBuf, FsError> {
+        // A fixture home is not the runner's real profile, so the real known
+        // folders cannot be relativized against it. Hermetic fixtures use
+        // the same profile-relative folders `ToolEnv::for_test` assumes.
+        #[cfg(test)]
+        if self.hermetic {
+            match root {
+                RootKey::LocalAppData => return Ok(PathBuf::from("AppData/Local")),
+                RootKey::RoamingAppData => return Ok(PathBuf::from("AppData/Roaming")),
+                RootKey::Temp => return Ok(PathBuf::from("AppData/Local/Temp")),
+                RootKey::NpmCache => return Ok(PathBuf::from("AppData/Local/npm-cache")),
+                RootKey::YarnCache => return Ok(PathBuf::from("AppData/Local/Yarn/Cache")),
+                RootKey::GoCache => return Ok(PathBuf::from("AppData/Local/go-build")),
+                RootKey::NugetCache => return Ok(PathBuf::from("AppData/Local/NuGet")),
+                _ => {}
+            }
+        }
         match root {
             RootKey::Home => Ok(PathBuf::new()),
             RootKey::LocalAppData => self.home.app_data(false),
