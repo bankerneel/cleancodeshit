@@ -934,27 +934,36 @@ Var CCSChainRoot
   StrCpy $CCSChainRoot "1"
   StrLen $CCSChainLen $CCSChainPath
   StrCpy $CCSChainIndex "0"
-  ${While} $CCSChainIndex <= $CCSChainLen
+  ${While} $CCSChainIndex < $CCSChainLen
     StrCpy $CCSChainChar $CCSChainPath 1 $CCSChainIndex
+    IntOp $CCSChainIndex $CCSChainIndex + 1
     ${If} $CCSChainChar == "\\"
-    ${OrIf} $CCSChainChar == ""
       ${If} $CCSChainPrefix != ""
         ${If} $CCSChainRoot == "1"
-          !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix\" 0x00020080 1 "${FAIL_MODE}"
+          GetTempFileName $CCSChainPrefix $R0
+          !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
           !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}"
           !insertmacro CCS_CLOSE_HANDLE $R1
           StrCpy $CCSChainRoot "0"
-          StrCpy $CCSChainPrefix "$CCSChainPrefix\"
+          StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
         ${Else}
           !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
           !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
           !insertmacro CCS_CLOSE_HANDLE $R1
         ${EndIf}
       ${EndIf}
+      ${If} $CCSChainRoot != "1"
+        StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
+      ${EndIf}
+    ${Else}
+      StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
     ${EndIf}
-    StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    IntOp $CCSChainIndex $CCSChainIndex + 1
   ${EndWhile}
+  ${If} $CCSChainPrefix != ""
+    !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
+    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
+    !insertmacro CCS_CLOSE_HANDLE $R1
+  ${EndIf}
 !macroend
 
 ; Validates a preexisting AllUsers install before anything may touch the
