@@ -20,6 +20,8 @@ The Desktop preview workflow (`.github/workflows/desktop-preview.yml`) uploads a
 
 Tagged desktop prereleases are different. The Desktop release workflow (`.github/workflows/desktop-release.yml`) stages `SHA256SUMS` and `manifest.json` as the `desktop-release-assets` artifact on every run, and only a `desktop-v*` tag attests them and publishes a prerelease. Verify tagged assets with `sha256sum -c SHA256SUMS` and `gh attestation verify <file> --repo bankerneel/cleancodeshit`.
 
+First run on macOS: the DMGs are ad-hoc signed (`bundle.macOS.signingIdentity: "-"` in `src-tauri/tauri.conf.json`, so Apple Silicon can run the app) and not notarized, because this project has no paid Apple Developer Program account. macOS will say it cannot verify the developer the first time you open the app. Try to open it once, then open System Settings, go to Privacy and Security, and choose Open Anyway once to let this copy run. That is the whole step. You do not need to turn Gatekeeper off.
+
 The macOS preview jobs check the ad-hoc signature, target architecture, icons, and DMG contents without launching the app. The Windows job runs installer and uninstall checks on a disposable runner. Only the Linux job installs and launches the preview, under Xvfb and Weston. Packaging checks are not a native app launch.
 
 The desktop toolchain is pinned in the preview and release workflows. Tauri 2.13 requires Rust 1.92 or newer. The core and CLI keep the workspace's Rust 1.88 floor.

@@ -71,6 +71,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,6 +117,15 @@ jobs:
           if [[ "$draft" == true ]]; then
             gh release edit "$tag" --draft=false
           fi
+      - name: Attest release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            cleancodeshit
+            cleancodeshit.sha256
+            install.sh
+            aur-package/PKGBUILD
+            aur-package/SRCINFO
 
   homebrew:
     name: Update Homebrew tap
@@ -196,6 +207,8 @@ jobs:
       group: ${{ github.event_name == 'workflow_dispatch' && format('homebrew-bottle-dry-{0}', github.run_id) || 'homebrew-tap' }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       HOMEBREW_NO_ANALYTICS: '1'
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -325,6 +338,13 @@ jobs:
           BOTTLE_FILE: ${{ steps.bottle.outputs.file }}
           DOWNLOAD_FILE: ${{ steps.bottle.outputs.download_file }}
         run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$BOTTLE_FILE" "$DOWNLOAD_FILE"
+      - name: Attest the Homebrew bottle
+        if: steps.mode.outputs.run_bottle == 'true' && steps.mode.outputs.dry_run != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ steps.bottle.outputs.file }}
+            ${{ steps.bottle.outputs.download_file }}
       - name: Push the bottle block to the tap
         if: steps.mode.outputs.run_bottle == 'true' && steps.mode.outputs.dry_run != 'true'
         env:
@@ -406,6 +426,12 @@ jobs:
     if: github.event_name != 'push' || contains(github.ref_name, '-')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    # The SignPath action reads the uploaded unsigned artifact back through the
+    # GitHub API, so this job also needs actions: read. The signing steps stay
+    # off until SIGNPATH_ENABLED is set to true (see CODE_SIGNING_POLICY.md).
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -481,6 +507,47 @@ jobs:
             Write-Host "Smoke test failed: $($_.Exception.Message)"
             exit 1
           }
+      # SignPath signing is off by default. It runs only when the repository
+      # variable SIGNPATH_ENABLED is true, the SignPath owner has approved the
+      # project, and the three SIGNPATH_* variables and the SIGNPATH_API_TOKEN
+      # secret hold the project values. The unsigned exe is uploaded as a
+      # workflow artifact first, because the SignPath action signs artifacts
+      # that GitHub holds. Signing happens before the ZIP is packaged, so the
+      # ZIP, SHA256SUMS, manifest and attestations downstream all describe the
+      # signed exe.
+      - name: Upload the unsigned executable for signing
+        id: upload-unsigned-exe
+        if: vars.SIGNPATH_ENABLED == 'true'
+        # v7, not this job's older upload pin, because only v7 takes the
+        # archive: false input the SignPath action needs for a single file.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows-exe-${{ matrix.arch }}
+          path: target/release/cleancodeshit.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Sign the executable with SignPath
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+          skip-decompress: true
+      - name: Verify the executable signature
+        if: vars.SIGNPATH_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sig = Get-AuthenticodeSignature -LiteralPath 'signed\cleancodeshit.exe'
+          if ($sig.Status -ne 'Valid') { throw "Signature status is $($sig.Status)." }
+          if ($sig.SignerCertificate.Subject -notlike '*SignPath Foundation*') { throw "Signer is not SignPath Foundation: $($sig.SignerCertificate.Subject)" }
+          Write-Host "Signed by $($sig.SignerCertificate.Subject)"
       - name: Package the ZIP
         shell: pwsh
         env:
@@ -489,7 +556,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $stage = Join-Path $env:RUNNER_TEMP 'package'
           New-Item -ItemType Directory -Path $stage, 'dist' | Out-Null
-          Copy-Item 'target\release\cleancodeshit.exe' $stage
+          # When SignPath signing ran, the signed exe sits in signed\ and is
+          # packaged instead. With signing off this is the unsigned exe.
+          $exe = 'target\release\cleancodeshit.exe'
+          if (Test-Path -LiteralPath 'signed\cleancodeshit.exe') { $exe = 'signed\cleancodeshit.exe' }
+          Copy-Item $exe $stage
           Copy-Item 'LICENSE' $stage
           (Get-Content -Raw 'packaging\windows\README.txt').Replace('@VERSION@', $env:VERSION) | Set-Content -NoNewline -Encoding ascii (Join-Path $stage 'README.txt')
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist\cleancodeshit-$env:VERSION-windows-$env:ARCH.zip"
@@ -676,7 +747,7 @@ jobs:
             cat > "$RUNNER_TEMP/notes.md" <<NOTES
           Windows preview of the Clean Code Shit $version command line cleaner. This is a pre-release.
 
-          - It is unsigned. Windows SmartScreen may ask before it runs a file you downloaded in a browser.
+          - Windows SmartScreen may ask before it runs a file you downloaded in a browser.
           - Check every download against SHA256SUMS before you run it. Optional provenance check: gh attestation verify <file> --repo $GITHUB_REPOSITORY
           - To install for your user, download install.ps1 from this release, read it, then run it. It verifies the ZIP against SHA256SUMS, installs to your local app data, and adds that folder to your user PATH only.
           - To remove it, run install.ps1 -Uninstall.

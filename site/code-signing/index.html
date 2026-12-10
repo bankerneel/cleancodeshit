@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code signing policy | Clean Code Shit</title>
+  <meta name="description" content="Code signing policy for Clean Code Shit. Free code signing provided by SignPath.io, certificate by SignPath Foundation.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#111216">
+  <link rel="canonical" href="https://cleancodeshit.app/code-signing/">
+  <link rel="icon" href="/assets/brand/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <main class="wrap not-found">
+    <img src="/assets/brand/logo-dark.svg" alt="Clean Code Shit" width="410" height="64">
+    <p class="kicker">Code signing policy</p>
+    <h1>Who signs the Windows builds.</h1>
+    <p>Free code signing provided by <a href="https://about.signpath.io">SignPath.io</a>, certificate by <a href="https://signpath.org">SignPath Foundation</a>. Windows shows "SignPath Foundation" as the publisher on signed files. The project does not hold the signing key.</p>
+    <p><b>What gets signed.</b> Only the Windows terminal cleaner executables (<code>cleancodeshit.exe</code> for x86_64 and aarch64, shipped inside the preview ZIP files) and the Windows desktop installer (the NSIS setup executable from a desktop release tag). Nothing else is signed. macOS desktop builds are ad-hoc signed only.</p>
+    <p><b>Where signed files come from.</b> Only artifacts built by GitHub Actions from this repository's source code are submitted for signing. Each signing job uploads the unsigned artifact from its own workflow run, then submits that exact file. Files built on a developer machine and upstream binaries are never submitted.</p>
+    <p><b>Roles.</b> The repository owner, <a href="https://github.com/bankerneel">bankerneel</a>, is the only approver and approves every signing request before signing can complete. He is also the maintainer; changes proposed by other people are reviewed by him before they are merged. Everyone with access to this repository or to SignPath must use multi-factor authentication on both services.</p>
+    <p><b>Privacy.</b> This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. The cleaner sends nothing anywhere: it reads local caches and deletes only the items you confirm, on your own machine. It has no telemetry, no accounts, and no update checks. Some cleanup items run the cache owner's own tool command locally, at your request.</p>
+    <p><b>System changes and uninstall.</b> Installers say where files go before anything is installed, and both Windows paths provide uninstallation: the terminal installer with <code>-Uninstall</code>, and the desktop app through its NSIS uninstaller.</p>
+    <p>The same policy is in the repository as <a href="https://github.com/bankerneel/cleancodeshit/blob/main/CODE_SIGNING_POLICY.md">CODE_SIGNING_POLICY.md</a>.</p>
+    <a class="btn" href="/">Back to home</a>
+  </main>
+</body>
+</html>

@@ -73,6 +73,13 @@ jobs:
     needs: prepare
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    # The SignPath action reads the uploaded unsigned installer back through
+    # the GitHub API, so this job also needs actions: read. The signing steps
+    # stay off until SIGNPATH_ENABLED is set to true (see the code signing
+    # policy in the repository root).
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -243,6 +250,58 @@ jobs:
           installers=("target/$CCS_TARGET/release/bundle/nsis/"*.exe)
           test "${#installers[@]}" -eq 1
           node apps/desktop/scripts/verify-uninstall-cleanup.mjs fixture "${installers[0]}"
+      # SignPath signing is off by default. It runs only on the Windows leg
+      # when the repository variable SIGNPATH_ENABLED is true, the SignPath
+      # owner has approved the project, and the three SIGNPATH_* variables and
+      # the SIGNPATH_API_TOKEN secret hold the project values. The unsigned
+      # installer is uploaded as a workflow artifact first, because the
+      # SignPath action signs artifacts that GitHub holds. The signed
+      # installer then replaces the unsigned one at the bundle path, so the
+      # upload below, the checksums, the manifest and the attestations all
+      # describe the signed installer.
+      - name: Upload the unsigned installer for signing
+        id: upload-unsigned-installer
+        if: runner.os == 'Windows' && vars.SIGNPATH_ENABLED == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-desktop-installer
+          path: ${{ matrix.artifact }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Sign the installer with SignPath
+        if: runner.os == 'Windows' && vars.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-installer
+          skip-decompress: true
+      - name: Verify the installer signature
+        if: runner.os == 'Windows' && vars.SIGNPATH_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signed = @(Get-ChildItem -LiteralPath 'signed-installer' -Filter '*.exe' -File)
+          if ($signed.Count -ne 1) { throw "Expected one signed installer, found $($signed.Count)." }
+          $sig = Get-AuthenticodeSignature -LiteralPath $signed[0].FullName
+          if ($sig.Status -ne 'Valid') { throw "Signature status is $($sig.Status)." }
+          if ($sig.SignerCertificate.Subject -notlike '*SignPath Foundation*') { throw "Signer is not SignPath Foundation: $($sig.SignerCertificate.Subject)" }
+          Write-Host "Signed by $($sig.SignerCertificate.Subject)"
+      - name: Use the signed installer for the upload
+        if: runner.os == 'Windows' && vars.SIGNPATH_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signed = @(Get-ChildItem -LiteralPath 'signed-installer' -Filter '*.exe' -File)
+          if ($signed.Count -ne 1) { throw "Expected one signed installer, found $($signed.Count)." }
+          $targetDir = Join-Path 'target' (Join-Path $env:CCS_TARGET 'release\bundle\nsis')
+          Copy-Item -LiteralPath $signed[0].FullName -Destination $targetDir -Force
+          Write-Host "Using signed installer $($signed[0].Name) for the upload."
       - name: Upload verified installers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
