@@ -418,6 +418,210 @@ CCS_SecFailAceSidUnexpected:
   Return
 FunctionEnd
 
+Function un.CCS_HandleSecurityCheck
+  StrCpy $R2 0
+  StrCpy $R3 0
+  StrCpy $R4 0
+  System::Call "advapi32::GetSecurityInfo(p R1, i 1, i 5, *p .R2, p 0, *p .R3, p 0, *p .R4) i .r0"
+  IntCmp $0 0 +2
+  Goto un.CCS_SecFailInfo
+  StrCmp $R2 0 un.CCS_SecFailInfo
+  StrCmp $R3 0 un.CCS_SecFailInfo
+  StrCmp $R4 0 un.CCS_SecFailInfo
+  StrCmp $CCSCheckProtected "1" CCS_SecDoProtected
+  Goto un.CCS_SecSkipProtected
+CCS_SecDoProtected:
+  System::Alloc 4
+  Pop $R5
+  StrCmp $R5 0 un.CCS_SecFailAllocFlags
+  System::Call "advapi32::GetSecurityDescriptorControl(p R4, p R5, *i .r0) i .r1"
+  System::Call "*$R5(&i2 .r2)"
+  System::Free $R5
+  IntCmp $1 0 un.CCS_SecFailDescControl
+  IntOp $2 $2 & 0x1000
+  IntCmp $2 0x1000 CCS_SecSkipProtected
+  Goto un.CCS_SecFailUnprotected
+CCS_SecSkipProtected:
+  StrCmp $CCSCheckOwner "1" CCS_SecDoOwner
+  Goto un.CCS_SecSkipOwner
+CCS_SecDoOwner:
+  StrCpy $R5 0
+  System::Call "advapi32::ConvertSidToStringSidW(p R2, *p .R5) i .r0"
+  IntCmp $0 0 CCS_SecOwnerOk
+  Goto un.CCS_SecFailOwnerDecode
+CCS_SecOwnerOk:
+  StrCmp $R5 0 un.CCS_SecFailOwnerDecode
+  System::Call "*$R5(&w128 .r6)"
+  System::Call "kernel32::LocalFree(p R5)"
+  StrCmp $6 "S-1-5-18" CCS_SecSkipOwner
+  StrCmp $6 "S-1-5-32-544" CCS_SecSkipOwner
+  StrCmp $6 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" CCS_SecSkipOwner
+  Goto un.CCS_SecFailOwnerUntrusted
+CCS_SecSkipOwner:
+  System::Alloc 12
+  Pop $R5
+  StrCmp $R5 0 un.CCS_SecFailAllocAcl
+  System::Call "advapi32::GetAclInformation(p R3, p R5, i 12, i 2) i .r0"
+  IntCmp $0 0 un.CCS_SecFailAclInfo
+  System::Call "*$R5(i .r8, i, i)"
+  System::Free $R5
+  StrCmp $CCSCheckRootAppend "1" CCS_SecRootMask
+  StrCpy $R6 0x520D0156
+  Goto un.CCS_SecMaskDone
+CCS_SecRootMask:
+  StrCpy $R6 0x520D0152
+CCS_SecMaskDone:
+  StrCpy $7 0
+CCS_SecAceLoop:
+  IntCmp $7 $8 CCS_SecDone
+  StrCpy $R5 0
+  System::Call "advapi32::GetAce(p R3, i r7, *p .R5) i .r0"
+  IntCmp $0 0 CCS_SecAceOk
+  Goto un.CCS_SecFailGetAce
+CCS_SecAceOk:
+  StrCmp $R5 0 un.CCS_SecFailGetAce
+  System::Call "*$R5(&i1 .r1, &i1 .r2, &i2 .r3, i .r4)"
+  IntOp $3 $3 & 0xFFFF
+  IntOp $5 $2 & 0x08
+  IntCmp $5 0 CCS_SecNotInherited
+  Goto un.CCS_SecAceNext
+CCS_SecNotInherited:
+  IntCmp $1 1 CCS_SecAceNext
+  IntCmp $1 0 CCS_SecAceCheck
+  Goto un.CCS_SecFailAceType
+CCS_SecAceCheck:
+  IntCmp $3 12 CCS_SecAceTruncated CCS_SecAceSidOk
+  Goto un.CCS_SecFailAceTruncated
+CCS_SecAceSidOk:
+  IntOp $5 $R5 + 8
+  System::Call "advapi32::IsValidSid(p r5) i .r0"
+  IntCmp $0 0 CCS_SecAceBody
+  Goto un.CCS_SecFailAceSid
+CCS_SecAceBody:
+  StrCmp $CCSCheckStrictSids "1" CCS_SecStrictBody
+  IntOp $0 $4 & $R6
+  IntCmp $0 0 CCS_SecAceNext
+  StrCpy $3 0
+  System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
+  IntCmp $0 0 CCS_SecAceSidDecoded
+  Goto un.CCS_SecFailAceSidDecode
+CCS_SecAceSidDecoded:
+  StrCmp $3 0 un.CCS_SecFailAceSidDecode
+  System::Call "*$3(&w128 .r6)"
+  System::Call "kernel32::LocalFree(p r3)"
+  StrCmp $6 "S-1-5-18" CCS_SecAceNext
+  StrCmp $6 "S-1-5-32-544" CCS_SecAceNext
+  StrCmp $6 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" CCS_SecAceNext
+  Goto un.CCS_SecFailWritableSid
+CCS_SecStrictBody:
+  StrCpy $3 0
+  System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
+  IntCmp $0 0 CCS_SecStrictDecoded
+  Goto un.CCS_SecFailAceSidDecode
+CCS_SecStrictDecoded:
+  StrCmp $3 0 un.CCS_SecFailAceSidDecode
+  System::Call "*$3(&w128 .r6)"
+  System::Call "kernel32::LocalFree(p r3)"
+  IntOp $0 $4 & $R6
+  IntCmp $0 0 CCS_SecStrictAllowed
+  StrCmp $6 "S-1-5-18" CCS_SecWritableOk
+  StrCmp $6 "S-1-5-32-544" CCS_SecWritableOk
+  StrCmp $6 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" CCS_SecWritableOk
+  Goto un.CCS_SecFailWritableSid
+CCS_SecWritableOk:
+CCS_SecStrictAllowed:
+  StrCmp $6 "S-1-5-18" CCS_SecAceNext
+  StrCmp $6 "S-1-5-32-544" CCS_SecAceNext
+  StrCmp $6 "S-1-5-32-545" CCS_SecAceNext
+  StrCmp $6 "S-1-15-2-1" CCS_SecAceNext
+  StrCmp $6 "S-1-15-2-2" CCS_SecAceNext
+  Goto un.CCS_SecFailAceSidUnexpected
+CCS_SecAceNext:
+  IntOp $7 $7 + 1
+  Goto un.CCS_SecAceLoop
+CCS_SecDone:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 0
+  Return
+
+un.CCS_SecFailInfo:
+  StrCmp $R4 0 CCS_SecRetInfo
+  System::Call "kernel32::LocalFree(p R4)"
+CCS_SecRetInfo:
+  StrCpy $0 1
+  Return
+
+un.CCS_SecFailAllocFlags:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 2
+  Return
+
+un.CCS_SecFailDescControl:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 3
+  Return
+
+un.CCS_SecFailUnprotected:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 4
+  Return
+
+un.CCS_SecFailOwnerDecode:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 5
+  Return
+
+un.CCS_SecFailOwnerUntrusted:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 6
+  Return
+
+un.CCS_SecFailAllocAcl:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 7
+  Return
+
+un.CCS_SecFailAclInfo:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 8
+  Return
+
+un.CCS_SecFailGetAce:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 9
+  Return
+
+un.CCS_SecFailAceType:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 10
+  Return
+
+un.CCS_SecFailAceTruncated:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 11
+  Return
+
+un.CCS_SecFailAceSid:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 12
+  Return
+
+un.CCS_SecFailAceSidDecode:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 13
+  Return
+
+un.CCS_SecFailWritableSid:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 14
+  Return
+
+un.CCS_SecFailAceSidUnexpected:
+  System::Call "kernel32::LocalFree(p R4)"
+  StrCpy $0 15
+  Return
+FunctionEnd
+
 ; Thin macro preserving every legacy call site: sets the named inputs,
 ; calls the function once, and maps the reason code back to the exact
 ; legacy refusal message through CCS_FAIL.
@@ -427,7 +631,11 @@ FunctionEnd
   StrCpy $CCSCheckRootAppend "${ALLOW_ROOT_APPEND}"
   StrCpy $CCSCheckStrictSids "${CHECK_STRICT_SIDS}"
   StrCpy $CCSCheckFailMode "${FAIL_MODE}"
-  Call CCS_HandleSecurityCheck
+  !ifdef __UNINSTALL__
+    Call un.CCS_HandleSecurityCheck
+  !else
+    Call CCS_HandleSecurityCheck
+  !endif
   IntCmp $0 0 +30
   IntCmp $0 1 +2
   !insertmacro CCS_FAIL "${FAIL_MODE}" "Failed reading owner or DACL from verified AllUsers handle."
