@@ -87,6 +87,8 @@ Var CCSCheckFailMode
 
 
 
+
+
 ; GetFileAttributesW with the Win32 error captured in the same System call
 ; (`?e` option pushes GetLastError onto the stack at procedure end), instead
 ; of a separate GetLastError call whose result earlier NSIS activity may have
@@ -285,8 +287,8 @@ CCS_SecNotInherited:
   IntCmp $1 0 CCS_SecAceCheck
   Goto CCS_SecFailAceType
 CCS_SecAceCheck:
-  IntCmp $3 12 CCS_SecFailAceTruncated CCS_SecAceSidOk
-  Goto CCS_SecFailAceTruncated
+  IntCmp $3 12 CCS_SecAceSidOk CCS_SecFailAceTruncated
+  Goto CCS_SecAceSidOk
 CCS_SecAceSidOk:
   IntOp $5 $R5 + 8
   System::Call "advapi32::IsValidSid(p r5) i .r0"
@@ -489,8 +491,8 @@ un.CCS_SecNotInherited:
   IntCmp $1 0 un.CCS_SecAceCheck
   Goto un.CCS_SecFailAceType
 un.CCS_SecAceCheck:
-  IntCmp $3 12 un.CCS_SecFailAceTruncated un.CCS_SecAceSidOk
-  Goto un.CCS_SecFailAceTruncated
+  IntCmp $3 12 un.CCS_SecAceSidOk un.CCS_SecFailAceTruncated
+  Goto un.CCS_SecAceSidOk
 un.CCS_SecAceSidOk:
   IntOp $5 $R5 + 8
   System::Call "advapi32::IsValidSid(p r5) i .r0"
