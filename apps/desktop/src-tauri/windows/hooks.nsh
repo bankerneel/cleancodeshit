@@ -203,7 +203,7 @@ Var CCSCheckFailMode
   ${EndIf}
   StrCpy $3 $2 4
   ${If} $3 == "\\?\"
-    StrCpy $2 $2 "" 4
+    StrCpy $2 $2 0 4
   ${EndIf}
   ${If} $2 != "$R0"
     !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing redirected or renamed AllUsers path."
