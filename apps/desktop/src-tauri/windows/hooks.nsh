@@ -84,6 +84,8 @@ Var CCSCheckFailMode
   DetailPrint "${STAGE_TEXT}"
 !macroend
 
+
+
 ; GetFileAttributesW with the Win32 error captured in the same System call
 ; (`?e` option pushes GetLastError onto the stack at procedure end), instead
 ; of a separate GetLastError call whose result earlier NSIS activity may have
@@ -1083,12 +1085,22 @@ FunctionEnd
   ${IfNot} ${Errors}
     StrCpy $CCSFlagDeleteAppData "1"
   ${EndIf}
+  ; Preset the template mode vars from the original command line now,
+  ; before $CMDLINE is rebuilt below (and MULTIUSER_UNINIT may rewrite
+  ; it again). The template GetOptions calls use scratch output vars so
+  ; they cannot clear these presets when a flag is gone from $CMDLINE.
+  ${If} $CCSFlagUpdate == "1"
+    StrCpy $UpdateMode 1
+  ${EndIf}
+  ${If} $CCSFlagDeleteAppData == "1"
+    StrCpy $DeleteAppDataCheckboxState 1
+  ${EndIf}
   StrCpy $CCSFlagHasUnderscoreEquals "0"
   StrLen $R0 $CMDLINE
   StrCpy $CCSUnderscoreRest $CMDLINE
   StrCpy $1 "0"
   .CCSUnderscoreScan:
-    IntCmp $1 $R0 .CCSUnderscoreDone .CCSUnderscoreDone
+    IntCmp $1 $R0 .CCSUnderscoreDone
     StrCpy $R2 $CCSUnderscoreRest 3
     StrCmp $R2 "_?=" .CCSUnderscoreFound
     StrCpy $CCSUnderscoreRest $CCSUnderscoreRest "" 1

@@ -612,19 +612,27 @@ Function un.onInit
 
   !insertmacro MUI_UNGETLANGUAGE
 
-  ${GetOptions} $CMDLINE "/P" $PassiveMode
+  ; Scratch output vars: NSIS_HOOK_UNONINIT_ELEVATION already recorded the
+  ; original flags in $PassiveMode/$UpdateMode/$DeleteAppDataCheckboxState,
+  ; and MULTIUSER_UNINIT may rewrite $CMDLINE. Writing the GetOptions result
+  ; over those vars would clear a preset passive/update flag when the flag
+  ; is no longer in $CMDLINE, leaving the confirm page waiting for input.
+  ClearErrors
+  ${GetOptions} $CMDLINE "/P" $0
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
   ${EndIf}
 
-  ${GetOptions} $CMDLINE "/UPDATE" $UpdateMode
+  ClearErrors
+  ${GetOptions} $CMDLINE "/UPDATE" $0
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
   ${EndIf}
 
   ; Delete app data without user interaction (e.g. in silent or passive mode),
   ; also pre-checks the `Delete app data` check box in interactive mode
-  ${GetOptions} $CMDLINE "/DELETEAPPDATA" $DeleteAppDataCheckboxState
+  ClearErrors
+  ${GetOptions} $CMDLINE "/DELETEAPPDATA" $0
   ${IfNot} ${Errors}
     StrCpy $DeleteAppDataCheckboxState 1
   ${EndIf}
