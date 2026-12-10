@@ -43,7 +43,7 @@ export interface ReviewCallbacks {
   onPreset: (preset: "safe" | "all") => void;
   onZoom: (categoryId: string | null) => void;
   onHover: (key: string | null) => void;
-  onFlush: () => void;
+  onFlush: (event?: MouseEvent) => void;
 }
 
 export interface ReviewRenderState {
@@ -150,7 +150,7 @@ export class ReviewScreen {
     this.list = new VirtualList<ReviewScreenRow>(els.listViewport, () => this.createRow(), 34);
     els.dialSafe.addEventListener("click", () => callbacks.onPreset("safe"));
     els.dialAll.addEventListener("click", () => callbacks.onPreset("all"));
-    els.flushBtn.addEventListener("click", () => callbacks.onFlush());
+    els.flushBtn.addEventListener("click", event => callbacks.onFlush(event));
     els.crumbAll.addEventListener("click", () => callbacks.onZoom(null));
     els.binEl.addEventListener("dragover", event => {
       event.preventDefault();

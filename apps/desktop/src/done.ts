@@ -213,6 +213,12 @@ export function readyRowsFor(candidates: readonly CleanCandidate[]): ReadyPlan {
   };
 }
 
+// The ready step button words. Preview appears only when the preview
+// flag is set, which in live mode it never is.
+export function readyFlushLabel(preview: boolean, totalBytes: number): string {
+  return preview ? `Preview ${formatDecimalSize(totalBytes)}` : `Flush ${formatDecimalSize(totalBytes)}`;
+}
+
 /* ---------- failure screen words ---------- */
 
 export interface FailureScreenText {

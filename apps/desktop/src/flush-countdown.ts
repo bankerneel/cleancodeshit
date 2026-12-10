@@ -35,6 +35,10 @@ export class PressGuard {
   private readonly windowMs: number;
   private lastAt: number | null = null;
   private released = true;
+  private readonly heldKeys = new Set<string>();
+  private readonly pressStartedAt = new Map<string, number>();
+  private lastKeyboardKey: string | null = null;
+  private focusGainedAt: number | null = null;
 
   constructor(windowMs = 600) {
     this.windowMs = windowMs;
@@ -52,6 +56,63 @@ export class PressGuard {
     this.released = false;
     return true;
   }
+
+  // Keyboard tracking, fed from document keydown and keyup. A repeated
+  // keydown marks that press stale: it began before any focus it may
+  // have carried onto, and it must never arm or re-arm anything. A fresh
+  // press counts once, until its keyup.
+  keyDown(key: string, now: number = Date.now(), repeat = false): void {
+    this.lastKeyboardKey = key;
+    if (repeat) {
+      this.pressStartedAt.delete(key);
+      return;
+    }
+    if (!this.heldKeys.has(key)) this.pressStartedAt.set(key, now);
+    this.heldKeys.add(key);
+  }
+
+  keyUp(key: string): void {
+    this.heldKeys.delete(key);
+    this.pressStartedAt.delete(key);
+    this.release();
+  }
+
+  focusGained(now: number = Date.now()): void {
+    this.focusGainedAt = now;
+  }
+
+  // Arming acceptance for a real click event. Keyboard-originated clicks
+  // (detail 0 while a key is held, after a keydown we tracked) must come
+  // from a press that started after the guarded button gained focus, so
+  // a held Enter carried in from another button cannot arm it. Pointer
+  // clicks, and synthetic clicks with no held key, use the time and
+  // release guard above.
+  acceptActivation(detail: number, now: number = Date.now()): boolean {
+    if (detail === 0 && this.heldKeys.size > 0 && this.lastKeyboardKey !== null) {
+      const started = this.pressStartedAt.get(this.lastKeyboardKey);
+      if (started === undefined) return false;
+      if (this.focusGainedAt !== null && started <= this.focusGainedAt) return false;
+    }
+    return this.accept(now);
+  }
+
+  // Stopping is never blocked by the guard window: any fresh pointer
+  // activation stops at once, and a fresh (non-repeated) keyboard press
+  // stops at once too, even inside the guard window and even when the
+  // countdown was started by mouse. A held key repeating is not fresh:
+  // its press record was deleted by the repeat keydown.
+  stopActivationFresh(detail: number): boolean {
+    if (detail === 0 && this.heldKeys.size > 0 && this.lastKeyboardKey !== null) {
+      return this.pressStartedAt.has(this.lastKeyboardKey);
+    }
+    return true;
+  }
+}
+
+// Preview exists only in sample mode. Live mode has no preview at all:
+// whatever any checkbox says, the flag for labels and binding is false.
+export function previewForMode(isSampleMode: boolean, previewChecked: boolean): boolean {
+  return isSampleMode && previewChecked;
 }
 
 // What one countdown run is bound to, captured when it starts. At zero the

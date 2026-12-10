@@ -11,10 +11,10 @@ import type { ReviewGroup } from "./space-map.ts";
 import { computeTotals, formatDecimalSize, formatDiskUsed } from "./totals.ts";
 import type { ReviewTotals, TotalRow } from "./totals.ts";
 import {
-  FlushCountdown, PressGuard, countdownBindingMatches, flushReady,
+  FlushCountdown, PressGuard, countdownBindingMatches, flushReady, previewForMode,
 } from "./flush-countdown.ts";
 import type { CountdownBinding } from "./flush-countdown.ts";
-import { buildDoneSummary, failureScreenText, readyRowsFor } from "./done.ts";
+import { buildDoneSummary, failureScreenText, readyFlushLabel, readyRowsFor } from "./done.ts";
 import type { DoneRowInput, DoneSummary, ReadyPlan } from "./done.ts";
 import {
   classifyReviewItem, cleanStatusText, detectPlatform, presetSelectionIds, reviewItemVisible,
@@ -188,7 +188,7 @@ export class Desktop {
         this.renderScreen();
       },
       onHover: key => { this.hoverKey = key; },
-      onFlush: () => this.flushFromBin(),
+      onFlush: event => this.flushFromBin(event),
     });
     const sample = catalog !== null;
     byId("term-mode").textContent = sample ? "sample" : "live";
@@ -222,7 +222,9 @@ export class Desktop {
     });
     byId<HTMLButtonElement>("clean-stop").addEventListener("click", () => this.stopClean());
     byId<HTMLButtonElement>("ready-back").addEventListener("click", () => this.backToReview());
-    byId<HTMLButtonElement>("ready-flush").addEventListener("click", () => this.readyFlushPressed());
+    const readyFlush = byId<HTMLButtonElement>("ready-flush");
+    readyFlush.addEventListener("click", event => this.readyFlushPressed(event));
+    readyFlush.addEventListener("focus", () => this.pressGuard.focusGained(Date.now()));
     byId<HTMLButtonElement>("error-retry").addEventListener("click", () => this.retryFromError());
     byId<HTMLButtonElement>("error-log").addEventListener("click", () => this.setLogOpen(true));
     byId<HTMLButtonElement>("done-scan").addEventListener("click", () => this.scanAgainFromDone());
@@ -235,9 +237,16 @@ export class Desktop {
       this.renderScreen();
     });
     // A release between presses is what makes the next press a fresh one.
+    // Keyboard presses are tracked from keydown: a repeated keydown is
+    // never a fresh activation, and a press counts once until its keyup.
     document.addEventListener("pointerup", () => this.pressGuard.release());
+    document.addEventListener("keydown", event => {
+      if (event.key === " " || event.key === "Enter") {
+        this.pressGuard.keyDown(event.key, Date.now(), event.repeat);
+      }
+    });
     document.addEventListener("keyup", event => {
-      if (event.key === " " || event.key === "Enter") this.pressGuard.release();
+      if (event.key === " " || event.key === "Enter") this.pressGuard.keyUp(event.key);
     });
     this.danger.addEventListener("input", () => {
       // Editing the word mid-countdown stops it: what was confirmed is no
@@ -413,7 +422,7 @@ export class Desktop {
         ["", `All ${formatDecimalSize(this.currentTotals.allPreset)}`],
       ]);
     } else {
-      this.terminal.write(`${this.dry.checked ? "dry run" : "simulation"} done, freed ${formatDecimalSize(this.freed)}`, "tot");
+      this.terminal.write(`${this.previewMode ? "dry run" : "simulation"} done, freed ${formatDecimalSize(this.freed)}`, "tot");
       this.terminal.setSummary([
         ["tot", `Freed ${formatDecimalSize(this.freed)}`],
         ["", `Sample disk free ${formatDecimalSize(event.disk_free_before)} > ${formatDecimalSize(event.disk_free_after)}`],
@@ -568,8 +577,17 @@ export class Desktop {
       expiresAt: this.live?.planExpiresAt ?? null,
       selectionIds: [...this.selectedIds].sort(),
       typed: this.danger.value,
-      preview: this.dry.checked,
+      preview: this.previewMode,
     };
+  }
+
+  // Preview exists only in sample mode. In live mode the checkbox is
+  // never read: the flag for every label and for the countdown binding
+  // is false whatever any stale checkbox state says, because live has
+  // no preview and its clean always deletes. The short-circuit is the
+  // point: in live mode the checkbox property is not even evaluated.
+  private get previewMode(): boolean {
+    return previewForMode(this.catalog !== null, this.catalog !== null && this.dry.checked);
   }
 
   private liveNoteText(): string {
@@ -637,7 +655,7 @@ export class Desktop {
             item.freed = event.freed_bytes;
             item.outcome = event.outcome;
             if (event.outcome === "cleaned") {
-              if (this.catalog && !this.dry.checked) this.diskFree = this.cleanBaseFree + this.freed;
+              if (this.catalog && !this.previewMode) this.diskFree = this.cleanBaseFree + this.freed;
               this.scheduleDrain([item.info.id]);
             }
             if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatDecimalSize(measured(item.totals))}`), "mute");
@@ -771,7 +789,7 @@ export class Desktop {
     this.clearDrains(false);
     this.items.clear();
     this.selectedIds.clear();
-    this.dry.checked = true;
+    if (this.catalog) this.dry.checked = true;
     this.typedNeeded = false;
     this.danger.value = "";
     this.scanned = 0;
@@ -927,9 +945,9 @@ export class Desktop {
   // ready step. It arms nothing and sends nothing. The complete list
   // there is built from the selection itself, so it includes items
   // outside any zoomed category.
-  private flushFromBin(): void {
+  private flushFromBin(event?: MouseEvent): void {
     if (this.phase !== "review") return;
-    if (!this.pressGuard.accept()) return;
+    if (!this.pressGuard.acceptActivation(event?.detail ?? 1)) return;
     if (!this.canOpenReady()) return;
     const candidates = this.selectedItems().map(item => ({
       id: item.info.id,
@@ -950,6 +968,7 @@ export class Desktop {
     if (this.countdown.active) this.countdown.stop();
     this.danger.value = "";
     this.readyPlan = null;
+    setText(byId("announcer"), "Flush cancelled, nothing was removed");
     if (this.phase === "ready") this.setPhase("review");
     else this.renderScreen();
   }
@@ -958,7 +977,7 @@ export class Desktop {
   // fresh press of the bin button (step one), after a release and
   // outside the guard window. A double click on Stop never re-arms.
   private stopCountdownToReview(
-    message = "Countdown stopped. Nothing was removed.",
+    message = "Flush cancelled, nothing was removed",
   ): void {
     this.countdown.stop();
     this.danger.value = "";
@@ -969,20 +988,25 @@ export class Desktop {
   }
 
   // Step two: only this button starts the countdown, on itself. Pressing
-  // it again while counting is the stop press.
-  private readyFlushPressed(): void {
+  // it again while counting is the stop press, and stopping is never
+  // blocked by the guard: any fresh pointer or keyboard activation
+  // stops at once, including Enter after a mouse start, inside or
+  // outside the guard window. Arming, by contrast, needs a fresh
+  // non-repeated activation that began after this button gained focus.
+  private readyFlushPressed(event?: MouseEvent): void {
+    const detail = event?.detail ?? 1;
     if (this.countdown.active) {
-      if (this.pressGuard.accept()) this.stopCountdownToReview();
+      if (this.pressGuard.stopActivationFresh(detail)) this.stopCountdownToReview();
       return;
     }
     if (this.phase !== "ready" || !this.readyFlushReady()) return;
-    if (!this.pressGuard.accept()) return;
+    if (!this.pressGuard.acceptActivation(detail)) return;
     const binding: CountdownBinding = {
       scanId: this.currentScanId,
       expiresAt: this.live?.planExpiresAt ?? null,
       selectionIds: [...this.readySnapshotIds],
       typed: this.danger.value,
-      preview: this.dry.checked,
+      preview: this.previewMode,
     };
     this.countdown.start({
       preview: binding.preview,
@@ -1157,7 +1181,7 @@ export class Desktop {
     if (!this.catalog || this.run || (this.phase !== "review" && this.phase !== "ready") || !this.flushReadyNow()) return;
     const items = this.selectedItems();
     if (!items.length) return;
-    const dryRun = this.dry.checked;
+    const dryRun = this.previewMode;
     this.done = 0;
     this.freed = 0;
     this.cleanDoneCount = 0;
@@ -1404,8 +1428,7 @@ export class Desktop {
       button.textContent = this.countdown.label;
       button.disabled = false;
     } else {
-      const size = formatDecimalSize(plan.totalBytes);
-      button.textContent = this.dry.checked ? `Preview ${size}` : `Flush ${size}`;
+      button.textContent = readyFlushLabel(this.previewMode, plan.totalBytes);
       button.disabled = !this.readyFlushReady();
     }
   }

@@ -3,8 +3,9 @@ import test from "node:test";
 import { CleanController } from "../src/clean-controller.ts";
 import type { CleanApi } from "../src/clean-controller.ts";
 import {
-  FlushCountdown, PressGuard, countdownBindingMatches, countdownLabel, flushReady,
+  FlushCountdown, PressGuard, countdownBindingMatches, countdownLabel, flushReady, previewForMode,
 } from "../src/flush-countdown.ts";
+import { readyFlushLabel } from "../src/done.ts";
 import type { CleanCandidate, CleanReport, CleanRequest } from "../src/clean-flow.ts";
 
 // A manual clock: timers fire only when the test ticks them.
@@ -126,6 +127,50 @@ test("countdown binding must match on scan, expiry, selection, word and preview"
   assert.equal(countdownBindingMatches(captured, { ...captured, typed: "" }), false);
   assert.equal(countdownBindingMatches(captured, { ...captured, typed: "Yes" }), false);
   assert.equal(countdownBindingMatches(captured, { ...captured, preview: true }), false);
+});
+
+test("a held Enter carried onto the ready button never arms it", () => {
+  const guard = new PressGuard();
+  guard.keyDown("Enter", 1000, false);
+  guard.focusGained(2000);
+  assert.equal(guard.acceptActivation(0, 2100), false, "press began before focus");
+  guard.keyDown("Enter", 2200, true);
+  assert.equal(guard.acceptActivation(0, 2300), false, "repeated press is stale");
+  guard.keyUp("Enter");
+  guard.keyDown("Enter", 2400, false);
+  assert.equal(guard.acceptActivation(0, 2500), true, "fresh press after focus arms");
+  assert.equal(guard.acceptActivation(0, 3400), false, "one press counts once until keyup");
+});
+
+test("mouse start then Enter stops at once, inside and outside the window", () => {
+  const guard = new PressGuard();
+  assert.equal(guard.acceptActivation(1, 1000), true, "mouse press arms");
+  guard.keyDown("Enter", 1200, false);
+  assert.equal(guard.stopActivationFresh(0), true, "fresh Enter stops inside 600 ms");
+  guard.keyUp("Enter");
+  guard.keyDown("Enter", 5000, false);
+  assert.equal(guard.stopActivationFresh(0), true, "fresh Enter stops after the window too");
+});
+
+test("a held Enter repeating after a keyboard arm does not stop", () => {
+  const guard = new PressGuard();
+  guard.focusGained(500);
+  guard.keyDown("Enter", 1000, false);
+  assert.equal(guard.acceptActivation(0, 1100), true, "keyboard press arms");
+  guard.keyDown("Enter", 1200, true);
+  assert.equal(guard.stopActivationFresh(0), false, "the arming press itself repeating is not a stop");
+});
+
+test("live mode has no preview whatever the checkbox says", () => {
+  assert.equal(previewForMode(false, true), false);
+  assert.equal(previewForMode(false, false), false);
+  assert.equal(previewForMode(true, true), true);
+  assert.equal(previewForMode(true, false), false);
+  const live = previewForMode(false, true);
+  assert.equal(readyFlushLabel(live, 6 * 1_000_000_000), "Flush 6.0 GB");
+  assert.equal(countdownLabel(3, live), "Flushing in 3. Click to stop");
+  assert.equal(readyFlushLabel(previewForMode(true, true), 6 * 1_000_000_000), "Preview 6.0 GB");
+  assert.equal(countdownLabel(3, previewForMode(true, true)), "Previewing in 3. Click to stop");
 });
 
 test("danger items need the exact typed yes before the countdown may start", () => {
