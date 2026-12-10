@@ -178,14 +178,19 @@ pub(crate) fn run(
         pin_program_file(&spec.executable).map_err(ProcessError::UntrustedExecutable)?;
     debug_assert_eq!(pinned_path, spec.executable);
     let _program_pin = Arc::new(program_pin);
+    // The spec pins are held for the whole run on every platform (their
+    // retention past a stop deadline is Windows-only, in `windows::run`).
+    let held_pins = spec.pins.clone();
     let workdir = PrivateDir::create(&spec.scratch).map_err(ProcessError::Spawn)?;
 
     #[cfg(windows)]
     let result = {
-        let mut pins = spec.pins.clone();
+        let mut pins = held_pins;
         pins.push(Arc::clone(&_program_pin));
         windows::run(spec, workdir.path(), cancel, &pins)
     };
+    #[cfg(not(windows))]
+    let _ = &held_pins;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let result = unix::run(spec, workdir.path(), cancel);
     drop(workdir);
