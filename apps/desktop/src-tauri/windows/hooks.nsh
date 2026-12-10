@@ -1135,7 +1135,7 @@ FunctionEnd
         Goto .CCSHandleMachinePrefix
       .CCSHandleMachinePrefixDone:
       ${If} $R1 == $CCSPfProduct
-        StrCpy $R2 $CCSMachineDirLower 1 $R0
+        StrCpy $R2 $R6 1
         StrLen $R3 $CCSMachineDirLower
         ${If} $R3 == $R0
         ${OrIf} $R2 == "\\"
@@ -1301,24 +1301,30 @@ FunctionEnd
     StrCpy $R2 $R1 1 -1
     StrCmp $R2 "" .CCSChainRev1Done
     StrCpy $R0 "$R0$R2"
-    StrLen $R3 $R1
-    IntOp $R3 $R3 - 1
-    StrCpy $R1 $R1 $R3
+    StrCpy $R1 $R1 0 1
     Goto .CCSChainRev1
   .CCSChainRev1Done:
     StrCpy $CCSChainRest $R0
-    StrLen $R1 $CCSChainRest
-    IntOp $R1 $R1 - 3
-    StrCpy $CCSChainRest $CCSChainRest $R1
+    ; Drop the last three chars of the reversed remainder (= first three
+    ; chars of the original) by consuming it from a scratch copy.
+    StrCpy $R0 ""
+    StrCpy $R1 $CCSChainRest
+  .CCSChainDrop3:
+    StrCmp $R1 "" .CCSChainDrop3Done
+    StrCpy $R4 $R1 1 -1
+    StrCmp $R4 "" .CCSChainDrop3Done
+    StrCpy $R0 "$R0$R4"
+    StrCpy $R1 $R1 0 1
+    Goto .CCSChainDrop3
+  .CCSChainDrop3Done:
+    StrCpy $CCSChainRest $R0
     StrCpy $R0 ""
     StrCpy $R1 $CCSChainRest
   .CCSChainRev2:
     StrCpy $R2 $R1 1 -1
     StrCmp $R2 "" .CCSChainRev2Done
     StrCpy $R0 "$R0$R2"
-    StrLen $R3 $R1
-    IntOp $R3 $R3 - 1
-    StrCpy $R1 $R1 $R3
+    StrCpy $R1 $R1 0 1
     Goto .CCSChainRev2
   .CCSChainRev2Done:
     StrCpy $CCSChainRest $R0
