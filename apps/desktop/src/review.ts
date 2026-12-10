@@ -177,6 +177,13 @@ export interface ReviewCounts {
   notCleanable: number;
 }
 
+// The review shows only items with a real measurement. An item measured
+// at zero bytes, or with no measurement at all, has nothing to clean and
+// appears in neither the chart nor the list, and in no total.
+export function reviewItemVisible(item: ReviewItemLike, row: ClassifiedRow): boolean {
+  return !row.hidden && measured(item.totals) > 0;
+}
+
 export function countReviewItems(
   items: Iterable<ReviewItemLike>, opts: ClassifyOptions,
 ): ReviewCounts {
@@ -185,7 +192,7 @@ export function countReviewItems(
   for (const item of items) {
     if (item.cleaned) continue;
     const row = classifyReviewItem(item, opts);
-    if (row.hidden) continue;
+    if (!reviewItemVisible(item, row)) continue;
     found++;
     if (row.cleanable) ready++;
   }
@@ -229,13 +236,14 @@ export function buildReviewRows(
 /* ---------- presets ---------- */
 
 // The IDs a Safe or All preset selects. Danger and stale items are never in
-// a preset, matching isPresetItem.
+// a preset, matching isPresetItem. Items measured at zero bytes have
+// nothing to clean, so a preset never selects them either.
 export function presetSelectionIds(
   items: Iterable<ReviewItemLike>, preset: "safe" | "all", interactive: boolean,
 ): string[] {
   const ids: string[] = [];
   for (const item of items) {
-    if (item.status === "complete" && !item.cleaned
+    if (item.status === "complete" && !item.cleaned && measured(item.totals) > 0
       && isPresetItem(item.info, preset, !interactive)) ids.push(item.info.id);
   }
   return ids;

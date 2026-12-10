@@ -69,7 +69,9 @@ export function buildScreenRows(
   const shown = focusCategory ? groups.filter(group => group.categoryId === focusCategory) : groups;
   const rows: ReviewScreenRow[] = [];
   for (const group of shown) {
-    rows.push({ kind: "category", group });
+    // Zoomed in, the pane title already names the category, so its
+    // header row would only repeat it.
+    if (!focusCategory) rows.push({ kind: "category", group });
     for (const item of group.items) rows.push({ kind: "item", group, item });
   }
   return rows;
@@ -160,7 +162,7 @@ export class ReviewScreen {
     const box = this.els.chartBox;
     const fit = Math.min(box.clientWidth, box.clientHeight);
     if (fit <= 0) return;
-    const size = Math.min(640, Math.max(360, fit));
+    const size = Math.min(760, Math.max(360, fit));
     this.els.spaceMap.style.width = `${size}px`;
     this.els.spaceMap.style.height = `${size}px`;
   }
@@ -282,9 +284,20 @@ export class ReviewScreen {
     this.els.sideTitle.textContent = focused ? focused.name : "All caches";
     const shownFound = focused ? focused.found : state.totals.found;
     const shownCleanable = focused ? focused.canBeFreed : state.totals.canBeFreed;
+    const shownRisky = focused
+      ? state.totals.byCategory.find(part => part.category === focused.categoryId)?.risky ?? 0
+      : state.totals.risky;
     this.els.sideSize.textContent = formatDecimalSize(shownFound);
-    this.els.sideSub.textContent =
-      `${formatDecimalSize(shownCleanable)} can be cleaned, ${formatDecimalSize(shownFound - shownCleanable)} not yet`;
+    const parts: string[] = [];
+    if (shownCleanable > 0) parts.push(`${formatDecimalSize(shownCleanable)} can be cleaned`);
+    if (shownFound - shownCleanable > 0) {
+      parts.push(`${formatDecimalSize(shownFound - shownCleanable)} not yet`);
+    }
+    let sub = parts.join(", ");
+    if (shownRisky > 0) {
+      sub += `${sub ? ". " : ""}${formatDecimalSize(shownRisky)} of it is risky, so pick those yourself.`;
+    }
+    this.els.sideSub.textContent = sub || "Nothing was found";
     this.els.dialSafeSize.textContent = formatDecimalSize(state.totals.safePreset);
     this.els.dialAllSize.textContent = formatDecimalSize(state.totals.allPreset);
     this.els.dialSafe.setAttribute("aria-pressed", String(state.safeOn));

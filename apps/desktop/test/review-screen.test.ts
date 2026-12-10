@@ -498,11 +498,27 @@ test("slices toggle by click and by keyboard, categories zoom, Escape goes back"
   assert.equal(h.focus, "packages");
   assert.equal(h.elements.crumbCurrent.textContent, "Package managers");
   assert.equal(h.elements.crumbAll.hidden, false);
+  assert.equal(
+    h.elements.listViewport.querySelectorAll(".rv-cat").filter(node => !node.hidden).length, 0,
+    "zoomed list hides the redundant category header row");
+  assert.equal(h.elements.sideSub.textContent, "3.5 GB can be cleaned",
+    "subtitle drops zero parts when zoomed");
 
   h.elements.root.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
   flushFrames();
   assert.equal(h.focus, null);
   assert.equal(h.elements.crumbCurrent.textContent, "All caches");
+  assert(h.elements.listViewport.querySelectorAll(".rv-cat").some(node => !node.hidden),
+    "category headers return when zoom is cleared");
+});
+
+test("list subtitle says why ALL is smaller when risky items exist", () => {
+  const h = makeScreen();
+  h.render();
+  assert.equal(
+    h.elements.sideSub.textContent,
+    "5.7 GB can be cleaned, 2.1 GB not yet. 1.2 GB of it is risky, so pick those yourself.",
+  );
 });
 
 test("dial presets select by id and never include danger, and report pressed state", () => {

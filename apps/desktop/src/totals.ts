@@ -23,6 +23,8 @@ export interface CategoryTotals {
   inBin: number;
   safePreset: number;
   allPreset: number;
+  /** Cleanable bytes no preset picks: the risky items a person picks by hand. */
+  risky: number;
 }
 
 export interface ReviewTotals {
@@ -36,17 +38,23 @@ export interface ReviewTotals {
   safePreset: number;
   /** Bytes the All preset selects. */
   allPreset: number;
+  /**
+   * Cleanable bytes no preset picks. All preset plus risky always equals
+   * canBeFreed, which is why the All dial can be smaller than the
+   * can-be-freed total: the difference is risky items picked by hand.
+   */
+  risky: number;
   byCategory: CategoryTotals[];
 }
 
 export function computeTotals(rows: readonly TotalRow[]): ReviewTotals {
   const byCategory = new Map<string, CategoryTotals>(
     CATEGORIES.map(category => [category.id, {
-      category: category.id, found: 0, canBeFreed: 0, inBin: 0, safePreset: 0, allPreset: 0,
+      category: category.id, found: 0, canBeFreed: 0, inBin: 0, safePreset: 0, allPreset: 0, risky: 0,
     }]),
   );
   const totals: ReviewTotals = {
-    found: 0, canBeFreed: 0, inBin: 0, safePreset: 0, allPreset: 0,
+    found: 0, canBeFreed: 0, inBin: 0, safePreset: 0, allPreset: 0, risky: 0,
     byCategory: [...byCategory.values()],
   };
   for (const row of rows) {
@@ -70,6 +78,8 @@ export function computeTotals(rows: readonly TotalRow[]): ReviewTotals {
       totals.allPreset += row.bytes;
     }
   }
+  totals.risky = totals.canBeFreed - totals.allPreset;
+  for (const part of byCategory.values()) part.risky = part.canBeFreed - part.allPreset;
   return totals;
 }
 

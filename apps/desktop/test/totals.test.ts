@@ -73,6 +73,27 @@ test("found, can be freed and in the bin reconcile by item and by category", () 
   assert.equal(totals.byCategory.length, 8, "every category is present, even when empty");
 });
 
+test("ALL plus risky equals can be cleaned, overall and per category", () => {
+  const rows = [
+    row("safe", "build", 100, { presetSafe: true, presetAll: true }),
+    row("caution", "build", 50, { presetAll: true }),
+    row("danger", "agents", 30),
+    row("blocked", "agents", 20, { cleanable: false }),
+  ];
+  const totals = computeTotals(rows);
+  assert.equal(totals.canBeFreed, 180 * MB);
+  assert.equal(totals.allPreset, 150 * MB);
+  assert.equal(totals.risky, 30 * MB);
+  assert.equal(totals.allPreset + totals.risky, totals.canBeFreed);
+  for (const part of totals.byCategory) {
+    assert.equal(part.allPreset + part.risky, part.canBeFreed, part.category);
+  }
+  const agents = totals.byCategory.find(part => part.category === "agents")!;
+  assert.equal(agents.risky, 30 * MB);
+  const build = totals.byCategory.find(part => part.category === "build")!;
+  assert.equal(build.risky, 0);
+});
+
 test("an empty scan totals to zero everywhere", () => {
   const totals = computeTotals([]);
   assert.deepEqual(

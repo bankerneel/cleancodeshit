@@ -12,7 +12,7 @@ import { computeTotals, formatDecimalSize, formatDiskUsed } from "./totals.ts";
 import type { ReviewTotals, TotalRow } from "./totals.ts";
 import type { PileEntry } from "./pile.ts";
 import {
-  classifyReviewItem, createReviewRow, detectPlatform, presetSelectionIds,
+  classifyReviewItem, createReviewRow, detectPlatform, presetSelectionIds, reviewItemVisible,
 } from "./review.ts";
 import type { ReasonPlatform, ReviewItemLike, ReviewRow } from "./review.ts";
 import { Terminal } from "./terminal.ts";
@@ -498,7 +498,7 @@ export class Desktop {
       const row = classifyReviewItem(item, {
         interactive: !planOnly, includeStale: this.includeStale, platform: this.platform,
       });
-      if (!row.hidden) {
+      if (reviewItemVisible(item, row)) {
         this.foundCount++;
         if (row.cleanable) this.readyCount++;
         const presetSafe = item.status === "complete" && isPresetItem(item.info, "safe", planOnly);
@@ -866,7 +866,7 @@ export class Desktop {
       const row = classifyReviewItem(item, {
         interactive: this.interactive, includeStale: this.includeStale, platform: this.platform,
       });
-      if (row.hidden) continue;
+      if (!reviewItemVisible(item, row)) continue;
       const category = categoryOf(item.info.id);
       let group = byCategory.get(category.id);
       if (!group) {
