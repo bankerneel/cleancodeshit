@@ -1270,12 +1270,12 @@ FunctionEnd
   ; loop guard is a bounded component counter compared with kernel IntCmp;
   ; remaining-path emptiness is tested with StrCmp. Loop state lives in
   ; named vars saved around each validation macro expansion.
-  ; Sentinel-terminated remainder: ^ marks the current component start, so
-  ; offsets stay literal (-2 for the separator char, "" maxlen equivalents
-  ; handled by concatenation). All StrCpy operands are literals.
-  StrCpy $CCSChainRest "^$CCSChainPath"
+  ; Sentinel-terminated remainder: ~ marks the current component start, so
+  ; offsets stay literal (-2 for the separator char). All StrCpy operands
+  ; are literals.
+  StrCpy $CCSChainRest "~$CCSChainPath"
   StrCpy $CCSChainRest $CCSChainRest 0 4
-  StrCpy $CCSChainRest "^$CCSChainRest"
+  StrCpy $CCSChainRest "~$CCSChainRest"
   StrCpy $CCSChainIndex "0"
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
@@ -1283,16 +1283,16 @@ FunctionEnd
     StrCpy $CCSChainSaveRest $CCSChainRest
   .CCSChainFind:
     StrCpy $CCSChainChar $CCSChainRest 1 -2
-    StrCmp $CCSChainChar "^" .CCSChainLast
+    StrCmp $CCSChainChar "~" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
     ; Shift one char into the prefix accumulator and drop it from rest.
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
     StrCpy $CCSChainRest $CCSChainRest 0 2
-    StrCpy $CCSChainRest "^$CCSChainRest"
+    StrCpy $CCSChainRest "~$CCSChainRest"
     Goto .CCSChainFind
   .CCSChainFound:
     StrCpy $CCSChainRest $CCSChainRest 0 2
-    StrCpy $CCSChainRest "^$CCSChainRest"
+    StrCpy $CCSChainRest "~$CCSChainRest"
     Goto .CCSChainValidate
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
