@@ -7,8 +7,13 @@ import {
   copyManualList,
   copiedPathsMessage,
   isAmbiguousManualPath,
+  manualPathHasRefusedComponents,
+  manualPathNeedsNote,
   splitCopyablePaths,
 } from "../src/copy-list.ts";
+
+const FULL_ONE = String.raw`C:\Users\alice\.bun\cache\blocked.bin`;
+const FULL_TWO = String.raw`C:\Users\alice\.cargo\cache\held.crate`;
 import type { ManualElevatedList } from "../src/copy-list.ts";
 
 function list(paths: string[]): ManualElevatedList {
@@ -31,13 +36,37 @@ test("ambiguous paths are refused in both implementations' shared sample", () =>
 
 test("copyable split keeps clean paths in order and counts ambiguous ones", () => {
   const { kept, ambiguousCount } = splitCopyablePaths([
-    String.raw`.bun\cache\blocked.bin`,
+    FULL_ONE,
     "bad\u202Ename.bin",
-    String.raw`.cargo\cache\held.crate`,
+    FULL_TWO,
     "bad\u200Bname.bin",
   ]);
-  assert.deepEqual(kept, [String.raw`.bun\cache\blocked.bin`, String.raw`.cargo\cache\held.crate`]);
+  assert.deepEqual(kept, [FULL_ONE, FULL_TWO]);
   assert.equal(ambiguousCount, 2);
+});
+
+test("paths with refused components earn the row note on both shapes", () => {
+  for (const path of [
+    String.raw`..\evil.bin`,
+    String.raw`.bun\..\evil.bin`,
+    String.raw`.bun\.\evil.bin`,
+    String.raw`\\server\share\evil.bin`,
+    String.raw`C:evil.bin`,
+    String.raw`.bun\bad:name.bin`,
+    ".bun\\cache\\",
+    String.raw`C:\Users\alice\..\evil.bin`,
+    String.raw`C:\Users\alice\.bun\\evil.bin`,
+  ]) {
+    assert.equal(manualPathHasRefusedComponents(path), true, path);
+    assert.equal(manualPathNeedsNote(path), true, path);
+  }
+  for (const path of [FULL_ONE, FULL_TWO, String.raw`.bun\cache\blocked.bin`, String.raw`C:\Users\alice\café-文件.bin`]) {
+    assert.equal(manualPathHasRefusedComponents(path), false, path);
+    assert.equal(manualPathNeedsNote(path), false, path);
+  }
+  const { kept, ambiguousCount } = splitCopyablePaths([FULL_ONE, String.raw`C:\Users\alice\..\evil.bin`]);
+  assert.deepEqual(kept, [FULL_ONE]);
+  assert.equal(ambiguousCount, 1);
 });
 
 test("button label and copied confirmation use plain counts", () => {
@@ -47,20 +76,20 @@ test("button label and copied confirmation use plain counts", () => {
   assert.equal(copiedPathsMessage(3), "Copied 3 paths");
 });
 
-test("copy writes the verified paths one per line and confirms the count", async () => {
+test("copy writes the verified full paths one per line and confirms the count", async () => {
   let written: string | null = null;
   let fetched = 0;
   const outcome = await copyManualList({
     fetchList: async () => {
       fetched++;
-      return list([String.raw`.bun\cache\blocked.bin`, String.raw`.cargo\cache\held.crate`]);
+      return list([FULL_ONE, FULL_TWO]);
     },
     writeText: async text => {
       written = text;
     },
   });
   assert.equal(fetched, 1, "the list is fetched at click time");
-  assert.equal(written, ".bun\\cache\\blocked.bin\n.cargo\\cache\\held.crate");
+  assert.equal(written, `${FULL_ONE}\n${FULL_TWO}`);
   assert.deepEqual(outcome, {
     status: "copied",
     count: 2,
@@ -72,12 +101,12 @@ test("copy writes the verified paths one per line and confirms the count", async
 test("copy skips ambiguous paths and still confirms the copied count", async () => {
   let written: string | null = null;
   const outcome = await copyManualList({
-    fetchList: async () => list([String.raw`.bun\cache\blocked.bin`, "bad\u200Bname.bin"]),
+    fetchList: async () => list([FULL_ONE, "bad\u200Bname.bin"]),
     writeText: async text => {
       written = text;
     },
   });
-  assert.equal(written, String.raw`.bun\cache\blocked.bin`);
+  assert.equal(written, FULL_ONE);
   assert.deepEqual(outcome, {
     status: "copied",
     count: 1,
@@ -86,16 +115,24 @@ test("copy skips ambiguous paths and still confirms the copied count", async () 
   });
 });
 
-test("copy with only ambiguous paths writes nothing and shows the row note", async () => {
+test("copy with only refused paths writes nothing and shows the row note", async () => {
   let written = false;
   const outcome = await copyManualList({
-    fetchList: async () => list(["bad\u202Ename.bin"]),
+    fetchList: async () => list([String.raw`C:\Users\alice\..\evil.bin`]),
     writeText: async () => {
       written = true;
     },
   });
   assert.equal(written, false);
   assert.deepEqual(outcome, { status: "ambiguous_only", count: 0, message: AMBIGUOUS_PATH_NOTE });
+  const ambiguous = await copyManualList({
+    fetchList: async () => list(["bad\u202Ename.bin"]),
+    writeText: async () => {
+      written = true;
+    },
+  });
+  assert.equal(written, false);
+  assert.deepEqual(ambiguous, outcome);
 });
 
 test("copy with an empty list writes nothing and suggests scanning again", async () => {
@@ -153,7 +190,7 @@ test("expired and changed scans say so plainly and suggest scanning again", asyn
 
 test("a clipboard failure is reported without claiming a copy happened", async () => {
   const outcome = await copyManualList({
-    fetchList: async () => list([String.raw`.bun\cache\blocked.bin`]),
+    fetchList: async () => list([FULL_ONE]),
     writeText: async () => {
       throw new Error("denied");
     },

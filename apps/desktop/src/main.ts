@@ -14,7 +14,7 @@ import {
   FlushCountdown, PressGuard, countdownBindingMatches, flushReady, previewForMode,
 } from "./flush-countdown.ts";
 import type { CountdownBinding } from "./flush-countdown.ts";
-import { AMBIGUOUS_PATH_NOTE, copyListLabel, copyManualList, isAmbiguousManualPath } from "./copy-list.ts";
+import { AMBIGUOUS_PATH_NOTE, copyListLabel, copyManualList, manualPathNeedsNote } from "./copy-list.ts";
 import type { ManualElevatedList } from "./copy-list.ts";
 import { buildDoneSummary, failureScreenText, readyFlushLabel, readyRowsFor } from "./done.ts";
 import type { DoneRowInput, DoneSummary, ReadyPlan } from "./done.ts";
@@ -1532,7 +1532,7 @@ export class Desktop {
         if (kind !== "admin") {
           list.append(el("p", "done-attention__reason", row.reasonText));
         }
-        if (kind === "admin" && row.paths.some(path => isAmbiguousManualPath(path))) {
+        if (kind === "admin" && row.paths.some(path => manualPathNeedsNote(path))) {
           list.append(el("p", "done-attention__reason", AMBIGUOUS_PATH_NOTE));
         }
         if (row.paths.length) {

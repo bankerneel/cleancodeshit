@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -34,11 +35,33 @@ impl Scanned for FakeScan {
     }
 }
 
+const PROFILE: &str = r"C:\Users\alice";
+
+fn profile() -> &'static Path {
+    Path::new(PROFILE)
+}
+
 fn held_paths() -> Vec<String> {
     vec![
         r".bun\install\cache\blocked.bin".to_owned(),
         r".cargo\registry\cache\held.crate".to_owned(),
     ]
+}
+
+fn full_paths() -> Vec<String> {
+    vec![
+        r"C:\Users\alice\.bun\install\cache\blocked.bin".to_owned(),
+        r"C:\Users\alice\.cargo\registry\cache\held.crate".to_owned(),
+    ]
+}
+
+fn build(
+    scans: &Scans<FakeScan>,
+    lists: &ManualLists,
+    clean_run_id: &str,
+    now: Instant,
+) -> Result<ManualElevatedList, ManualListError> {
+    build_manual_list(scans, lists, clean_run_id, now, profile())
 }
 
 fn stored_scan(now: Instant) -> Scans<FakeScan> {
@@ -53,7 +76,7 @@ fn stored_scan(now: Instant) -> Scans<FakeScan> {
 }
 
 #[test]
-fn recording_keeps_held_paths_in_order_without_duplicates() {
+fn recording_joins_held_paths_onto_the_profile_in_order_without_duplicates() {
     let now = Instant::now();
     let scans = stored_scan(now);
     let lists = ManualLists::default();
@@ -68,105 +91,72 @@ fn recording_keeps_held_paths_in_order_without_duplicates() {
         ],
     );
 
-    let list = build_manual_list(&scans, &lists, "clean-1", now).unwrap();
+    let list = build(&scans, &lists, "clean-1", now).unwrap();
     assert_eq!(list.clean_run_id, "clean-1");
-    assert_eq!(list.paths, held_paths());
+    assert_eq!(list.paths, full_paths());
     assert!(list.remaining_secs > 0);
 }
 
 #[test]
-fn recording_nothing_held_leaves_no_list_to_copy() {
+fn joining_refuses_absolute_drive_unc_and_bad_component_paths() {
+    for recorded in [
+        r"..\evil.bin",
+        r".bun\..\evil.bin",
+        r".bun\.\evil.bin",
+        r"C:\evil.bin",
+        r"C:evil.bin",
+        r"D:\evil.bin",
+        r"\\server\share\evil.bin",
+        r"\evil.bin",
+        "/evil.bin",
+        r".bun\\evil.bin",
+        ".bun\\cache\\",
+        r".bun\bad:name.bin",
+    ] {
+        assert_eq!(
+            join_profile_path(PROFILE, recorded),
+            None,
+            "{recorded} must be refused"
+        );
+    }
+    for recorded in [r".bun\cache\blocked.bin", r".cargo\registry\café.crate"] {
+        assert!(
+            join_profile_path(PROFILE, recorded).is_some(),
+            "{recorded} must join"
+        );
+    }
+}
+
+#[test]
+fn refused_recorded_paths_are_left_out_of_the_copied_list() {
     let now = Instant::now();
     let scans = stored_scan(now);
     let lists = ManualLists::default();
-    lists.store_held_entries("clean-1", "scan-1", held_paths());
-    lists.store_held_entries("clean-2", "scan-1", Vec::<String>::new());
+    lists.store_held_entries(
+        "clean-1",
+        "scan-1",
+        [
+            r"..\evil.bin".to_owned(),
+            r".bun\install\cache\blocked.bin".to_owned(),
+            r"C:\evil.bin".to_owned(),
+            r"\\server\share\evil.bin".to_owned(),
+            r".cargo\registry\cache\held.crate".to_owned(),
+        ],
+    );
 
-    assert_eq!(
-        build_manual_list(&scans, &lists, "clean-2", now),
-        Err(ManualListError::NotAvailable)
-    );
-    assert_eq!(
-        build_manual_list(&scans, &lists, "clean-1", now),
-        Err(ManualListError::NotAvailable)
-    );
+    let list = build(&scans, &lists, "clean-1", now).unwrap();
+    assert_eq!(list.paths, full_paths());
 }
 
 #[test]
-fn an_unknown_or_replaced_run_has_no_list() {
-    let now = Instant::now();
-    let scans = stored_scan(now);
-    let lists = ManualLists::default();
-    lists.store_held_entries("clean-1", "scan-1", held_paths());
-
+fn ambiguity_is_checked_on_the_final_full_path() {
+    // A clean recorded name can become ambiguous through the profile.
+    let odd_profile = format!(r"C:\Users\bad{}alice", '\u{200B}');
     assert_eq!(
-        build_manual_list(&scans, &lists, "clean-other", now),
-        Err(ManualListError::NotAvailable)
+        join_profile_path(&odd_profile, r".bun\cache\blocked.bin"),
+        None
     );
-    lists.clear();
-    assert_eq!(
-        build_manual_list(&scans, &lists, "clean-1", now),
-        Err(ManualListError::NotAvailable)
-    );
-}
-
-#[test]
-fn a_changed_scan_is_refused_at_copy_time_and_retires_the_list() {
-    let now = Instant::now();
-    let scans = stored_scan(now);
-    let lists = ManualLists::default();
-    lists.store_held_entries("clean-1", "scan-1", held_paths());
-    assert!(build_manual_list(&scans, &lists, "clean-1", now).is_ok());
-
-    scans.store_at(
-        FakeScan {
-            id: "scan-2".to_owned(),
-        },
-        now,
-    );
-    assert_eq!(
-        build_manual_list(&scans, &lists, "clean-1", now),
-        Err(ManualListError::NotAvailable)
-    );
-
-    // Even if the old scan somehow returned, the retired list stays gone.
-    scans.store_at(
-        FakeScan {
-            id: "scan-1".to_owned(),
-        },
-        now,
-    );
-    assert_eq!(
-        build_manual_list(&scans, &lists, "clean-1", now),
-        Err(ManualListError::NotAvailable)
-    );
-}
-
-#[test]
-fn an_expired_scan_is_refused_at_copy_time_and_retires_the_list() {
-    let stored = Instant::now();
-    let scans = stored_scan(stored);
-    let lists = ManualLists::default();
-    lists.store_held_entries("clean-1", "scan-1", held_paths());
-
-    let fresh = stored + Duration::from_secs(60);
-    let list = build_manual_list(&scans, &lists, "clean-1", fresh).unwrap();
-    assert_eq!(list.paths, held_paths());
-    assert!(list.remaining_secs <= 28 * 60);
-
-    let stale = stored + Duration::from_secs(31 * 60);
-    assert_eq!(
-        build_manual_list(&scans, &lists, "clean-1", stale),
-        Err(ManualListError::Expired)
-    );
-    assert_eq!(
-        build_manual_list(&scans, &lists, "clean-1", fresh),
-        Err(ManualListError::NotAvailable)
-    );
-}
-
-#[test]
-fn ambiguous_paths_are_left_out_of_the_copied_list() {
+    // And an ambiguous recorded name stays refused after joining.
     let now = Instant::now();
     let scans = stored_scan(now);
     let lists = ManualLists::default();
@@ -180,9 +170,99 @@ fn ambiguous_paths_are_left_out_of_the_copied_list() {
             ".cargo\\registry\\cache\\held.crate".to_owned(),
         ],
     );
+    let list = build(&scans, &lists, "clean-1", now).unwrap();
+    assert_eq!(list.paths, full_paths());
+}
 
-    let list = build_manual_list(&scans, &lists, "clean-1", now).unwrap();
-    assert_eq!(list.paths, held_paths());
+#[test]
+fn recording_nothing_held_leaves_no_list_to_copy() {
+    let now = Instant::now();
+    let scans = stored_scan(now);
+    let lists = ManualLists::default();
+    lists.store_held_entries("clean-1", "scan-1", held_paths());
+    lists.store_held_entries("clean-2", "scan-1", Vec::<String>::new());
+
+    assert_eq!(
+        build(&scans, &lists, "clean-2", now),
+        Err(ManualListError::NotAvailable)
+    );
+    assert_eq!(
+        build(&scans, &lists, "clean-1", now),
+        Err(ManualListError::NotAvailable)
+    );
+}
+
+#[test]
+fn an_unknown_or_replaced_run_has_no_list() {
+    let now = Instant::now();
+    let scans = stored_scan(now);
+    let lists = ManualLists::default();
+    lists.store_held_entries("clean-1", "scan-1", held_paths());
+
+    assert_eq!(
+        build(&scans, &lists, "clean-other", now),
+        Err(ManualListError::NotAvailable)
+    );
+    lists.clear();
+    assert_eq!(
+        build(&scans, &lists, "clean-1", now),
+        Err(ManualListError::NotAvailable)
+    );
+}
+
+#[test]
+fn a_changed_scan_is_refused_at_copy_time_and_retires_the_list() {
+    let now = Instant::now();
+    let scans = stored_scan(now);
+    let lists = ManualLists::default();
+    lists.store_held_entries("clean-1", "scan-1", held_paths());
+    assert!(build(&scans, &lists, "clean-1", now).is_ok());
+
+    scans.store_at(
+        FakeScan {
+            id: "scan-2".to_owned(),
+        },
+        now,
+    );
+    assert_eq!(
+        build(&scans, &lists, "clean-1", now),
+        Err(ManualListError::NotAvailable)
+    );
+
+    // Even if the old scan somehow returned, the retired list stays gone.
+    scans.store_at(
+        FakeScan {
+            id: "scan-1".to_owned(),
+        },
+        now,
+    );
+    assert_eq!(
+        build(&scans, &lists, "clean-1", now),
+        Err(ManualListError::NotAvailable)
+    );
+}
+
+#[test]
+fn an_expired_scan_is_refused_at_copy_time_and_retires_the_list() {
+    let stored = Instant::now();
+    let scans = stored_scan(stored);
+    let lists = ManualLists::default();
+    lists.store_held_entries("clean-1", "scan-1", held_paths());
+
+    let fresh = stored + Duration::from_secs(60);
+    let list = build(&scans, &lists, "clean-1", fresh).unwrap();
+    assert_eq!(list.paths, full_paths());
+    assert!(list.remaining_secs <= 28 * 60);
+
+    let stale = stored + Duration::from_secs(31 * 60);
+    assert_eq!(
+        build(&scans, &lists, "clean-1", stale),
+        Err(ManualListError::Expired)
+    );
+    assert_eq!(
+        build(&scans, &lists, "clean-1", fresh),
+        Err(ManualListError::NotAvailable)
+    );
 }
 
 #[test]
@@ -219,7 +299,7 @@ fn a_list_recorded_for_a_scan_that_is_gone_is_not_available() {
     lists.store_held_entries("clean-1", "scan-1", held_paths());
 
     assert_eq!(
-        build_manual_list(&scans, &lists, "clean-1", now),
+        build(&scans, &lists, "clean-1", now),
         Err(ManualListError::NotAvailable)
     );
     let _ = Risk::Safe;

@@ -8,10 +8,10 @@ const MiB = 1024 ** 2;
 export const sampleDiskTotal = 256 * 1024 ** 3;
 export const sampleDiskFree = 79 * 1024 ** 3;
 // Sample held paths for the cargo needs-admin row. Labelled sample data:
-// the same home-relative shape the live clean records, never a real path.
+// full paths in the shape the copy list hands over, never a real path.
 export const sampleNeedsAdminPaths: readonly string[] = [
-  ".cargo\\registry\\cache\\blocked-1.0.0.crate",
-  ".cargo\\registry\\cache\\held-2.0.0.crate",
+  "C:\\Users\\sample\\.cargo\\registry\\cache\\blocked-1.0.0.crate",
+  "C:\\Users\\sample\\.cargo\\registry\\cache\\held-2.0.0.crate",
 ];
 
 const replayInterval = 100;

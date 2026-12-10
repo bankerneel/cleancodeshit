@@ -5,13 +5,19 @@
 //! run. The window asks for the list only when the person clicks Copy
 //! list, so every path is re-verified at that moment: the run must still
 //! be the recorded one, the sealed scan must still be the scan the clean
-//! came from, and the scan must not be too old. The list carries plain
-//! paths only. It never builds a shell command, launches anything, or
-//! deletes anything.
+//! came from, and the scan must not be too old. Copied paths are full
+//! paths a person can paste into File Explorer: the profile folder the
+//! core resolves for this account, joined with each recorded
+//! home-relative path, after refusing anything absolute, drive or UNC
+//! prefixed, or made of components that are not normal names. The list
+//! carries plain paths only. It never builds a shell command, launches
+//! anything, or deletes anything, and a joined path is display text
+//! only: nothing here opens it.
 
 #[cfg(test)]
 mod tests;
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -192,27 +198,64 @@ fn inspect_active_list<'a, S: Scanned>(
     Ok((held, left.as_secs()))
 }
 
+/// Join a recorded home-relative path onto the profile folder, or
+/// refuse it. Refused: empty paths, rooted paths, UNC paths, drive
+/// prefixed paths (C:..., C:\... and C:...), and any path with a
+/// component that is not a normal name (empty, ".", "..", or carrying a
+/// colon). The ambiguity check runs on the final full string, so a
+/// profile or a joined name with unusual characters is refused too.
+/// The result is display text for the clipboard only.
+fn join_profile_path(profile: &str, recorded: &str) -> Option<String> {
+    let profile = profile.trim_end_matches(['\\', '/']);
+    if profile.is_empty() || recorded.is_empty() {
+        return None;
+    }
+    let bytes = recorded.as_bytes();
+    if bytes[0] == b'\\' || bytes[0] == b'/' {
+        return None;
+    }
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let normal = recorded.split(['\\', '/']).all(|component| {
+        !component.is_empty() && component != "." && component != ".." && !component.contains(':')
+    });
+    if !normal {
+        return None;
+    }
+    let joined = format!("{profile}\\{recorded}");
+    (!manual_path_is_ambiguous(&joined)).then_some(joined)
+}
+
 fn build_manual_list<S: Scanned>(
     scans: &Scans<S>,
     lists: &ManualLists,
     clean_run_id: &str,
     now: Instant,
+    profile: &Path,
 ) -> Result<ManualElevatedList, ManualListError> {
     if !cfg!(windows) && !cfg!(test) {
         return Err(ManualListError::Unsupported);
     }
     let mut guard = lists.0.lock().map_err(|_| ManualListError::WorkerFailed)?;
     let (held, remaining_secs) = inspect_active_list(&mut guard, scans, clean_run_id, now)?;
+    let profile = profile.to_string_lossy();
     Ok(ManualElevatedList {
         clean_run_id: clean_run_id.to_owned(),
         paths: held
             .paths
             .iter()
-            .filter(|path| !manual_path_is_ambiguous(path))
-            .cloned()
+            .filter_map(|path| join_profile_path(&profile, path))
             .collect(),
         remaining_secs,
     })
+}
+
+#[cfg(windows)]
+fn current_profile() -> Result<std::path::PathBuf, ManualListError> {
+    ccs_core::windows_fs::WindowsHome::open_current()
+        .map(|home| home.profile().to_path_buf())
+        .map_err(|_| ManualListError::WorkerFailed)
 }
 
 #[tauri::command]
@@ -225,5 +268,22 @@ pub(crate) fn manual_elevated_list(
     if *mode.inner() != PreviewMode::Live {
         return Err(ManualListError::LiveCleanDisabled);
     }
-    build_manual_list(scans.inner(), lists.inner(), &clean_run_id, Instant::now())
+    #[cfg(windows)]
+    {
+        // The profile the core resolves for this account's Windows home.
+        // No environment variable is trusted for it.
+        let profile = current_profile()?;
+        build_manual_list(
+            scans.inner(),
+            lists.inner(),
+            &clean_run_id,
+            Instant::now(),
+            &profile,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (scans, lists);
+        Err(ManualListError::Unsupported)
+    }
 }

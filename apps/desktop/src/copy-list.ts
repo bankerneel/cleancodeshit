@@ -2,8 +2,9 @@
 //
 // The paths come from the backend at click time, so the held list is
 // re-verified against the sealed scan before anything reaches the
-// clipboard. Only plain paths are copied, one per line. No shell
-// command text is ever built here.
+// clipboard. They are full paths a person can paste into File Explorer.
+// Only plain paths are copied, one per line. No shell command text is
+// ever built here.
 
 export interface ManualElevatedList {
   clean_run_id: string;
@@ -22,6 +23,29 @@ export function isAmbiguousManualPath(path: string): boolean {
 export const AMBIGUOUS_PATH_NOTE =
   "This path has unusual characters. Open the folder in File Explorer to remove it.";
 
+// Refuse components that are not normal names: empty, ".", "..", or a
+// name carrying a colon, plus UNC paths. A leading drive such as "C:"
+// on a full path is fine, and a rooted path keeps no empty first
+// component. The backend applies the same refusal to home-relative
+// paths before joining; this guards what arrives here a second time.
+export function manualPathHasRefusedComponents(path: string): boolean {
+  if (path.startsWith("\\\\")) return true;
+  const parts = path.split(/[\\/]/);
+  let start = 0;
+  if (/^[A-Za-z]:$/.test(parts[0] ?? "")) start = 1;
+  else if ((parts[0] ?? "") === "") start = 1;
+  if (parts.length <= start) return true;
+  return parts.slice(start).some(part =>
+    part === "" || part === "." || part === ".." || part.includes(":"));
+}
+
+// A path earns the row note when it is ambiguous or has refused
+// components. Both shapes describe recorded held paths (home-relative)
+// and full paths alike.
+export function manualPathNeedsNote(path: string): boolean {
+  return isAmbiguousManualPath(path) || manualPathHasRefusedComponents(path);
+}
+
 export function splitCopyablePaths(paths: readonly string[]): {
   kept: string[];
   ambiguousCount: number;
@@ -29,7 +53,7 @@ export function splitCopyablePaths(paths: readonly string[]): {
   const kept: string[] = [];
   let ambiguousCount = 0;
   for (const path of paths) {
-    if (isAmbiguousManualPath(path)) ambiguousCount++;
+    if (manualPathNeedsNote(path)) ambiguousCount++;
     else kept.push(path);
   }
   return { kept, ambiguousCount };
