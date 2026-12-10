@@ -1355,3 +1355,145 @@ fn a_directory_that_cannot_be_listed_reports_an_unknown_held_size_not_zero() {
     drop(denials);
     f.assert_intact(".bun/install/cache/zlocked/inner.bin", &[2; 8192]);
 }
+
+struct EditorCase {
+    id: &'static str,
+    roots: Vec<String>,
+    decoy: String,
+    process: &'static str,
+    reason: &'static str,
+}
+
+fn editor_cases() -> Vec<EditorCase> {
+    vec![
+        EditorCase {
+            id: "vscode",
+            roots: [
+                "logs",
+                "CachedData",
+                "Cache",
+                "CachedExtensionVSIXs",
+                "Code Cache",
+                "GPUCache",
+            ]
+            .iter()
+            .map(|name| format!("AppData/Roaming/Code/{name}"))
+            .collect(),
+            decoy: "AppData/Roaming/Code/User/settings.json".to_owned(),
+            process: "Code.exe",
+            reason: "VS Code is open. Close it, then scan again.",
+        },
+        EditorCase {
+            id: "windsurf",
+            roots: [
+                "AppData/Roaming/Windsurf/logs",
+                "AppData/Roaming/Windsurf/crashpad",
+                "AppData/Roaming/Devin/logs",
+                "AppData/Roaming/Devin/crashpad",
+            ]
+            .iter()
+            .map(|root| (*root).to_owned())
+            .collect(),
+            decoy: "AppData/Roaming/Windsurf/User/settings.json".to_owned(),
+            process: "Windsurf.exe",
+            reason: "Windsurf is open. Close it, then scan again.",
+        },
+    ]
+}
+
+fn stage_editor(f: &Fixture, case: &EditorCase) {
+    for root in &case.roots {
+        f.write(&format!("{root}/blob.bin"), &[5u8; 4096]);
+    }
+    f.write(&case.decoy, b"keep-me");
+}
+
+#[test]
+fn editor_open_at_scan_is_unavailable_and_binds_nothing() {
+    use crate::live::running::{ProcessGuard, ProcessInfo};
+
+    for case in editor_cases() {
+        let f = Fixture::new();
+        stage_editor(&f, &case);
+        let snapshot = {
+            let _running = ProcessGuard::set(vec![ProcessInfo::new(case.process)]);
+            scan(&f, &[case.id])
+        };
+        let item = scanned(&snapshot, case.id);
+        assert_eq!(item.status, ItemStatus::Unavailable, "{}", case.id);
+        assert_eq!(item.detail.as_deref(), Some(case.reason), "{}", case.id);
+        assert_eq!(item.totals.entries, 0, "{}", case.id);
+        assert_eq!(
+            snapshot.live_blockers(),
+            [(case.id.to_owned(), Some(case.reason.to_owned()))],
+            "{}",
+            case.id
+        );
+        for root in &case.roots {
+            f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
+        }
+        f.assert_intact(&case.decoy, b"keep-me");
+        f.assert_sentinel();
+    }
+}
+
+#[test]
+fn editor_started_between_scan_and_clean_skips_and_deletes_nothing() {
+    use crate::live::running::{ProcessGuard, ProcessInfo};
+
+    for case in editor_cases() {
+        let f = Fixture::new();
+        stage_editor(&f, &case);
+        let snapshot = {
+            let _running = ProcessGuard::set(Vec::new());
+            let snapshot = scan(&f, &[case.id]);
+            assert_eq!(
+                snapshot.live_blockers(),
+                [(case.id.to_owned(), None)],
+                "{}",
+                case.id
+            );
+            snapshot
+        };
+        let run = {
+            let _running = ProcessGuard::set(vec![ProcessInfo::new(case.process)]);
+            confirmed(&f, &snapshot, ids(&[case.id]))
+        };
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let (outcome, freed, detail) = item_event(&run.events, case.id);
+        assert_eq!(outcome, CleanOutcome::Skipped, "{}: {detail}", case.id);
+        assert_eq!(freed, None, "{}", case.id);
+        assert_eq!(detail, case.reason, "{}", case.id);
+        for root in &case.roots {
+            f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
+        }
+        f.assert_intact(&case.decoy, b"keep-me");
+        f.assert_sentinel();
+    }
+}
+
+#[test]
+fn editor_closed_clean_removes_only_the_editor_roots() {
+    use crate::live::running::ProcessGuard;
+
+    for case in editor_cases() {
+        let f = Fixture::new();
+        stage_editor(&f, &case);
+        let snapshot = {
+            let _running = ProcessGuard::set(Vec::new());
+            scan(&f, &[case.id])
+        };
+        let run = {
+            let _running = ProcessGuard::set(Vec::new());
+            confirmed(&f, &snapshot, ids(&[case.id]))
+        };
+        assert!(run.result.is_ok(), "{:?}", run.result);
+        let (outcome, _freed, detail) = item_event(&run.events, case.id);
+        assert_eq!(outcome, CleanOutcome::Cleaned, "{}: {detail}", case.id);
+        for root in &case.roots {
+            f.assert_gone(root);
+        }
+        f.assert_intact(&case.decoy, b"keep-me");
+        f.assert_sentinel();
+    }
+}

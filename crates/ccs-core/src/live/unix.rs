@@ -1575,6 +1575,171 @@ mod tests {
         f.assert_sentinel();
     }
 
+    struct EditorCase {
+        id: &'static str,
+        roots: Vec<String>,
+        decoy: String,
+        process: &'static str,
+        reason: &'static str,
+    }
+
+    fn editor_cases() -> Vec<EditorCase> {
+        let platform = current_platform().unwrap();
+        let mut cases = Vec::new();
+        if platform == Platform::Macos {
+            cases.push(EditorCase {
+                id: "cursor",
+                roots: [
+                    "Library/Application Support/Cursor/logs",
+                    "Library/Application Support/Cursor/CachedData",
+                    "Library/Application Support/Cursor/Cache",
+                    "Library/Application Support/Cursor/Code Cache",
+                    "Library/Application Support/Cursor/GPUCache",
+                    "Library/Application Support/Cursor/CachedExtensionVSIXs",
+                ]
+                .iter()
+                .map(|root| (*root).to_owned())
+                .collect(),
+                decoy: "Library/Application Support/Cursor/User/settings.json".to_owned(),
+                process: "Cursor",
+                reason: "Cursor is open. Close it, then scan again.",
+            });
+        }
+        let (code_prefix, windsurf_prefix, devin_prefix) = if platform == Platform::Macos {
+            (
+                "Library/Application Support/Code",
+                "Library/Application Support/Windsurf",
+                "Library/Application Support/Devin",
+            )
+        } else {
+            (".config/Code", ".config/Windsurf", ".config/Devin")
+        };
+        cases.push(EditorCase {
+            id: "vscode",
+            roots: ["logs", "CachedData", "Cache", "CachedExtensionVSIXs"]
+                .iter()
+                .map(|name| format!("{code_prefix}/{name}"))
+                .collect(),
+            decoy: format!("{code_prefix}/User/settings.json"),
+            process: "code",
+            reason: "VS Code is open. Close it, then scan again.",
+        });
+        cases.push(EditorCase {
+            id: "windsurf",
+            roots: vec![
+                format!("{windsurf_prefix}/logs"),
+                format!("{windsurf_prefix}/crashpad"),
+                format!("{devin_prefix}/logs"),
+                format!("{devin_prefix}/crashpad"),
+            ],
+            decoy: format!("{windsurf_prefix}/User/settings.json"),
+            process: "windsurf",
+            reason: "Windsurf is open. Close it, then scan again.",
+        });
+        cases
+    }
+
+    fn stage_editor(f: &Fixture, case: &EditorCase) {
+        for root in &case.roots {
+            f.write(&format!("{root}/blob.bin"), &[5u8; 4096]);
+        }
+        f.write(&case.decoy, b"keep-me");
+    }
+
+    #[test]
+    fn editor_open_at_scan_is_unavailable_and_binds_nothing() {
+        use crate::live::running::{ProcessGuard, ProcessInfo};
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let snapshot = {
+                let _running = ProcessGuard::set(vec![ProcessInfo::new(case.process)]);
+                f.scan(&[case.id])
+            };
+            let item = snapshot
+                .items()
+                .iter()
+                .find(|item| item.info.id == case.id)
+                .unwrap();
+            assert_eq!(item.status, ItemStatus::Unavailable, "{}", case.id);
+            assert_eq!(item.detail.as_deref(), Some(case.reason), "{}", case.id);
+            assert_eq!(item.totals.entries, 0, "{}", case.id);
+            assert_eq!(
+                snapshot.live_blockers(),
+                [(case.id.to_owned(), Some(case.reason.to_owned()))],
+                "{}",
+                case.id
+            );
+            for root in &case.roots {
+                f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
+    }
+
+    #[test]
+    fn editor_started_between_scan_and_clean_skips_and_deletes_nothing() {
+        use crate::live::running::{ProcessGuard, ProcessInfo};
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let snapshot = {
+                let _running = ProcessGuard::set(Vec::new());
+                let snapshot = f.scan(&[case.id]);
+                assert_eq!(
+                    snapshot.live_blockers(),
+                    [(case.id.to_owned(), None)],
+                    "{}",
+                    case.id
+                );
+                snapshot
+            };
+            let (result, events) = {
+                let _running = ProcessGuard::set(vec![ProcessInfo::new(case.process)]);
+                f.clean(&snapshot, Selection::Ids(vec![case.id.to_owned()]))
+            };
+            assert_eq!(result.items.len(), 1, "{}", case.id);
+            let (outcome, freed, detail) = item_event(&events, case.id);
+            assert_eq!(outcome, CleanOutcome::Skipped, "{}: {detail}", case.id);
+            assert_eq!(freed, None, "{}", case.id);
+            assert_eq!(detail, case.reason, "{}", case.id);
+            for root in &case.roots {
+                f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
+    }
+
+    #[test]
+    fn editor_closed_clean_removes_only_the_editor_roots() {
+        use crate::live::running::ProcessGuard;
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let snapshot = {
+                let _running = ProcessGuard::set(Vec::new());
+                f.scan(&[case.id])
+            };
+            let (result, events) = {
+                let _running = ProcessGuard::set(Vec::new());
+                f.clean(&snapshot, Selection::Ids(vec![case.id.to_owned()]))
+            };
+            assert_eq!(result.items.len(), 1, "{}", case.id);
+            let (outcome, _freed, detail) = item_event(&events, case.id);
+            assert_eq!(outcome, CleanOutcome::Cleaned, "{}: {detail}", case.id);
+            for root in &case.roots {
+                f.assert_gone(root);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
+    }
+
     #[test]
     fn all_os_enabled_direct_items_clean_and_blockers_are_exact() {
         let f = Fixture::new();
@@ -1631,7 +1796,9 @@ mod tests {
         f.write(".local/share/opencode/opencode.db", b"sqlite");
         f.write(".cache/puppeteer/other-keep.txt", b"keep");
 
-        // Disabled items checked via `live_blockers`.
+        // Editor items checked via `live_blockers` below. With the test
+        // process list empty they read as closed, so they are selectable;
+        // they are not in this clean selection, so their logs stay.
         let vscode_log = if platform == Platform::Macos {
             "Library/Application Support/Code/logs/app.log"
         } else {
@@ -1664,14 +1831,10 @@ mod tests {
                 "unexpected blocker for {id}"
             );
         }
-        assert_eq!(
-            blockers.get("vscode"),
-            Some(&Some("active application check pending".to_owned()))
-        );
-        assert_eq!(
-            blockers.get("windsurf"),
-            Some(&Some("active application check pending".to_owned()))
-        );
+        // The fake process list is empty in tests, so both editors read
+        // as closed and carry no blocker.
+        assert_eq!(blockers.get("vscode"), Some(&None));
+        assert_eq!(blockers.get("windsurf"), Some(&None));
         assert_eq!(
             blockers.get("pip"),
             Some(&Some(
