@@ -205,7 +205,7 @@ Var CCSChainSaveRoot
 
 ; Inspects owner and DACL strictly through the open verified handle `$R1`
 ; (never by pathname). Keep `$R4` reserved for the `LocalFree`-managed SD.
-!macro CCS_ASSERT_HANDLE_SECURITY CHECK_OWNER REQUIRE_PROTECTED ALLOW_ROOT_APPEND CHECK_STRICT_SIDS FAIL_MODE
+!macro CCS_ASSERT_HANDLE_SECURITY CHECK_OWNER REQUIRE_PROTECTED ALLOW_ROOT_APPEND CHECK_STRICT_SIDS FAIL_MODE LABELSUFFIX
   StrCpy $R2 0
   StrCpy $R3 0
   StrCpy $R4 0
@@ -277,8 +277,8 @@ Var CCSChainSaveRoot
   !endif
 
   StrCpy $7 0
-  .CCSAceLoop${__COUNTER__}:
-    IntCmp $7 $8 .CCSAceDone${__COUNTER__} .CCSAceDone${__COUNTER__}
+  .CCSAceLoop${LABELSFFIX}:
+    IntCmp $7 $8 .CCSAceDone${LABELSFFIX} .CCSAceDone${LABELSFFIX}
     StrCpy $R5 0
     System::Call "advapi32::GetAce(p R3, i r7, *p .R5) i .r0"
     ${If} $0 = 0
@@ -339,8 +339,8 @@ Var CCSChainSaveRoot
       ${EndIf}
     ${EndIf}
     IntOp $7 $7 + 1
-    Goto .CCSAceLoop${__COUNTER__}
-  .CCSAceDone${__COUNTER__}:
+    Goto .CCSAceLoop${LABELSFFIX}
+  .CCSAceDone${LABELSFFIX}:
 
   System::Call "kernel32::LocalFree(p R4)"
 !macroend
@@ -348,11 +348,11 @@ Var CCSChainSaveRoot
 !macro CCS_VALIDATE_ROOT_AND_ANCESTORS FAIL_MODE
   StrCpy $R9 "$PROGRAMFILES64" 3
   !insertmacro CCS_OPEN_HANDLE_AT "$R9" 0x00020080 1 "${FAIL_MODE}"
-  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}" Ace1)
   !insertmacro CCS_CLOSE_HANDLE $R1
 
   !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64" 0x00020080 1 "${FAIL_MODE}"
-  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace2)
   !insertmacro CCS_CLOSE_HANDLE $R1
 !macroend
 
@@ -381,14 +381,14 @@ Var CCSChainSaveRoot
               !insertmacro CCS_FAIL "${FAIL_MODE}" "Unexpected non-directory licenses entry in AllUsers target."
             ${EndIf}
             !insertmacro CCS_OPEN_HANDLE_AT "${ROOT_DIR}\$R8" 0x00020080 1 "${FAIL_MODE}"
-            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}" Ace3)
             !insertmacro CCS_CLOSE_HANDLE $R1
           ${ElseIf} $1 <> 0
             FindClose $R7
             !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing untrusted subdirectory in AllUsers target."
           ${Else}
             !insertmacro CCS_OPEN_HANDLE_AT "${ROOT_DIR}\$R8" 0x00020080 0 "${FAIL_MODE}"
-            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}" Ace4)
             !insertmacro CCS_CLOSE_HANDLE $R1
           ${EndIf}
         !else
@@ -397,7 +397,7 @@ Var CCSChainSaveRoot
             !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unexpected subdirectory in AllUsers licenses."
           ${EndIf}
           !insertmacro CCS_OPEN_HANDLE_AT "${ROOT_DIR}\$R8" 0x00020080 0 "${FAIL_MODE}"
-          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}" Ace5)
           !insertmacro CCS_CLOSE_HANDLE $R1
         !endif
       ${EndIf}
@@ -411,7 +411,7 @@ Var CCSChainSaveRoot
 ; (never runs ACL resets or elevated migrations on an untrusted existing tree).
 !macro CCS_VALIDATE_EXISTING_TREE FAIL_MODE
   !insertmacro CCS_OPEN_HANDLE_AT "$INSTDIR" 0x00020080 1 "${FAIL_MODE}"
-  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}" Ace6)
   !insertmacro CCS_CLOSE_HANDLE $R1
 
   !insertmacro CCS_VALIDATE_PREEXISTING_SUBTREE "$INSTDIR" 1 "${FAIL_MODE}"
@@ -447,7 +447,7 @@ Var CCSChainSaveRoot
   ${EndIf}
 
   !insertmacro CCS_OPEN_HANDLE_AT "${DIR_PATH}" 0x00020080 1 "section"
-  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section" Ace7)
   !insertmacro CCS_CLOSE_HANDLE $R1
 !macroend
 
@@ -456,7 +456,7 @@ Var CCSChainSaveRoot
 ; atomically applies `O:BAD:P(...)` via `SetSecurityInfo` before re-verifying.
 !macro CCS_HARDEN_VERIFIED_HANDLE TARGET_PATH EXPECT_DIR
   !insertmacro CCS_OPEN_HANDLE_AT "${TARGET_PATH}" 0x000E0080 ${EXPECT_DIR} "section"
-  !insertmacro CCS_ASSERT_HANDLE_SECURITY 0 0 0 1 "section"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 0 0 0 1 "section" Ace8)
 
   StrCpy $R2 0
   !if "${EXPECT_DIR}" == "1"
@@ -491,7 +491,7 @@ Var CCSChainSaveRoot
     !insertmacro CCS_FAIL "section" "SetSecurityInfo failed locking AllUsers handle."
   ${EndIf}
 
-  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section" Ace9)
   !insertmacro CCS_CLOSE_HANDLE $R1
 !macroend
 
@@ -871,7 +871,7 @@ Var CCSChainSaveRoot
       StrCpy $INSTDIR $CCSMachineDir
       !insertmacro CCS_VALIDATE_ANCESTOR_CHAIN "$CCSMachineDir" "section"
       !insertmacro CCS_OPEN_HANDLE_AT "$CCSMachineUninstallPath" 0x00020080 0 "section"
-      !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section"
+      !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section" Ace10)
       !insertmacro CCS_CLOSE_HANDLE $R1
       !insertmacro CCS_VALIDATE_EXISTING_TREE "section"
       ; Rebuild parameters: _?= stays last and points at the machine dir.
@@ -964,13 +964,13 @@ Var CCSChainSaveRoot
     StrCpy $CCSChainSaveRoot $CCSChainRoot
     StrCmp $CCSChainRoot "1" .CCSChainRootCheck
     !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
-    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
+    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace11)
     !insertmacro CCS_CLOSE_HANDLE $R1
     Goto .CCSChainRestore
   .CCSChainRootCheck:
     GetTempFileName $CCSChainPrefix $R0
     !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
-    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}"
+    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}" Ace12)
     !insertmacro CCS_CLOSE_HANDLE $R1
   .CCSChainRestore:
     StrCpy $CCSChainIndex $CCSChainSaveIndex
@@ -989,7 +989,7 @@ Var CCSChainSaveRoot
   StrCmp $CCSChainPrefix "" .CCSChainFinished
   StrCmp $R0 "\\" .CCSChainFinished
   !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
-  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace13)
   !insertmacro CCS_CLOSE_HANDLE $R1
   .CCSChainFinished:
 !macroend
@@ -1046,7 +1046,7 @@ Var CCSChainSaveRoot
         !insertmacro CCS_GET_FILE_ATTRS "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe"
         ${If} $0 <> -1
           !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" 0x00020080 0 "${FAIL_MODE}"
-          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}"
+          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}" Ace14)
           !insertmacro CCS_CLOSE_HANDLE $R1
         ${ElseIf} $1 <> 2
         ${AndIf} $1 <> 3
