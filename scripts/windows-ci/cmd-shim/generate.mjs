@@ -69,7 +69,10 @@ if (kind === 'npm') {
   if (nodePath !== null) {
     opts.nodePath = nodePath
   }
-  await mod.cmdShim(from, to, opts)
+  // @zkochan/cmd-shim 9.x is ESM with a named `cmdShim` export; 7.0.0 is
+  // CommonJS whose module.exports is the function itself.
+  const cmdShim = mod.cmdShim ?? mod.default?.cmdShim ?? mod.default
+  await cmdShim(from, to, opts)
 } else {
   throw new Error(`unknown kind ${kind}`)
 }

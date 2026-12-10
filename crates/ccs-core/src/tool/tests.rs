@@ -3137,6 +3137,11 @@ const MODERN_SHIM_TEXT: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=
 
 const MODERN_CURRENT_SHIM_TEXT: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\"  \"%dp0%\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n";
 
+/// The `bin/npm.cmd` npm 10.9.x/11.x ships, byte for byte as text (the
+/// committed fixture carries the same bytes with LF endings from the
+/// npm/cli tag; the parser normalises line endings).
+const NPM_SHIPPED_TEXT: &str = ":: Created by npm, please don't edit manually.\r\n@ECHO OFF\r\n\r\nSETLOCAL\r\n\r\nSET \"NODE_EXE=%~dp0\\node.exe\"\r\nIF NOT EXIST \"%NODE_EXE%\" (\r\n  SET \"NODE_EXE=node\"\r\n)\r\n\r\nSET \"NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js\"\r\nSET \"NPM_CLI_JS=%~dp0\\node_modules\\npm\\bin\\npm-cli.js\"\r\nFOR /F \"delims=\" %%F IN ('CALL \"%NODE_EXE%\" \"%NPM_PREFIX_JS%\"') DO (\r\n  SET \"NPM_PREFIX_NPM_CLI_JS=%%F\\node_modules\\npm\\bin\\npm-cli.js\"\r\n)\r\nIF EXIST \"%NPM_PREFIX_NPM_CLI_JS%\" (\r\n  SET \"NPM_CLI_JS=%NPM_PREFIX_NPM_CLI_JS%\"\r\n)\r\n\r\n\"%NODE_EXE%\" \"%NPM_CLI_JS%\" %*\r\n";
+
 #[test]
 fn shim_parser_accepts_the_stock_npm_and_pnpm_forms() {
     let expected = |target: &str| ShimLaunch {
@@ -3155,6 +3160,9 @@ fn shim_parser_accepts_the_stock_npm_and_pnpm_forms() {
         parse_cmd_shim(MODERN_CURRENT_SHIM_TEXT),
         Ok(npm_target.clone())
     );
+    // The shipped npm 10.9.x/11.x template derives the same default
+    // script `node_modules\npm\bin\npm-cli.js` from its own text.
+    assert_eq!(parse_cmd_shim(NPM_SHIPPED_TEXT), Ok(npm_target.clone()));
     let pnpm_target = expected(r"..\node_modules\pnpm\bin\pnpm.cjs");
     assert_eq!(parse_cmd_shim(PNPM_CMD_SHIM), Ok(pnpm_target.clone()));
     assert_eq!(parse_cmd_shim(PNPM_NODE_PATH_CMD_SHIM), Ok(pnpm_target));
@@ -3503,6 +3511,92 @@ fn a_shim_using_an_undefined_dp0_is_refused() {
 }
 
 #[test]
+fn the_shipped_npm_template_is_matched_exactly() {
+    // Near misses of the shipped npm 11 template are refused whole: the
+    // prefix lookup, the node selection and the launch line are all part
+    // of the one exact text, even though only the default script path
+    // (and the sibling-or-PATH node choice) is modelled for the launch.
+    for (what, text) in [
+        (
+            "a different prefix script",
+            NPM_SHIPPED_TEXT.replace("npm-prefix.js", "evil-prefix.js"),
+        ),
+        (
+            "the override branch removed",
+            NPM_SHIPPED_TEXT.replace(
+                "IF EXIST \"%NPM_PREFIX_NPM_CLI_JS%\" (\r\n  SET \"NPM_CLI_JS=%NPM_PREFIX_NPM_CLI_JS%\"\r\n)\r\n",
+                "",
+            ),
+        ),
+        (
+            "a direct node.exe launch line",
+            NPM_SHIPPED_TEXT.replace("\"%NODE_EXE%\" \"%NPM_CLI_JS%\" %*", "\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*"),
+        ),
+        (
+            "the node selection inverted",
+            NPM_SHIPPED_TEXT.replace("IF NOT EXIST \"%NODE_EXE%\" (", "IF EXIST \"%NODE_EXE%\" ("),
+        ),
+    ] {
+        assert_ne!(text, NPM_SHIPPED_TEXT, "{what} did not change the text");
+        assert_eq!(
+            parse_cmd_shim(&text),
+            Err("unrecognised command shim"),
+            "{what} was accepted"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn npm_shipped_template_cleans_with_a_fake_node() {
+    // End to end with the shipped npm 11 template: the verified sibling
+    // node.exe is run directly with the template-default script
+    // (`node_modules\npm\bin\npm-cli.js` under the shim folder), the
+    // prefix branch never runs, and the cache is cleaned.
+    let setup = FakeToolSetup::new();
+    setup.install_fake("node", &[]);
+    let script = write_stock_npm_script(&setup);
+    let cache = setup.home.join(".npm").join("_cacache");
+    fs::create_dir_all(&cache).unwrap();
+    let blob = cache.join("blob.bin");
+    fs::write(&blob, vec![0x5Au8; 4096]).unwrap();
+    fs::write(
+        script.with_extension("cfg"),
+        format!("mode=npm\nempty_dir={}\n", cache.display()),
+    )
+    .unwrap();
+    fs::write(setup.bin.join("npm.cmd"), NPM_SHIPPED_TEXT).unwrap();
+    let env = ToolEnv::for_test(setup.home.clone())
+        .with_var("PATH", path_of(&[&setup.bin]))
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+    let spec = evidence(target, ToolAction::NpmCacheClean, ".npm/_cacache");
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(0, 0)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    assert!(
+        !blob.exists(),
+        "the fake npm did not clean the cache folder"
+    );
+    let logged = fs::read_to_string(&setup.log).unwrap();
+    assert!(
+        strip_logs_dir(&logged).contains("ARGS=--cache\t"),
+        "{logged}"
+    );
+}
+
+#[test]
 fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_edits() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cmd-shim");
     let mut names: Vec<String> = fs::read_dir(&dir)
@@ -3516,15 +3610,20 @@ fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_e
         names.join(","),
         "cmd-shim-2.0.0.cmd,cmd-shim-4.1.0-node-path.cmd,cmd-shim-4.1.0.cmd,\
          cmd-shim-9.0.2-node-path.cmd,cmd-shim-9.0.2.cmd,\
+         npm-shipped-11.6.0.cmd,\
+         pnpm-cmd-shim-7.0.0-node-path.cmd,pnpm-cmd-shim-7.0.0.cmd,\
          pnpm-cmd-shim-9.0.8-node-path.cmd,pnpm-cmd-shim-9.0.8.cmd"
             .replace(" ", "")
     );
     for name in &names {
         let text = fs::read_to_string(dir.join(name)).unwrap();
-        // Only the current generators' exact templates are accepted. The
-        // older committed fixtures (cmd-shim 2.0.0 and 4.1.0) are refused
-        // whole, edits or not.
-        let current = name.starts_with("cmd-shim-9.") || name.starts_with("pnpm-cmd-shim-9.");
+        // Only the current generators' exact templates (and the shipped
+        // npm template) are accepted. The older committed fixtures
+        // (cmd-shim 2.0.0 and 4.1.0) are refused whole, edits or not.
+        let current = name.starts_with("cmd-shim-9.")
+            || name.starts_with("npm-shipped-11.")
+            || name.starts_with("pnpm-cmd-shim-9.")
+            || name.starts_with("pnpm-cmd-shim-7.");
         if !current {
             assert_eq!(
                 parse_cmd_shim(&text),
@@ -3534,10 +3633,14 @@ fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_e
             continue;
         }
         let accepted = parse_cmd_shim(&text).unwrap_or_else(|why| panic!("{name}: {why}"));
-        assert_eq!(
-            accepted.target, r"..\node_modules\tool\bin\tool.js",
-            "{name}"
-        );
+        // Generated fixtures point at the fixture tool script; the shipped
+        // npm fixture's default script is npm's own CLI path.
+        let expected_target = if name.starts_with("npm-shipped-") {
+            r"node_modules\npm\bin\npm-cli.js"
+        } else {
+            r"..\node_modules\tool\bin\tool.js"
+        };
+        assert_eq!(accepted.target, expected_target, "{name}");
         assert!(accepted.sibling && accepted.fallback, "{name}");
         // NODE_PATH fixtures parse to the same launch shape as the plain
         // forms: the configured value is not kept, because the shim is
