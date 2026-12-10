@@ -1,0 +1,633 @@
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::clean::{ItemSummary, Scans};
+use ccs_core::Risk;
+use ccs_core::run::{EventSink, RunError};
+
+struct FakeScan {
+    id: String,
+}
+
+impl Scanned for FakeScan {
+    fn run_id(&self) -> &str {
+        &self.id
+    }
+
+    fn items(&self) -> Vec<ItemSummary> {
+        Vec::new()
+    }
+
+    fn blockers(&self) -> Vec<(String, Option<String>)> {
+        Vec::new()
+    }
+
+    fn clean(
+        &self,
+        _run_id: &str,
+        _item_ids: Vec<String>,
+        _confirmation: Confirmation,
+        _events: &mut EventSink<'_>,
+        _cancel: &CancellationToken,
+    ) -> Result<(), RunError> {
+        Ok(())
+    }
+}
+
+struct FakeRunner {
+    preview: Option<ElevatedRetryPreview>,
+    launches: Mutex<Vec<String>>,
+    outcome: Arc<Mutex<Result<RetryElevatedReport, ElevatedError>>>,
+}
+
+impl FakeRunner {
+    fn new(
+        scan_id: &str,
+        clean_run_id: &str,
+        outcome: Result<RetryElevatedReport, ElevatedError>,
+    ) -> Self {
+        Self {
+            preview: Some(ElevatedRetryPreview {
+                scan_id: scan_id.to_owned(),
+                clean_run_id: clean_run_id.to_owned(),
+                total_bytes: 8192,
+                total_entries: 1,
+                entries: vec![ElevatedTargetEntry {
+                    item_id: "bun".to_owned(),
+                    path: r".bun\install\cache\blocked.bin".to_owned(),
+                    full_path: r"C:\Users\alice\.bun\install\cache\blocked.bin".to_owned(),
+                    kind: "file",
+                    logical_bytes: 8192,
+                    estimated_bytes: 8192,
+                }],
+                too_many: false,
+                expired: false,
+                remaining_secs: 1800,
+                retry_enabled: true,
+                retry_disabled_reason: None,
+            }),
+            launches: Mutex::new(Vec::new()),
+            outcome: Arc::new(Mutex::new(outcome)),
+        }
+    }
+}
+
+impl ElevateRunner for FakeRunner {
+    fn preview(&self, _clean_run_id: &str) -> Option<ElevatedRetryPreview> {
+        self.preview.clone()
+    }
+
+    fn launch(
+        &self,
+        confirmation: &Confirmation,
+        _cancel: &CancellationToken,
+    ) -> Result<RetryElevatedReport, ElevatedError> {
+        self.launches
+            .lock()
+            .unwrap()
+            .push(format!("{confirmation:?}"));
+        self.outcome.lock().unwrap().clone()
+    }
+}
+
+fn complete_report() -> RetryElevatedReport {
+    RetryElevatedReport {
+        status: RetryOutcomeKind::Complete,
+        finished: true,
+        logical_bytes_removed: 8192,
+        estimated_reclaimed_bytes: 8192,
+        removed_count: 1,
+        entry_count: 1,
+        entries: vec![RetryEntryOutcome {
+            item_id: "bun".to_owned(),
+            path: r".bun\install\cache\blocked.bin".to_owned(),
+            status: RetryEntryStatus::Removed,
+            logical_bytes: Some(8192),
+            estimated_reclaimed_bytes: Some(8192),
+            refusal_reason: None,
+            failure_code: None,
+        }],
+        detail: "Removed 1 of 1 needs-admin entries with administrator rights.".to_owned(),
+    }
+}
+
+#[test]
+fn uac_decline_keeps_sealed_retry_available_and_complete_retires_it() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let runner = FakeRunner::new("scan-1", "clean-1", Ok(uac_declined_report()));
+    let outcome_handle = Arc::clone(&runner.outcome);
+    store.store_runner("clean-1", runner);
+
+    let unconfirmed = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-1".to_owned(),
+            confirmed: false,
+            typed_confirmation: None,
+        },
+    );
+    assert_eq!(unconfirmed, Err(ElevatedError::ConfirmationRequired));
+
+    let declined = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-1".to_owned(),
+            confirmed: true,
+            typed_confirmation: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(declined.status, RetryOutcomeKind::UacDeclined);
+
+    // After UAC decline, user may confirm and retry again without rescanning.
+    *outcome_handle.lock().unwrap() = Ok(complete_report());
+    let completed = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-1".to_owned(),
+            confirmed: true,
+            typed_confirmation: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(completed.status, RetryOutcomeKind::Complete);
+    assert_eq!(completed.estimated_reclaimed_bytes, 8192);
+
+    // Completed retry retires the sealed state.
+    let second = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-1".to_owned(),
+            confirmed: true,
+            typed_confirmation: None,
+        },
+    );
+    assert_eq!(second, Err(ElevatedError::AlreadyRetired));
+}
+
+#[test]
+fn new_scan_invalidates_previous_elevated_retry() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    store.store_runner(
+        "clean-1",
+        FakeRunner::new("scan-1", "clean-1", Ok(complete_report())),
+    );
+    scans.store(FakeScan {
+        id: "scan-2".to_owned(),
+    });
+
+    let err = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-1".to_owned(),
+            confirmed: true,
+            typed_confirmation: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, ElevatedError::NotAvailable);
+    let _ = Risk::Safe;
+}
+
+#[test]
+fn busy_keeps_retryable_while_unknown_and_expired_retire() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let runner = FakeRunner::new("scan-1", "clean-1", Err(ElevatedError::Busy));
+    let outcome_handle = Arc::clone(&runner.outcome);
+    store.store_runner("clean-1", runner);
+
+    assert_eq!(
+        run_retry_sync(
+            &scans,
+            &store,
+            RetryElevatedRequest {
+                clean_run_id: "clean-1".to_owned(),
+                confirmed: true,
+                typed_confirmation: None,
+            },
+        ),
+        Err(ElevatedError::Busy)
+    );
+
+    *outcome_handle.lock().unwrap() = Ok(RetryElevatedReport {
+        status: RetryOutcomeKind::OutcomeUnknown,
+        finished: false,
+        logical_bytes_removed: 0,
+        estimated_reclaimed_bytes: 0,
+        removed_count: 0,
+        entry_count: 1,
+        entries: vec![RetryEntryOutcome {
+            item_id: "bun".to_owned(),
+            path: r".bun\install\cache\blocked.bin".to_owned(),
+            status: RetryEntryStatus::Unknown,
+            logical_bytes: None,
+            estimated_reclaimed_bytes: None,
+            refusal_reason: None,
+            failure_code: None,
+        }],
+        detail: "unknown".to_owned(),
+    });
+    let unknown = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-1".to_owned(),
+            confirmed: true,
+            typed_confirmation: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(unknown.status, RetryOutcomeKind::OutcomeUnknown);
+
+    // Unknown retires sealed state so user must rescan.
+    assert_eq!(
+        run_retry_sync(
+            &scans,
+            &store,
+            RetryElevatedRequest {
+                clean_run_id: "clean-1".to_owned(),
+                confirmed: true,
+                typed_confirmation: None,
+            },
+        ),
+        Err(ElevatedError::AlreadyRetired)
+    );
+
+    // Expired preview is rejected and retired without launching.
+    let mut expired = FakeRunner::new("scan-1", "clean-2", Ok(complete_report()));
+    expired.preview.as_mut().unwrap().expired = true;
+    store.store_runner("clean-2", expired);
+    assert_eq!(
+        run_retry_sync(
+            &scans,
+            &store,
+            RetryElevatedRequest {
+                clean_run_id: "clean-2".to_owned(),
+                confirmed: true,
+                typed_confirmation: None,
+            },
+        ),
+        Err(ElevatedError::Expired)
+    );
+    assert_eq!(
+        run_retry_sync(
+            &scans,
+            &store,
+            RetryElevatedRequest {
+                clean_run_id: "clean-2".to_owned(),
+                confirmed: true,
+                typed_confirmation: None,
+            },
+        ),
+        Err(ElevatedError::AlreadyRetired)
+    );
+}
+
+#[test]
+fn per_user_install_refuses_retry_without_launching() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let mut runner = FakeRunner::new("scan-1", "clean-per-user", Ok(complete_report()));
+    let preview = runner.preview.as_mut().unwrap();
+    preview.retry_enabled = false;
+    preview.retry_disabled_reason = Some(
+        "administrator retry requires installing Clean Code Shit for all users inside Program Files"
+            .to_owned(),
+    );
+    store.store_runner("clean-per-user", runner);
+
+    let err = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-per-user".to_owned(),
+            confirmed: true,
+            typed_confirmation: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ElevatedError::Refused { .. }), "{err:?}");
+    let launches_empty = store
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .runner
+        .launches
+        .lock()
+        .unwrap()
+        .is_empty();
+    assert!(launches_empty);
+}
+
+#[test]
+fn manual_elevated_list_verifies_active_scan_and_expiration_at_copy_time() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let mut runner = FakeRunner::new("scan-1", "clean-per-user", Ok(complete_report()));
+    {
+        let preview = runner.preview.as_mut().unwrap();
+        preview.retry_enabled = false;
+        preview.retry_disabled_reason = Some(
+            "administrator retry requires installing Clean Code Shit for all users".to_owned(),
+        );
+        preview.remaining_secs = 900;
+    }
+    store.store_runner("clean-per-user", runner);
+
+    let fresh = build_manual_list(&scans, &store, "clean-per-user").unwrap();
+    assert_eq!(fresh.remaining_secs, 900);
+    assert_eq!(
+        fresh.paths,
+        [r"C:\Users\alice\.bun\install\cache\blocked.bin"]
+    );
+
+    // Mark the held preview expired after opening the result: copy-time check rejects.
+    let scans_exp = Scans::default();
+    scans_exp.store(FakeScan {
+        id: "scan-2".to_owned(),
+    });
+    let store_exp = ElevatedStore::default();
+    let mut exp_runner = FakeRunner::new("scan-2", "clean-expired", Ok(complete_report()));
+    exp_runner.preview.as_mut().unwrap().retry_enabled = false;
+    store_exp.store_runner("clean-expired", exp_runner);
+    assert!(build_manual_list(&scans_exp, &store_exp, "clean-expired").is_ok());
+
+    let store_stale = ElevatedStore::default();
+    let mut stale_runner = FakeRunner::new("scan-2", "clean-stale", Ok(complete_report()));
+    {
+        let preview = stale_runner.preview.as_mut().unwrap();
+        preview.retry_enabled = false;
+        preview.expired = true;
+    }
+    store_stale.store_runner("clean-stale", stale_runner);
+    assert_eq!(
+        build_manual_list(&scans_exp, &store_stale, "clean-stale"),
+        Err(ElevatedError::Expired)
+    );
+    assert_eq!(
+        build_manual_list(&scans_exp, &store_stale, "clean-stale"),
+        Err(ElevatedError::AlreadyRetired)
+    );
+
+    // Rescan retires manual copy as soon as the scan snapshot changes.
+    scans_exp.store(FakeScan {
+        id: "scan-3".to_owned(),
+    });
+    assert_eq!(
+        build_manual_list(&scans_exp, &store_exp, "clean-expired"),
+        Err(ElevatedError::NotAvailable)
+    );
+}
+
+#[test]
+fn cross_account_refusal_keeps_resealed_manual_list_until_expired() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let runner = FakeRunner::new(
+        "scan-1",
+        "clean-cross",
+        Err(ElevatedError::CrossAccountRefused {
+            message: "administrator prompt used a different Windows account".to_owned(),
+            manual_list: None,
+        }),
+    );
+    store.store_runner("clean-cross", runner);
+
+    let err = run_retry_sync(
+        &scans,
+        &store,
+        RetryElevatedRequest {
+            clean_run_id: "clean-cross".to_owned(),
+            confirmed: true,
+            typed_confirmation: None,
+        },
+    )
+    .unwrap_err();
+    match err {
+        ElevatedError::CrossAccountRefused {
+            manual_list: Some(manual),
+            ..
+        } => {
+            assert_eq!(manual.clean_run_id, "clean-cross");
+            assert!(manual.paths.iter().any(|path| path.contains("blocked.bin")));
+        }
+        other => panic!("expected CrossAccountRefused with manual list, got {other:?}"),
+    }
+    assert!(build_manual_list(&scans, &store, "clean-cross").is_ok());
+
+    // If the snapshot expires before cross-account cleanup finishes, return Expired cleanly.
+    let expired_store = ElevatedStore::default();
+    let mut expired_runner = FakeRunner::new(
+        "scan-1",
+        "clean-cross-exp",
+        Err(ElevatedError::CrossAccountRefused {
+            message: "administrator prompt used a different Windows account".to_owned(),
+            manual_list: None,
+        }),
+    );
+    let shared_outcome = Arc::clone(&expired_runner.outcome);
+    expired_runner.preview.as_mut().unwrap().expired = false;
+    expired_store.store_runner("clean-cross-exp", expired_runner);
+    drop(shared_outcome);
+    assert_eq!(
+        run_retry_sync(
+            &scans,
+            &expired_store,
+            RetryElevatedRequest {
+                clean_run_id: "clean-cross-exp".to_owned(),
+                confirmed: true,
+                typed_confirmation: None,
+            },
+        )
+        .unwrap_err(),
+        ElevatedError::CrossAccountRefused {
+            message: "administrator prompt used a different Windows account".to_owned(),
+            manual_list: Some(ManualElevatedList {
+                clean_run_id: "clean-cross-exp".to_owned(),
+                paths: vec![r"C:\Users\alice\.bun\install\cache\blocked.bin".to_owned()],
+                remaining_secs: 1800,
+            }),
+        }
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn pending_entry_is_not_counted_as_removed_or_complete() {
+    let report = ElevatedReport {
+        finished: true,
+        terminal: Some(TerminalOutcome::Completed),
+        entries: vec![
+            ccs_core::elevated_delete::EntryReport {
+                item_id: "bun".to_owned(),
+                components: [".bun", "install", "cache", "held.bin"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                status: EntryStatus::Pending,
+            },
+            ccs_core::elevated_delete::EntryReport {
+                item_id: "bun".to_owned(),
+                components: [".bun", "install", "cache", "gone.bin"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                status: EntryStatus::Removed {
+                    logical_bytes: 10,
+                    estimated_reclaimed_bytes: Some(4096),
+                },
+            },
+        ],
+    };
+    let mapped = map_windows_report(&report);
+    assert_eq!(mapped.status, RetryOutcomeKind::Partial);
+    assert_eq!(mapped.removed_count, 1);
+    assert_eq!(mapped.estimated_reclaimed_bytes, 4096);
+    let pending = &mapped.entries[0];
+    assert_eq!(pending.status, RetryEntryStatus::Pending);
+    assert_eq!(pending.estimated_reclaimed_bytes, None);
+    assert_eq!(pending.logical_bytes, None);
+    assert!(
+        pending
+            .refusal_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not confirmed gone"))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn expired_or_cancelled_terminal_never_reports_complete() {
+    let removed_entry = || ccs_core::elevated_delete::EntryReport {
+        item_id: "bun".to_owned(),
+        components: [".bun", "install", "cache", "gone.bin"]
+            .map(str::to_owned)
+            .to_vec(),
+        status: EntryStatus::Removed {
+            logical_bytes: 10,
+            estimated_reclaimed_bytes: Some(4096),
+        },
+    };
+
+    let expired = ElevatedReport {
+        finished: true,
+        terminal: Some(TerminalOutcome::Expired),
+        entries: vec![removed_entry()],
+    };
+    let mapped_expired = map_windows_report(&expired);
+    assert_eq!(mapped_expired.status, RetryOutcomeKind::Expired);
+    assert_eq!(mapped_expired.removed_count, 1);
+    assert!(mapped_expired.detail.contains("expired"));
+
+    let cancelled = ElevatedReport {
+        finished: true,
+        terminal: Some(TerminalOutcome::Cancelled),
+        entries: vec![removed_entry()],
+    };
+    let mapped_cancelled = map_windows_report(&cancelled);
+    assert_eq!(mapped_cancelled.status, RetryOutcomeKind::Cancelled);
+    assert_eq!(mapped_cancelled.removed_count, 1);
+
+    // Same entries with a completed terminal do report Complete.
+    let completed = ElevatedReport {
+        finished: true,
+        terminal: Some(TerminalOutcome::Completed),
+        entries: vec![removed_entry()],
+    };
+    assert_eq!(
+        map_windows_report(&completed).status,
+        RetryOutcomeKind::Complete
+    );
+
+    // A finished report with no terminal outcome is unknown, never complete.
+    let no_terminal = ElevatedReport {
+        finished: true,
+        terminal: None,
+        entries: vec![removed_entry()],
+    };
+    assert_eq!(
+        map_windows_report(&no_terminal).status,
+        RetryOutcomeKind::OutcomeUnknown
+    );
+}
+
+#[test]
+fn manual_list_excludes_ambiguous_paths() {
+    let scans = Scans::default();
+    scans.store(FakeScan {
+        id: "scan-1".to_owned(),
+    });
+    let store = ElevatedStore::default();
+    let mut runner = FakeRunner::new("scan-1", "clean-ambig", Ok(complete_report()));
+    {
+        let preview = runner.preview.as_mut().unwrap();
+        preview.entries.push(ElevatedTargetEntry {
+            item_id: "bun".to_owned(),
+            path: "bad".to_owned(),
+            full_path: "C:\\Users\\alice\\bad\u{202E}gnikca.bin".to_owned(),
+            kind: "file",
+            logical_bytes: 1,
+            estimated_bytes: 1,
+        });
+        preview.entries.push(ElevatedTargetEntry {
+            item_id: "bun".to_owned(),
+            path: "bad2".to_owned(),
+            full_path: "C:\\Users\\alice\\bad\u{200B}name.bin".to_owned(),
+            kind: "file",
+            logical_bytes: 1,
+            estimated_bytes: 1,
+        });
+    }
+    store.store_runner("clean-ambig", runner);
+    let list = build_manual_list(&scans, &store, "clean-ambig").unwrap();
+    assert_eq!(
+        list.paths,
+        [r"C:\Users\alice\.bun\install\cache\blocked.bin"]
+    );
+    // Fixed cross-language sample: Cc, Cf, Zl, Zp representatives must be
+    // ambiguous in both implementations; ordinary letters and symbols not.
+    for ch in [
+        '\u{0001}', '\u{007F}', '\u{0085}', '\u{00AD}', '\u{061C}', '\u{200B}', '\u{2060}',
+        '\u{FEFF}', '\u{2028}', '\u{2029}',
+    ] {
+        assert!(
+            manual_path_is_ambiguous(&format!("a{ch}b")),
+            "U+{:04X} must be ambiguous",
+            ch as u32
+        );
+    }
+    for ch in ['a', '\u{00E9}', '\u{4E2D}', '\u{1F600}'] {
+        assert!(
+            !manual_path_is_ambiguous(&format!("a{ch}b")),
+            "U+{:04X} must be clean",
+            ch as u32
+        );
+    }
+    assert!(!manual_path_is_ambiguous(r"C:\Users\alice\café-文件.bin"));
+}

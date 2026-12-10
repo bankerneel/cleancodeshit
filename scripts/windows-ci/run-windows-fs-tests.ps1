@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)]
     [string] $TestExecutable,
+    [string] $ElevateExecutable = '',
     # The built CLI end-to-end test executable and the CLI it drives.
     [Parameter(Mandatory)]
     [string] $CliTestExecutable,
@@ -117,9 +118,22 @@ $standardTests = @(
     'windows_fs::entries::tests::refuses_offset_outside_reported_length_or_overlapping_current_record'
     'windows_fs::helper::tests::helper_accepts_only_selected_default_catalog_actions'
     'windows_fs::helper::tests::helper_refuses_every_disk_image_extension_the_handle_layer_refuses'
+    'windows_fs::helper::tests::canonical_targets_digest_is_stable_and_sensitive_to_every_field'
+    'windows_fs::helper::tests::consent_enforces_confirmation_expiry_future_skew_and_exact_list'
+    'windows_fs::helper::tests::nonce_store_refuses_replays_enforces_quota_and_purges_expired_entries'
+    'windows_fs::helper::tests::helper_binary_trust_requires_per_machine_ancestors_and_refuses_user_writable_trees'
+    'windows_fs::helper::tests::elevated_helper_semaphore_grants_synchronize_only_to_client_sid'
+    'windows_fs::helper::tests::elevated_deletion_refuses_user_deletable_entry_as_not_elevated_work'
+    'windows_fs::helper::tests::clean_result_elevated_preview_is_none_for_clean_without_denials'
     'windows_fs::helper::tests::helper_preflight_and_disposition_require_stored_names'
     'windows_fs::helper::tests::unprivileged_process_cannot_start_elevated_helper'
+    'windows_fs::helper::tests::dialog_summary_formats_requester_verified_bytes_and_all_paths'
+    'windows_fs::helper::tests::production_helper_trust_requires_program_files_and_cross_account_fails_closed'
+    'windows_fs::helper::tests::deadline_expiry_during_confirmation_refuses_before_deletion'
+    'windows_fs::helper::tests::execute_with_confirmer_skips_dialog_when_only_not_elevated_work_remains'
+    'windows_fs::helper::transport::tests::dialog_confirming_cancel_returns_consent_cancelled_and_accept_proceeds_beyond_handshake'
     'windows_fs::helper::transport::tests::timeout_after_request_delivery_is_indeterminate'
+    'windows_fs::helper::transport::tests::pipe_disconnect_mid_run_marks_unreported_entries_unknown'
     # Live deletion runs only here, as the disposable standard account, against
     # fake homes inside that account's temporary directory.
     'windows_fs::tests_clean::direct_clean_removes_only_verified_roots_and_preserves_protected_entries'
@@ -275,9 +289,11 @@ $cliTests = @(
 $helperServer = 'windows_fs::helper::tests::hosted_server'
 $helperClient = 'windows_fs::helper::tests::hosted_client'
 $source = (Resolve-Path -LiteralPath $TestExecutable).Path
-$stage = Join-Path $env:ProgramData ('ccs-windows-fs-' + [guid]::NewGuid().ToString('N'))
+$elevateSource = if ([string]::IsNullOrWhiteSpace($ElevateExecutable)) { $null } else { (Resolve-Path -LiteralPath $ElevateExecutable).Path }
+$stage = Join-Path "$env:SystemDrive\" ('ccs-windows-fs-' + [guid]::NewGuid().ToString('N'))
 $executable = Join-Path $stage 'ccs-core-tests.exe'
 $fakeExe = Join-Path $stage 'fake_tool.exe'
+$elevateStaged = Join-Path $stage 'ccs-elevate.exe'
 $cliTestStaged = Join-Path $stage 'ccs-cli-tests.exe'
 $cliStaged = Join-Path $stage 'cleancodeshit.exe'
 # The CLI tests refuse to clean unless this file names the account whose
@@ -316,6 +332,113 @@ try {
     }
     $credential = [pscredential]::new($name, $password)
     Copy-Item -LiteralPath $source -Destination $executable
+    if ($elevateSource) {
+        Copy-Item -LiteralPath $elevateSource -Destination $elevateStaged
+    }
+
+    # Stamp an exact protected DACL (Administrators/SYSTEM FullControl + disposable
+    # account ReadAndExecute) before creating fixture children so no stray CREATOR OWNER
+    # or inherited C:\ ACE remains on either the stage directory or staged binaries.
+    $adminSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $systemSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $inheritAll = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+        [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $noProp = [System.Security.AccessControl.PropagationFlags]::None
+    $allowType = [System.Security.AccessControl.AccessControlType]::Allow
+
+    $stageAcl = [System.Security.AccessControl.DirectorySecurity]::new()
+    $stageAcl.SetAccessRuleProtection($true, $false)
+    foreach ($pair in @(
+        @($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl),
+        @($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl),
+        @($account.SID, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute)
+    )) {
+        $stageAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $pair[0], $pair[1], $inheritAll, $noProp, $allowType
+        ))
+    }
+    Set-Acl -LiteralPath $stage -AclObject $stageAcl
+
+    $fileAcl = [System.Security.AccessControl.FileSecurity]::new()
+    $fileAcl.SetAccessRuleProtection($true, $false)
+    foreach ($pair in @(
+        @($adminSid, [System.Security.AccessControl.FileSystemRights]::FullControl),
+        @($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl),
+        @($account.SID, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute)
+    )) {
+        $fileAcl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $pair[0], $pair[1], $allowType
+        ))
+    }
+    Set-Acl -LiteralPath $executable -AclObject $fileAcl
+    if ($elevateSource) {
+        Set-Acl -LiteralPath $elevateStaged -AclObject $fileAcl
+    }
+    # fake_tool.exe was materialized by the elevated process test above,
+    # before stamping, so it inherited the stage root DACL (which can carry
+    # an Authenticated Users append ACE from C:\). Stamp it like the other
+    # staged binaries before the standard-user process tests trust it.
+    $fakeExeStamped = $false
+    if ([System.IO.File]::Exists($fakeExe)) {
+        Set-Acl -LiteralPath $fakeExe -AclObject $fileAcl
+        $fakeExeStamped = $true
+    }
+
+    # Owner assignment must be a standalone checked icacls invocation.
+    & icacls.exe $stage /setowner '*S-1-5-32-544'
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not set owner on the disposable test staging directory.'
+    }
+    & icacls.exe $executable /setowner '*S-1-5-32-544'
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not set owner on staged ccs-core-tests.exe.'
+    }
+    if ($elevateSource) {
+        & icacls.exe $elevateStaged /setowner '*S-1-5-32-544'
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Could not set owner on staged ccs-elevate.exe.'
+        }
+    }
+    if ($fakeExeStamped) {
+        & icacls.exe $fakeExe /setowner '*S-1-5-32-544'
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Could not set owner on staged fake_tool.exe.'
+        }
+    }
+
+    $denyWriteMask = [int64](
+        0x40000000L -bor
+        0x10000000L -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::Write -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::Delete -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership
+    )
+    foreach ($aclTarget in @($stage, $executable) + $(if ($elevateSource) { @($elevateStaged) } else { @() }) + $(if ($fakeExeStamped) { @($fakeExe) } else { @() })) {
+        $acl = Get-Acl -LiteralPath $aclTarget
+        $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($ownerSid -ne 'S-1-5-32-544') {
+            throw "Expected Administrators (S-1-5-32-544) owner on $aclTarget, got $ownerSid."
+        }
+        if (-not $acl.AreAccessRulesProtected) {
+            throw "Expected protected DACL on $aclTarget."
+        }
+        $badRule = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+            $sidVal = $_.IdentityReference.Value
+            $sidVal -notin @('S-1-5-32-544', 'S-1-5-18', $account.SID.Value) -or (
+                $sidVal -eq $account.SID.Value -and
+                $_.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
+                (([int64]$_.FileSystemRights -band $denyWriteMask) -ne 0)
+            )
+        } | Select-Object -First 1
+        if ($badRule) {
+            $badSid = $badRule.IdentityReference.Value
+            $badMask = '0x{0:X}' -f ([int64]$badRule.FileSystemRights -band 0xFFFFFFFFL)
+            throw "Unexpected ACE on ${aclTarget}: sid=$badSid type=$($badRule.AccessControlType) rights=$badMask inherited=$($badRule.IsInherited)"
+        }
+    }
+
     Set-Content -LiteralPath $accountSid -Value $account.SID.Value -Encoding ascii
     Set-Content -LiteralPath $cliMarker -Value $name -Encoding ascii
     New-Item -ItemType Directory -Path $links | Out-Null
@@ -330,12 +453,6 @@ try {
     New-Item -ItemType SymbolicLink -Path $cleanFileLink -Target (Join-Path $cleanOutside 'sentinel.txt') | Out-Null
     New-Item -ItemType SymbolicLink -Path $cleanDirLink -Target (Join-Path $cleanOutside 'dir') | Out-Null
 
-    # The test account can read the staged harness and link fixture. Its own
-    # loaded profile provides writable temporary directories for all mutations.
-    & icacls.exe $stage /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' "*$($account.SID):(OI)(CI)(RX)"
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Could not set the ACL on the disposable test staging directory.'
-    }
     # The account may modify the fake home, so a cleanup that wrongly followed
     # or removed a link would have the permission to do it.
     & icacls.exe $cleanHome /grant "*$($account.SID):(OI)(CI)(M)"
@@ -371,46 +488,173 @@ try {
     Invoke-LibTest -Executable $executable -Arguments @('process::trust::tests::') -ExpectedTest $trustStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
     Invoke-LibTest -Executable $executable -Arguments @('tool::tests::') -ExpectedTest $toolStandardTests -Credential $credential -FixtureEnvironment $stdToolEnv
     $cache = Join-Path $profile.LocalPath '.bun/install/cache'
+    $userDir = Join-Path $cache 'user-dir'
     $blocked = Join-Path $cache 'blocked.txt'
+    $mixedBlocked = Join-Path $cache 'mixed-blocked.txt'
+    $ordinary = Join-Path $userDir 'ordinary.txt'
+    $reparseBlocked = Join-Path $cache 'reparse-swap.txt'
+    $reparseTarget = Join-Path $profile.LocalPath 'ccs-helper-reparse-target.txt'
+    $e2eBlocked = Join-Path $cache 'e2e-blocked.txt'
+    $e2eCleanable = Join-Path $userDir 'cleanable.txt'
     $sentinel = Join-Path $profile.LocalPath 'ccs-helper-outside.txt'
     New-Item -ItemType Directory -Path $cache -Force | Out-Null
     & icacls.exe $cache /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' "*$($account.SID):(OI)(CI)(RX)"
     if ($LASTEXITCODE -ne 0) {
         throw 'Could not restrict the disposable Bun cache fixture.'
     }
+    New-Item -ItemType Directory -Path $userDir -Force | Out-Null
+    & icacls.exe $userDir /grant "*$($account.SID):(OI)(CI)(F)"
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Could not grant user-dir permissions.'
+    }
     [System.IO.File]::WriteAllText($blocked, 'elevated fixture')
+    [System.IO.File]::WriteAllText($mixedBlocked, 'mixed batch fixture')
+    [System.IO.File]::WriteAllText($ordinary, 'ordinary fixture')
+    [System.IO.File]::WriteAllText($reparseBlocked, 'before swap')
+    [System.IO.File]::WriteAllText($reparseTarget, 'reparse target intact')
+    [System.IO.File]::WriteAllText($e2eBlocked, 'e2e elevated bytes')
+    [System.IO.File]::WriteAllText($e2eCleanable, 'standard clean removes this')
     [System.IO.File]::WriteAllText($sentinel, 'outside cache')
 
     $sidBytes = [byte[]]::new($account.SID.BinaryLength)
     $account.SID.GetBinaryForm($sidBytes, 0)
     $sidHex = [Convert]::ToHexString($sidBytes).ToLowerInvariant()
-    foreach ($operation in @('forged-sid', 'forged-profile', 'unapproved-item', 'changed-manifest', 'delete')) {
-        $fixtureEnv = @{
-            CCS_WINDOWS_HELPER_PIPE = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
+
+    # Prepare manifest for reparse swap test while file is regular, then replace with symlink.
+    $prepReparseEnv = @{
+        CCS_WINDOWS_HELPER_PIPE = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
+        CCS_WINDOWS_HELPER_OPERATION = 'prepare-reparse'
+    }
+    $prepReparse = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperClient) -Credential $credential -FixtureEnvironment $prepReparseEnv
+    Wait-LibTest -Process $prepReparse -ExpectedTest $helperClient
+    [System.IO.File]::Delete($reparseBlocked)
+    New-Item -ItemType SymbolicLink -Path $reparseBlocked -Target $reparseTarget | Out-Null
+
+    foreach ($operation in @('forged-sid', 'forged-profile', 'unapproved-item', 'changed-manifest', 'cross-account-refused', 'not-elevated-work', 'reparse-point', 'mixed-delete-pending', 'delete')) {
+        $pipeName = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
+        $serverEnv = @{
+            CCS_WINDOWS_HELPER_PIPE = $pipeName
             CCS_WINDOWS_HELPER_OPERATION = $operation
         }
-        $server = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperServer) -FixtureEnvironment $fixtureEnv
+        $clientOp = if ($operation -eq 'reparse-point') { 'send-reparse' } else { $operation }
+        $clientEnv = @{
+            CCS_WINDOWS_HELPER_PIPE = $pipeName
+            CCS_WINDOWS_HELPER_OPERATION = $clientOp
+        }
+        $server = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperServer) -FixtureEnvironment $serverEnv
         try {
-            $fixtureEnv.CCS_WINDOWS_HELPER_PROCESS_ID = $server.Id.ToString()
-            $client = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperClient) -Credential $credential -FixtureEnvironment $fixtureEnv
+            $clientEnv.CCS_WINDOWS_HELPER_PROCESS_ID = $server.Id.ToString()
+            $client = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperClient) -Credential $credential -FixtureEnvironment $clientEnv
             Wait-LibTest -Process $client -ExpectedTest $helperClient
         } catch {
             Wait-LibTest -Process $server -ExpectedTest $helperServer
             throw
         }
         Wait-LibTest -Process $server -ExpectedTest $helperServer
-        if ([System.IO.File]::Exists($blocked) -ne ($operation -ne 'delete')) {
+        if ($operation -eq 'mixed-delete-pending' -and [System.IO.File]::Exists($mixedBlocked)) {
+            throw 'mixed-blocked.txt should have been removed during mixed-delete-pending.'
+        }
+        $blockedExpected = $operation -ne 'delete'
+        if ([System.IO.File]::Exists($blocked) -ne $blockedExpected) {
             throw "Unexpected cache state after $operation."
+        }
+        if (-not [System.IO.File]::Exists($ordinary)) {
+            throw "User-deletable ordinary file disappeared during $operation."
+        }
+        if ([System.IO.File]::ReadAllText($reparseTarget) -ne 'reparse target intact') {
+            throw "Reparse point target was touched during $operation."
         }
         if ([System.IO.File]::ReadAllText($sentinel) -ne 'outside cache') {
             throw "Outside sentinel changed after $operation."
+        }
+    }
+
+    if ($elevateSource) {
+        # End-to-end sealed scan -> clean -> Consent -> elevated ccs-elevate.exe -> replay refusal.
+        $prepE2eEnv = @{
+            CCS_WINDOWS_HELPER_PIPE = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
+            CCS_WINDOWS_HELPER_OPERATION = 'prepare-e2e'
+        }
+        $prepE2e = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperClient) -Credential $credential -FixtureEnvironment $prepE2eEnv
+        Wait-LibTest -Process $prepE2e -ExpectedTest $helperClient
+        if ([System.IO.File]::Exists($e2eCleanable)) {
+            throw 'Standard clean should have removed cleanable.txt before elevated retry.'
+        }
+        if (-not [System.IO.File]::Exists($e2eBlocked)) {
+            throw 'e2e-blocked.txt must remain for elevated retry.'
+        }
+        $digest = [System.IO.File]::ReadAllText((Join-Path $profile.LocalPath 'ccs-e2e/manifest.sha256')).Trim()
+
+        $e2ePipe = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
+        $elevateProc = Start-Process -FilePath $elevateStaged -ArgumentList @('elevated-delete', '--manifest', $e2ePipe, '--sha256', $digest) -PassThru -WindowStyle Hidden
+        try {
+            $e2eClientEnv = @{
+                CCS_WINDOWS_HELPER_PIPE = $e2ePipe
+                CCS_WINDOWS_HELPER_OPERATION = 'send-e2e'
+                CCS_WINDOWS_HELPER_PROCESS_ID = $elevateProc.Id.ToString()
+            }
+            $e2eClient = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperClient) -Credential $credential -FixtureEnvironment $e2eClientEnv
+            Wait-LibTest -Process $e2eClient -ExpectedTest $helperClient
+        } finally {
+            if (-not $elevateProc.WaitForExit(30000)) {
+                $elevateProc.Kill()
+                throw 'ccs-elevate.exe timed out during e2e removal.'
+            }
+            $exitCode = $elevateProc.ExitCode
+            $elevateProc.Dispose()
+            if ($exitCode -ne 0) {
+                throw "ccs-elevate.exe e2e removal exited with status $exitCode."
+            }
+        }
+        if ([System.IO.File]::Exists($e2eBlocked)) {
+            throw 'e2e-blocked.txt should have been removed by ccs-elevate.exe.'
+        }
+        if ([System.IO.File]::ReadAllText($sentinel) -ne 'outside cache') {
+            throw 'Outside sentinel changed after e2e elevation.'
+        }
+
+        # Replay of the exact same consent manifest must be refused by ccs-elevate.exe.
+        $replayPipe = '\\.\pipe\ccs-elevated-' + [guid]::NewGuid().ToString('N') + '-' + $sidHex + '.json'
+        $replayProc = Start-Process -FilePath $elevateStaged -ArgumentList @('elevated-delete', '--manifest', $replayPipe, '--sha256', $digest) -PassThru -WindowStyle Hidden
+        try {
+            $replayClientEnv = @{
+                CCS_WINDOWS_HELPER_PIPE = $replayPipe
+                CCS_WINDOWS_HELPER_OPERATION = 'send-replay'
+                CCS_WINDOWS_HELPER_PROCESS_ID = $replayProc.Id.ToString()
+            }
+            $replayClient = Start-LibTest -Executable $executable -Arguments @('--ignored', '--exact', $helperClient) -Credential $credential -FixtureEnvironment $replayClientEnv
+            Wait-LibTest -Process $replayClient -ExpectedTest $helperClient
+        } finally {
+            if (-not $replayProc.WaitForExit(30000)) {
+                $replayProc.Kill()
+                throw 'ccs-elevate.exe timed out during replay test.'
+            }
+            $replayExit = $replayProc.ExitCode
+            $replayProc.Dispose()
+            if ($replayExit -eq 0) {
+                throw 'ccs-elevate.exe replay attempt unexpectedly exited with 0.'
+            }
         }
     }
 }
 finally {
     try {
         if ($account) {
-            Get-CimInstance Win32_UserProfile -Filter "SID='$($account.SID)'" | Remove-CimInstance
+            $sidBytes = [byte[]]::new($account.SID.BinaryLength)
+            $account.SID.GetBinaryForm($sidBytes, 0)
+            $sidHex = [Convert]::ToHexString($sidBytes).ToLowerInvariant()
+            $nonceDir = Join-Path $env:ProgramData "cleancodeshit\nonces\sid-$sidHex"
+            if ([System.IO.Directory]::Exists($nonceDir)) {
+                Remove-Item -LiteralPath $nonceDir -Recurse -Force
+            }
+            $profileObj = Get-CimInstance Win32_UserProfile -Filter "SID='$($account.SID)'"
+            if ($profileObj) {
+                $sym = Join-Path $profileObj.LocalPath '.bun\install\cache\reparse-swap.txt'
+                if (Test-Path -LiteralPath $sym) {
+                    [System.IO.File]::Delete($sym)
+                }
+                Remove-CimInstance -InputObject $profileObj
+            }
         }
     }
     finally {
@@ -441,6 +685,9 @@ finally {
             [System.IO.File]::Delete($cliStaged)
             [System.IO.File]::Delete($cliTestStaged)
             [System.IO.File]::Delete($executable)
+            if ([System.IO.File]::Exists($elevateStaged)) {
+                [System.IO.File]::Delete($elevateStaged)
+            }
             [System.IO.Directory]::Delete($stage)
         }
         $password.Dispose()

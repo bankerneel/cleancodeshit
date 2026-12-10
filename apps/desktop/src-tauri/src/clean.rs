@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use ccs_core::Risk;
 use ccs_core::run::{
-    CancellationToken, CleanOutcome, CleanRequest as CoreRequest, Confirmation, Event, EventSink,
-    RunError, ScanSnapshot, Selection, clean as core_clean,
+    CancellationToken, CleanOutcome, CleanRequest as CoreRequest, CleanResult, Confirmation, Event,
+    EventSink, RunError, ScanSnapshot, Selection, clean as core_clean,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use tauri::{State, ipc::Channel};
@@ -58,6 +58,17 @@ pub(crate) trait Scanned: Send + Sync + 'static {
         events: &mut EventSink<'_>,
         cancel: &CancellationToken,
     ) -> Result<(), RunError>;
+    fn clean_sealed(
+        &self,
+        run_id: &str,
+        item_ids: Vec<String>,
+        confirmation: Confirmation,
+        events: &mut EventSink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<CleanResult>, RunError> {
+        self.clean(run_id, item_ids, confirmation, events, cancel)
+            .map(|()| None)
+    }
 }
 
 impl Scanned for ScanSnapshot {
@@ -105,6 +116,28 @@ impl Scanned for ScanSnapshot {
             cancel,
         )
         .map(|_| ())
+    }
+
+    fn clean_sealed(
+        &self,
+        run_id: &str,
+        item_ids: Vec<String>,
+        confirmation: Confirmation,
+        events: &mut EventSink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<CleanResult>, RunError> {
+        core_clean(
+            CoreRequest {
+                run_id: run_id.to_owned(),
+                snapshot: self,
+                selection: Selection::Ids(item_ids),
+                confirmation,
+                dry_run: false,
+            },
+            events,
+            cancel,
+        )
+        .map(Some)
     }
 }
 
@@ -156,6 +189,10 @@ impl<S: Scanned> Scans<S> {
         let held = self.0.lock().ok()?;
         let held = held.as_ref()?;
         (held.snapshot.run_id() == scan_id).then(|| (Arc::clone(&held.snapshot), held.stored))
+    }
+
+    pub(crate) fn has_scan(&self, scan_id: &str) -> bool {
+        self.get(scan_id).is_some()
     }
 }
 
@@ -529,6 +566,8 @@ pub(crate) struct CleanReport {
     /// a lower bound.
     held_exact: bool,
     items: Vec<ReportItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elevated: Option<crate::elevated::ElevatedRetryPreview>,
 }
 
 /// Gathers per-item results from the core's events, in the order they came.
@@ -675,6 +714,7 @@ impl Collector {
             held_bytes: held,
             held_exact,
             items,
+            elevated: None,
         }
     }
 }
@@ -721,12 +761,22 @@ fn prepare<S: Scanned>(
 
 /// Run the core's clean on the calling thread and stream its events. Cancel
 /// flips the lease's token. A window that stops listening cancels the run.
+#[cfg(test)]
 fn execute<S: Scanned>(
     snapshot: &S,
     lease: &CleanLease,
     request: CleanRequest,
-    mut send: impl FnMut(CleanBatch) -> Result<(), CleanError>,
+    send: impl FnMut(CleanBatch) -> Result<(), CleanError>,
 ) -> Result<CleanReport, CleanError> {
+    execute_with_result(snapshot, lease, request, send).map(|(report, _)| report)
+}
+
+fn execute_with_result<S: Scanned>(
+    snapshot: &S,
+    lease: &CleanLease,
+    request: CleanRequest,
+    mut send: impl FnMut(CleanBatch) -> Result<(), CleanError>,
+) -> Result<(CleanReport, Option<CleanResult>), CleanError> {
     let CleanRequest {
         run_id,
         item_ids,
@@ -751,7 +801,7 @@ fn execute<S: Scanned>(
     // One message up front proves the channel works and lets the window retry
     // a cancel that arrived before this run registered.
     deliver(Vec::new());
-    let result = snapshot.clean(
+    let result = snapshot.clean_sealed(
         &run_id,
         item_ids.clone(),
         confirmation,
@@ -764,14 +814,14 @@ fn execute<S: Scanned>(
     if closed {
         return Err(CleanError::ReceiverClosed);
     }
-    let status = match result {
-        Ok(()) => ReportStatus::Complete,
+    let (status, sealed_result) = match result {
+        Ok(core_result) => (ReportStatus::Complete, core_result),
         Err(error) => match CleanError::from_core(error) {
-            None => ReportStatus::Cancelled,
+            None => (ReportStatus::Cancelled, None),
             Some(error) => return Err(error),
         },
     };
-    Ok(collector.report(&item_ids, status))
+    Ok((collector.report(&item_ids, status), sealed_result))
 }
 
 #[tauri::command]
@@ -793,6 +843,7 @@ pub(crate) async fn clean(
     mode: State<'_, PreviewMode>,
     scans: State<'_, SealedScans>,
     runs: State<'_, CleanRuns>,
+    elevated: State<'_, crate::elevated::SealedElevated>,
     request: CleanRequest,
     events: Channel<CleanBatch>,
 ) -> Result<CleanReport, CleanError> {
@@ -803,10 +854,17 @@ pub(crate) async fn clean(
         &request,
         Instant::now(),
     )?;
+    elevated.clear();
+    let elevated = elevated.inner().clone();
+    let clean_run_id = request.run_id.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        execute(&*snapshot, &lease, request, |batch| {
+        let (mut report, sealed) = execute_with_result(&*snapshot, &lease, request, |batch| {
             events.send(batch).map_err(|_| CleanError::ReceiverClosed)
-        })
+        })?;
+        if let Some(result) = sealed {
+            report.elevated = elevated.store_clean_result(&clean_run_id, result);
+        }
+        Ok(report)
     })
     .await
     .map_err(|_| CleanError::WorkerFailed)?

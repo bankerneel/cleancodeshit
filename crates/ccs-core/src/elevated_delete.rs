@@ -17,7 +17,10 @@ pub use crate::unix_fs::elevated::{
 #[cfg(windows)]
 use crate::windows_fs::FsError;
 #[cfg(windows)]
-pub use crate::windows_fs::helper::{SelectedEntry, launch_windows};
+pub use crate::windows_fs::helper::{
+    ElevatedPreview, ElevatedReport, ElevatedTargetSummary, EntryReport, EntryStatus, Refusal,
+    TerminalOutcome, launch_windows,
+};
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) type HelperResult<T> = Result<T, HelperError>;
@@ -57,24 +60,24 @@ pub enum HelperError {
         operation: &'static str,
         status: i32,
     },
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Cancelled,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     ConsentTimedOut,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     NotElevated,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LauncherUnavailable(&'static str),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LauncherExited(i32),
     /// Another cleanup, standard or elevated, holds this home. Nothing was touched.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Busy,
     /// The consent record is missing, expired or does not cover the request.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Consent(&'static str),
     /// The helper handled the request and at least one entry was not removed.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Incomplete,
 }
 
@@ -117,11 +120,15 @@ impl fmt::Display for HelperError {
             Self::Crypto { operation, status } => {
                 write!(formatter, "{operation} (NTSTATUS 0x{status:08x})")
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Cancelled => formatter.write_str("elevated deletion was cancelled"),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::ConsentTimedOut => {
                 formatter.write_str("the elevation confirmation timed out")
+            }
+            #[cfg(windows)]
+            Self::NotElevated => {
+                formatter.write_str("the elevated helper requires administrator privileges")
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::NotElevated => {
@@ -133,12 +140,12 @@ impl fmt::Display for HelperError {
             Self::LauncherExited(code) => {
                 write!(formatter, "the elevation launcher exited with code {code}")
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Busy => formatter
                 .write_str("another cleanup is already running for this home; nothing was cleaned"),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Consent(reason) => formatter.write_str(reason),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Incomplete => formatter
                 .write_str("some entries were not removed; the report lists each outcome"),
         }
@@ -191,6 +198,15 @@ pub fn run_helper(manifest: &Path, digest: &str) -> Result<(), HelperError> {
         let _ = (manifest, digest);
         Err(HelperError::UnsupportedPlatform)
     }
+}
+
+/// Verify whether the running process sits inside a per-machine install whose
+/// helper executable, install directory, and every ancestor up to the volume
+/// root are owned by TrustedInstaller, SYSTEM, or Administrators with zero
+/// non-administrator write/delete/control permissions.
+#[cfg(windows)]
+pub fn windows_helper_trust() -> Result<(), HelperError> {
+    crate::windows_fs::helper::verify_launcher_trust()
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

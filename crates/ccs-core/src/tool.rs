@@ -2497,6 +2497,10 @@ pub(crate) fn run_tool_cleanup(
             )),
             freed_estimated: false,
             elevation: None,
+            #[cfg(windows)]
+            elevated_targets: Vec::new(),
+            #[cfg(windows)]
+            elevated_too_many: false,
         };
     }
 
@@ -2522,6 +2526,10 @@ pub(crate) fn run_tool_cleanup(
                 detail: Some(detail),
                 freed_estimated: freed_bytes.is_some(),
                 elevation: None,
+                #[cfg(windows)]
+                elevated_targets: Vec::new(),
+                #[cfg(windows)]
+                elevated_too_many: false,
             };
         }
         Err(ToolExecError::Interrupted(reason, partial)) => {
@@ -2532,6 +2540,10 @@ pub(crate) fn run_tool_cleanup(
                 detail: Some(format!("{reason}{extra}")),
                 freed_estimated: freed_bytes.is_some(),
                 elevation: None,
+                #[cfg(windows)]
+                elevated_targets: Vec::new(),
+                #[cfg(windows)]
+                elevated_too_many: false,
             };
         }
         Err(ToolExecError::Refused(reason)) => return ItemReport::skipped(reason),
@@ -2542,6 +2554,10 @@ pub(crate) fn run_tool_cleanup(
                 detail: Some(reason),
                 freed_estimated: false,
                 elevation: None,
+                #[cfg(windows)]
+                elevated_targets: Vec::new(),
+                #[cfg(windows)]
+                elevated_too_many: false,
             };
         }
     };
@@ -2582,6 +2598,10 @@ pub(crate) fn run_tool_cleanup(
                 bytes: held_bytes,
                 bytes_exact: post.blocked_exact,
             }),
+            #[cfg(windows)]
+            elevated_targets: Vec::new(),
+            #[cfg(windows)]
+            elevated_too_many: false,
         };
     }
 
@@ -2597,6 +2617,10 @@ pub(crate) fn run_tool_cleanup(
             detail: Some(detail),
             freed_estimated: freed_bytes.is_some(),
             elevation: None,
+            #[cfg(windows)]
+            elevated_targets: Vec::new(),
+            #[cfg(windows)]
+            elevated_too_many: false,
         };
     }
 
@@ -2622,6 +2646,10 @@ pub(crate) fn run_tool_cleanup(
                 detail: Some(parts.join("; ")),
                 freed_estimated: freed_bytes.is_some(),
                 elevation: None,
+                #[cfg(windows)]
+                elevated_targets: Vec::new(),
+                #[cfg(windows)]
+                elevated_too_many: false,
             }
         }
         _ => {
@@ -2643,6 +2671,10 @@ pub(crate) fn run_tool_cleanup(
                 detail: Some(detail),
                 freed_estimated: freed_bytes.is_some(),
                 elevation: None,
+                #[cfg(windows)]
+                elevated_targets: Vec::new(),
+                #[cfg(windows)]
+                elevated_too_many: false,
             }
         }
     }

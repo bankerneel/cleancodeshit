@@ -9,6 +9,10 @@ import { cleanRunId, tauriCleanApi } from "./clean-api.ts";
 import { CleanController } from "./clean-controller.ts";
 import type { CleanApi } from "./clean-controller.ts";
 import {
+  elevatedConfirmReady, elevatedNeedsDangerWord, renderElevatedPanel,
+} from "./clean-elevated.ts";
+import type { ElevatedMount, ElevatedRetryState } from "./clean-elevated.ts";
+import {
   buttonState, countUpValue, failureFrom, formatHeld, formatSize, progressLabel, rowStatusText,
 } from "./clean-flow.ts";
 import type {
@@ -187,6 +191,10 @@ export class LiveClean {
   private dismiss(): void {
     const state = this.controller.current;
     if (state.phase === "running") return;
+    if (state.phase === "result" && state.elevated?.stage === "running") {
+      this.controller.cancelElevated();
+      return;
+    }
     const rescan = state.phase === "result" || (state.phase === "failed" && state.failure.rescan);
     this.controller.close();
     if (rescan) this.onRescan();
@@ -261,7 +269,12 @@ class Sheet {
   private lastAnnounced = "";
   // Result view
   private readonly resultBody = el("div", "sheet-result");
-  private resultShown: unknown;
+  private readonly adminPanel = el("div", "sheet-admin-panel");
+  private elevatedMount: ElevatedMount | null = null;
+  private resultShown: ResultSummary | null = null;
+  private lastElevatedKey = "";
+  private lastElevatedStage: string | null = null;
+  private lastFreedBytes = 0;
   // Failed view
   private readonly failure = el("p", "sheet-failure");
   private phase: Phase = "confirm";
@@ -329,6 +342,15 @@ class Sheet {
     // Escape closes the sheet, except while items are being removed.
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
+      const current = this.controller.current;
+      if (current.phase === "result" && current.elevated?.stage === "confirm") {
+        this.controller.cancelElevatedConfirm();
+        return;
+      }
+      if (current.phase === "result" && current.elevated?.stage === "running") {
+        this.controller.cancelElevated();
+        return;
+      }
       dismiss();
     });
     // Chromium can close a modal dialog on a repeated Escape even when cancel
@@ -339,11 +361,13 @@ class Sheet {
         this.programmatic = false;
         return;
       }
-      const phase = this.controller.current.phase;
-      if (phase === "running") {
+      const current = this.controller.current;
+      const busy = current.phase === "running"
+        || (current.phase === "result" && current.elevated?.stage === "running");
+      if (busy) {
         dialog.showModal();
         this.title.focus({ preventScroll: true });
-      } else if (phase !== "idle") {
+      } else if (current.phase !== "idle") {
         dismiss();
       }
     });
@@ -362,6 +386,11 @@ class Sheet {
 
   hide(): void {
     cancelAnimationFrame(this.frame);
+    this.resultShown = null;
+    this.lastFreedBytes = 0;
+    this.lastElevatedKey = "";
+    this.lastElevatedStage = null;
+    this.elevatedMount = null;
     if (this.dialog.open) {
       this.programmatic = true;
       this.dialog.close();
@@ -382,7 +411,7 @@ class Sheet {
     switch (state.phase) {
       case "confirm": this.showConfirm(state); break;
       case "running": this.showRunning(state); break;
-      case "result": this.showResult(state.summary); break;
+      case "result": this.showResult(state); break;
       case "failed": this.showFailed(state); break;
     }
     // Move focus once per phase, so typing and progress ticks never steal it.
@@ -457,13 +486,20 @@ class Sheet {
     setText(node.status, rowStatusText(row));
   }
 
-  private showResult(summary: ResultSummary): void {
+  private showResult(state: Extract<FlowState, { phase: "result" }>): void {
+    const { summary, elevated } = state;
     if (this.resultShown !== summary) {
+      const initialResult = this.resultShown === null;
+      const fromBytes = initialResult ? 0 : this.lastFreedBytes;
       this.resultShown = summary;
+      this.lastFreedBytes = summary.freedBytes;
+      this.lastElevatedKey = "";
+      if (initialResult) this.lastElevatedStage = null;
+
       const freed = el("p", "sheet-freed");
       freed.append(el("span", "sheet-lead", summary.lead));
       if (summary.figure !== null) {
-        setText(this.figure, this.calm() ? summary.figure : formatSize(0));
+        setText(this.figure, this.calm() ? summary.figure : formatSize(fromBytes));
         // The big number animates, so the text a screen reader needs is separate.
         this.figure.setAttribute("aria-hidden", "true");
         freed.append(this.figure, el("span", "sheet-sr", summary.figure));
@@ -472,22 +508,75 @@ class Sheet {
       const { removed, leftInPlace, needsAdmin } = summary;
       if (removed.length) this.resultBody.append(this.group("Removed", removed.map(row => this.resultRow(row, "freed"))));
       if (leftInPlace.length) this.resultBody.append(this.group("Left in place", leftInPlace.map(row => this.resultRow(row, "left")), true));
-      if (needsAdmin.count) this.resultBody.append(this.adminGroup(summary));
+      if (needsAdmin.count || elevated?.preview?.entries.length) {
+        this.resultBody.append(this.adminGroup(summary, elevated));
+      }
       this.resultBody.append(el("p", "sheet-hint", "Done scans again, so the list shows what is on disk now."));
-      this.announce(`${summary.headline}.${needsAdmin.count ? ` ${needsAdmin.sentence}.` : ""}`);
-      this.countUp(summary);
+      if (initialResult) {
+        this.announce(`${summary.headline}.${needsAdmin.count ? ` ${needsAdmin.sentence}.` : ""}`);
+      }
+      this.countUp(summary, fromBytes);
     }
+
+    if (elevated) {
+      const noticeKey = elevated.stage === "confirm" ? "" : (elevated.notice ?? "");
+      const manualKey = elevated.failure?.kind === "cross_account_refused"
+        ? `${elevated.failure.manual_list?.paths.length ?? 0}`
+        : "";
+      const elevatedKey = `${elevated.stage}:${elevated.cancelling}:${noticeKey}:${elevated.preview?.clean_run_id ?? ""}:${elevated.preview?.expired ?? false}:${elevated.report?.status ?? ""}:${elevated.failure?.kind ?? ""}:${manualKey}`;
+      if (elevatedKey !== this.lastElevatedKey) {
+        const previousStage = this.lastElevatedStage;
+        this.lastElevatedKey = elevatedKey;
+        this.lastElevatedStage = elevated.stage;
+        this.elevatedMount = renderElevatedPanel(this.adminPanel, summary, elevated, {
+          onOpenConfirm: () => this.controller.openElevatedConfirm(),
+          onCancelConfirm: () => this.controller.cancelElevatedConfirm(),
+          onTypeConfirm: value => this.controller.typeElevated(value),
+          onSubmitConfirm: () => void this.controller.confirmElevated(),
+          onCancelRun: () => this.controller.cancelElevated(),
+          onCopyList: () => this.controller.copyManualElevatedList(),
+        });
+        if (previousStage !== null && previousStage !== elevated.stage) {
+          this.elevatedMount.focusTarget?.focus({ preventScroll: true });
+        }
+        if (previousStage === "running" && elevated.stage === "ready" && elevated.notice) {
+          this.announce(elevated.notice);
+        } else if (elevated.stage === "done" && elevated.report) {
+          this.announce(`${summary.headline}. ${elevated.report.detail}`);
+        } else if (elevated.stage === "failed" && elevated.failure) {
+          this.announce(elevated.failure.message);
+        }
+      } else if (elevated.stage === "confirm" && this.elevatedMount) {
+        const hasDanger = elevatedNeedsDangerWord(summary.needsAdmin.rows, elevated.preview);
+        if (this.elevatedMount.dangerInput && this.elevatedMount.dangerInput.value !== elevated.typed) {
+          this.elevatedMount.dangerInput.value = elevated.typed;
+        }
+        if (this.elevatedMount.noticeElement) {
+          this.elevatedMount.noticeElement.hidden = elevated.notice === null;
+          setText(this.elevatedMount.noticeElement, elevated.notice ?? "");
+        }
+        if (this.elevatedMount.submitButton) {
+          this.elevatedMount.submitButton.disabled = !elevatedConfirmReady(elevated, hasDanger);
+        }
+      }
+    }
+
     this.secondary.hidden = true;
     setText(this.primary, "Done");
-    this.primary.disabled = false;
+    this.primary.disabled = elevated?.stage === "running";
     this.primary.hidden = false;
   }
 
-  // The freed figure settles from zero. Calm mode shows the final value at once.
-  private countUp(summary: ResultSummary): void {
+  // The freed figure settles from the previous value. Calm mode shows the final value at once.
+  private countUp(summary: ResultSummary, fromBytes = 0): void {
     cancelAnimationFrame(this.frame);
     const final = summary.figure;
     if (final === null || this.calm()) return;
+    const delta = summary.freedBytes - fromBytes;
+    if (delta <= 0) {
+      setText(this.figure, final);
+      return;
+    }
     const start = performance.now();
     const step = (now: number): void => {
       const progress = (now - start) / 700;
@@ -495,7 +584,7 @@ class Sheet {
         setText(this.figure, final);
         return;
       }
-      setText(this.figure, formatSize(countUpValue(summary.freedBytes, progress)));
+      setText(this.figure, formatSize(fromBytes + countUpValue(delta, progress)));
       this.frame = requestAnimationFrame(step);
     };
     this.frame = requestAnimationFrame(step);
@@ -526,13 +615,17 @@ class Sheet {
     return item;
   }
 
-  private adminGroup(summary: ResultSummary): HTMLElement {
+  private adminGroup(summary: ResultSummary, elevated?: ElevatedRetryState): HTMLElement {
     const { needsAdmin } = summary;
     const section = el("section", "sheet-group sheet-admin");
     const heading = el("h3", "", needsAdmin.sentence);
     section.append(
       heading,
-      el("p", "sheet-hint", "Windows denied access to these entries. Administrator rights may be needed, but security software or Controlled folder access can also cause this. They are still on disk and were not counted as freed. Retrying with administrator rights is not available in this build yet."),
+      el(
+        "p",
+        "sheet-hint",
+        "Windows denied access to these entries. Administrator rights may be needed, but security software or Controlled folder access can also cause this. They are still on disk and were not counted as freed.",
+      ),
     );
     const list = el("ul", "sheet-list");
     for (const row of needsAdmin.rows) {
@@ -542,7 +635,7 @@ class Sheet {
       if (row.freedBytes) {
         name.append(el("small", "", `Freed ${formatSize(row.freedBytes)}. Windows denied access to the rest.`));
       }
-      if (row.paths.length) {
+      if (!elevated?.preview?.entries.length && row.paths.length) {
         const paths = el("details", "sheet-paths");
         paths.append(el("summary", "", `Show entries${row.pathsOmitted ? ` (first ${row.paths.length})` : ""}`));
         const inner = el("ul");
@@ -555,6 +648,9 @@ class Sheet {
       list.append(item);
     }
     section.append(list);
+    if (elevated && elevated.stage !== "unavailable") {
+      section.append(this.adminPanel);
+    }
     return section;
   }
 

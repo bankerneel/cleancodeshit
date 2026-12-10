@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
 mod clean;
+mod elevated;
 mod scan;
 
 #[derive(Serialize)]
@@ -271,6 +272,22 @@ async fn open_creator_website() -> Result<(), PreviewError> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-admin-retry")
+    {
+        let status = elevated::admin_retry_trust();
+        let json = serde_json::to_string(&status).unwrap_or_else(|_| {
+            r#"{"retry_enabled":false,"reason":"serialize failed"}"#.to_owned()
+        });
+        println!("{json}");
+        let _ = io::stdout().flush();
+        return if status.retry_enabled {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+    }
     // The no-scroll diagnostic is reachable only inside the Linux gate. It has
     // no effect on live or demo launches, and the harness sets it only for the
     // extra diagnostic run.
@@ -285,10 +302,12 @@ fn main() -> ExitCode {
         .manage(scan::ScanRuns::default())
         .manage(clean::SealedScans::default())
         .manage(clean::CleanRuns::default())
+        .manage(elevated::SealedElevated::default())
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {
                 window.state::<scan::ScanRuns>().cancel_active();
                 window.state::<clean::CleanRuns>().cancel_active();
+                window.state::<elevated::SealedElevated>().cancel_active();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -300,6 +319,9 @@ fn main() -> ExitCode {
             clean::clean_plan,
             clean::clean,
             clean::cancel_clean,
+            elevated::retry_elevated,
+            elevated::manual_elevated_list,
+            elevated::cancel_elevated,
             mark_linux_gate_phase,
             finish_linux_gate,
             open_creator_website

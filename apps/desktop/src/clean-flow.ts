@@ -1,6 +1,7 @@
 // The live cleanup flow as a pure state machine. Nothing here touches the DOM or
 // Tauri, so Node can test every step. The window only ever holds item IDs and
 // the consent the user gave. The scan stays sealed in the backend.
+import type { ElevatedRetryPreview, ElevatedRetryState } from "./clean-elevated.ts";
 import type { CleanOutcome, Risk, RunEvent } from "./events.ts";
 
 export const DANGER_WORD = "yes";
@@ -56,6 +57,7 @@ export interface CleanReport {
   held_bytes: number;
   held_exact: boolean;
   items: ReportItem[];
+  elevated?: ElevatedRetryPreview | null;
 }
 export interface CleanFailure { kind: string; message: string; rescan: boolean }
 
@@ -165,6 +167,7 @@ export interface ResultSummary {
   removed: ResultRow[];
   leftInPlace: ResultRow[];
   needsAdmin: { rows: AdminRow[]; count: number; heldBytes: number; heldExact: boolean; sentence: string };
+  elevated: ElevatedRetryPreview | null;
 }
 
 function resultRow(item: ReportItem): ResultRow {
@@ -209,6 +212,7 @@ export function summarize(report: CleanReport): ResultSummary {
       rows: admin, count: admin.length, heldBytes, heldExact,
       sentence: `Windows denied access: ${admin.length} item${admin.length === 1 ? "" : "s"}, ${formatHeld(heldBytes, heldExact)} still held`,
     },
+    elevated: report.elevated ?? null,
   };
 }
 
@@ -219,7 +223,7 @@ export type FlowState =
     phase: "running"; runId: string; plan: ConfirmPlan; rows: ProgressRow[];
     current: string | null; freed: number; cancelling: boolean;
   }
-  | { phase: "result"; summary: ResultSummary }
+  | { phase: "result"; summary: ResultSummary; elevated?: ElevatedRetryState }
   | { phase: "failed"; failure: CleanFailure };
 
 export type Action =
@@ -228,7 +232,8 @@ export type Action =
   | { type: "start"; runId: string }
   | { type: "events"; events: readonly RunEvent[] }
   | { type: "cancelling" }
-  | { type: "finished"; report: CleanReport }
+  | { type: "finished"; report: CleanReport; elevated?: ElevatedRetryState }
+  | { type: "elevated"; elevated: ElevatedRetryState; summary?: ResultSummary }
   | { type: "failed"; failure: CleanFailure }
   | { type: "close" };
 
@@ -291,7 +296,21 @@ export function reduce(state: FlowState, action: Action): FlowState {
     case "cancelling":
       return state.phase === "running" ? { ...state, cancelling: true } : state;
     case "finished":
-      return state.phase === "running" ? { phase: "result", summary: summarize(action.report) } : state;
+      return state.phase === "running"
+        ? {
+            phase: "result",
+            summary: summarize(action.report),
+            ...(action.elevated !== undefined ? { elevated: action.elevated } : {}),
+          }
+        : state;
+    case "elevated":
+      return state.phase === "result"
+        ? {
+            ...state,
+            elevated: action.elevated,
+            summary: action.summary ?? state.summary,
+          }
+        : state;
     case "failed":
       if (state.phase === "running") return { phase: "failed", failure: action.failure };
       // A consent mistake returns to the sheet so the person can fix it.
@@ -300,7 +319,10 @@ export function reduce(state: FlowState, action: Action): FlowState {
       }
       return state.phase === "confirm" ? { phase: "failed", failure: action.failure } : state;
     case "close":
-      return state.phase === "running" ? state : idle;
+      if (state.phase === "running" || (state.phase === "result" && state.elevated?.stage === "running")) {
+        return state;
+      }
+      return idle;
   }
 }
 

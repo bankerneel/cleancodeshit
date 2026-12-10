@@ -98,7 +98,14 @@ dialog.sheet[data-phase="running"] { border-color: var(--yellow); }
 }
 .sheet-group { padding-top: 6px; }
 .sheet-group summary { cursor: pointer; padding: 4px 0; font-weight: 700; }
-.sheet-admin { padding: 10px 12px; border: 1px solid var(--yellow); border-radius: 4px; }
+.sheet-admin { padding: 10px 12px; border: 1px solid var(--yellow); border-radius: 4px; display: flex; flex-direction: column; gap: 10px; }
+.sheet-admin-panel { display: flex; flex-direction: column; gap: 10px; }
+.sheet-admin-entries { max-height: 180px; overflow: auto; }
+.sheet-admin-entries .sheet-label { overflow-wrap: anywhere; }
+.sheet-admin-confirm, .sheet-admin-running, .sheet-admin-done { display: flex; flex-direction: column; gap: 10px; }
+.sheet-admin-notice { border-color: var(--yellow); background: var(--ink2); color: var(--paper); }
+.sheet-admin-command { display: flex; flex-direction: column; gap: 6px; }
+.sheet-admin-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; }
 .sheet-paths { margin-top: 4px; font-size: 11px; color: var(--soft); }
 .sheet-paths ul { margin: 4px 0 0; padding-left: 16px; max-height: 140px; overflow: auto; overflow-wrap: anywhere; }
 

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
     "check": "tsc --noEmit",
-    "build": "npm run check && vite build",
+    "build": "node scripts/prepare-elevate.mjs && npm run check && vite build",
     "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/*.test.ts",
     "tauri": "tauri"
   },
