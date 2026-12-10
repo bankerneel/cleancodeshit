@@ -110,6 +110,13 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
       known: true,
     };
   }
+  // The core names the editor application itself ("VS Code is open...").
+  // Only catalog app names can reach this branch, and the character set
+  // and length bound keep anything else on the generic fallback below.
+  const appOpen = /^([A-Za-z0-9][A-Za-z0-9 .+\-]{0,39}) is open\. Close it, then scan again\.$/.exec(text);
+  if (appOpen) {
+    return { text: `${appOpen[1]} is open. Close it, then scan again.`, hidden: false, known: true };
+  }
   const refused = /^([a-z0-9][a-z0-9.+\-_]*) was refused\b/i.exec(text);
   if (refused) return { text: `${refused[1]} could not be verified`, hidden: false, known: true };
   if (/was refused/i.test(text)) return { text: generic, hidden: false, known: true };
