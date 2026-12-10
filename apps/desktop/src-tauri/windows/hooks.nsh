@@ -938,52 +938,52 @@ Var CCSChainSaveRoot
   StrCpy $CCSChainRoot "1"
   StrLen $CCSChainLen $CCSChainPath
   StrCpy $CCSChainIndex "0"
-  ; Label loop (kernel IntCmp/StrCmp only, no LogicLib): the scan state
-  ; lives in named vars and must survive the handle/security macros, which
-  ; clobber $R registers. Labels are global so the loop shape is identical
-  ; at every expansion site.
+  ; Label loop (kernel instructions only, no LogicLib anywhere): the scan
+  ; state lives in named vars and must survive the handle/security macros,
+  ; which clobber $R registers. Labels are global so the loop shape is
+  ; identical at every expansion site.
   .CCSChainLoop:
     IntCmp $CCSChainIndex $CCSChainLen .CCSChainDone .CCSChainDone
     StrCpy $CCSChainChar $CCSChainPath 1 $CCSChainIndex
     IntOp $CCSChainIndex $CCSChainIndex + 1
-    ${If} $CCSChainChar == "\\"
-      ${If} $CCSChainPrefix != ""
-        ; The handle/security macros clobber numeric and $R registers, so
-        ; the loop state is preserved around every ancestor validation.
-        StrCpy $CCSChainSaveIndex $CCSChainIndex
-        StrCpy $CCSChainSavePrefix $CCSChainPrefix
-        StrCpy $CCSChainSaveRoot $CCSChainRoot
-        ${If} $CCSChainRoot == "1"
-          GetTempFileName $CCSChainPrefix $R0
-          !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
-          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}"
-          !insertmacro CCS_CLOSE_HANDLE $R1
-        ${Else}
-          !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
-          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
-          !insertmacro CCS_CLOSE_HANDLE $R1
-        ${EndIf}
-        StrCpy $CCSChainIndex $CCSChainSaveIndex
-        StrCpy $CCSChainPrefix "$CCSChainSavePrefix\\"
-        StrCpy $CCSChainRoot $CCSChainSaveRoot
-        ${If} $CCSChainRoot == "1"
-          StrCpy $CCSChainRoot "0"
-        ${EndIf}
-      ${EndIf}
-    ${Else}
-      StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    ${EndIf}
+    StrCmp $CCSChainChar "\\" .CCSChainSeparator
+    StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
+    Goto .CCSChainLoop
+  .CCSChainSeparator:
+    StrCmp $CCSChainPrefix "" .CCSChainNext
+    StrCpy $CCSChainSaveIndex $CCSChainIndex
+    StrCpy $CCSChainSavePrefix $CCSChainPrefix
+    StrCpy $CCSChainSaveRoot $CCSChainRoot
+    StrCmp $CCSChainRoot "1" .CCSChainRootCheck
+    !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
+    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
+    !insertmacro CCS_CLOSE_HANDLE $R1
+    Goto .CCSChainRestore
+  .CCSChainRootCheck:
+    GetTempFileName $CCSChainPrefix $R0
+    !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
+    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}"
+    !insertmacro CCS_CLOSE_HANDLE $R1
+  .CCSChainRestore:
+    StrCpy $CCSChainIndex $CCSChainSaveIndex
+    StrCpy $CCSChainPrefix "$CCSChainSavePrefix\\"
+    StrCpy $CCSChainRoot $CCSChainSaveRoot
+    StrCmp $CCSChainRoot "1" .CCSChainRootDone
+    Goto .CCSChainNext
+  .CCSChainRootDone:
+    StrCpy $CCSChainRoot "0"
+  .CCSChainNext:
     Goto .CCSChainLoop
   .CCSChainDone:
   ; The leaf was already validated at its separator; only validate a
   ; trailing component that no separator closed.
   StrCpy $R0 $CCSChainPrefix "" -1
-  ${If} $CCSChainPrefix != ""
-  ${AndIf} $R0 != "\\"
-    !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
-    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
-    !insertmacro CCS_CLOSE_HANDLE $R1
-  ${EndIf}
+  StrCmp $CCSChainPrefix "" .CCSChainFinished
+  StrCmp $R0 "\\" .CCSChainFinished
+  !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
+  !insertmacro CCS_CLOSE_HANDLE $R1
+  .CCSChainFinished:
 !macroend
 
 ; Validates a preexisting AllUsers install before anything may touch the
