@@ -1270,55 +1270,37 @@ FunctionEnd
   ; loop guard is a bounded component counter compared with kernel IntCmp;
   ; remaining-path emptiness is tested with StrCmp. Loop state lives in
   ; named vars saved around each validation macro expansion.
-  StrCpy $CCSChainRest $CCSChainPath 0 3
+  ; Sentinel-terminated remainder: ^ marks the current component start, so
+  ; offsets stay literal (-2 for the separator char, "" maxlen equivalents
+  ; handled by concatenation). All StrCpy operands are literals.
+  StrCpy $CCSChainRest "^$CCSChainPath"
+  StrCpy $CCSChainRest $CCSChainRest 0 4
+  StrCpy $CCSChainRest "^$CCSChainRest"
   StrCpy $CCSChainIndex "0"
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
-    StrCpy $CCSChainSaveIndex $CCSChainIndex
     StrCpy $CCSChainSavePrefix $CCSChainPrefix
     StrCpy $CCSChainSaveRest $CCSChainRest
   .CCSChainFind:
-    IntCmp $CCSChainIndex $CCSChainLen .CCSChainLast
-    StrCpy $CCSChainChar $CCSChainRest 1 $CCSChainIndex
-    IntOp $CCSChainIndex $CCSChainIndex + 1
+    StrCpy $CCSChainChar $CCSChainRest 1 -2
+    StrCmp $CCSChainChar "^" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
+    ; Shift one char into the prefix accumulator and drop it from rest.
+    StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
+    StrCpy $CCSChainRest $CCSChainRest 0 2
+    StrCpy $CCSChainRest "^$CCSChainRest"
     Goto .CCSChainFind
-  .CCSChainDone:
   .CCSChainFound:
-    ; Append the component (characters before the separator at the saved
-    ; index) one char at a time; StrCpy maxlen must be a literal.
-    StrCpy $R2 $CCSChainSaveIndex
-    StrCpy $R3 "0"
-  .CCSChainCopyComp:
-    IntCmp $R3 $R2 .CCSChainCompDone
-    StrCpy $R4 $CCSChainSaveRest 1 $R3
-    StrCpy $CCSChainPrefix "$CCSChainPrefix$R4"
-    IntOp $R3 $R3 + 1
-    Goto .CCSChainCopyComp
-  .CCSChainCompDone:
-    ; Remainder after the separator is the saved rest offset by component
-    ; length plus one; copy it char by char into a scratch var.
-    StrCpy $R2 $CCSChainSaveIndex
-    IntOp $R2 $R2 + 1
-    StrCpy $CCSChainRest ""
-    StrLen $R3 $CCSChainSaveRest
-  .CCSChainCopyRest:
-    IntCmp $R2 $R3 .CCSChainValidate
-    StrCpy $R4 $CCSChainSaveRest 1 $R2
-    StrCpy $CCSChainRest "$CCSChainRest$R4"
-    IntOp $R2 $R2 + 1
-    Goto .CCSChainCopyRest
+    StrCpy $CCSChainRest $CCSChainRest 0 2
+    StrCpy $CCSChainRest "^$CCSChainRest"
+    Goto .CCSChainValidate
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
     StrCpy $CCSChainRest ""
   .CCSChainValidate:
-    StrCpy $CCSChainSaveIndex2 $CCSChainSaveIndex
     !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
     !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace12)
     !insertmacro CCS_CLOSE_HANDLE $R1
-    StrCpy $CCSChainIndex $CCSChainSaveIndex2
-    IntOp $CCSChainIndex $CCSChainIndex + 1
-    StrCpy $CCSChainSaveIndex $CCSChainIndex
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
     Goto .CCSChainLoop
   .CCSChainFinished:
