@@ -1309,11 +1309,11 @@ FunctionEnd
     StrCmp $CCSChainChar "" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    StrCpy $CCSChainRest $CCSChainRest -1
+    StrCpy $CCSChainRest $CCSChainRest "" 1
     Goto .CCSChainFind
   .CCSChainFound:
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
-    StrCpy $CCSChainRest $CCSChainRest -1
+    StrCpy $CCSChainRest $CCSChainRest "" 1
     Goto .CCSChainValidate
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
