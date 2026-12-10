@@ -1307,10 +1307,10 @@ FunctionEnd
     StrCpy $CCSChainRest ""
     StrCpy $R4 "0"
   .CCSChainShift:
-    StrCpy $R5 $R2 1 $R4
-    StrCmp $R5 "" .CCSChainShiftDone
-    StrCpy $CCSChainRest "$CCSChainRest$R5"
-    IntOp $R4 $R4 + 1
+    StrCpy $R6 $R2 1 -1
+    StrCmp $R6 "" .CCSChainShiftDone
+    StrCpy $CCSChainRest "$CCSChainRest$R6"
+    StrCpy $R2 $R2 0 1
     Goto .CCSChainShift
   .CCSChainShiftDone:
     Goto .CCSChainFind
