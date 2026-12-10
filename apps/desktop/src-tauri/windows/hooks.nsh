@@ -1296,6 +1296,7 @@ FunctionEnd
   StrCpy $CCSChainRest $CCSChainRest -1 1
   StrCpy $CCSChainRest $CCSChainRest -1 1
   StrCpy $CCSChainRest $CCSChainRest -1 1
+  ; (the three trims above drop the drive prefix one char at a time)
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
     StrCpy $CCSChainSavePrefix $CCSChainPrefix
@@ -1305,11 +1306,11 @@ FunctionEnd
     StrCmp $CCSChainChar "" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    StrCpy $CCSChainRest $CCSChainRest "" 1
+    StrCpy $CCSChainRest $CCSChainRest -1 1
     Goto .CCSChainFind
   .CCSChainFound:
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
-    StrCpy $CCSChainRest $CCSChainRest "" 1
+    StrCpy $CCSChainRest $CCSChainRest -1 1
     Goto .CCSChainValidate
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
