@@ -61,6 +61,7 @@ Var CCSChainSavePrefix
 Var CCSChainSaveRoot
 Var CCSChainSaveRest
 Var CCSChainSaveIndex2
+Var CCSUnderscoreRest
 Var CCSCheckOwner
 Var CCSCheckProtected
 Var CCSCheckRootAppend
@@ -1091,11 +1092,13 @@ FunctionEnd
   ${EndIf}
   StrCpy $CCSFlagHasUnderscoreEquals "0"
   StrLen $R0 $CMDLINE
+  StrCpy $CCSUnderscoreRest $CMDLINE
   StrCpy $1 "0"
   .CCSUnderscoreScan:
     IntCmp $1 $R0 .CCSUnderscoreDone .CCSUnderscoreDone
-    StrCpy $R2 $CMDLINE 3 $1
+    StrCpy $R2 $CCSUnderscoreRest 3
     StrCmp $R2 "_?=" .CCSUnderscoreFound
+    StrCpy $CCSUnderscoreRest $CCSUnderscoreRest 0 1
     IntOp $1 $1 + 1
     Goto .CCSUnderscoreScan
   .CCSUnderscoreFound:
@@ -1117,13 +1120,17 @@ FunctionEnd
       StrCpy $CCSPfProduct "$PROGRAMFILES64\${PRODUCTNAME}"
       !insertmacro CCS_LOWER_INPLACE $CCSPfProduct
       StrLen $R0 $CCSPfProduct
-      ; Prefix-compare the first $R0 chars (variable maxlen is not allowed).
+      ; Prefix-compare the first $R0 chars (variable maxlen is not allowed):
+      ; consume a scratch copy one literal-offset char at a time.
       StrCpy $R1 ""
       StrCpy $R4 "0"
+      StrCpy $R6 $CCSMachineDirLower
       .CCSHandleMachinePrefix:
         IntCmp $R4 $R0 .CCSHandleMachinePrefixDone
-        StrCpy $R5 $CCSMachineDirLower 1 $R4
+        StrCpy $R5 $R6 1 -1
+        StrCmp $R5 "" .CCSHandleMachinePrefixDone
         StrCpy $R1 "$R1$R5"
+        StrCpy $R6 $R6 0 1
         IntOp $R4 $R4 + 1
         Goto .CCSHandleMachinePrefix
       .CCSHandleMachinePrefixDone:
