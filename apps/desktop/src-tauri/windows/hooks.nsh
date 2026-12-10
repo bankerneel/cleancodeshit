@@ -1271,7 +1271,7 @@ FunctionEnd
 !macroend
 
 
-; Validates every ancestor of DIR_PATH from the drive root down: each
+; Validates every ancestor of TARGETPATH from the drive root down: each
 ; prefix is opened by handle (no reparse points, exact final path) and must
 ; have a trusted owner with no non-admin writable ACE. The drive root uses
 ; the root-append allowance; deeper ancestors use the strict write mask.
@@ -1282,50 +1282,14 @@ FunctionEnd
   !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
   !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}" Ace11)
   !insertmacro CCS_CLOSE_HANDLE $R1
-  ; Remainder after the drive prefix, walked component by component. The
-  ; loop guard is a bounded component counter compared with kernel IntCmp;
-  ; remaining-path emptiness is tested with StrCmp. Loop state lives in
-  ; named vars saved around each validation macro expansion.
-  ; Remainder after the drive prefix, walked one character at a time.
-  ; Every StrCpy maxlen/offset operand below is a literal, as makensis
-  ; requires. $CCSChainRest holds the not-yet-consumed remainder and
-  ; $CCSChainPrefix the validated prefix built so far.
-  ; Remainder after the drive prefix: drop the first three chars by
-  ; consuming a scratch copy one literal-offset char at a time.
+  ; Remainder after the drive prefix, walked one char at a time with only
+  ; two-operand copies (this makensis rejects offset operands elsewhere).
   StrCpy $CCSChainRest $CCSChainPath
-  ; Drop the first three chars (drive prefix) by reversing twice and
-  ; consuming the reversed tail three chars at a time.
-  StrCpy $R0 ""
   StrCpy $R1 $CCSChainRest
-  .CCSChainRev1:
-    StrCpy $R2 $R1 -1
-    StrCmp $R2 "" .CCSChainRev1Done
-    StrCpy $R0 "$R0$R2"
-    StrCpy $R1 $R1 -1
-    Goto .CCSChainRev1
-  .CCSChainRev1Done:
-    StrCpy $CCSChainRest $R0
-    StrCpy $R0 ""
-    StrCpy $R1 $CCSChainRest
-  .CCSChainDrop3:
-    StrCmp $R1 "" .CCSChainDrop3Done
-    StrCpy $R4 $R1 -1
-    StrCmp $R4 "" .CCSChainDrop3Done
-    StrCpy $R0 "$R0$R4"
-    StrCpy $R1 $R1 -1
-    Goto .CCSChainDrop3
-  .CCSChainDrop3Done:
-    StrCpy $CCSChainRest $R0
-    StrCpy $R0 ""
-    StrCpy $R1 $CCSChainRest
-  .CCSChainRev2:
-    StrCpy $R2 $R1 -1
-    StrCmp $R2 "" .CCSChainRev2Done
-    StrCpy $R0 "$R0$R2"
-    StrCpy $R1 $R1 -1
-    Goto .CCSChainRev2
-  .CCSChainRev2Done:
-    StrCpy $CCSChainRest $R0
+  StrCpy $R1 $R1 "" 1
+  StrCpy $R1 $R1 "" 1
+  StrCpy $R1 $R1 "" 1
+  StrCpy $CCSChainRest $R1
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
     StrCpy $CCSChainSavePrefix $CCSChainPrefix
@@ -1336,13 +1300,13 @@ FunctionEnd
     StrCmp $CCSChainChar "\\" .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
     StrCpy $R1 $CCSChainRest
-    StrCpy $R1 $R1 -1
+    StrCpy $R1 $R1 "" 1
     StrCpy $CCSChainRest $R1
     Goto .CCSChainFind
   .CCSChainFound:
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
     StrCpy $R1 $CCSChainRest
-    StrCpy $R1 $R1 -1
+    StrCpy $R1 $R1 "" 1
     StrCpy $CCSChainRest $R1
     Goto .CCSChainValidate
   .CCSChainLast:
