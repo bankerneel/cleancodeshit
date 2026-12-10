@@ -1285,13 +1285,29 @@ FunctionEnd
     Goto .CCSChainFind
   .CCSChainDone:
   .CCSChainFound:
-    StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest" $CCSChainSaveIndex
-    IntOp $CCSChainSaveIndex $CCSChainSaveIndex - 1
-    StrCpy $R0 $CCSChainRest 0 $CCSChainSaveIndex
-    StrLen $R0 $R0
-    IntOp $R0 $R0 + 1
-    StrCpy $CCSChainRest $CCSChainSaveRest 0 $R0
-    Goto .CCSChainValidate
+    ; Append the component (characters before the separator at the saved
+    ; index) one char at a time; StrCpy maxlen must be a literal.
+    StrCpy $R2 $CCSChainSaveIndex
+    StrCpy $R3 "0"
+  .CCSChainCopyComp:
+    IntCmp $R3 $R2 .CCSChainCompDone
+    StrCpy $R4 $CCSChainSaveRest 1 $R3
+    StrCpy $CCSChainPrefix "$CCSChainPrefix$R4"
+    IntOp $R3 $R3 + 1
+    Goto .CCSChainCopyComp
+  .CCSChainCompDone:
+    ; Remainder after the separator is the saved rest offset by component
+    ; length plus one; copy it char by char into a scratch var.
+    StrCpy $R2 $CCSChainSaveIndex
+    IntOp $R2 $R2 + 1
+    StrCpy $CCSChainRest ""
+    StrLen $R3 $CCSChainSaveRest
+  .CCSChainCopyRest:
+    IntCmp $R2 $R3 .CCSChainValidate
+    StrCpy $R4 $CCSChainSaveRest 1 $R2
+    StrCpy $CCSChainRest "$CCSChainRest$R4"
+    IntOp $R2 $R2 + 1
+    Goto .CCSChainCopyRest
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
     StrCpy $CCSChainRest ""
