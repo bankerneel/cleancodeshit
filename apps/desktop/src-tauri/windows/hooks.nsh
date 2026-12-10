@@ -1291,7 +1291,7 @@ FunctionEnd
     StrCmp $R2 "" .CCSChainRev1Done
     StrCpy $R0 "$R0$R2"
     StrCpy $R4 $R1
-    StrCpy $R4 $R4 "" 1
+    StrCpy $R4 $R4 -1
     StrCpy $R1 $R4
     Goto .CCSChainRev1
   .CCSChainRev1Done:
@@ -1305,7 +1305,7 @@ FunctionEnd
     StrCmp $R4 "" .CCSChainDrop3Done
     StrCpy $R0 "$R0$R4"
     StrCpy $R5 $R1
-    StrCpy $R5 $R5 "" 1
+    StrCpy $R5 $R5 -1
     StrCpy $R1 $R5
     Goto .CCSChainDrop3
   .CCSChainDrop3Done:
@@ -1317,7 +1317,7 @@ FunctionEnd
     StrCmp $R2 "" .CCSChainRev2Done
     StrCpy $R0 "$R0$R2"
     StrCpy $R4 $R1
-    StrCpy $R4 $R4 "" 1
+    StrCpy $R4 $R4 -1
     StrCpy $R1 $R4
     Goto .CCSChainRev2
   .CCSChainRev2Done:
@@ -1332,13 +1332,13 @@ FunctionEnd
     StrCmp $CCSChainChar "\\" .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
     StrCpy $R1 $CCSChainRest
-    StrCpy $R1 $R1 "" 1
+    StrCpy $R1 $R1 -1
     StrCpy $CCSChainRest $R1
     Goto .CCSChainFind
   .CCSChainFound:
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
     StrCpy $R1 $CCSChainRest
-    StrCpy $R1 $R1 "" 1
+    StrCpy $R1 $R1 -1
     StrCpy $CCSChainRest $R1
     Goto .CCSChainValidate
   .CCSChainLast:
