@@ -1282,14 +1282,20 @@ FunctionEnd
   !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
   !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}" Ace11)
   !insertmacro CCS_CLOSE_HANDLE $R1
-  ; Remainder after the drive prefix, walked one char at a time with only
-  ; two-operand copies (this makensis rejects offset operands elsewhere).
-  StrCpy $CCSChainRest $CCSChainPath
-  StrCpy $R1 $CCSChainRest
-  StrCpy $R1 $R1 "" 1
-  StrCpy $R1 $R1 "" 1
-  StrCpy $R1 $R1 "" 1
-  StrCpy $CCSChainRest $R1
+  ; Remainder after the drive prefix. Character access goes through the
+  ; System plugin (lstrlenW / lstrcpynW), whose operands makensis accepts
+  ; as variables; StrCpy offset operands are rejected in this macro.
+  StrLen $R1 $CCSChainPath
+  IntOp $R1 $R1 - 3
+  System::Alloc 4096
+  Pop $R0
+  System::Call "kernel32::lstrcpyW(p R0, w CCSChainPath) i .r2"
+  System::Call "kernel32::lstrcpynW(p R0, p R0, i 4) i .r2"
+  System::Call "*$R0(&w1024 .r3)"
+  StrCpy $CCSChainRest $3
+  System::Free $R0
+  System::Alloc 4096
+  Pop $R0
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
     StrCpy $CCSChainSavePrefix $CCSChainPrefix
@@ -1300,13 +1306,19 @@ FunctionEnd
     StrCmp $CCSChainChar "\\" .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
     StrCpy $R1 $CCSChainRest
-    StrCpy $R1 $R1 "" 1
+    System::Call "kernel32::lstrcpyW(p R0, w R1) i .r2"
+    System::Call "kernel32::lstrcpynW(p R0, p R0, i 4) i .r2"
+    System::Call "*$R0(&w1024 .r3)"
+    StrCpy $R1 $3
     StrCpy $CCSChainRest $R1
     Goto .CCSChainFind
   .CCSChainFound:
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
     StrCpy $R1 $CCSChainRest
-    StrCpy $R1 $R1 "" 1
+    System::Call "kernel32::lstrcpyW(p R0, w R1) i .r2"
+    System::Call "kernel32::lstrcpynW(p R0, p R0, i 4) i .r2"
+    System::Call "*$R0(&w1024 .r3)"
+    StrCpy $R1 $3
     StrCpy $CCSChainRest $R1
     Goto .CCSChainValidate
   .CCSChainLast:
@@ -1318,6 +1330,7 @@ FunctionEnd
     !insertmacro CCS_CLOSE_HANDLE $R1
     Goto .CCSChainLoop
   .CCSChainFinished:
+  System::Free $R0
   StrCpy $CCSChainPrefix "$CCSChainSavePrefix"
   StrCpy $CCSChainRest $CCSChainSaveRest
 !macroend
