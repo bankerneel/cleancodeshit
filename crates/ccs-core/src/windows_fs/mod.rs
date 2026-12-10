@@ -229,10 +229,13 @@ pub fn volume_space() -> Result<crate::volume::VolumeSpace> {
 /// [`WindowsHome::pin`] applies to a profile: a drive-letter path whose
 /// volume root passes `sys::volume_root`. That test requires a fixed or
 /// removable drive whose root handle names the volume GUID root itself,
-/// so a substituted drive (whose root handle names the folder it stands
-/// in for), a mapped network drive, and a UNC path (which has no drive
-/// letter) all fail. An extended-length prefix (`\\?\` or `\\.\`), as
-/// canonical paths carry, is stripped before the letter is read.
+/// so a mapped network drive and a UNC path (which has no drive letter)
+/// fail. A substituted drive is refused explicitly first, by its
+/// `QueryDosDevice` target (`sys::drive_is_substituted`): a substitution
+/// pointing at a volume root would otherwise pass the handle test by
+/// naming the volume itself. An extended-length prefix (`\\?\` or
+/// `\\.\`), as canonical paths carry, is stripped before the letter is
+/// read.
 pub(crate) fn on_local_volume(path: &Path) -> bool {
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
     let rest = if units.len() >= 4
@@ -254,7 +257,9 @@ pub(crate) fn on_local_volume(path: &Path) -> bool {
     let Ok(letter) = u8::try_from(*drive) else {
         return false;
     };
-    letter.is_ascii_alphabetic() && sys::volume_root(letter).is_ok()
+    letter.is_ascii_alphabetic()
+        && !sys::drive_is_substituted(letter)
+        && sys::volume_root(letter).is_ok()
 }
 
 pub struct WindowsHome {

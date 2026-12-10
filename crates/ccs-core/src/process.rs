@@ -15,8 +15,9 @@
 //! - The executable must pass [`trust`] immediately before it is spawned: no
 //!   other account can write to it or to the folder holding it, remove or
 //!   re-permission the folders above that one, and it carries no setuid,
-//!   setgid or file-capability privilege. On Windows it is then held open
-//!   with read-only sharing until the tool exits.
+//!   setgid or file-capability privilege. On Windows it is pinned first
+//!   (read-only sharing) and its verdict is read from that handle, then
+//!   held until the tool exits.
 //! - On Linux the child sets `PR_SET_NO_NEW_PRIVS` before `exec`, so nothing it
 //!   starts can gain privilege either.
 //! - The tool runs in its own process group (Unix) or a Job Object (Windows)
@@ -161,12 +162,13 @@ pub(crate) fn run(
 ) -> Result<ProcessExit, ProcessError> {
     ensure_standard_user()?;
     validate_spec(spec)?;
-    trust::check_executable(&spec.executable).map_err(ProcessError::UntrustedExecutable)?;
-    // Hold the program file open read-only (read-only sharing on Windows)
-    // until the tool exits, so it cannot be opened for writing or replaced
-    // under the launch. A file already open for writing refuses here.
+    // Pin first, then check: the program file is held open read-only
+    // (read-only sharing on Windows) before its verdict is read from the
+    // handle, and held until the tool exits, so it cannot be opened for
+    // writing or replaced under the launch. A file already open for
+    // writing refuses at the pin.
     let _program_pin =
-        trust::pin_file(&spec.executable).map_err(ProcessError::UntrustedExecutable)?;
+        pin_program_file(&spec.executable).map_err(ProcessError::UntrustedExecutable)?;
     let workdir = PrivateDir::create(&spec.scratch).map_err(ProcessError::Spawn)?;
 
     #[cfg(windows)]
@@ -175,6 +177,24 @@ pub(crate) fn run(
     let result = unix::run(spec, workdir.path(), cancel);
     drop(workdir);
     result
+}
+
+/// Pins the program file and checks it. On Windows the pin comes first
+/// and the file verdict is read from the pinned handle; on Unix there is
+/// no sharing mode to pin with (see `trust::pin_file`), so the path check
+/// runs and the read handle is held for the length of the run.
+fn pin_program_file(path: &Path) -> Result<std::fs::File, String> {
+    #[cfg(windows)]
+    {
+        let file = trust::pin_file(path)?;
+        trust::check_executable_pinned(path, &file)?;
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        trust::check_executable(path)?;
+        trust::pin_file(path)
+    }
 }
 
 fn validate_spec(spec: &ProcessSpec) -> Result<(), ProcessError> {

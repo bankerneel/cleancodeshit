@@ -335,6 +335,28 @@ pub(super) fn volume_root(letter: u8) -> Result<OwnedHandle> {
     Ok(handle)
 }
 
+/// Whether the drive `letter` is a substituted drive: `QueryDosDevice`
+/// reports a `\??\` target path for one (the path it stands in for),
+/// including a substitution that points at a volume root, where the
+/// handle test in [`volume_root`] alone would see the volume itself and
+/// pass. A genuine local drive reports a `\Device\...` target instead.
+/// A query that fails reports false here so [`volume_root`] remains the
+/// check that refuses a drive with no volume behind it.
+pub(super) fn drive_is_substituted(letter: u8) -> bool {
+    let name = wide_nul(OsStr::new(&format!("{}:", char::from(letter))));
+    let mut buffer = [0u16; 1024];
+    // SAFETY: `name` is NUL terminated and `buffer` is writable for the
+    // length passed. The returned length counts the terminating nulls of
+    // the multi-string.
+    let length =
+        unsafe { QueryDosDeviceW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    length >= 4
+        && buffer[0] == b'\\' as u16
+        && buffer[1] == b'?' as u16
+        && buffer[2] == b'?' as u16
+        && buffer[3] == b'\\' as u16
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Open {
     Directory,

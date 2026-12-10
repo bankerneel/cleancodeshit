@@ -56,10 +56,11 @@
 //!   folder it sits on. The scratch base uses the same split in
 //!   `check_ancestor_chain`: the deepest existing folder keeps the full
 //!   rule, folders above it count removal rights only. A program,
-//!   interpreter, script or shim target must also sit on a genuine local
-//!   volume, by the same volume test that pins a home: a substituted
-//!   drive, a mapped network drive or a UNC path is refused, and such a
-//!   folder is dropped from the child `PATH`.
+//!   interpreter or script must also sit on a genuine local volume, by the
+//!   same volume test that pins a home, with substituted drives refused
+//!   explicitly by their device target even at a volume root: a mapped
+//!   network drive or a UNC path is refused too, and such a folder is
+//!   dropped from the child `PATH`.
 //!
 //! # Accepted residue
 //!
@@ -68,14 +69,17 @@
 //!   that are not in those files, so a group that looks private can have
 //!   another member. A terminal run is exposed to the same group.
 //!
-//! After the checks pass, the program file and, where a launch has one,
-//! its interpreter, script or shim target are held open read-only (on
-//! Windows with read-only sharing) until the tool exits, so they cannot be
-//! opened for writing or replaced under the launch; a file already open
-//! for writing refuses the launch. Folder handles are not pinned that
-//! way. The callers also keep a file-identity comparison and call this
-//! again immediately before each spawn; the remaining window for folders
-//! is documented in the design notes.
+//! For every file a launch relies on (the program file, an interpreter,
+//! a script, the shim file itself), the pin comes first on Windows: the
+//! file is opened by path with read-only sharing, its owner and access
+//! verdict is read from that handle (`GetSecurityInfo` by handle) together
+//! with the reparse check on the handle, any shim text is parsed from the
+//! same handle, and the handles stay open until the tool exits before the
+//! launch proceeds by the same path. No path-based check of such a file
+//! runs after it is pinned. Folder handles are not pinned that way. The
+//! callers also keep a file-identity comparison and call this again
+//! immediately before each spawn; the remaining window for folders is
+//! documented in the design notes.
 
 use std::path::Path;
 
@@ -168,4 +172,21 @@ pub(crate) fn check_executable(path: &Path) -> Result<(), String> {
 /// runs, and a file already open for writing refuses the launch.
 pub(crate) fn pin_file(path: &Path) -> Result<std::fs::File, String> {
     imp::pin_file(path)
+}
+
+/// The owner and access check for one pinned file, read from its handle
+/// (Windows): the verdict describes the pinned object, not whatever the
+/// path names by the time a path-based lookup would run.
+#[cfg(windows)]
+pub(crate) fn check_pinned_file(file: &std::fs::File, what: &str) -> Result<(), String> {
+    imp::check_pinned_file(file, what)
+}
+
+/// [`check_executable`] for a program file already pinned by handle
+/// (Windows): pin first, then this check, then launch by the same path
+/// while holding the handle. The folders above the file are still judged
+/// by path; only the file's own verdict comes from the handle.
+#[cfg(windows)]
+pub(crate) fn check_executable_pinned(path: &Path, file: &std::fs::File) -> Result<(), String> {
+    imp::check_executable_pinned(path, file)
 }

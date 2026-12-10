@@ -422,7 +422,7 @@ mod windows_policy {
 
     use crate::process::tests::temp_dir;
 
-    use super::super::{check_directory, check_executable};
+    use super::super::{check_directory, check_executable, check_executable_pinned};
 
     fn grant(path: &Path, sid: &str, rights: &str, inherit: &str) {
         let status = Command::new("icacls")
@@ -549,6 +549,10 @@ mod windows_policy {
         assert!(reason.contains("the folder can be changed by"), "{reason}");
     }
 
+    /// Serializes the substituted-drive fixtures: drive letters are
+    /// session-wide, so two parallel tests must not claim letters at once.
+    static SUBST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A substituted drive letter removed again on drop.
     struct SubstDrive(char);
 
@@ -582,6 +586,7 @@ mod windows_policy {
 
     #[test]
     fn a_program_on_a_substituted_drive_is_refused() {
+        let _subst_guard = SUBST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let root = temp_dir();
         let bin = root.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -614,6 +619,54 @@ mod windows_policy {
         assert!(reason.contains("network or substituted drive"), "{reason}");
         drop(drive);
         assert!(!Path::new(&format!("{letter}:\\")).exists());
+    }
+
+    #[test]
+    fn a_substituted_alias_to_a_volume_root_is_refused() {
+        let _subst_guard = SUBST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        // Even a substitution pointing at a volume root itself is refused:
+        // the volume-root handle test alone would see that volume and
+        // pass, so the drive letter's device target is checked explicitly.
+        if !Path::new(r"C:\Windows\System32\icacls.exe").is_file() {
+            return;
+        }
+        let Some(drive) = SubstDrive::create(Path::new(r"C:\")) else {
+            return;
+        };
+        let letter = drive.0;
+        let aliased_exe = PathBuf::from(format!(r"{letter}:\Windows\System32\icacls.exe"));
+        let reason = check_executable(&aliased_exe).unwrap_err();
+        assert!(reason.contains("network or substituted drive"), "{reason}");
+        let aliased_dir = PathBuf::from(format!(r"{letter}:\Windows"));
+        let reason = check_directory(&aliased_dir).unwrap_err();
+        assert!(reason.contains("network or substituted drive"), "{reason}");
+        drop(drive);
+        assert!(!Path::new(&format!("{letter}:\\")).exists());
+    }
+
+    #[test]
+    fn the_pinned_handle_verdict_describes_the_pinned_file_not_the_path() {
+        // Pin a trusted file by handle (a plain open here, so the fixture
+        // can still rename it), then replace what the path names with an
+        // untrusted file. The path check now refuses, while the pinned
+        // check on the held handle still passes: its verdict came from
+        // the handle, not from a fresh lookup by path.
+        let dir = temp_dir();
+        let exe = dir.path().join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        check_executable(&exe).unwrap();
+        let pinned = fs::File::open(&exe).unwrap();
+
+        let aside = dir.path().join("tool-old.exe");
+        fs::rename(&exe, &aside).unwrap();
+        let fresh = dir.path().join("tool-new.exe");
+        fs::write(&fresh, b"MZ").unwrap();
+        grant(&fresh, USERS, "(M)", "");
+        fs::rename(&fresh, &exe).unwrap();
+
+        assert!(check_executable(&exe).is_err());
+        check_executable_pinned(&exe, &pinned).unwrap();
+        drop(pinned);
     }
 }
 

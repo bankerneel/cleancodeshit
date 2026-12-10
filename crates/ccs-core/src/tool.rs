@@ -52,11 +52,12 @@
 //!   next to it, or the first match on the filtered `PATH`) is run directly
 //!   with the shim's script, and `NODE_PATH` is never passed to a child.
 //!   Any other `.cmd` or `.bat` tool is refused as a script wrapper this
-//!   version cannot check, and a Scoop shim (a native executable with a
-//!   sibling `.shim` file) is supported only when that file parses strictly
-//!   to one checked target program with no arguments. The program file,
-//!   interpreter, script and any shim target are held open read-only for
-//!   the run on Windows. On Unix a `#!` interpreter is resolved by the same
+//!   version cannot check, and any program or `node.exe` with a sibling
+//!   `.shim` file is refused as a Scoop shim, which this version does not
+//!   support for these tools. The shim file, program file, interpreter
+//!   and script are pinned first and held open read-only for the run on
+//!   Windows, with their verdicts read from the pinned handles. On Unix a
+//!   `#!` interpreter is resolved by the same
 //!   first-match rule and followed to the interpreter that will really
 //!   execute, which gets the setuid, setgid and capability checks.
 //! - **No new privileges.** On Linux the child sets `PR_SET_NO_NEW_PRIVS`
@@ -366,12 +367,16 @@ pub(crate) struct ResolvedBinary {
 /// verified `node` executable run directly with the shim's script as its
 /// first argument, so no `cmd.exe` shim runs and nothing it would set
 /// (`NODE_PATH`, a trimmed `PATHEXT`) enters the child environment. The
-/// interpreter and script (and, for a Scoop shim, its target file) are
-/// also held open read-only for the length of the run; the program file
-/// itself is held by `process::run`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// shim file, interpreter and script are pinned by handle during the
+/// check (pin first, then the handle verdict) and those handles are held
+/// here for the length of the run; the program file itself is held by
+/// `process::run`.
+#[derive(Debug, Default)]
 struct LaunchPlan {
-    pins: Vec<PathBuf>,
+    // Held, never read: keeping the handles open for the length of the
+    // run is the whole purpose, and they close when the plan drops.
+    #[allow(dead_code)]
+    pins: Vec<fs::File>,
     node: Option<(PathBuf, PathBuf)>,
 }
 
@@ -397,13 +402,6 @@ impl LaunchPlan {
             }
             None => (binary.path.clone(), args),
         }
-    }
-
-    /// Holds every pinned file open for the length of a launch. On Windows
-    /// each hold carries read-only sharing, so a file already open for
-    /// writing refuses the launch here.
-    fn hold_pins(&self) -> Result<Vec<fs::File>, String> {
-        self.pins.iter().map(|path| trust::pin_file(path)).collect()
     }
 }
 
@@ -582,9 +580,8 @@ fn discover_npm_cache(
     let Ok(plan) = check_interpreter(ToolAction::NpmCacheClean, binary, env, search) else {
         return Ok(None);
     };
-    let Ok(_pins) = plan.hold_pins() else {
-        return Ok(None);
-    };
+    // `plan` holds the pinned shim, node and script handles until this
+    // discovery launch exits.
     let (executable, args) = plan.executable_and_args(binary, args.to_vec());
     let spec = ProcessSpec {
         executable,
@@ -708,7 +705,8 @@ fn discover_pnpm_store(
     }
     let plan = check_interpreter(ToolAction::PnpmStorePrune, binary, env, search)
         .map_err(TargetError::Unavailable)?;
-    let _pins = plan.hold_pins().map_err(TargetError::Unavailable)?;
+    // `plan` holds the pinned shim, node and script handles until this
+    // discovery launch exits.
     let (executable, args) = plan.executable_and_args(binary, args);
     let spec = ProcessSpec {
         executable,
@@ -1439,26 +1437,27 @@ struct ShimLaunch {
 #[cfg(windows)]
 const MAX_SHIM_BYTES: usize = 16 * 1024;
 
-/// Parses the exact `.cmd` templates the real generators write for a
-/// no-argument `node` shebang: npm's `cmd-shim` in its current form, in
-/// the 4.1.0 form and in the 2.0.0 form, and pnpm's `@pnpm/cmd-shim`
-/// (published as `@zkochan/cmd-shim`), each with and without a configured
-/// `NODE_PATH` where the generator supports one. Anything else is refused
+/// Parses only the exact `.cmd` templates current npm and pnpm generate
+/// for a no-argument `node` shebang: npm's `cmd-shim` in its current form
+/// and pnpm's `@pnpm/cmd-shim` (published as `@zkochan/cmd-shim`), each
+/// with and without a configured `NODE_PATH` where the generator supports
+/// one. Older generator forms are refused, as is any variant that uses
+/// `%dp0%` without the template defining it. Anything else is refused
 /// as "unrecognised command shim".
 ///
 /// The comparison is line by line against the templates below, after
-/// normalising only line endings. The quoted target script argument
-/// (`{SCRIPT}`) and a configured `NODE_PATH` value (`{NODE_PATH}`) are the
-/// parts that differ between installations: every `{SCRIPT}` capture in
-/// one shim must be byte-equal, and every `{NODE_PATH}` capture must be
-/// byte-equal, or the shim is refused. Any extra, missing, reordered or
-/// edited line is refused, so the text of the file cannot hide a second
-/// program, an unconditional launch or a different `node`: the stock
-/// control flow (`IF EXIST` the sibling `node.exe`, else `node` from
-/// `PATH`) is the only flow an accepted shim can have. The committed
-/// fixtures under `tests/fixtures/cmd-shim/` are the generated outputs
-/// these templates were ported from, and a unit test holds the parser to
-/// them.
+/// normalising only line endings, and the whole text must match except
+/// the target script path: every `{SCRIPT}` capture in one shim must be
+/// byte-equal and must start with the one prefix the template itself
+/// defines, and every `{NODE_PATH}` capture must be byte-equal, or the
+/// shim is refused. Any extra, missing, reordered or edited line is
+/// refused, so the text of the file cannot hide a second program, an
+/// unconditional launch or a different `node`: the stock control flow
+/// (`IF EXIST` the sibling `node.exe`, else `node` from `PATH`) is the
+/// only flow an accepted shim can have. The committed fixtures under
+/// `tests/fixtures/cmd-shim/` are generated outputs of the current and
+/// older generators; a unit test holds the parser to the current ones
+/// and expects the older ones refused.
 #[cfg(any(windows, test))]
 fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
     const SCRIPT: &str = "{SCRIPT}";
@@ -1505,59 +1504,6 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         "",
         "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\"  {SCRIPT} %*",
     ];
-    // npm cmd-shim 4.1.0 form: `PATHEXT` trimmed inside the `ELSE`
-    // branch and a plain launch line.
-    const NPM_4_1_0: &[&str] = &[
-        "@ECHO off",
-        "GOTO start",
-        ":find_dp0",
-        "SET dp0=%~dp0",
-        "EXIT /b",
-        ":start",
-        "SETLOCAL",
-        "CALL :find_dp0",
-        "",
-        "IF EXIST \"%dp0%\\node.exe\" (",
-        "  SET \"_prog=%dp0%\\node.exe\"",
-        ") ELSE (",
-        "  SET \"_prog=node\"",
-        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
-        ")",
-        "",
-        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  {SCRIPT} %*",
-    ];
-    const NPM_4_1_0_NODE_PATH: &[&str] = &[
-        "@ECHO off",
-        "GOTO start",
-        ":find_dp0",
-        "SET dp0=%~dp0",
-        "EXIT /b",
-        ":start",
-        "SETLOCAL",
-        "CALL :find_dp0",
-        "@SET NODE_PATH={NODE_PATH}",
-        "",
-        "IF EXIST \"%dp0%\\node.exe\" (",
-        "  SET \"_prog=%dp0%\\node.exe\"",
-        ") ELSE (",
-        "  SET \"_prog=node\"",
-        "  SET PATHEXT=%PATHEXT:;.JS;=;%",
-        ")",
-        "",
-        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  {SCRIPT} %*",
-    ];
-    // npm cmd-shim 2.0.0 form: the sibling is launched directly in the
-    // `IF EXIST` branch and bare `node` in the `ELSE` branch, with no
-    // trailing newline after the last line in the generated file.
-    const NPM_2_0_0: &[&str] = &[
-        "@IF EXIST \"%~dp0\\node.exe\" (",
-        "  \"%~dp0\\node.exe\"  {SCRIPT} %*",
-        ") ELSE (",
-        "  @SETLOCAL",
-        "  @SET PATHEXT=%PATHEXT:;.JS;=;%",
-        "  node  {SCRIPT} %*",
-        ")",
-    ];
     // @pnpm/cmd-shim form without a configured NODE_PATH: both branches
     // launch the same target directly.
     const PNPM_PLAIN: &[&str] = &[
@@ -1586,14 +1532,17 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         "  node  {SCRIPT} %*",
         ")",
     ];
-    const TEMPLATES: &[&[&str]] = &[
-        NPM_CURRENT,
-        NPM_CURRENT_NODE_PATH,
-        NPM_4_1_0,
-        NPM_4_1_0_NODE_PATH,
-        NPM_2_0_0,
-        PNPM_PLAIN,
-        PNPM_NODE_PATH,
+    // Only the exact templates current npm and pnpm generate, each with
+    // the script prefix its own text defines: npm's current form sets
+    // `dp0` to `%~dp0` and then uses `%dp0%\`; pnpm's uses the `%~dp0\`
+    // builtin `cmd.exe` supplies for every script. Older generator forms
+    // are refused as unrecognised, including any variant that uses
+    // `%dp0%` without defining it.
+    const TEMPLATES: &[(&[&str], &str)] = &[
+        (NPM_CURRENT, "%dp0%\\"),
+        (NPM_CURRENT_NODE_PATH, "%dp0%\\"),
+        (PNPM_PLAIN, "%~dp0\\"),
+        (PNPM_NODE_PATH, "%~dp0\\"),
     ];
 
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1603,11 +1552,11 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         lines.pop();
     }
 
-    // The rest of the script argument after its `%dp0%\` or `%~dp0\`
-    // prefix, or `None` when the value is not such a quoted argument or
-    // carries a command separator. The remainder must be relative as
-    // cmd.exe expands it after the shim folder: it may not start with a
-    // separator, be empty, contain a colon (a drive letter or an
+    // The rest of the script argument after the one prefix this template
+    // itself defines (`prefix`), or `None` when the value is not such a
+    // quoted argument or carries a command separator. The remainder must
+    // be relative as it expands after the shim folder: it may not start
+    // with a separator, be empty, contain a colon (a drive letter or an
     // alternate stream) or a UNC prefix, or contain an empty or `.`
     // component. A run of leading `..` components is allowed (the stock
     // fixtures' `..\node_modules\...` form); a `..` after any other
@@ -1615,12 +1564,10 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
     // `check_shim_interpreter` refuses a leading run that escapes the
     // package root. Returning the remainder as written matters: joining
     // it with `Path::join` would read a leading separator as
-    // drive-rooted, which is not the file cmd.exe runs.
-    fn script_rest(value: &str) -> Option<&str> {
+    // drive-rooted, which is not the file the template names.
+    fn script_rest<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
         let inner = value.strip_prefix('"')?.strip_suffix('"')?;
-        let rest = inner
-            .strip_prefix("%dp0%\\")
-            .or_else(|| inner.strip_prefix("%~dp0\\"))?;
+        let rest = inner.strip_prefix(prefix)?;
         if rest.is_empty()
             || rest.starts_with(['\\', '/'])
             || rest.contains(['"', '&', '|', '<', '>', '^', '%', '!', ':'])
@@ -1649,7 +1596,7 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
             && !value.contains(['"', '&', '|', '<', '>', '^', '!'])
     };
 
-    for template in TEMPLATES {
+    for (template, script_prefix) in TEMPLATES {
         if template.len() != lines.len() {
             continue;
         }
@@ -1682,7 +1629,7 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
                 break;
             };
             if is_script {
-                let Some(rest) = script_rest(value) else {
+                let Some(rest) = script_rest(value, script_prefix) else {
                     matched = false;
                     break;
                 };
@@ -1769,127 +1716,16 @@ fn append_under_shim_dir(shim_dir: &Path, remainder: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Parses a Scoop `.shim` file strictly: plain UTF-8 text, one
-/// `path = "..."` line naming an absolute drive path, and no other entry.
-/// An `args` line (which would add unchecked arguments to the launch) and
-/// every other key are refused, as are a duplicate or missing `path`, an
-/// unquoted or empty value, and trailing text after the closing quote.
-#[cfg(any(windows, test))]
-fn parse_scoop_shim(bytes: &[u8]) -> Result<PathBuf, &'static str> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "is not plain text")?;
-    let mut target: Option<&str> = None;
-    for raw in text.split('\n') {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            return Err("has a line this version cannot check");
-        };
-        let key = key.trim();
-        let value = value.trim();
-        if key == "args" {
-            return Err("carries shim arguments this version does not run");
-        }
-        if key != "path" {
-            return Err("has an entry this version cannot check");
-        }
-        if target.is_some() {
-            return Err("names the program more than once");
-        }
-        let Some(inner) = value
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .filter(|inner| !inner.is_empty() && !inner.contains('"'))
-        else {
-            return Err("program path is not one quoted path");
-        };
-        let bytes = inner.as_bytes();
-        if bytes.len() < 3
-            || !bytes[0].is_ascii_alphabetic()
-            || bytes[1] != b':'
-            || (bytes[2] != b'\\' && bytes[2] != b'/')
-        {
-            return Err("program path is not an absolute drive path");
-        }
-        target = Some(inner);
-    }
-    target.map(PathBuf::from).ok_or("names no program")
-}
-
-/// Checks a Scoop shim: a native `.exe` beside a `.shim` file naming the
-/// program it really runs. With no sibling `.shim` file the executable is
-/// a program in its own right and the plan is plain. With one, the file
-/// must parse strictly (see [`parse_scoop_shim`]) and the named program
-/// must pass the full executable trust check; it is held open with the
-/// shim file for the length of the run. A target that is itself a shim
-/// (a `.shim` file beside it) or a script wrapper is refused rather than
-/// followed.
+/// The refusal for a program installed through a Scoop shim: a sibling
+/// file with the same name and a `.shim` extension marks the executable
+/// as a Scoop shim launcher, whose real target and arguments this version
+/// does not check. Scoop installs of the supported tools are therefore
+/// not supported in this version, for the tool itself and for a `node.exe`
+/// chosen for npm or pnpm alike.
 #[cfg(windows)]
-fn check_scoop_shim(binary: &ResolvedBinary) -> Result<LaunchPlan, String> {
-    use std::io::Read;
-
-    let name = binary.path.file_name().map_or_else(
-        || "the tool".to_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let shim_path = binary.path.with_extension("shim");
-    if !shim_path.is_file() {
-        return Ok(LaunchPlan::plain());
-    }
-    let shim_name = shim_path.file_name().map_or_else(
-        || "the shim file".to_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let mut bytes = Vec::new();
-    let read = fs::File::open(&shim_path)
-        .and_then(|file| file.take(MAX_SHIM_BYTES as u64 + 1).read_to_end(&mut bytes));
-    if read.is_err() {
-        return Err(format!(
-            "{name} was refused: its Scoop shim file ({shim_name}) cannot be read to check what it starts"
-        ));
-    }
-    if bytes.len() > MAX_SHIM_BYTES {
-        return Err(format!(
-            "{name} was refused: its Scoop shim file ({shim_name}) is too large to check"
-        ));
-    }
-    let target = parse_scoop_shim(&bytes)
-        .map_err(|why| format!("{name} was refused: its Scoop shim file ({shim_name}) {why}"))?;
-    let target_name = target.file_name().map_or_else(
-        || "the program".to_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let refused = |reason: String| {
-        format!("the program {target_name} that {name} starts was refused: {reason}")
-    };
-    if !target.is_file() {
-        return Err(refused("it does not exist".to_owned()));
-    }
-    let native = target
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|ext| ext == "exe" || ext == "com");
-    if !native {
-        return Err(refused(
-            "it is not a native executable this version can check".to_owned(),
-        ));
-    }
-    if target.with_extension("shim").is_file() {
-        return Err(refused(
-            "it is itself a shim, which this version cannot check".to_owned(),
-        ));
-    }
-    if let (Ok(target_canonical), Ok(binary_canonical)) =
-        (fs::canonicalize(&target), fs::canonicalize(&binary.path))
-        && target_canonical == binary_canonical
-    {
-        return Err(refused("it is the shim program itself".to_owned()));
-    }
-    trust::check_executable(&target).map_err(refused)?;
-    Ok(LaunchPlan {
-        pins: vec![shim_path, target],
-        node: None,
+fn scoop_refusal(path: &Path, tool: &str) -> Option<String> {
+    path.with_extension("shim").is_file().then(|| {
+        format!("{tool} is installed through a Scoop shim, which this version cannot check")
     })
 }
 
@@ -1934,9 +1770,18 @@ fn check_shim_interpreter(
         || "the tool".to_owned(),
         |n| n.to_string_lossy().into_owned(),
     );
+    // Pin first, then check: the shim file is opened with read-only
+    // sharing, its verdict is read from that handle, and its text is
+    // parsed from the same handle. The handle stays in the launch plan
+    // until the tool exits.
+    let shim_pin =
+        trust::pin_file(&binary.path).map_err(|reason| format!("{name} was refused: {reason}"))?;
+    trust::check_pinned_file(&shim_pin, "program file")
+        .map_err(|reason| format!("{name} was refused: {reason}"))?;
     let mut head = Vec::new();
-    let read = fs::File::open(&binary.path)
-        .and_then(|file| file.take(MAX_SHIM_BYTES as u64 + 1).read_to_end(&mut head));
+    let read = (&shim_pin)
+        .take(MAX_SHIM_BYTES as u64 + 1)
+        .read_to_end(&mut head);
     if read.is_err() {
         return Err(format!("{name} cannot be read to check what it starts"));
     }
@@ -1975,19 +1820,25 @@ fn check_shim_interpreter(
     let refused = |reason: String| {
         format!("the script {script_name} that {name} starts was refused: {reason}")
     };
-    // `check_executable` judges the script, the folder holding it, and
-    // every folder above that one, so no second walk is needed here.
-    trust::check_executable(&script).map_err(refused)?;
+    // Pin first, then check (as for the shim file): the script verdict
+    // comes from its pinned handle, the folders above it by path.
+    let script_pin = trust::pin_file(&script).map_err(refused)?;
+    trust::check_executable_pinned(&script, &script_pin).map_err(refused)?;
 
     // Which `node` runs: the `node.exe` beside the shim when that file
     // exists (the stock templates test for it first), otherwise the first
     // `node` on the search path this launch built, in effective PATHEXT
     // order, which is the lookup the child environment itself would do.
     let sibling = shim_dir.join("node.exe");
-    let node = if launch.sibling && sibling.is_file() {
-        trust::check_executable(&sibling)
+    let (node, node_pin) = if launch.sibling && sibling.is_file() {
+        let pin = trust::pin_file(&sibling)
             .map_err(|reason| format!("node.exe next to {name} was refused: {reason}"))?;
-        sibling
+        if let Some(reason) = scoop_refusal(&sibling, "node") {
+            return Err(reason);
+        }
+        trust::check_executable_pinned(&sibling, &pin)
+            .map_err(|reason| format!("node.exe next to {name} was refused: {reason}"))?;
+        (sibling, pin)
     } else {
         if !launch.fallback {
             return Err(format!(
@@ -1997,6 +1848,12 @@ fn check_shim_interpreter(
         let resolved = search
             .resolve("node", env)
             .map_err(|reason| format!("{name} needs node, but {reason}"))?;
+        // Pin first, then the Scoop and handle verdicts (as for the sibling).
+        let pin = trust::pin_file(&resolved.path)
+            .map_err(|reason| format!("{name} needs node, but {reason}"))?;
+        if let Some(reason) = scoop_refusal(&resolved.path, "node") {
+            return Err(reason);
+        }
         // A batch wrapper would start a second, unchecked program, so the
         // first match must be a native executable: `node.exe`, or `node.com`
         // when the effective PATHEXT lists `.com` before `.exe`.
@@ -2025,10 +1882,12 @@ fn check_shim_interpreter(
                 resolved.path.display()
             ));
         }
-        resolved.path
+        trust::check_executable_pinned(&resolved.path, &pin)
+            .map_err(|reason| format!("{name} needs node, but {reason}"))?;
+        (resolved.path, pin)
     };
     Ok(LaunchPlan {
-        pins: vec![node.clone(), script.clone()],
+        pins: vec![shim_pin, script_pin, node_pin],
         node: Some((node, script)),
     })
 }
@@ -2040,8 +1899,9 @@ fn check_shim_interpreter(
 /// wrappers, and they are launched as a verified `node` run directly with
 /// their script (see `check_shim_interpreter`). Any other `.cmd` or `.bat`
 /// program is a script wrapper whose real program this check cannot name,
-/// so it is refused. A native executable beside a Scoop `.shim` file is
-/// checked against the program that file names (see `check_scoop_shim`).
+/// so it is refused. Any program with a sibling `.shim` file is a Scoop
+/// shim, which this version does not support for any tool (see
+/// `scoop_refusal`).
 #[cfg(windows)]
 fn check_interpreter(
     action: ToolAction,
@@ -2049,6 +1909,9 @@ fn check_interpreter(
     env: &ToolEnv,
     search: &SearchPath,
 ) -> Result<LaunchPlan, String> {
+    if let Some(reason) = scoop_refusal(&binary.path, action.binary_name()) {
+        return Err(reason);
+    }
     if is_batch_script(&binary.path) {
         if matches!(
             action,
@@ -2061,7 +1924,7 @@ fn check_interpreter(
             action.binary_name()
         ));
     }
-    check_scoop_shim(binary)
+    Ok(LaunchPlan::plain())
 }
 
 /// The most interpreters followed from one program (a script whose
@@ -3048,9 +2911,9 @@ impl ToolRun<'_> {
                 self.spec.action.binary_name()
             )));
         }
-        // Hold the interpreter, script or shim target read-only until the
-        // tool exits. A file already open for writing refuses the launch.
-        let _pins = plan.hold_pins().map_err(ToolExecError::Refused)?;
+        // `plan` holds the pinned shim, node and script handles (pinned
+        // before their checks, in the interpreter check above) until the
+        // tool exits.
         // npm prunes its logs directory on start. Give it an empty private one.
         let logs_dir = if self.spec.action == ToolAction::NpmCacheClean {
             let dir = PrivateDir::create(&self.env.scratch_base())
