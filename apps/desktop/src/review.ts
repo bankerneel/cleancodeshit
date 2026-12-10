@@ -7,9 +7,9 @@
 // strings never reach a row. This module is the only place that knows them.
 import type { CleanOutcome, ItemInfo, ItemStatus, Totals } from "./events.ts";
 import { isPresetItem } from "./mock.ts";
-import { formatBytes, kinds, measured } from "./view.ts";
+import { formatDecimalSize } from "./totals.ts";
+import { measured } from "./view.ts";
 import type { Kind } from "./view.ts";
-import type { RowView } from "./virtual-list.ts";
 
 export type ReasonPlatform = "macos" | "windows" | "linux";
 
@@ -129,7 +129,6 @@ export interface ReviewItemLike {
   /** Raw backend plan reason for live scans. Null in sample mode. */
   reason?: string | null;
   totals: Totals;
-  path: string | undefined;
   outcome?: CleanOutcome;
   freed?: number | null;
   held?: number;
@@ -157,6 +156,9 @@ export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions):
     && (item.kind !== "stale" || opts.includeStale) && !item.cleaned;
   if (cleanable) return { cleanable: true, hidden: false, reasonText: null };
   if (item.status === "missing") return { cleanable: false, hidden: true, reasonText: null };
+  if (item.status === "scanning" || item.status === "waiting") {
+    return { cleanable: false, hidden: false, reasonText: INCOMPLETE_TEXT };
+  }
   const raw = item.reason ?? item.detail ?? null;
   if (opts.withReason === false) {
     return { cleanable: false, hidden: item.status === "unavailable" && !raw, reasonText: null };
@@ -201,37 +203,9 @@ export function countReviewItems(
 
 /* ---------- review rows ---------- */
 
-export type ReviewRow = { risk: Kind; count: number } | ReviewItemLike;
-
-export interface BuildReviewRowsOptions extends ClassifyOptions {
-  showKinds: readonly Kind[];
-}
-
-// Grouped by kind in kind order. Inside a group, cleanable rows come first in
-// scan order, then rows that cannot be cleaned here. Hidden rows (nothing was
-// found) and empty groups are left out entirely.
-export function buildReviewRows(
-  items: Iterable<ReviewItemLike>, opts: BuildReviewRowsOptions,
-): ReviewRow[] {
-  const groups = new Map<Kind, { ready: ReviewItemLike[]; blocked: ReviewItemLike[] }>();
-  for (const kind of kinds) groups.set(kind, { ready: [], blocked: [] });
-  for (const item of items) {
-    if (!opts.showKinds.includes(item.kind)) continue;
-    const row = classifyReviewItem(item, opts);
-    if (row.hidden) continue;
-    const group = groups.get(item.kind)!;
-    (row.cleanable ? group.ready : group.blocked).push(item);
-  }
-  const rows: ReviewRow[] = [];
-  for (const kind of kinds) {
-    const group = groups.get(kind)!;
-    const visible = [...group.ready, ...group.blocked];
-    if (!visible.length) continue;
-    rows.push({ risk: kind, count: visible.length });
-    rows.push(...visible);
-  }
-  return rows;
-}
+// The two-pane review list groups by category (see buildScreenRows in
+// review-screen.ts), so there is no second row builder here. Clean status
+// and reason words live at the end of this file.
 
 /* ---------- presets ---------- */
 
@@ -249,244 +223,54 @@ export function presetSelectionIds(
   return ids;
 }
 
-/* ---------- row rendering (recycled by the virtual list) ---------- */
+/* ---------- clean status and reasons ---------- */
 
-export interface ReviewRowContext {
-  phase: () => string;
-  detailed: boolean;
-  interactive: () => boolean;
-  includeStale: () => boolean;
-  platform?: ReasonPlatform;
-  isSelected: (item: ReviewItemLike) => boolean;
-  onToggle: (item: ReviewItemLike, checked: boolean) => void;
+// The plain status word for one cleaned item, in the cleaning list and on
+// the done screen. Always this word, never a backend outcome string.
+export function cleanStatusText(outcome: CleanOutcome | undefined): string {
+  switch (outcome) {
+    case "cleaned": return "Done";
+    case "dry_run": return "Would be cleaned";
+    case "needs_elevation": return "Needs admin";
+    case "skipped": return "Skipped";
+    case "failed": return "Failed";
+    case "cancelled": return "Stopped";
+    default: return "Waiting";
+  }
 }
 
-const outcomeLabels: Record<CleanOutcome, string> = {
-  cleaned: "Simulated cleanup", needs_elevation: "Needs admin", skipped: "Skipped",
-  failed: "Failed", cancelled: "Cancelled", dry_run: "Would be cleaned",
-};
-const scanStatusLabels: Record<ReviewItemStatus, string> = {
-  waiting: "Waiting", scanning: "Scanning", complete: "Complete", missing: "Not found",
-  unavailable: "Unavailable", incomplete: "Incomplete",
-};
-export const kindLabels: Record<Kind, string> = {
-  safe: "safe", caution: "caution", stale: "stale, opt in", danger: "danger",
-};
-
-function hasMeasurement(item: ReviewItemLike): boolean {
-  return item.status === "complete" || item.totals.entries !== 0;
+export interface CleanReasonInput {
+  outcome: CleanOutcome;
+  freedBytes?: number | null;
+  heldBytes?: number;
+  heldExact?: boolean;
 }
 
-function plural(count: number, word: string): string {
-  return `${count} ${word}${count === 1 ? "" : "s"}`;
-}
-
-let rowSerial = 0;
-
-// One recycled row view. Selection is read and written by item ID through the
-// context, so a view rebound to a different item can never toggle the wrong
-// row, and a row that scrolls out and back keeps its checked state.
-export function createReviewRow(ctx: ReviewRowContext): RowView<ReviewRow> {
-  const node = document.createElement("div");
-  node.tabIndex = -1;
-  node.setAttribute("role", "listitem");
-  const risk = document.createElement("strong");
-  const count = document.createElement("span");
-  const check = document.createElement("input");
-  check.type = "checkbox";
-  check.id = `item-${++rowSerial}`;
-  const label = document.createElement("label");
-  label.htmlFor = check.id;
-  const tag = document.createElement("span");
-  const name = document.createElement("div");
-  name.className = "item__name";
-  const status = document.createElement("small");
-  name.append(label, status);
-  const value = document.createElement("div");
-  value.className = "value";
-  status.id = `item-status-${rowSerial}`;
-  value.id = `item-value-${rowSerial}`;
-  check.setAttribute("aria-describedby", `${status.id} ${value.id}`);
-  const logical = document.createElement("div");
-  const allocated = document.createElement("small");
-  value.append(logical, allocated);
-  node.append(risk, count, check, name, tag, value);
-  let row: ReviewRow | undefined;
-  let isGroup: boolean | undefined;
-  let phase: string | undefined;
-  let totals: Totals | undefined;
-  let outcome: CleanOutcome | undefined;
-  let held: number | undefined;
-  let stale: boolean | undefined;
-  let selectable: boolean | undefined;
-  let reason: string | null | undefined;
-  let interactive: boolean | undefined;
-  let itemStatus: ReviewItemStatus | undefined;
-  let lastKind: Kind | undefined;
-  let lastLabel = "";
-  let lastStatus = "";
-  let lastStatusTitle = "";
-  let lastLogical = "";
-  let lastAllocated = "";
-  let lastHeld = false;
-  let lastCheckHidden: boolean | undefined;
-  let lastCheckDisabled: boolean | undefined;
-  let lastLabelLinked: boolean | undefined;
-  let lastBlocked: boolean | undefined;
-  check.addEventListener("change", () => {
-    if (!row || "risk" in row) return;
-    const state = classifyReviewItem(row, {
-      interactive: ctx.interactive(), includeStale: ctx.includeStale(), platform: ctx.platform,
-    });
-    // A row with no checkbox here can never become selected, however its
-    // label was activated. Put the box back to the selected state.
-    if (ctx.phase() !== "review" || !state.cleanable) {
-      check.checked = ctx.isSelected(row);
-      return;
+// The plain reason shown for an item that needed attention on the done
+// screen. Backend detail text is never passed through, so no internal
+// string, path or template can reach the screen from here.
+export function cleanReasonText(input: CleanReasonInput): string {
+  switch (input.outcome) {
+    case "needs_elevation": {
+      const held = input.heldBytes ?? 0;
+      if (held > 0 && input.heldExact === false) {
+        return `Still on disk. Needs administrator rights. At least ${formatDecimalSize(held)} held.`;
+      }
+      if (held > 0) {
+        return `Still on disk. Needs administrator rights. ${formatDecimalSize(held)} held.`;
+      }
+      return "Still on disk. Needs administrator rights.";
     }
-    ctx.onToggle(row, check.checked);
-  });
-  return {
-    node,
-    update: (updated: ReviewRow) => {
-      const rebound = row !== updated;
-      row = updated;
-      if ("risk" in updated) {
-        if (isGroup !== true) {
-          isGroup = true;
-          node.className = "group";
-          risk.hidden = count.hidden = false;
-          check.hidden = name.hidden = tag.hidden = value.hidden = true;
-          lastCheckHidden = true;
-          // The next item on this view must reapply its checkbox state.
-          lastCheckDisabled = undefined;
-          lastLabelLinked = undefined;
-          lastBlocked = undefined;
-        }
-        if (!rebound) return;
-        risk.className = updated.risk === "stale" ? "stale-kind" : updated.risk;
-        risk.textContent = kindLabels[updated.risk];
-        count.textContent = plural(updated.count, "item");
-        return;
-      }
-      if (isGroup !== false) {
-        isGroup = false;
-        node.className = "item";
-        risk.hidden = count.hidden = true;
-        name.hidden = tag.hidden = value.hidden = false;
-        lastCheckDisabled = undefined;
-        lastLabelLinked = undefined;
-        lastBlocked = undefined;
-      }
-      if (rebound) {
-        if (lastLabel !== updated.info.label) {
-          lastLabel = updated.info.label;
-          label.title = label.textContent = updated.info.label;
-        }
-        if (lastKind !== updated.kind) {
-          lastKind = updated.kind;
-          tag.className = `tag ${updated.kind === "stale" ? "stale-kind" : updated.kind}`;
-          tag.textContent = kindLabels[updated.kind];
-        }
-      }
-      const selected = ctx.isSelected(updated);
-      if (check.checked !== selected) check.checked = selected;
-      const nowInteractive = ctx.interactive();
-      const nowStale = ctx.includeStale();
-      const nowPhase = ctx.phase();
-      if (!rebound && phase === nowPhase && totals === updated.totals
-          && outcome === updated.outcome && held === updated.held && stale === nowStale
-          && selectable === updated.info.selectable && reason === (updated.reason ?? null)
-          && interactive === nowInteractive && itemStatus === updated.status) return;
-      phase = nowPhase;
-      totals = updated.totals;
-      outcome = updated.outcome;
-      held = updated.held;
-      stale = nowStale;
-      selectable = updated.info.selectable;
-      reason = updated.reason ?? null;
-      interactive = nowInteractive;
-      itemStatus = updated.status;
-      const state = classifyReviewItem(updated, {
-        interactive: nowInteractive, includeStale: nowStale, platform: ctx.platform,
-      });
-      const inReview = nowPhase === "review";
-      const showCheckbox = inReview && state.cleanable;
-      const checkHidden = !showCheckbox;
-      if (lastCheckHidden !== checkHidden) {
-        lastCheckHidden = checkHidden;
-        check.hidden = checkHidden;
-      }
-      const checkDisabled = !showCheckbox;
-      if (lastCheckDisabled !== checkDisabled) {
-        lastCheckDisabled = checkDisabled;
-        check.disabled = checkDisabled;
-      }
-      // No checkbox on a row that cannot be cleaned here: unlink the label so
-      // clicking the name cannot activate a hidden box. The grid column stays,
-      // so names remain aligned.
-      if (lastLabelLinked !== showCheckbox) {
-        lastLabelLinked = showCheckbox;
-        if (showCheckbox) label.htmlFor = check.id;
-        else label.removeAttribute("for");
-      }
-      const blocked = inReview && !state.cleanable && !state.hidden;
-      if (lastBlocked !== blocked) {
-        lastBlocked = blocked;
-        node.classList.toggle("item--not-cleanable", blocked);
-      }
-      const isHeld = updated.held !== undefined;
-      if (lastHeld !== isHeld) {
-        lastHeld = isHeld;
-        status.classList.toggle("held", isHeld);
-      }
-      let statusText = "";
-      let statusTitle = "";
-      let logicalText = "";
-      let allocatedText = "";
-      if (inReview && !state.cleanable && !state.hidden) {
-        statusText = statusTitle = state.reasonText ?? platformGenericText(ctx.platform);
-        logicalText = hasMeasurement(updated) && ctx.detailed
-          ? `${formatBytes(updated.totals.logical_bytes)} logical` : "";
-        allocatedText = hasMeasurement(updated) && ctx.detailed
-          ? `${formatBytes(updated.totals.allocated_bytes)} allocated` : "";
-        if (!ctx.detailed) {
-          logicalText = updated.status === "unavailable" ? "" : formatBytes(measured(updated.totals));
-        }
-      } else if (ctx.detailed && nowPhase !== "result") {
-        const where = updated.path ?? updated.info.group;
-        const text = updated.status === "complete" ? where : scanStatusLabels[updated.status];
-        statusText = statusTitle = updated.detail ? `${text} - ${updated.detail}` : text;
-        if (hasMeasurement(updated)) {
-          logicalText = `${formatBytes(updated.totals.logical_bytes)} logical`;
-          allocatedText = `${formatBytes(updated.totals.allocated_bytes)} allocated`;
-        }
-      } else if (nowPhase === "result") {
-        statusText = updated.held !== undefined ? `Needs admin · ${formatBytes(updated.held)} held`
-          : updated.outcome ? outcomeLabels[updated.outcome] : "Pending when stopped";
-        logicalText = updated.outcome === "dry_run" ? formatBytes(measured(updated.totals)) + " est."
-          : updated.outcome ? formatBytes(updated.freed) : "…";
-      } else {
-        statusText = statusTitle = updated.detail ?? (updated.status === "waiting" ? "Waiting" : updated.status === "scanning"
-          ? "Scanning" : updated.status === "complete" ? (updated.path ?? updated.info.group) : updated.status);
-        logicalText = updated.status === "waiting" ? "…" : updated.status === "unavailable" ? "" : formatBytes(measured(updated.totals));
-      }
-      if (lastStatus !== statusText) {
-        lastStatus = statusText;
-        status.textContent = statusText;
-      }
-      if (lastStatusTitle !== statusTitle) {
-        lastStatusTitle = statusTitle;
-        status.title = statusTitle;
-      }
-      if (lastLogical !== logicalText) {
-        lastLogical = logicalText;
-        logical.textContent = logicalText;
-      }
-      if (lastAllocated !== allocatedText) {
-        lastAllocated = allocatedText;
-        allocated.textContent = allocatedText;
-      }
-    },
-  };
+    case "skipped":
+      return "Skipped. Nothing was removed from this item.";
+    case "failed":
+      return (input.freedBytes ?? 0) > 0
+        ? "Partly cleaned. Some entries could not be removed."
+        : "Could not be removed. Some entries were left in place.";
+    case "cancelled":
+      return "Cleaning stopped before this item was finished.";
+    default:
+      return "Left as it was.";
+  }
 }
+

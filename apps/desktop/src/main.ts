@@ -1,42 +1,37 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { CleanOutcome, ItemInfo, ItemStatus, RunEvent, Totals } from "./events.ts";
+import type { RunEvent } from "./events.ts";
 import { LiveClean } from "./clean.ts";
+import type { FlowState } from "./clean-flow.ts";
 import { liveRunId, scanLive } from "./live.ts";
 import { categoryIndex, categoryOf } from "./categories.ts";
 import { gateCatalog, isPresetItem, replayClean, replayScan, sampleDiskFree, sampleDiskTotal } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
-import { Pile } from "./pile.ts";
 import { ReviewScreen } from "./review-screen.ts";
 import type { ReviewGroup } from "./space-map.ts";
 import { computeTotals, formatDecimalSize, formatDiskUsed } from "./totals.ts";
 import type { ReviewTotals, TotalRow } from "./totals.ts";
-import type { PileEntry } from "./pile.ts";
+import { FlushCountdown, flushReady } from "./flush-countdown.ts";
+import { buildDoneSummary } from "./done.ts";
+import type { DoneRowInput, DoneSummary } from "./done.ts";
 import {
-  classifyReviewItem, createReviewRow, detectPlatform, presetSelectionIds, reviewItemVisible,
+  classifyReviewItem, cleanStatusText, detectPlatform, presetSelectionIds, reviewItemVisible,
 } from "./review.ts";
-import type { ReasonPlatform, ReviewItemLike, ReviewRow } from "./review.ts";
+import type { ReasonPlatform, ReviewItemLike } from "./review.ts";
 import { Terminal } from "./terminal.ts";
 import type { LineClass } from "./terminal.ts";
-import { VirtualList } from "./virtual-list.ts";
-import {
-  diskShares, fit, formatBytes, isPileItem, kindOf, kinds, measured, padEnd, pathFor, rankPile, scanProgressAnnouncement, summarizePlan,
-} from "./view.ts";
-import type { Kind } from "./view.ts";
+import { diskShares, kindOf, measured, scanProgressAnnouncement, summarizePlan } from "./view.ts";
 import "./styles.css";
 
-type Phase = "scan" | "review" | "clean" | "result";
+type Phase = "idle" | "scan" | "stopped" | "review" | "clean" | "result" | "empty" | "error";
 type TerminalEvent = Extract<RunEvent, { type: "done" | "cancelled" | "error" }>;
 type Run = { id: string; control: AbortController; terminal?: TerminalEvent };
 type Preset = "safe" | "all" | "clear";
-type Tally = { count: number; bytes: number };
 
-type Item = ReviewItemLike & { reason: string | null };
+type Item = ReviewItemLike & { reason: string | null; heldExact?: boolean };
 
-type Row = ReviewRow;
 const shown = new WeakMap<Node, string>();
 const recountDelay = 350;
 const lineBudget = 10;
-const labelColumns = 30;
 
 // Skip DOM writes that would not change the text, so a coalesced batch only dirties what moved.
 function setText(node: Node, text: string): void {
@@ -64,22 +59,12 @@ export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
   return element as T;
 }
 
-function hasMeasurement(item: Item): boolean {
-  return item.status === "complete" || item.totals.entries !== 0;
-}
-
 function plural(count: number, word: string): string {
   return `${count} ${word}${count === 1 ? "" : "s"}`;
 }
 
-function newTally(): Tally {
-  return { count: 0, bytes: 0 };
-}
-
 export class Desktop {
-  readonly list = new VirtualList<Row>(byId("items"), () => this.createRow());
   readonly mediaPreference = matchMedia("(prefers-reduced-motion: reduce)");
-  readonly pile = new Pile(byId<HTMLCanvasElement>("pile"));
   private readonly terminal = new Terminal(byId("term-log"), byId("term-summary"));
   private readonly items = new Map<string, Item>();
   // Selection is keyed by item ID, never by row object identity, so recycling
@@ -87,33 +72,19 @@ export class Desktop {
   private readonly selectedIds = new Set<string>();
   private readonly platform: ReasonPlatform | undefined =
     detectPlatform(typeof navigator === "undefined" ? undefined : navigator.userAgent);
-  private readonly paths = new Map<string, string>();
-  private readonly filter = new Set<Kind>(kinds);
-  private readonly kindTally: Record<Kind, Tally> = {
-    safe: newTally(), caution: newTally(), stale: newTally(), danger: newTally(),
-  };
-  private readonly safePlan = newTally();
-  private readonly allPlan = newTally();
   private readonly danger = byId<HTMLInputElement>("danger");
   private readonly dry = byId<HTMLInputElement>("dry-run");
   private readonly simple = byId<HTMLInputElement>("simple");
-  private readonly primary = byId<HTMLButtonElement>("primary");
-  private readonly cancel = byId<HTMLButtonElement>("cancel");
   readonly reviewScreen: ReviewScreen;
   private readonly colorPreference = matchMedia("(prefers-color-scheme: light)");
-  private readonly detailsToggle = byId<HTMLButtonElement>("details-toggle");
-  private readonly chips = new Map<Kind, HTMLButtonElement>();
-  private phase: Phase = "scan";
+  private phase: Phase = "idle";
   private serial = 0;
   private run?: Run;
   private scanned = 0;
   private done = 0;
-  private scanBytes = 0;
   private freed = 0;
   private missing = 0;
   private typedNeeded = false;
-  private includeStale = false;
-  private detailsOpen = false;
   private focusCategory: string | null = null;
   private hoverKey: string | null = null;
   private currentTotals: ReviewTotals = computeTotals([]);
@@ -121,32 +92,50 @@ export class Desktop {
   private presetAllIds = new Set<string>();
   private lastAction: Promise<void> = Promise.resolve();
   private recountTimer = 0;
-  private pileIds = new Set<string>();
-  private bandWidth = 0;
-  private lastCap = 0;
   private readyCount = 0;
   private foundCount = 0;
-  private measuredTotal = 0;
-  private largest: Item | undefined;
-  private largestSize = 0;
   private diskTotal: number | null = null;
   private diskFree: number | null = null;
   private cleanBaseFree = sampleDiskFree;
   private lineCredit = lineBudget;
   private lineOverflow = 0;
   private scanAnnouncedDecile = -1;
+  private readonly countdown = new FlushCountdown();
+  private readonly drainingIds = new Set<string>();
+  private drainTimers: ReturnType<typeof setTimeout>[] = [];
+  private drainWaiters: Promise<void>[] = [];
+  private drainResolvers: (() => void)[] = [];
+  private cleanIds = new Set<string>();
+  private cleanDoneCount = 0;
+  private cleanCurrentId: string | null = null;
+  private liveCurrentId: string | null = null;
+  private doneData: DoneSummary | null = null;
+  private doneDiskBefore: number | null = null;
+  private doneDiskAfter: number | null = null;
+  private doneShowDial = false;
+  private doneListOpen = false;
+  private errorText = "Something went wrong. Try again.";
+  private updatingSelection = false;
+  // Huge scans (the gate fixture) reuse one grouping across progress
+  // batches. Normal scans always rebuild, so their rows stay exact.
+  private groupsCache: ReviewGroup[] | null = null;
+  private groupsVersion = 0;
+  private groupsCacheVersion = -1;
+  private crumbsEl: HTMLElement | null = null;
+  private legendEl: HTMLElement | null = null;
 
-  // The native scan and the gate fixture share one row layout and one size accounting path.
-  private readonly detailed: boolean;
-  // Live cleanup. Null in the sample and gate modes, which never remove anything.
+  // Live cleanup. Null in sample and gate modes, which never call the backend.
   private readonly live: LiveClean | null;
-  private allocatedSum = 0;
-  private allocatedKnown = 0;
-  private allocatedUnknown = 0;
 
-  private readonly isSelected = (id: string): boolean => this.selectedIds.has(id);
-
-  constructor(private readonly catalog: SampleItem[] | null, gate = false, paths: Record<string, string> = {}) {
+  constructor(private readonly catalog: SampleItem[] | null, gate = false) {
+    void gate;
+    this.live = catalog === null ? new LiveClean({
+      onRescan: () => { this.lastAction = this.scan(); },
+      onInlineState: state => this.onLiveFlow(state),
+      onPlanChange: () => {
+        if (!this.updatingSelection) this.renderScreen();
+      },
+    }) : null;
     this.reviewScreen = new ReviewScreen({
       root: byId("review-view"),
       svg: byId("space-svg"),
@@ -174,48 +163,60 @@ export class Desktop {
       dialAllSize: byId("all-sub"),
     }, {
       onToggleItem: (id, checked) => {
+        if (this.phase !== "review") return;
         if (checked) this.selectedIds.add(id);
         else this.selectedIds.delete(id);
         this.updateSelection();
       },
       onPreset: preset => this.preset(preset),
       onZoom: categoryId => {
+        if (this.phase === "result" || this.phase === "idle" || this.phase === "empty" || this.phase === "error") return;
         this.focusCategory = categoryId;
         this.hoverKey = null;
-        this.renderReview();
+        this.renderScreen();
       },
       onHover: key => { this.hoverKey = key; },
       onFlush: () => this.flushFromBin(),
     });
-    this.detailed = catalog === null || gate;
-    this.live = catalog === null ? new LiveClean({ onRescan: () => { this.lastAction = this.scan(); } }) : null;
-    for (const [id, text] of Object.entries(paths)) this.paths.set(id, text);
     const sample = catalog !== null;
     byId("term-mode").textContent = sample ? "sample" : "live";
     if (catalog) {
       byId("preview-label").textContent = "Simulation preview. Uses sample data and leaves your files untouched.";
-      byId("title").textContent = "Scan sample caches";
-      byId("subtitle").textContent = "Replay a scan of developer caches.";
-      byId("plan-note").textContent = "Sample plan. Nothing is deleted.";
-      this.primary.textContent = "Start sample scan";
       this.diskTotal = sampleDiskTotal;
       this.diskFree = sampleDiskFree;
+      this.cleanBaseFree = sampleDiskFree;
     } else {
-      byId("preview-label").textContent = "Scans are read only. Nothing is removed until you review a scan and confirm.";
-      byId("subtitle").textContent = "Check supported cache and log locations in your home.";
+      byId("preview-label").textContent = "Scans are read only. Nothing is removed until you review a scan and flush.";
       byId("dry-run-label").hidden = true;
-      for (const step of document.querySelectorAll<HTMLElement>("[data-step=clean], [data-step=result]")) {
-        step.hidden = true;
-      }
     }
-    this.bandWidth = byId("band").clientWidth || window.innerWidth;
-    this.primary.addEventListener("click", () => {
-      this.lastAction = this.catalog && this.phase === "review" ? this.clean() : this.scan();
+    this.crumbsEl = document.querySelector<HTMLElement>(".crumbs");
+    this.legendEl = document.querySelector<HTMLElement>(".chart-legend");
+    byId("done-cleaned-line").setAttribute("tabindex", "-1");
+    const scanAction = byId<HTMLButtonElement>("scan-action");
+    scanAction.addEventListener("click", () => {
+      if (this.phase === "scan") this.run?.control.abort();
+      else if (this.phase === "idle" || this.phase === "stopped") this.lastAction = this.scan();
     });
-    this.cancel.addEventListener("click", () => this.run?.control.abort());
+    byId<HTMLButtonElement>("clean-stop").addEventListener("click", () => this.stopClean());
+    byId<HTMLButtonElement>("empty-scan").addEventListener("click", () => {
+      this.lastAction = this.scan();
+    });
+    byId<HTMLButtonElement>("error-retry").addEventListener("click", () => this.retryFromError());
+    byId<HTMLButtonElement>("error-log").addEventListener("click", () => this.setLogOpen(true));
+    byId<HTMLButtonElement>("done-scan").addEventListener("click", () => this.scanAgainFromDone());
+    byId<HTMLButtonElement>("done-toggle-list").addEventListener("click", () => {
+      this.doneListOpen = !this.doneListOpen;
+      this.renderDonePanel();
+    });
+    byId<HTMLButtonElement>("freed-centre").addEventListener("click", () => {
+      this.doneShowDial = true;
+      this.renderScreen();
+    });
     this.danger.addEventListener("input", () => {
-      this.updateConfirmation();
-      this.renderReview();
+      // Editing the word mid-countdown stops it: what was confirmed is no
+      // longer what is typed.
+      if (this.countdown.active) this.countdown.stop();
+      this.renderScreen();
     });
     this.dry.addEventListener("change", () => this.updateSelection());
     this.simple.addEventListener("change", () => this.updateMotion());
@@ -227,7 +228,8 @@ export class Desktop {
     byId("more-open").addEventListener("click", () => this.setMoreOpen(byId("more-menu").hidden as boolean));
     byId("scan-again").addEventListener("click", () => {
       this.setMoreOpen(false);
-      this.lastAction = this.scan();
+      if (this.phase === "result") this.scanAgainFromDone();
+      else if (this.phase !== "clean") this.lastAction = this.scan();
     });
     document.addEventListener("click", event => {
       const menu = byId("more-menu");
@@ -238,28 +240,17 @@ export class Desktop {
     });
     document.addEventListener("keydown", event => {
       if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
-      if (!byId("log-drawer").hidden) this.setLogOpen(false);
+      if (this.countdown.active && byId("log-drawer").hidden) {
+        this.countdown.stop();
+        this.renderScreen();
+      } else if (!byId("log-drawer").hidden) this.setLogOpen(false);
       else if (!byId("more-menu").hidden) this.setMoreOpen(false, true);
     });
-    this.detailsToggle.addEventListener("click", () => this.setDetails(!this.detailsOpen));
-    for (const chip of document.querySelectorAll<HTMLButtonElement>(".legend [data-kind]")) {
-      const kind = chip.dataset.kind as Kind;
-      this.chips.set(kind, chip);
-      chip.addEventListener("click", () => this.toggleKind(kind));
-    }
-    new ResizeObserver(entries => {
-      const box = entries[0].contentRect;
-      this.bandWidth = box.width;
-      this.pile.resize(box.width, box.height);
-      if (this.pileCap() !== this.lastCap) this.refreshPile();
-    }).observe(byId("band"));
-    void document.fonts.ready.then(() => this.pile.refreshSprites());
     this.updateMotion();
-    this.setDetails(gate);
     this.renderDisk();
-    this.renderSummary();
-    this.primary.disabled = false;
+    scanAction.disabled = false;
     if (!sample) void this.loadDisk();
+    this.renderScreen();
   }
 
   // Sample mode always selects. Live mode selects once the backend says a cleanup can run.
@@ -271,13 +262,30 @@ export class Desktop {
     return this.lastAction;
   }
 
+  // The virtual review list, for the gate scroll measurements.
+  get list() {
+    return this.reviewScreen.list;
+  }
+
   get itemCount(): number {
     return this.items.size;
   }
 
-  // True while the flush vortex is running, which is what the performance gate samples.
+  get currentPhase(): Phase {
+    return this.phase;
+  }
+
+  get countdownActive(): boolean {
+    return this.countdown.active;
+  }
+
+  // True while a flush is cleaning, which is what the performance gate samples.
+  get cleaning(): boolean {
+    return this.phase === "clean";
+  }
+
   get flushing(): boolean {
-    return this.pile.flushing;
+    return this.cleaning;
   }
 
   private get reducedMotion(): boolean {
@@ -286,12 +294,11 @@ export class Desktop {
 
   private updateMotion(): void {
     document.body.classList.toggle("simple", this.simple.checked);
-    this.pile.setStatic(this.reducedMotion);
   }
 
   private applyTheme(): void {
     document.body.dataset.theme = this.colorPreference.matches ? "light" : "dark";
-    if (this.phase === "review") this.renderReview();
+    this.renderScreen();
   }
 
   private setLogOpen(open: boolean): void {
@@ -310,106 +317,21 @@ export class Desktop {
     if (!open && restoreFocus) byId("more-open").focus({ preventScroll: true });
   }
 
-  // The pile shows the current selection. The dial presets only change the
-  // selection itself, so there is no separate hover preview to paint.
-  private applyMark(): void {
-    if (this.selectedIds.size) {
-      this.pile.setMark(this.isSelected, .4);
-    } else {
-      this.pile.setMark(null);
-    }
-  }
-
-  private showError(message = ""): void {
-    const element = byId("error");
-    element.textContent = message;
-    element.hidden = !message;
-  }
-
-  private syncViewport(): void {
-    const hide = this.phase === "clean" || !this.detailsOpen;
-    this.list.viewport.hidden = hide;
-    if (!hide) this.list.invalidate(true);
-  }
-
-  private setDetails(open: boolean): void {
-    if (!open && this.list.viewport.contains(document.activeElement)) {
-      this.detailsToggle.focus({ preventScroll: true });
-    }
-    this.detailsOpen = open;
-    this.detailsToggle.setAttribute("aria-expanded", String(open));
-    this.syncViewport();
-  }
-
-  private setPhase(phase: Phase, title: string, subtitle: string): void {
+  private setPhase(phase: Phase): void {
+    const previous = this.phase;
     this.phase = phase;
     byId("preview-view").dataset.phase = phase;
     document.body.dataset.phase = phase;
-    const heading = byId("title");
-    heading.textContent = title;
-    if (!byId("preview-view").hidden && phase !== "review") heading.focus({ preventScroll: true });
-    byId("subtitle").textContent = subtitle;
-    document.querySelectorAll<HTMLElement>("[data-step]").forEach(step => {
-      if (step.dataset.step === phase) step.setAttribute("aria-current", "step");
-      else step.removeAttribute("aria-current");
-    });
-    // The review step is the space map and flush bin. The legacy screens
-    // keep the scan, clean and result steps, and the pile band is hidden
-    // while reviewing so the list takes the full height.
-    for (const screen of ["clean", "result"]) {
-      byId(screen).hidden = phase !== screen;
-    }
-    byId("legacy-wrap").hidden = phase === "review";
-    byId("review-view").hidden = phase !== "review";
-    byId("band").hidden = phase === "review";
-    this.syncViewport();
-    this.list.viewport.setAttribute("aria-label", `${phase} items`);
-    byId("selection").hidden = phase !== "review";
-    byId("confirmation").hidden = !this.catalog || phase !== "review" || !this.typedNeeded;
+    if (phase !== previous && phase === "result") byId("done-cleaned-line").focus({ preventScroll: true });
+    if (phase !== previous && phase === "error") byId("error-title").focus({ preventScroll: true });
+    this.renderScreen();
   }
 
   private startRun(operation: "scan" | "clean"): Run {
-    this.showError();
     const id = this.catalog ? `${operation}-${++this.serial}` : liveRunId();
     const run = { id, control: new AbortController() };
     this.run = run;
-    this.cancel.disabled = false;
-    this.cancel.hidden = false;
-    this.primary.hidden = true;
     return run;
-  }
-
-  private endRun(label: string): void {
-    this.run = undefined;
-    this.cancel.hidden = true;
-    this.primary.hidden = false;
-    this.primary.disabled = false;
-    this.primary.textContent = label;
-  }
-
-  private setMetric(value: number | null, label: string): void {
-    setText(byId("amount"), formatBytes(value));
-    setText(byId("amount-label"), label);
-  }
-
-  // Add or remove one item's measured allocation, so a batch never rescans every item.
-  private account(item: Item, sign: 1 | -1): void {
-    if (!hasMeasurement(item)) return;
-    if (item.totals.allocated_bytes === null) this.allocatedUnknown += sign;
-    else {
-      this.allocatedKnown += sign;
-      this.allocatedSum += sign * item.totals.allocated_bytes;
-    }
-  }
-
-  private setLiveMetric(): void {
-    const allocated = this.allocatedKnown > 0 ? this.allocatedSum : null;
-    this.setMetric(this.scanBytes, `Logical size / ${this.scanned}/${this.items.size} checked`);
-    const amount = byId("allocated-amount");
-    setText(amount, this.allocatedUnknown > 0 && allocated !== null
-      ? `Allocated size ${formatBytes(allocated)} (partial)`
-      : `Allocated size ${formatBytes(allocated)}`);
-    amount.hidden = false;
   }
 
   /* ---------- terminal ---------- */
@@ -431,13 +353,13 @@ export class Desktop {
   }
 
   private format(mark: string, label: string, tail: string): string {
-    return `  ${mark} ${padEnd(fit(label, labelColumns), labelColumns)} ${tail}`;
+    return `  ${mark} ${label} ${tail}`;
   }
 
   private logItem(item: Item): void {
     const size = measured(item.totals);
     if (item.status === "complete") {
-      if (size > 0) this.line(this.format("+", item.info.label, formatBytes(size)), "ok");
+      if (size > 0) this.line(this.format("+", item.info.label, formatDecimalSize(size)), "ok");
     } else if (item.status === "missing") {
       this.missing++;
     } else {
@@ -448,162 +370,84 @@ export class Desktop {
   private logDone(event: Extract<RunEvent, { type: "done" }>): void {
     this.recount();
     if (event.operation === "scan") {
-      this.terminal.write(`scan done: ${plural(this.measuredCount(), "item")} found, ${this.missing} not found`, "tot");
+      this.terminal.write(`scan done: ${plural(this.foundCount, "item")} found, ${this.missing} not found`, "tot");
       this.terminal.setSummary([
-        ["tot", `Safe ${formatDecimalSize(this.safePlan.bytes)}`],
-        ["", `All ${formatDecimalSize(this.allPlan.bytes)}`],
+        ["tot", `Safe ${formatDecimalSize(this.currentTotals.safePreset)}`],
+        ["", `All ${formatDecimalSize(this.currentTotals.allPreset)}`],
       ]);
     } else {
-      this.terminal.write(`${this.dry.checked ? "dry run" : "simulation"} done, freed ${formatBytes(this.freed)}`, "tot");
+      this.terminal.write(`${this.dry.checked ? "dry run" : "simulation"} done, freed ${formatDecimalSize(this.freed)}`, "tot");
       this.terminal.setSummary([
-        ["tot", `Freed ${formatBytes(this.freed)}`],
-        ["", `Sample disk free ${formatBytes(event.disk_free_before)} > ${formatBytes(event.disk_free_after)}`],
+        ["tot", `Freed ${formatDecimalSize(this.freed)}`],
+        ["", `Sample disk free ${formatDecimalSize(event.disk_free_before)} > ${formatDecimalSize(event.disk_free_after)}`],
       ]);
     }
   }
 
-  private measuredCount(): number {
-    const tally = this.kindTally;
-    return tally.safe.count + tally.caution.count + tally.stale.count + tally.danger.count;
-  }
-
-  /* ---------- derived totals, pile and disk bar ---------- */
+  /* ---------- derived totals and disk bar ---------- */
 
   // One pass over the items per tick. Streaming batches only schedule it.
   private scheduleRecount(): void {
     if (this.recountTimer) return;
-    // A 10,000 row scan recounts less often, so the pass stays well under one frame in twenty.
     this.recountTimer = window.setTimeout(() => {
       this.recountTimer = 0;
       this.recount();
-      this.refreshPile();
+      this.renderScreen();
     }, this.items.size > 2000 ? recountDelay * 3 : recountDelay);
   }
 
   private recount(): void {
-    for (const tally of Object.values(this.kindTally)) tally.count = tally.bytes = 0;
-    this.safePlan.count = this.safePlan.bytes = this.allPlan.count = this.allPlan.bytes = 0;
-    this.measuredTotal = 0;
     this.readyCount = 0;
     this.foundCount = 0;
-    this.largest = undefined;
-    this.largestSize = 0;
     const planOnly = !this.interactive;
     const totalRows: TotalRow[] = [];
     const safeIds = new Set<string>();
     const allIds = new Set<string>();
     for (const item of this.items.values()) {
       if (item.cleaned) continue;
-      // The review header counts, from the same classification the rows use.
       const row = classifyReviewItem(item, {
-        interactive: !planOnly, includeStale: this.includeStale, platform: this.platform,
+        interactive: !planOnly, includeStale: false, platform: this.platform,
       });
-      if (reviewItemVisible(item, row)) {
-        this.foundCount++;
-        if (row.cleanable) this.readyCount++;
-        const presetSafe = item.status === "complete" && isPresetItem(item.info, "safe", planOnly);
-        const presetAll = item.status === "complete" && isPresetItem(item.info, "all", planOnly);
-        if (presetSafe) safeIds.add(item.info.id);
-        if (presetAll) allIds.add(item.info.id);
-        totalRows.push({
-          id: item.info.id,
-          category: categoryOf(item.info.id).id,
-          bytes: measured(item.totals),
-          cleanable: row.cleanable,
-          selected: this.selectedIds.has(item.info.id),
-          presetSafe,
-          presetAll,
-        });
-      }
-      const size = measured(item.totals);
-      if (item.status === "complete" && (planOnly || item.info.selectable)) {
-        // The presetItem test for both plans, read from the cached kind. Stale
-        // and danger kinds belong to neither plan, exactly as the id test did.
-        if (item.kind === "safe") {
-          this.safePlan.count++;
-          this.safePlan.bytes += size;
-          this.allPlan.count++;
-          this.allPlan.bytes += size;
-        } else if (item.kind === "caution") {
-          this.allPlan.count++;
-          this.allPlan.bytes += size;
-        }
-      }
-      if (!isPileItem(item)) continue;
-      const tally = this.kindTally[item.kind];
-      tally.count++;
-      tally.bytes += size;
-      this.measuredTotal += size;
-      if (!this.largest || size > this.largestSize) {
-        this.largest = item;
-        this.largestSize = size;
-      }
+      if (!reviewItemVisible(item, row)) continue;
+      this.foundCount++;
+      if (row.cleanable) this.readyCount++;
+      const presetSafe = item.status === "complete" && isPresetItem(item.info, "safe", planOnly);
+      const presetAll = item.status === "complete" && isPresetItem(item.info, "all", planOnly);
+      if (presetSafe) safeIds.add(item.info.id);
+      if (presetAll) allIds.add(item.info.id);
+      totalRows.push({
+        id: item.info.id,
+        category: categoryOf(item.info.id).id,
+        bytes: measured(item.totals),
+        cleanable: row.cleanable,
+        selected: this.selectedIds.has(item.info.id),
+        presetSafe,
+        presetAll,
+      });
     }
     this.presetSafeIds = safeIds;
     this.presetAllIds = allIds;
     this.currentTotals = computeTotals(totalRows);
-    this.renderSummary();
     this.renderDisk();
   }
 
-  private *pileSources(): Generator<Item> {
-    for (const item of this.items.values()) if (!item.cleaned) yield item;
-  }
-
-  private pileCap(): number {
-    return this.bandWidth < 640 ? 18 : 30;
-  }
-
-  private refreshPile(): void {
-    if (this.pile.flushing) return;
-    const cap = this.pileCap();
-    this.lastCap = cap;
-    const ranking = rankPile(this.pileSources(), kind => this.filter.has(kind), cap);
-    const entries: PileEntry[] = [];
-    this.pileIds = new Set<string>();
-    for (const source of ranking.top) {
-      const item = source as Item;
-      this.pileIds.add(item.info.id);
-      entries.push({
-        id: item.info.id, label: item.info.label, kind: item.kind, bytes: measured(item.totals),
-        path: item.path ?? item.info.group,
-      });
-    }
-    this.pile.setEntries(entries, ranking.hiddenCount);
-  }
-
-  private renderSummary(): void {
-    const scanning = this.phase === "scan" && this.run !== undefined;
-    const ready = this.phase === "review" || this.phase === "result";
-    for (const kind of kinds) setText(byId(`count-${kind}`), String(this.kindTally[kind].count));
-    setText(byId("stat-items"), scanning
-      ? `${this.scanned}/${this.items.size} checked`
-      : this.phase === "review" && this.items.size
-        ? `${this.readyCount} of ${plural(this.foundCount, "item")} ready to clean`
-        : this.items.size ? plural(this.measuredCount(), "item") + " found" : "0 items");
-    setText(byId("stat-largest"), this.largest
-      ? `Largest ${this.largest.info.label} ${formatBytes(measured(this.largest.totals))}`
-      : scanning ? "Measuring..." : ready ? "Nothing found" : "No scan yet");
-    for (const chip of this.chips.values()) chip.disabled = !ready;
-    if (scanning) {
-      const announcement = scanProgressAnnouncement(this.scanned, this.items.size, this.scanAnnouncedDecile);
-      if (announcement) {
-        this.scanAnnouncedDecile = announcement.decile;
-        setText(byId("announcer"), announcement.text);
-      }
-    }
-  }
-
   // The yellow share is what can be freed from this scan. It sits inside
-  // the used space, and the pill beside it uses the same total.
+  // the used space, and the pill beside it uses the same total. While a
+  // scan runs, the title bar instead says how far it has got, with the
+  // thin progress line under the meter.
   private renderDisk(): void {
     const reclaim = this.currentTotals.canBeFreed;
     const total = this.diskTotal;
     const free = this.diskFree;
     const bar = byId("disk");
+    const scanning = this.phase === "scan" && this.run !== undefined;
+    const scanProgress = byId("scan-progress");
+    scanProgress.hidden = !scanning;
     if (total === null || free === null) {
       bar.classList.add("disk--unknown");
-      setText(byId("disk-used"), "Disk size unavailable");
+      setText(byId("disk-used"), scanning
+        ? (this.items.size ? `Scanning ${this.scanned} of ${this.items.size}` : "Scanning")
+        : "Disk size unavailable");
       byId("disk-bar").setAttribute("aria-label", "Disk usage unavailable");
     } else {
       bar.classList.remove("disk--unknown");
@@ -611,13 +455,20 @@ export class Desktop {
       const shares = diskShares(total, used, reclaim);
       setWidth(byId("seg-used"), shares.system);
       setWidth(byId("seg-junk"), shares.reclaimable);
-      const text = this.catalog
+      const usedText = this.catalog
         ? `Sample disk: ${formatDiskUsed(used, total)}`
         : formatDiskUsed(used, total);
-      setText(byId("disk-used"), text);
-      byId("disk-bar").setAttribute("aria-label", `${text}. ${formatDecimalSize(reclaim)} can be freed.`);
+      setText(byId("disk-used"), scanning
+        ? (this.items.size ? `Scanning ${this.scanned} of ${this.items.size}` : "Scanning")
+        : usedText);
+      byId("disk-bar").setAttribute("aria-label", scanning
+        ? `Scanning ${this.scanned} of ${this.items.size}`
+        : `${usedText}. ${formatDecimalSize(reclaim)} can be freed.`);
     }
-    setText(byId("disk-reclaim"), reclaim > 0 ? `${formatDecimalSize(reclaim)} can be freed` : "");
+    if (scanning && this.items.size > 0) {
+      byId("scan-progress-fill").style.width = `${Math.round(this.scanned / this.items.size * 1000) / 10}%`;
+    }
+    setText(byId("disk-reclaim"), !scanning && reclaim > 0 ? `${formatDecimalSize(reclaim)} can be freed` : "");
   }
 
   private async loadDisk(): Promise<void> {
@@ -631,20 +482,33 @@ export class Desktop {
     this.renderDisk();
   }
 
-  /* ---------- filters and stale ---------- */
-
-  private toggleKind(kind: Kind): void {
-    if (this.filter.has(kind)) this.filter.delete(kind);
-    else this.filter.add(kind);
-    this.chips.get(kind)?.setAttribute("aria-pressed", String(this.filter.has(kind)));
-    this.refreshPile();
-    if (this.phase === "review") this.renderReview();
-  }
-
   private selectedItems(): Item[] {
     const selected: Item[] = [];
     for (const item of this.items.values()) if (this.selectedIds.has(item.info.id)) selected.push(item);
     return selected;
+  }
+
+  private hasDangerSelected(): boolean {
+    return this.selectedItems().some(item => item.info.risk === "danger");
+  }
+
+  // The one gate on starting a flush, in either mode. The live side adds
+  // its plan check (supported, unexpired, something cleanable selected).
+  private flushReadyNow(): boolean {
+    const typedOk = flushReady({
+      count: this.selectedIds.size,
+      hasDanger: this.hasDangerSelected(),
+      typed: this.danger.value,
+    });
+    if (!typedOk) return false;
+    if (this.catalog) return true;
+    return this.live?.canClean === true;
+  }
+
+  private liveNoteText(): string {
+    if (this.catalog) return "";
+    const note = this.live?.noteText ?? "";
+    return note === "Select items to clean." ? "" : note;
   }
 
   /* ---------- run events ---------- */
@@ -657,21 +521,18 @@ export class Desktop {
       switch (event.type) {
         case "scan_started": {
           for (const info of event.items) this.items.set(info.id, {
-            info, kind: kindOf(info), path: pathFor(this.paths, info.id), totals: { logical_bytes: 0, allocated_bytes: null, entries: 0 },
+            info, kind: kindOf(info), totals: { logical_bytes: 0, allocated_bytes: null, entries: 0 },
             status: "waiting", detail: null, reason: null,
           });
-          this.list.setRows([...this.items.values()]);
+          this.groupsVersion++;
           this.terminal.write("$ scan", "p");
-          this.terminal.write(`  ${plural(event.items.length, "catalog item")}`, "mute");
+          this.terminal.write(`  ${plural(event.items.length, "item")} to check`, "mute");
           break;
         }
         case "item_progress":
         case "item_done": {
           const item = this.items.get(event.item_id);
           if (!item) break;
-          this.account(item, -1);
-          this.scanBytes += this.detailed ? event.logical_bytes - item.totals.logical_bytes
-            : measured(event) - measured(item.totals);
           item.totals = {
             logical_bytes: event.logical_bytes,
             allocated_bytes: event.allocated_bytes,
@@ -679,13 +540,13 @@ export class Desktop {
           };
           if (event.type === "item_done") {
             this.scanned++;
+            this.groupsVersion++;
             item.status = event.status;
             item.detail = event.detail;
             this.logItem(item);
           } else {
             item.status = "scanning";
           }
-          this.account(item, 1);
           break;
         }
         case "clean_progress":
@@ -695,7 +556,8 @@ export class Desktop {
           const item = this.items.get(event.item_id);
           if (item) {
             item.held = event.bytes;
-            this.line(this.format("!", item.info.label, `needs admin, ${formatBytes(event.bytes)} held`), "red");
+            item.heldExact = event.bytes_exact;
+            this.line(this.format("!", item.info.label, `needs admin, ${formatDecimalSize(event.bytes)} held`), "red");
           }
           break;
         }
@@ -703,15 +565,16 @@ export class Desktop {
           const item = this.items.get(event.item_id);
           if (item) {
             this.done++;
+            this.cleanDoneCount = this.done;
             this.freed += event.freed_bytes ?? 0;
             item.freed = event.freed_bytes;
             item.outcome = event.outcome;
             if (event.outcome === "cleaned") {
-              item.cleaned = true;
               if (this.catalog && !this.dry.checked) this.diskFree = this.cleanBaseFree + this.freed;
+              this.scheduleDrain([item.info.id]);
             }
-            if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatBytes(measured(item.totals))}`), "mute");
-            else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, event.freed_estimated ? `freed about ${formatBytes(event.freed_bytes)} (estimate)` : `freed ${formatBytes(event.freed_bytes)}`), "ok");
+            if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatDecimalSize(measured(item.totals))}`), "mute");
+            else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, event.freed_estimated ? `freed about ${formatDecimalSize(event.freed_bytes)} (estimate)` : `freed ${formatDecimalSize(event.freed_bytes)}`), "ok");
           }
           break;
         }
@@ -720,7 +583,6 @@ export class Desktop {
           if (event.disk_free_after !== null && event.operation === "clean") this.diskFree = event.disk_free_after;
           if (event.operation === "clean" && event.freed_bytes !== null) this.freed = event.freed_bytes;
           this.run.terminal = event;
-          this.cancel.disabled = true;
           this.logDone(event);
           break;
         case "cancelled":
@@ -735,52 +597,127 @@ export class Desktop {
     }
     this.endBatch();
     if (this.phase === "scan") {
-      if (this.detailed) this.setLiveMetric();
-      else this.setMetric(this.scanBytes, `${this.scanned}/${this.items.size} sample items checked`);
-      // Totals behind the same row objects changed, and the batch only repaints rows once.
-      this.list.invalidate(true);
-    } else {
-      if (lastCleanProgress) {
-        const { item_id, entries_done, entries_total } = lastCleanProgress;
-        const name = this.items.get(item_id)?.info.label ?? "Sample item";
-        const entries = entries_total === null ? `${entries_done}` : `${entries_done}/${entries_total}`;
-        byId("clean-status").textContent = `${name} · ${entries} entries`;
+      this.renderDisk();
+      const announcement = scanProgressAnnouncement(this.scanned, this.items.size, this.scanAnnouncedDecile);
+      if (announcement) {
+        this.scanAnnouncedDecile = announcement.decile;
+        setText(byId("announcer"), announcement.text);
       }
-      if (!this.dry.checked) this.setMetric(this.freed, "Simulated space freed");
-      byId<HTMLProgressElement>("progress").value = this.done;
+      this.scheduleRecount();
+    } else if (this.phase === "clean") {
+      if (lastCleanProgress) this.cleanCurrentId = lastCleanProgress.item_id;
+      this.renderScreen();
+      this.scheduleRecount();
     }
-    this.scheduleRecount();
   };
+
+  /* ---------- drain animation ---------- */
+
+  // Completed slices spiral into the centre over about 600 ms, then leave
+  // the chart. With reduced motion they only fade. One timer per batch.
+  private scheduleDrain(ids: readonly string[]): void {
+    if (!ids.length) return;
+    for (const id of ids) this.drainingIds.add(id);
+    const batch = [...ids];
+    let resolveWaiter: () => void = () => {};
+    const waiter = new Promise<void>(resolve => { resolveWaiter = resolve; });
+    this.drainWaiters.push(waiter);
+    this.drainResolvers.push(resolveWaiter);
+    const timer = window.setTimeout(() => {
+      this.drainTimers = this.drainTimers.filter(pending => pending !== timer);
+      this.drainResolvers = this.drainResolvers.filter(resolve => resolve !== resolveWaiter);
+      for (const id of batch) {
+        this.drainingIds.delete(id);
+        const item = this.items.get(id);
+        if (item) item.cleaned = true;
+      }
+      resolveWaiter();
+      this.groupsVersion++;
+      if (this.phase === "clean") {
+        this.recount();
+        this.renderScreen();
+      }
+    }, this.reducedMotion ? 300 : 600);
+    this.drainTimers.push(timer);
+  }
+
+  private clearDrains(markCleaned: boolean): void {
+    for (const timer of this.drainTimers) clearTimeout(timer);
+    this.drainTimers = [];
+    for (const resolve of this.drainResolvers) resolve();
+    this.drainResolvers = [];
+    this.drainWaiters = [];
+    if (markCleaned) {
+      for (const id of this.drainingIds) {
+        const item = this.items.get(id);
+        if (item) item.cleaned = true;
+      }
+    }
+    this.drainingIds.clear();
+  }
+
+  private buildCleanRowStatus(): Map<string, string> {
+    const status = new Map<string, string>();
+    const currentId = this.catalog ? this.cleanCurrentId : this.liveCurrentId;
+    for (const id of this.cleanIds) {
+      const item = this.items.get(id);
+      if (!item) continue;
+      if (item.outcome) status.set(id, cleanStatusText(item.outcome));
+      else if (item.held !== undefined) status.set(id, "Needs admin");
+      else if (id === currentId) status.set(id, "Cleaning");
+      else status.set(id, "Waiting");
+    }
+    return status;
+  }
+
+  private cleanLineText(): string {
+    const total = this.cleanIds.size;
+    const doneCount = this.catalog ? this.done : this.cleanDoneCount;
+    const liveState = this.live?.current;
+    if (liveState?.phase === "running" && liveState.cancelling) {
+      return `Stopping after the current item. ${doneCount} of ${total} items done.`;
+    }
+    const currentId = this.catalog ? this.cleanCurrentId : this.liveCurrentId;
+    const current = currentId ? this.items.get(currentId) : undefined;
+    return current
+      ? `Cleaning ${current.info.label}. ${doneCount} of ${total} items done.`
+      : `${doneCount} of ${total} items done.`;
+  }
 
   private async scan(): Promise<void> {
     if (this.run) return;
+    if (this.phase === "clean") return;
+    if (this.live?.current.phase === "running") return;
+    this.countdown.stop();
+    this.clearDrains(false);
     this.items.clear();
     this.selectedIds.clear();
     this.dry.checked = true;
     this.typedNeeded = false;
     this.danger.value = "";
     this.scanned = 0;
+    this.done = 0;
+    this.cleanDoneCount = 0;
+    this.cleanCurrentId = null;
+    this.liveCurrentId = null;
+    this.cleanIds.clear();
+    this.doneData = null;
+    this.doneShowDial = false;
+    this.doneListOpen = false;
     this.scanAnnouncedDecile = -1;
-    byId("empty-state").hidden = true;
-    this.scanBytes = 0;
     this.missing = 0;
     this.focusCategory = null;
     this.hoverKey = null;
-    this.allocatedSum = this.allocatedKnown = this.allocatedUnknown = 0;
     this.terminal.clear();
     this.recount();
-    this.refreshPile();
+    this.setPhase("scan");
     this.live?.reset();
-    const sample = this.catalog !== null;
-    this.setPhase("scan", sample ? "Scanning sample caches" : "Scanning developer caches",
-      sample ? "Sample sizes update as items are checked." : "Checking supported locations in your home.");
-    this.list.setRows([]);
-    if (this.detailed) this.setLiveMetric();
     const run = this.startRun("scan");
-    this.renderSummary();
+    this.renderDisk();
     if (this.catalog) await replayScan(run.id, this.catalog, this.receive, run.control.signal);
     else await scanLive(run.id, this.receive, run.control.signal);
     const terminal = run.terminal;
+    this.run = undefined;
     if (this.recountTimer) {
       clearTimeout(this.recountTimer);
       this.recountTimer = 0;
@@ -794,36 +731,29 @@ export class Desktop {
         item.info.selectable = plan.cleanable.has(item.info.id);
         item.reason = plan.reasons.get(item.info.id) ?? null;
       }
+      this.groupsVersion++;
     }
+    this.recount();
     if (terminal?.type === "done") {
-      this.setDetails(true);
-      this.setPhase("review", sample ? "Review sample items" : "Review scan results",
-        sample ? "All selects available safe and caution items. Select danger items individually."
-          : "Sizes cover measured entries in the supported locations.");
-      this.list.setRows([]);
-      this.renderReview();
-      this.endRun(sample ? "Preview cleanup" : "Scan again");
-      this.recount();
-      byId("empty-state").hidden = this.measuredCount() > 0;
-      this.refreshPile();
-      if (!sample) void this.loadDisk();
-      if (sample) this.preset("safe");
-      else this.updateSelection();
+      const measuredItems = this.reviewGroupsCached().reduce((sum, group) => sum + group.items.length, 0);
+      if (measuredItems === 0) {
+        this.setPhase("empty");
+      } else {
+        this.setPhase("review");
+        if (this.catalog) this.preset("safe");
+        else this.updateSelection();
+      }
+      if (!this.catalog) void this.loadDisk();
+    } else if (terminal?.type === "cancelled") {
+      this.setPhase("stopped");
     } else {
-      this.setPhase("scan", sample ? "Scan sample caches" : "Scan developer caches",
-        terminal?.type === "cancelled" ? "Scan cancelled."
-          : sample ? "Replay a scan of developer caches." : "Check supported cache and log locations in your home.");
-      this.list.setRows([]);
-      this.list.viewport.hidden = true;
-      byId("metric").hidden = true;
-      this.endRun(sample ? "Start sample scan" : "Start scan");
-      if (terminal?.type === "error") this.showError(terminal.message);
-      this.recount();
-      this.refreshPile();
+      this.errorText = "Something went wrong. The scan did not finish. Nothing was removed.";
+      this.setPhase("error");
     }
   }
 
   private preset(preset: Preset): void {
+    if (this.phase !== "review") return;
     this.selectedIds.clear();
     if (preset !== "clear") {
       for (const id of presetSelectionIds(this.items.values(), preset, this.interactive)) this.selectedIds.add(id);
@@ -832,39 +762,46 @@ export class Desktop {
     this.terminal.write(`$ plan ${preset}`, "p");
     if (preset !== "clear") {
       const plan = summarizePlan(this.selectedItems());
-      this.terminal.write(`  ${plural(plan.count, "item")}, ${formatBytes(plan.bytes)} measured`, "ok");
+      this.terminal.write(`  ${plural(plan.count, "item")}, ${formatDecimalSize(plan.bytes)} measured`, "ok");
       this.terminal.write(this.catalog
         ? "  Simulation only. Danger items are never in a preset."
-        : this.live?.active ? "  Danger items are never in a preset. Review, then press Clean."
-          : "  Plan only. Cleanup is not available here.", "mute");
+        : this.live?.active ? "  Danger items are never in a preset. Review, then flush."
+          : "  Danger items are never in a preset. Cleanup is not available here.", "mute");
     }
   }
 
   private updateSelection(): void {
+    // Any selection change mid-countdown stops it. Nothing was sent yet.
+    if (this.countdown.active) this.countdown.stop();
     const selected = this.selectedItems();
-    this.typedNeeded = this.catalog !== null && selected.some(item => item.info.risk === "danger");
+    this.typedNeeded = selected.some(item => item.info.risk === "danger");
     const plan = summarizePlan(selected);
     this.danger.value = "";
-    byId("confirmation").hidden = this.phase !== "review" || !this.typedNeeded;
-    this.updateConfirmation();
-    setText(byId("stat-selected"), `${plural(plan.count, "item")} selected, ${formatBytes(plan.bytes)}`);
-    setText(byId("announcer"), `${plural(plan.count, "item")} selected, ${formatBytes(plan.bytes)} estimated`);
-    this.applyMark();
+    this.updatingSelection = true;
     this.live?.setSelection(selected.map(item => ({
       id: item.info.id, label: item.info.label, group: item.info.group,
       risk: item.info.risk, bytes: measured(item.totals),
     })));
+    this.updatingSelection = false;
+    setText(byId("announcer"), `${plural(plan.count, "item")} selected, ${formatDecimalSize(plan.bytes)}`);
     this.recount();
-    this.renderReview();
-    this.list.invalidate(true);
+    this.renderScreen();
+  }
+
+  private reviewGroupsCached(): ReviewGroup[] {
+    if (this.items.size <= 1000) return this.reviewGroups();
+    if (this.groupsCache && this.groupsCacheVersion === this.groupsVersion) return this.groupsCache;
+    this.groupsCache = this.reviewGroups();
+    this.groupsCacheVersion = this.groupsVersion;
+    return this.groupsCache;
   }
 
   private reviewGroups(): ReviewGroup[] {
     const byCategory = new Map<string, ReviewGroup>();
     for (const item of this.items.values()) {
-      if (item.cleaned) continue;
+      if (item.cleaned && !this.drainingIds.has(item.info.id)) continue;
       const row = classifyReviewItem(item, {
-        interactive: this.interactive, includeStale: this.includeStale, platform: this.platform,
+        interactive: this.interactive, includeStale: false, platform: this.platform,
       });
       if (!reviewItemVisible(item, row)) continue;
       const category = categoryOf(item.info.id);
@@ -900,119 +837,475 @@ export class Desktop {
     return groups;
   }
 
-  private renderReview(): void {
-    if (this.phase !== "review") return;
-    const sameAs = (ids: ReadonlySet<string>) =>
-      ids.size === this.selectedIds.size && [...ids].every(id => this.selectedIds.has(id));
-    const safeOn = sameAs(this.presetSafeIds);
-    let flushDisabled: boolean;
-    let liveNote = "";
-    if (this.catalog) {
-      flushDisabled = this.primary.disabled;
-    } else {
-      const button = document.getElementById("live-clean") as HTMLButtonElement | null;
-      flushDisabled = !button || button.disabled;
-      const note = document.getElementById("live-clean-note")?.textContent ?? "";
-      liveNote = note === "Select items to clean." ? "" : note;
+  /* ---------- flush countdown and the two clean paths ---------- */
+
+  // Pressing Flush starts the countdown on the button itself; pressing it
+  // again stops and returns to review with nothing changed and nothing
+  // sent. A danger item's typed yes is checked before the countdown
+  // starts (flushReadyNow), in both modes, in the bin above the button.
+  private flushFromBin(): void {
+    if (this.countdown.active) {
+      this.countdown.stop();
+      this.renderScreen();
+      return;
     }
-    this.reviewScreen.render({
-      groups: this.reviewGroups(),
-      totals: this.currentTotals,
-      selectedIds: this.selectedIds,
-      focusCategory: this.focusCategory,
-      hoverKey: this.hoverKey,
-      dark: !this.colorPreference.matches,
-      safeOn,
-      allOn: !safeOn && sameAs(this.presetAllIds),
-      flushDisabled,
-      liveNote,
+    if (this.phase !== "review" || !this.flushReadyNow()) return;
+    const typed = this.danger.value;
+    const preview = this.catalog ? this.dry.checked : false;
+    this.countdown.start({
+      preview,
+      onTick: () => this.renderScreen(),
+      onDone: () => { void this.beginFlushAfterCountdown(typed); },
     });
   }
 
-  // The Flush button opens the existing confirmation and clean flow for
-  // the current mode: the sample clean, or the live cleanup sheet.
-  private flushFromBin(): void {
-    if (this.catalog) {
-      if (!this.primary.disabled) this.primary.click();
+  // The countdown has run out. This ends in exactly the calls the old
+  // sheet and buttons made, with no new path to the backend: the sample
+  // clean function, or the live controller confirm inside LiveClean.
+  private async beginFlushAfterCountdown(typed: string): Promise<void> {
+    if (this.phase !== "review") {
+      this.renderScreen();
       return;
     }
-    const button = document.getElementById("live-clean") as HTMLButtonElement | null;
-    if (button && !button.disabled) button.click();
+    if (this.catalog) {
+      this.lastAction = this.clean();
+      await this.lastAction;
+      return;
+    }
+    if (!this.live) return;
+    this.cleanBaseFree = this.diskFree ?? sampleDiskFree;
+    this.cleanIds = new Set(this.selectedIds);
+    this.cleanDoneCount = 0;
+    this.freed = 0;
+    const began = this.live.beginInline(typed);
+    if (!began && this.phase === "review") this.renderScreen();
   }
 
-  private updateConfirmation(): void {
-    const plan = summarizePlan(this.selectedItems());
-    const typed = this.danger.value === "yes";
-    let text = `${plan.count} selected · ${formatBytes(plan.bytes)} estimated`;
-    if (this.typedNeeded) text += typed ? " · yes recorded" : " · danger items need typed yes";
-    setText(byId("selection"), text);
-    if (!this.catalog) return;
-    this.primary.disabled = !this.selectedIds.size || (this.typedNeeded && !typed);
-    this.primary.textContent = this.dry.checked ? "Preview cleanup" : "Simulate cleanup";
+  private stopClean(): void {
+    if (this.phase !== "clean") return;
+    if (this.catalog) this.run?.control.abort();
+    else this.live?.cancelInline();
   }
 
+  // Live flow states, forwarded by LiveClean. The confirm state is the
+  // countdown's business and is already settled in the bin, so it draws
+  // nothing. Running draws the cleaning panes, result draws done, and a
+  // failure draws the plain error screen.
+  private onLiveFlow(state: FlowState): void {
+    if (state.phase === "confirm") return;
+    if (state.phase === "idle") return;
+    if (state.phase === "running") {
+      this.liveCurrentId = state.current;
+      const drainedNow: string[] = [];
+      let doneCount = 0;
+      for (const row of state.rows) {
+        const item = this.items.get(row.id);
+        if (!item) continue;
+        if (row.status === "done") {
+          doneCount++;
+          if (item.outcome !== row.outcome) {
+            item.outcome = row.outcome ?? undefined;
+            item.freed = row.freed;
+            if (row.outcome === "cleaned" && !item.cleaned && !this.drainingIds.has(row.id)) {
+              drainedNow.push(row.id);
+            }
+          }
+          if (row.held !== null) {
+            item.held = row.held;
+            item.heldExact = row.heldExact;
+          }
+        }
+      }
+      this.cleanDoneCount = doneCount;
+      this.freed = state.freed;
+      if (drainedNow.length) this.scheduleDrain(drainedNow);
+      this.setPhase("clean");
+      return;
+    }
+    if (state.phase === "result") {
+      const { summary } = state;
+      this.groupsVersion++;
+      this.clearDrains(false);
+      const rows: DoneRowInput[] = [];
+      for (const row of summary.removed) {
+        rows.push({
+          id: row.id, label: row.label, outcome: row.outcome,
+          freedBytes: row.freedBytes, scannedBytes: row.scannedBytes,
+        });
+        const item = this.items.get(row.id);
+        if (item) {
+          item.outcome = row.outcome;
+          item.freed = row.freedBytes;
+          item.cleaned = true;
+        }
+      }
+      for (const row of summary.needsAdmin.rows) {
+        rows.push({
+          id: row.id, label: row.label, outcome: row.outcome,
+          freedBytes: row.freedBytes, scannedBytes: row.scannedBytes,
+          heldBytes: row.heldBytes, heldExact: row.heldExact,
+          paths: row.paths, pathsOmitted: row.pathsOmitted,
+        });
+        const item = this.items.get(row.id);
+        if (item) {
+          item.outcome = row.outcome;
+          item.freed = row.freedBytes;
+          item.held = row.heldBytes;
+          item.heldExact = row.heldExact;
+        }
+      }
+      for (const row of summary.leftInPlace) {
+        rows.push({
+          id: row.id, label: row.label, outcome: row.outcome,
+          freedBytes: row.freedBytes, scannedBytes: row.scannedBytes,
+        });
+        const item = this.items.get(row.id);
+        if (item) {
+          item.outcome = row.outcome;
+          item.freed = row.freedBytes;
+        }
+      }
+      this.doneData = buildDoneSummary({
+        rows,
+        freedBytes: summary.freedBytes,
+        dryRun: false,
+        cancelled: summary.cancelled,
+        freedExact: summary.freedExact,
+      });
+      this.doneDiskBefore = this.cleanBaseFree;
+      this.doneDiskAfter = this.diskTotal !== null && this.cleanBaseFree !== null
+        ? this.cleanBaseFree + summary.freedBytes
+        : null;
+      if (this.doneDiskAfter !== null) this.diskFree = this.doneDiskAfter;
+      this.doneShowDial = false;
+      this.doneListOpen = false;
+      this.terminal.write(`clean done, ${this.doneData.headline}`, "tot");
+      this.recount();
+      this.setPhase("result");
+      return;
+    }
+    if (state.phase === "failed") {
+      this.clearDrains(false);
+      this.terminal.write(`! ${state.failure.message}`, "red");
+      this.errorText = state.failure.kind === "stale_scan"
+        ? "This scan is too old to clean. Scan again to see what is there now. Nothing was removed."
+        : "Something went wrong. Nothing was removed.";
+      this.setPhase("error");
+    }
+  }
+
+  // The sample clean. Same validation and same replay the primary button
+  // drove before, minus the pile vortex that no longer exists.
   private async clean(): Promise<void> {
-    if (!this.catalog || this.run || this.primary.disabled) return;
+    if (!this.catalog || this.run || this.phase !== "review" || !this.flushReadyNow()) return;
     const items = this.selectedItems();
+    if (!items.length) return;
     const dryRun = this.dry.checked;
     this.done = 0;
     this.freed = 0;
+    this.cleanDoneCount = 0;
+    this.cleanCurrentId = null;
     this.cleanBaseFree = this.diskFree ?? sampleDiskFree;
-    this.setPhase("clean", dryRun ? "Building dry run" : "Simulating cleanup", "Working through the selected sample items.");
-    if (!dryRun) {
-      byId("allocated-amount").hidden = true;
-      this.setMetric(0, "Simulated space freed");
-    }
-    byId("clean-status").textContent = "Preparing sample items…";
-    const progress = byId<HTMLProgressElement>("progress");
-    progress.max = items.length;
-    progress.value = 0;
+    this.cleanIds = new Set(items.map(item => item.info.id));
+    this.setPhase("clean");
     const run = this.startRun("clean");
     const { control } = run;
     this.terminal.write(`$ clean ${dryRun ? "--dry-run" : "--simulate"}`, "p");
-    this.terminal.write(`  ${plural(items.length, "item")}, ${formatBytes(summarizePlan(items).bytes)}`, "mute");
-    // The replay validates synchronously. A refused run must not pull anything into the vortex.
-    const cleaning = replayClean(run.id, items, dryRun, this.danger.value, this.receive, control.signal);
-    const ids = new Set(items.map(item => item.info.id));
-    const hidden = items.some(item => this.filter.has(item.kind) && !this.pileIds.has(item.info.id));
-    const vortex = dryRun || run.terminal ? Promise.resolve() : this.pile.flush(ids, hidden);
-    await cleaning;
-    await vortex;
+    this.terminal.write(`  ${plural(items.length, "item")}, ${formatDecimalSize(summarizePlan(items).bytes)}`, "mute");
+    await replayClean(run.id, items, dryRun, this.danger.value, this.receive, control.signal);
     const terminal = run.terminal;
-    if (terminal?.type === "error") this.showError(terminal.message);
-    this.setPhase("result", dryRun ? "Dry run results" : "Simulation results",
-      terminal?.type === "cancelled" ? "Cancelled. Completed sample results are shown below." : "Per-item results for the selected sample caches.");
-    byId("disk-before").textContent = formatBytes(this.diskBefore(terminal));
-    byId("disk-after").textContent = formatBytes(this.diskFree);
-    const needsAdmin = items.filter(item => item.held !== undefined);
-    byId("admin").hidden = needsAdmin.length === 0;
-    byId("admin-held").textContent = `${formatBytes(needsAdmin.reduce((sum, item) => sum + (item.held ?? 0), 0))} held in ${needsAdmin.length} sample item${needsAdmin.length === 1 ? "" : "s"}.`;
-    byId("allocated-amount").hidden = true;
-    this.setMetric(this.freed, dryRun ? "Freed in dry run" : "Simulated space freed");
-    this.list.setRows(items);
-    this.endRun("Scan again");
-    this.recount();
-    this.refreshPile();
-  }
-
-  private diskBefore(terminal: TerminalEvent | undefined): number | null {
-    return terminal?.type === "done" ? terminal.disk_free_before : null;
-  }
-
-  private createRow() {
-    return createReviewRow({
-      phase: () => this.phase,
-      detailed: this.detailed,
-      interactive: () => this.interactive,
-      includeStale: () => this.includeStale,
-      platform: this.platform,
-      isSelected: item => this.selectedIds.has(item.info.id),
-      onToggle: (item, checked) => {
-        if (checked) this.selectedIds.add(item.info.id);
-        else this.selectedIds.delete(item.info.id);
-        this.updateSelection();
-      },
+    this.run = undefined;
+    // Let the last slices finish draining before the done screen. A
+    // stopped or refused clean goes straight there instead.
+    if (terminal?.type === "done") await Promise.all(this.drainWaiters);
+    this.clearDrains(true);
+    if (terminal?.type === "error") {
+      this.errorText = "Something went wrong. Nothing was removed.";
+      this.setPhase("error");
+      return;
+    }
+    const rows: DoneRowInput[] = items.map(item => ({
+      id: item.info.id,
+      label: item.info.label,
+      outcome: item.outcome ?? "cancelled",
+      freedBytes: item.freed ?? null,
+      scannedBytes: measured(item.totals),
+      heldBytes: item.held,
+      heldExact: item.heldExact,
+    }));
+    this.doneData = buildDoneSummary({
+      rows,
+      freedBytes: dryRun ? 0 : this.freed,
+      dryRun,
+      cancelled: terminal?.type === "cancelled",
+      freedExact: true,
     });
+    this.doneDiskBefore = terminal?.type === "done" ? terminal.disk_free_before : this.cleanBaseFree;
+    this.doneDiskAfter = this.diskFree;
+    this.doneShowDial = false;
+    this.doneListOpen = false;
+    this.recount();
+    this.setPhase("result");
+  }
+
+  private scanAgainFromDone(): void {
+    if (this.live?.inlineActive) {
+      this.live.dismissInline();
+      return;
+    }
+    this.lastAction = this.scan();
+  }
+
+  private retryFromError(): void {
+    if (this.live?.inlineActive) {
+      const wasPhase = this.phase;
+      this.live.dismissInline();
+      if (this.phase === wasPhase && this.phase === "error") {
+        this.lastAction = this.scan();
+      }
+      return;
+    }
+    this.lastAction = this.scan();
+  }
+
+  /* ---------- the one render path for every state ---------- */
+
+  private renderScreen(): void {
+    const phase = this.phase;
+    document.body.dataset.phase = phase;
+    byId("preview-view").dataset.phase = phase;
+    this.renderDisk();
+
+    byId("idle-panel").hidden = phase !== "idle";
+    byId("empty-panel").hidden = phase !== "empty";
+    byId("error-panel").hidden = phase !== "error";
+    byId("done-panel").hidden = phase !== "result";
+    if (phase === "error") setText(byId("error-sentence"), this.errorText);
+    const sideModes = phase === "scan" || phase === "stopped" || phase === "review" || phase === "clean";
+    byId("side-head").hidden = !sideModes;
+    byId("review-items").hidden = !sideModes;
+    byId("bin").hidden = phase !== "review";
+    byId("clean-panel").hidden = phase !== "clean";
+    if (this.crumbsEl) {
+      // Reserve the breadcrumb height in every state so the chart never
+      // grows or shrinks when the crumbs come and go.
+      this.crumbsEl.hidden = false;
+      this.crumbsEl.style.visibility = sideModes ? "" : "hidden";
+    }
+    if (this.legendEl) {
+      this.legendEl.style.visibility = phase === "idle" || phase === "empty" || phase === "error" ? "hidden" : "";
+    }
+
+    const groups = phase === "idle" || phase === "empty" || phase === "error" ? [] : this.reviewGroupsCached();
+    const groupItems = groups.reduce((sum, group) => sum + group.items.length, 0);
+    // A gate fixture of 10,000 items keeps its list live during the scan
+    // and draws the chart once the scan is done, never the other way round.
+    const chartGroups = groupItems > 1000 && phase !== "review" && phase !== "result" ? [] : groups;
+
+    const showFreed = phase === "result" && !this.doneShowDial;
+    byId("dual").hidden = phase === "empty" || showFreed;
+    byId("freed-centre").hidden = !showFreed;
+    byId("centre-bowl").hidden = phase !== "empty";
+    byId("ring-outline").hidden = !(groupItems === 0
+      && (phase === "idle" || phase === "scan" || phase === "stopped" || phase === "empty" || phase === "error"));
+    const spaceMap = byId("space-map");
+    spaceMap.classList.toggle("is-idle", phase === "idle");
+    if (phase === "result" && this.doneData) {
+      const lead = this.doneData.dryRun
+        ? "Would free"
+        : this.doneData.lead.length <= 12 ? this.doneData.lead : "Freed";
+      setText(byId("freed-lead"), lead);
+      setText(byId("freed-figure"), this.doneData.figureText);
+    }
+
+    const scanAction = byId<HTMLButtonElement>("scan-action");
+    const note = byId("pane-action-note");
+    if (phase === "idle") {
+      scanAction.hidden = false;
+      scanAction.disabled = false;
+      scanAction.textContent = "Scan";
+      setText(note, "Finds developer caches in your home. Nothing is deleted until you flush.");
+    } else if (phase === "scan") {
+      scanAction.hidden = false;
+      scanAction.disabled = false;
+      scanAction.textContent = "Stop";
+      setText(note, "");
+    } else if (phase === "stopped") {
+      scanAction.hidden = false;
+      scanAction.disabled = false;
+      scanAction.textContent = "Scan again";
+      setText(note, "");
+    } else {
+      scanAction.hidden = true;
+      setText(note, "");
+    }
+
+    const confirmation = byId("confirmation");
+    confirmation.hidden = phase !== "review" || !this.typedNeeded;
+
+    let captionOverride: { name: string; size: string; detail: string } | null = null;
+    let sideSubOverride: string | null = null;
+    if (phase === "idle" || phase === "error") {
+      captionOverride = { name: "", size: "", detail: "" };
+    } else if (phase === "scan") {
+      captionOverride = {
+        name: "Scanning caches",
+        size: "",
+        detail: this.items.size ? `${this.scanned} of ${this.items.size} checked` : "Checking caches in your home.",
+      };
+      sideSubOverride = "Checking caches in your home.";
+    } else if (phase === "stopped") {
+      captionOverride = { name: "Scan stopped", size: "", detail: "What was found so far is shown." };
+      sideSubOverride = "Scan stopped. What was found so far is shown.";
+    } else if (phase === "clean") {
+      // The cleaning strip under the list carries the progress sentence.
+      captionOverride = { name: "Cleaning", size: "", detail: "" };
+    } else if (phase === "result" && this.doneData) {
+      captionOverride = { name: "", size: "", detail: "" };
+    } else if (phase === "empty") {
+      captionOverride = { name: "Your caches are already tidy", size: "", detail: "" };
+    }
+
+    let flushLabel: string | null = null;
+    let flushDisabled = true;
+    let liveNote = "";
+    if (this.countdown.active) {
+      flushLabel = this.countdown.label;
+      flushDisabled = false;
+      liveNote = "Click the button again to stop. Nothing has been removed yet.";
+    } else if (phase === "review") {
+      flushDisabled = !this.flushReadyNow();
+      liveNote = this.liveNoteText();
+    }
+
+    const sameAs = (ids: ReadonlySet<string>) =>
+      ids.size === this.selectedIds.size && [...ids].every(id => this.selectedIds.has(id));
+    const safeOn = phase === "review" && sameAs(this.presetSafeIds);
+    this.reviewScreen.render({
+      groups,
+      chartGroups,
+      totals: this.currentTotals,
+      // A preview removed nothing, so its slices stay as selected as they
+      // were in review. A real done chart has no bin any more.
+      selectedIds: phase === "scan" || phase === "stopped"
+        || (phase === "result" && !this.doneData?.dryRun) ? new Set<string>() : this.selectedIds,
+      focusCategory: phase === "result" || phase === "idle" || phase === "empty" || phase === "error"
+        ? null : this.focusCategory,
+      hoverKey: phase === "result" || phase === "idle" || phase === "empty" || phase === "error" ? null : this.hoverKey,
+      dark: !this.colorPreference.matches,
+      safeOn,
+      allOn: phase === "review" && !safeOn && sameAs(this.presetAllIds),
+      flushDisabled,
+      liveNote,
+      flushLabel,
+      dialDisabled: phase !== "review",
+      interactiveList: phase === "review",
+      rowStatus: phase === "clean" ? this.buildCleanRowStatus() : undefined,
+      drainingIds: this.drainingIds,
+      reducedMotion: this.reducedMotion,
+      captionOverride,
+      sideSubOverride,
+      preserveScroll: phase === "scan",
+    });
+
+    if (phase === "clean") {
+      setText(byId("clean-status-line"), this.cleanLineText());
+      const progress = byId<HTMLProgressElement>("clean-progress");
+      progress.max = Math.max(1, this.cleanIds.size);
+      progress.value = this.catalog ? this.done : this.cleanDoneCount;
+      const liveState = this.live?.current;
+      byId<HTMLButtonElement>("clean-stop").disabled =
+        liveState?.phase === "running" && liveState.cancelling;
+    }
+    if (phase === "result" && this.doneData) this.renderDonePanel();
+  }
+
+  private renderDonePanel(): void {
+    const data = this.doneData;
+    if (!data) return;
+    setText(byId("done-cleaned-line"), data.dryRun
+      ? `Would free ${data.figureText}`
+      : data.cleanedLine);
+    const bars = byId("done-bars");
+    const hasBars = this.doneDiskBefore !== null && this.doneDiskAfter !== null && this.diskTotal !== null && this.diskTotal > 0;
+    bars.hidden = !hasBars;
+    if (hasBars && this.doneDiskBefore !== null && this.doneDiskAfter !== null && this.diskTotal) {
+      setText(byId("done-before-text"), formatDecimalSize(this.doneDiskBefore));
+      setText(byId("done-after-text"), formatDecimalSize(this.doneDiskAfter));
+      byId("done-before-fill").style.width = `${Math.min(100, Math.max(0, this.doneDiskBefore / this.diskTotal * 100))}%`;
+      byId("done-after-fill").style.width = `${Math.min(100, Math.max(0, this.doneDiskAfter / this.diskTotal * 100))}%`;
+    }
+    const attentionHost = byId("done-attention");
+    attentionHost.replaceChildren();
+    const kinds: { kind: "admin" | "skipped" | "failed"; total: number; unit: string }[] = [
+      { kind: "admin", total: data.heldBytes, unit: "held" },
+      { kind: "skipped", total: data.skippedBytes, unit: "" },
+      { kind: "failed", total: data.failedBytes, unit: "" },
+    ];
+    const el = <K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = ""): HTMLElementTagNameMap[K] => {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text) node.textContent = text;
+      return node;
+    };
+    for (const { kind, total, unit } of kinds) {
+      const rows = data.attention.filter(row => row.kind === kind);
+      if (!rows.length) continue;
+      const card = el("div", "done-attention");
+      const head = el("div", "done-attention__head");
+      const title = kind === "admin"
+        ? `${plural(rows.length, "item")} need${rows.length === 1 ? "s" : ""} administrator rights`
+        : kind === "skipped"
+          ? `${plural(rows.length, "item")} skipped`
+          : `${plural(rows.length, "item")} could not be fully cleaned`;
+      head.append(
+        el("p", "done-attention__title", title),
+        el("span", "num done-attention__size", `${formatDecimalSize(total)}${unit ? ` ${unit}` : ""}`),
+      );
+      card.append(head);
+      const list = el("div", "done-rows");
+      for (const row of rows) {
+        const line = el("div", "done-row");
+        line.append(
+          el("span", "done-row__name", row.label),
+          el("span", "done-row__status", row.statusText),
+          el("span", "num done-row__size", row.sizeText),
+        );
+        list.append(line);
+        const reason = el("p", "done-attention__reason", row.reasonText);
+        list.append(reason);
+        if (row.paths.length) {
+          const paths = el("details", "done-paths");
+          paths.append(el("summary", "", `Show entries held${row.pathsOmitted ? ` (first ${row.paths.length})` : ""}`));
+          const inner = el("ul");
+          for (const path of row.paths) inner.append(el("li", "", path));
+          paths.append(inner);
+          if (row.pathsOmitted) {
+            paths.append(el("small", "", `${plural(row.pathsOmitted, "more entry")} not listed.`));
+          }
+          list.append(paths);
+        }
+      }
+      card.append(list);
+      attentionHost.append(card);
+    }
+    byId("done-all-good").hidden = data.attention.length > 0 || data.dryRun;
+    const toggle = byId<HTMLButtonElement>("done-toggle-list");
+    toggle.setAttribute("aria-expanded", String(this.doneListOpen));
+    toggle.textContent = this.doneListOpen ? "Hide what was cleaned" : "See what was cleaned";
+    const full = byId("done-full-list");
+    full.hidden = !this.doneListOpen;
+    if (this.doneListOpen) {
+      full.replaceChildren(...data.allRows.map(row => {
+        const line = el("div", "done-row");
+        line.append(
+          el("span", "done-row__name", row.label),
+          el("span", "done-row__status", row.statusText),
+          el("span", "num done-row__size", row.sizeText),
+        );
+        return line;
+      }));
+    }
   }
 }
 
@@ -1057,23 +1350,54 @@ async function start(): Promise<void> {
   try {
     const preview = await invoke<{
       items: SampleItem[];
-      paths: Record<string, string>;
       mode: "live" | "demo" | "linux_gate" | "linux_gate_no_scroll";
     }>("preview_catalog");
     if (preview.mode !== "live" && !preview.items.length) throw new Error("empty catalog");
     const gate = preview.mode === "linux_gate" || preview.mode === "linux_gate_no_scroll";
     const desktop = new Desktop(preview.mode === "live" ? null
-      : gate ? gateCatalog(preview.items) : preview.items, gate, preview.paths);
+      : gate ? gateCatalog(preview.items) : preview.items, gate);
     if (gate) {
       const interactive = performance.now();
       const { runGate } = await import("./linux-gate.ts");
       await runGate(desktop, await firstRenderOpportunity, interactive, preview.mode === "linux_gate_no_scroll");
     }
   } catch {
-    byId("subtitle").textContent = "Could not start the desktop preview.";
-    const error = byId("error");
-    error.textContent = "Could not start the desktop preview. Restart the app to try again.";
-    error.hidden = false;
+    // No Desktop instance exists yet, so shape the static markup into the
+    // error state by hand: error panel only on the right, empty ring and
+    // a quiet dial on the left, nothing interactive but Retry and Show log.
+    byId("idle-panel").hidden = true;
+    byId("empty-panel").hidden = true;
+    byId("done-panel").hidden = true;
+    byId("side-head").hidden = true;
+    byId("review-items").hidden = true;
+    byId("bin").hidden = true;
+    byId("clean-panel").hidden = true;
+    byId("error-panel").hidden = false;
+    byId("error-sentence").textContent = "Could not start. Restart the app to try again.";
+    byId("ring-outline").hidden = false;
+    // No Desktop instance ran fitChart, so size the map from its box here.
+    const chartBox = byId("chart-box");
+    const spaceMap = byId("space-map");
+    const fit = Math.min(chartBox.clientWidth, chartBox.clientHeight);
+    if (fit > 0) {
+      const size = Math.min(760, Math.max(300, fit));
+      spaceMap.style.width = `${size}px`;
+      spaceMap.style.height = `${size}px`;
+    }
+    spaceMap.classList.add("is-idle");
+    byId("cap-name").textContent = "";
+    byId("cap-detail").textContent = "";
+    const legend = document.querySelector<HTMLElement>(".chart-legend");
+    if (legend) legend.style.visibility = "hidden";
+    const crumbs = document.querySelector<HTMLElement>(".crumbs");
+    if (crumbs) crumbs.style.visibility = "hidden";
+    byId<HTMLButtonElement>("safe").disabled = true;
+    byId<HTMLButtonElement>("all").disabled = true;
+    byId<HTMLButtonElement>("error-retry").addEventListener("click", () => location.reload(), { once: true });
+    byId<HTMLButtonElement>("error-log").addEventListener("click", () => {
+      byId("log-drawer").hidden = false;
+    });
+    byId("scan-action").hidden = true;
   }
 }
 

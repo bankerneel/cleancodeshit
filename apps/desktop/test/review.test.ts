@@ -3,9 +3,12 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   DOCKER_TEXT, KNOWN_RAW_REASONS, NOT_SUPPORTED_TEXT, STALE_TEXT,
-  buildReviewRows, classifyReviewItem, countReviewItems, mapReason, presetSelectionIds, reviewItemVisible,
+  classifyReviewItem, cleanReasonText, cleanStatusText, countReviewItems, mapReason, presetSelectionIds,
+  reviewItemVisible,
 } from "../src/review.ts";
 import type { ReviewItemLike } from "../src/review.ts";
+import { buildScreenRows } from "../src/review-screen.ts";
+import type { ReviewGroup } from "../src/space-map.ts";
 
 const MiB = 1024 ** 2;
 
@@ -99,7 +102,6 @@ function item(
     detail: null,
     reason: null,
     totals: { logical_bytes: MiB, allocated_bytes: MiB, entries: 1 },
-    path: undefined,
     ...overrides,
   };
 }
@@ -135,27 +137,44 @@ test("classification separates cleanable rows, explained rows and hidden rows", 
   });
 });
 
-test("review rows put cleanable rows first in each group and hide empty groups", () => {
-  const blockedSafe = item("blocked-safe", {
-    info: { id: "blocked-safe", group: "g", label: "blocked-safe", risk: "safe", selectable: false },
-    reason: "inventory only",
+test("screen rows keep category order and hide the header row when zoomed", () => {
+  const group = (categoryId: string, ids: string[]): ReviewGroup => ({
+    categoryId, name: categoryId, index: 0, found: ids.length * MiB, canBeFreed: ids.length * MiB,
+    items: ids.map(id => ({
+      id, label: id, bytes: MiB, cleanable: true, caution: false, danger: false, reasonText: null,
+    })),
   });
-  const readySafe = item("ready-safe");
-  const readyCaution = item("ready-caution", {
-    kind: "caution",
-    info: { id: "ready-caution", group: "g", label: "ready-caution", risk: "caution", selectable: true },
-  });
-  const missingCaution = item("missing-caution", {
-    kind: "caution", status: "missing",
-    info: { id: "missing-caution", group: "g", label: "m", risk: "caution", selectable: false },
-  });
-  const rows = buildReviewRows(
-    [blockedSafe, readySafe, missingCaution, readyCaution],
-    { ...opts, showKinds: ["safe", "caution", "stale", "danger"] },
-  );
-  assert.deepEqual(rows.map(row => "risk" in row ? `group:${row.risk}:${row.count}` : row.info.id), [
-    "group:safe:2", "ready-safe", "blocked-safe", "group:caution:1", "ready-caution",
+  const groups = [group("build", ["a", "b"]), group("packages", ["c"])];
+  assert.deepEqual(buildScreenRows(groups, null).map(row =>
+    row.kind === "category" ? `group:${row.group.categoryId}` : row.item.id), [
+    "group:build", "a", "b", "group:packages", "c",
   ]);
+  assert.deepEqual(buildScreenRows(groups, "packages").map(row =>
+    row.kind === "category" ? `group:${row.group.categoryId}` : row.item.id), ["c"]);
+});
+
+test("clean status words are plain and admin reasons never leak raw text", () => {
+  assert.equal(cleanStatusText("cleaned"), "Done");
+  assert.equal(cleanStatusText("dry_run"), "Would be cleaned");
+  assert.equal(cleanStatusText("needs_elevation"), "Needs admin");
+  assert.equal(cleanStatusText("skipped"), "Skipped");
+  assert.equal(cleanStatusText("failed"), "Failed");
+  assert.equal(cleanStatusText("cancelled"), "Stopped");
+  assert.equal(cleanStatusText(undefined), "Waiting");
+  const admin = cleanReasonText({ outcome: "needs_elevation", heldBytes: 776 * 1_000_000, heldExact: true });
+  assert.equal(admin, "Still on disk. Needs administrator rights. 776 MB held.");
+  const atLeast = cleanReasonText({ outcome: "needs_elevation", heldBytes: 100 * 1_000_000, heldExact: false });
+  assert.match(atLeast, /At least 100 MB held/);
+  assert.equal(
+    cleanReasonText({ outcome: "failed", freedBytes: 0 }),
+    "Could not be removed. Some entries were left in place.",
+  );
+  assert.match(cleanReasonText({ outcome: "failed", freedBytes: 5 }), /Partly cleaned/);
+  assert.match(cleanReasonText({ outcome: "skipped" }), /Nothing was removed/);
+  assert.match(cleanReasonText({ outcome: "cancelled" }), /stopped/);
+  for (const text of [admin, atLeast]) {
+    assert(!/GiB|KiB|pending|catalog|\$\{/.test(text), text);
+  }
 });
 
 test("zero-size and unmeasured items are hidden from counts, totals inputs and presets", () => {

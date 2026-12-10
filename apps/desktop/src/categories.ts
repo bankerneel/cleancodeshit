@@ -60,9 +60,8 @@ export function categoryIndex(id: string): number {
   return at < 0 ? CATEGORIES.length - 1 : at;
 }
 
-// The gate fixture suffixes ids with an index, so fall back to the base id,
-// exactly as pathFor does for display paths. Unknown ids land in Other
-// rather than breaking the review screen.
+// The gate fixture suffixes ids with an index, so fall back to the base id.
+// Unknown ids land in Other rather than breaking the review screen.
 export function categoryOf(id: string): Category {
   return CATEGORY_BY_ID.get(id)
     ?? CATEGORY_BY_ID.get(id.replace(/-\d+$/, ""))

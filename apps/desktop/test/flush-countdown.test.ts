@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { CleanController } from "../src/clean-controller.ts";
+import type { CleanApi } from "../src/clean-controller.ts";
+import { FlushCountdown, countdownLabel, flushReady } from "../src/flush-countdown.ts";
+import type { CleanCandidate, CleanReport, CleanRequest } from "../src/clean-flow.ts";
+
+// A manual clock: timers fire only when the test ticks them.
+function fakeTimers() {
+  let next = 1;
+  const pending = new Map<number, () => void>();
+  return {
+    timers: {
+      setTimeout: (fn: () => void) => {
+        const handle = next++;
+        pending.set(handle, fn);
+        return handle;
+      },
+      clearTimeout: (handle: unknown) => { pending.delete(handle as number); },
+    },
+    tick() {
+      const first = pending.entries().next().value as [number, () => void] | undefined;
+      assert(first, "a tick must be scheduled");
+      pending.delete(first[0]);
+      first[1]();
+    },
+    pendingCount: () => pending.size,
+  };
+}
+
+test("countdown ticks 3, 2, 1 on the button and then fires once", () => {
+  const clock = fakeTimers();
+  const countdown = new FlushCountdown(clock.timers);
+  const seen: number[] = [];
+  let done = 0;
+  assert.equal(countdown.start({
+    preview: false,
+    onTick: remaining => seen.push(remaining),
+    onDone: () => { done++; },
+  }), true);
+  assert.equal(countdown.active, true);
+  assert.equal(countdown.label, "Flushing in 3. Click to stop");
+  clock.tick();
+  assert.equal(countdown.label, "Flushing in 2. Click to stop");
+  clock.tick();
+  assert.equal(countdown.label, "Flushing in 1. Click to stop");
+  assert.equal(done, 0);
+  clock.tick();
+  assert.deepEqual(seen, [3, 2, 1]);
+  assert.equal(done, 1);
+  assert.equal(countdown.active, false);
+  assert.equal(clock.pendingCount(), 0);
+});
+
+test("stopping the countdown returns to review and never fires done", () => {
+  const clock = fakeTimers();
+  const countdown = new FlushCountdown(clock.timers);
+  let done = 0;
+  countdown.start({ preview: false, onTick: () => {}, onDone: () => { done++; } });
+  clock.tick();
+  assert.equal(countdown.stop(), true);
+  assert.equal(countdown.stop(), false, "a second stop has nothing to stop");
+  assert.equal(done, 0);
+  assert.equal(clock.pendingCount(), 0, "no timer survives a stop");
+  // And a fresh countdown can start cleanly afterwards.
+  countdown.start({ preview: true, onTick: () => {}, onDone: () => { done++; } });
+  assert.equal(countdown.label, "Previewing in 3. Click to stop");
+  clock.tick();
+  assert.equal(countdown.label, "Previewing in 2. Click to stop");
+  countdown.stop();
+  assert.equal(done, 0);
+});
+
+test("a second start while counting is refused, so a press can only stop", () => {
+  const clock = fakeTimers();
+  const countdown = new FlushCountdown(clock.timers);
+  let done = 0;
+  countdown.start({ preview: false, onTick: () => {}, onDone: () => { done++; } });
+  assert.equal(countdown.start({
+    preview: true, onTick: () => {}, onDone: () => { done += 10; },
+  }), false);
+  assert.equal(countdown.preview, false);
+  clock.tick();
+  clock.tick();
+  clock.tick();
+  assert.equal(done, 1);
+});
+
+test("preview countdown words say Previewing in 3", () => {
+  assert.equal(countdownLabel(3, true), "Previewing in 3. Click to stop");
+  assert.equal(countdownLabel(1, true), "Previewing in 1. Click to stop");
+  assert.equal(countdownLabel(3, false), "Flushing in 3. Click to stop");
+});
+
+test("danger items need the exact typed yes before the countdown may start", () => {
+  assert.equal(flushReady({ count: 1, hasDanger: false, typed: "" }), true);
+  assert.equal(flushReady({ count: 0, hasDanger: false, typed: "" }), false);
+  for (const typed of ["", "Yes", "YES", " yes", "yes ", "yess"]) {
+    assert.equal(flushReady({ count: 2, hasDanger: true, typed }), false, JSON.stringify(typed));
+  }
+  assert.equal(flushReady({ count: 2, hasDanger: true, typed: "yes" }), true);
+});
+
+test("the countdown ending calls the same controller confirm and backend request as the sheet", async () => {
+  const bun: CleanCandidate = { id: "bun", label: "Bun cache", group: "Packages", risk: "safe", bytes: 300 };
+  const history: CleanCandidate = { id: "claude_history", label: "Agent history", group: "Agents", risk: "danger", bytes: 5 };
+  const requests: CleanRequest[] = [];
+  let finishClean: (report: CleanReport) => void = () => {};
+  const api: CleanApi = {
+    plan: async () => ({ supported: true, reason: null, expires_in_secs: null, items: [] }),
+    clean: (request) => {
+      requests.push(request);
+      return new Promise<CleanReport>(resolve => { finishClean = resolve; });
+    },
+    cancel: async () => {},
+  };
+  const controller = new CleanController(api, { runId: () => "clean-run-1", now: () => 1000 }, () => {});
+
+  // Danger first: without the typed word the countdown may not even start,
+  // and the controller confirm on its own sends nothing either.
+  assert.equal(flushReady({ count: 2, hasDanger: true, typed: "" }), false);
+  controller.open("scan-1", [bun, history], null);
+  await controller.confirm();
+  assert.equal(requests.length, 0, "no typed yes, no backend request");
+
+  // With yes typed, the countdown expiry runs the sheet's confirm path:
+  // open, type, confirm, one request with ids and consent only.
+  controller.type("yes");
+  const clock = fakeTimers();
+  const countdown = new FlushCountdown(clock.timers);
+  let confirmed: Promise<void> = Promise.resolve();
+  countdown.start({
+    preview: false,
+    onTick: () => {},
+    onDone: () => { confirmed = controller.confirm(); },
+  });
+  // Stopping first sends nothing and leaves the controller in confirm.
+  countdown.stop();
+  assert.equal(requests.length, 0);
+  assert.equal(controller.current.phase, "confirm");
+
+  countdown.start({
+    preview: false,
+    onTick: () => {},
+    onDone: () => { confirmed = controller.confirm(); },
+  });
+  clock.tick();
+  clock.tick();
+  assert.equal(requests.length, 0, "nothing is sent while the countdown runs");
+  clock.tick();
+  await new Promise<void>(done => setImmediate(done));
+  assert.deepEqual(requests, [{
+    scan_id: "scan-1",
+    run_id: "clean-run-1",
+    item_ids: ["bun", "claude_history"],
+    consent: { confirmed: true, typed: "yes" },
+  }], "the same request the sheet Clean button sent");
+  assert.equal(controller.current.phase, "running");
+  finishClean({
+    status: "complete", freed_bytes: 305, freed_exact: true,
+    held_bytes: 0, held_exact: true, items: [],
+  });
+  await confirmed;
+  assert.equal(controller.current.phase, "result");
+});

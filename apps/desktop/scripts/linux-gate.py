@@ -176,7 +176,7 @@ def diagnostic_comparison(session, logs):
         lines += ["| Phase | Frame intervals | p50 (ms) | p95 (ms) | Main thread p50 (ms) | Main thread p95 (ms) |",
                   "| --- | ---: | ---: | ---: | ---: | ---: |"]
         for name, key in (("Idle", "idle"), ("Scan and scroll", "scan_and_scroll"),
-                          ("Scroll only", "scroll_only"), ("Flush vortex", "vortex")):
+                          ("Scroll only", "scroll_only"), ("Cleaning", "vortex")):
             m = data.get(key) or {}
             lines.append(f"| {name} | {m.get('frames', 'Missing')} | {m.get('p50_ms', 'Missing')} | {m.get('p95_ms', 'Missing')} "
                          f"| {m.get('main_p50_ms', 'Missing')} | {m.get('main_p95_ms', 'Missing')} |")
@@ -455,7 +455,7 @@ def summarize(session, logs):
         issues.append("The system reduced-motion fallback did not pass.")
 
     frames = []
-    for name, key in (("Idle", "idle"), ("Scan and scroll", "scan_and_scroll"), ("Flush vortex", "vortex")):
+    for name, key in (("Idle", "idle"), ("Scan and scroll", "scan_and_scroll"), ("Cleaning", "vortex")):
         metrics = performance.get(key) or {}
         p50 = metrics.get("p50_ms")
         p95 = metrics.get("p95_ms")
@@ -535,7 +535,7 @@ def summarize(session, logs):
         evidence_row("Idle", performance.get("idle")),
         evidence_row("Scan and scroll", performance.get("scan_and_scroll")),
         evidence_row("Scroll only (diagnostic)", performance.get("scroll_only")),
-        evidence_row("Flush vortex", performance.get("vortex")),
+        evidence_row("Cleaning", performance.get("vortex")),
         "",
         "Main thread time runs from the animation frame callback to the next task, so it covers script, style, layout "
         "and paint recording but not rasterization, compositing or presentation in other threads and processes.",
