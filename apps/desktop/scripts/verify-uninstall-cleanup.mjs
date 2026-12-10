@@ -623,7 +623,7 @@ function verifyFixture(installer) {
     // probe for an already-loaded hive and retry the load briefly.
     const ntuser = join(perUserProfile, "NTUSER.DAT");
     if (!perUserSid || !existsSync(ntuser)) return undefined;
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 60; attempt++) {
       const loaded = spawnSync("reg.exe", ["load", `HKU\\${perUserSid}`, ntuser], {
         encoding: "utf8",
         windowsHide: true,
@@ -1034,7 +1034,8 @@ function verifyFixture(installer) {
     // An elevated per-user uninstaller pointed at the machine directory
     // with _?= is not the installed machine uninstaller (image binding by
     // canonical final path), so it must refuse and touch nothing.
-    const elevatedUnbound = spawnSync(join(installDir, "uninstall.exe"), ["/S", `_?=${perMachineDir}`], {
+    const elevatedScript = `$p = Start-Process -FilePath ${quotePs(join(installDir, "uninstall.exe"))} -ArgumentList ${quotePs(`/S _?=${perMachineDir}`)} -Wait -PassThru; exit $p.ExitCode`;
+    const elevatedUnbound = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedScript], {
       encoding: "utf8",
       windowsHide: true,
     });

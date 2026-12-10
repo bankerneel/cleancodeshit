@@ -135,6 +135,8 @@ Var CCSCheckFailMode
 
 
 
+
+
 ; GetFileAttributesW with the Win32 error captured in the same System call
 ; (`?e` option pushes GetLastError onto the stack at procedure end), instead
 ; of a separate GetLastError call whose result earlier NSIS activity may have
@@ -297,6 +299,8 @@ CCS_SecOwnerOk:
   ; Bounded copy: the SID string is LocalFree-owned and shorter than any
   ; fixed read, so measure it and copy exactly that many wide chars plus
   ; the terminator into our own buffer before reading or freeing.
+  Push $R7
+  Push $R8
   System::Call "kernel32::lstrlenW(p R5) i .R7"
   IntOp $R7 $R7 + 1
   IntCmp $R7 1024 +2
@@ -304,12 +308,16 @@ CCS_SecOwnerOk:
   System::Alloc 4096
   Pop $R8
   ${If} $R8 = 0
+    Pop $R8
+    Pop $R7
     System::Call "kernel32::LocalFree(p R5)"
     Goto CCS_SecFailOwnerDecode
   ${EndIf}
   System::Call "kernel32::lstrcpynW(p R8, p R5, i R7) i .r0"
   System::Call "*$R8(&w1024 .r6)"
   System::Free $R8
+  Pop $R8
+  Pop $R7
   System::Call "kernel32::LocalFree(p R5)"
   StrCmp $6 "S-1-5-18" CCS_SecSkipOwner
   StrCmp $6 "S-1-5-32-544" CCS_SecSkipOwner
@@ -320,12 +328,17 @@ CCS_SecSkipOwner:
   Pop $R5
   StrCmp $R5 0 CCS_SecFailAllocAcl
   System::Call "advapi32::GetAclInformation(p R3, p R5, i 12, i 2) i .r0"
+  Push $R7
   StrCpy $R7 $0
   ${If} $R7 <> 0
     System::Call "*$R5(i .r8, i, i)"
   ${EndIf}
   System::Free $R5
-  IntCmp $R7 0 CCS_SecFailAclInfo
+  ${If} $R7 == 0
+    Pop $R7
+    Goto CCS_SecFailAclInfo
+  ${EndIf}
+  Pop $R7
   StrCmp $CCSCheckRootAppend "1" CCS_SecRootMask
   StrCpy $R6 0x520D0156
   Goto CCS_SecMaskDone
@@ -368,6 +381,8 @@ CCS_SecAceBody:
   Goto CCS_SecAceSidDecoded
 CCS_SecAceSidDecoded:
   StrCmp $3 0 CCS_SecFailAceSidDecode
+  Push $R7
+  Push $R8
   System::Call "kernel32::lstrlenW(p r3) i .R7"
   IntOp $R7 $R7 + 1
   IntCmp $R7 1024 +2
@@ -375,12 +390,16 @@ CCS_SecAceSidDecoded:
   System::Alloc 4096
   Pop $R8
   ${If} $R8 = 0
+    Pop $R8
+    Pop $R7
     System::Call "kernel32::LocalFree(p r3)"
     Goto CCS_SecFailAceSidDecode
   ${EndIf}
   System::Call "kernel32::lstrcpynW(p R8, p r3, i R7) i .r0"
   System::Call "*$R8(&w1024 .r6)"
   System::Free $R8
+  Pop $R8
+  Pop $R7
   System::Call "kernel32::LocalFree(p r3)"
   StrCmp $6 "S-1-5-18" CCS_SecAceNext
   StrCmp $6 "S-1-5-32-544" CCS_SecAceNext
@@ -393,6 +412,8 @@ CCS_SecStrictBody:
   Goto CCS_SecStrictDecoded
 CCS_SecStrictDecoded:
   StrCmp $3 0 CCS_SecFailAceSidDecode
+  Push $R7
+  Push $R8
   System::Call "kernel32::lstrlenW(p r3) i .R7"
   IntOp $R7 $R7 + 1
   IntCmp $R7 1024 +2
@@ -400,12 +421,16 @@ CCS_SecStrictDecoded:
   System::Alloc 4096
   Pop $R8
   ${If} $R8 = 0
+    Pop $R8
+    Pop $R7
     System::Call "kernel32::LocalFree(p r3)"
     Goto CCS_SecFailAceSidDecode
   ${EndIf}
   System::Call "kernel32::lstrcpynW(p R8, p r3, i R7) i .r0"
   System::Call "*$R8(&w1024 .r6)"
   System::Free $R8
+  Pop $R8
+  Pop $R7
   System::Call "kernel32::LocalFree(p r3)"
   IntOp $0 $4 & $R6
   IntCmp $0 0 CCS_SecStrictAllowed
@@ -540,6 +565,8 @@ un.CCS_SecDoOwner:
   Goto un.CCS_SecOwnerOk
 un.CCS_SecOwnerOk:
   StrCmp $R5 0 un.CCS_SecFailOwnerDecode
+  Push $R7
+  Push $R8
   System::Call "kernel32::lstrlenW(p R5) i .R7"
   IntOp $R7 $R7 + 1
   IntCmp $R7 1024 +2
@@ -547,12 +574,16 @@ un.CCS_SecOwnerOk:
   System::Alloc 4096
   Pop $R8
   ${If} $R8 = 0
+    Pop $R8
+    Pop $R7
     System::Call "kernel32::LocalFree(p R5)"
     Goto un.CCS_SecFailOwnerDecode
   ${EndIf}
   System::Call "kernel32::lstrcpynW(p R8, p R5, i R7) i .r0"
   System::Call "*$R8(&w1024 .r6)"
   System::Free $R8
+  Pop $R8
+  Pop $R7
   System::Call "kernel32::LocalFree(p R5)"
   StrCmp $6 "S-1-5-18" un.CCS_SecSkipOwner
   StrCmp $6 "S-1-5-32-544" un.CCS_SecSkipOwner
@@ -563,12 +594,17 @@ un.CCS_SecSkipOwner:
   Pop $R5
   StrCmp $R5 0 un.CCS_SecFailAllocAcl
   System::Call "advapi32::GetAclInformation(p R3, p R5, i 12, i 2) i .r0"
+  Push $R7
   StrCpy $R7 $0
   ${If} $R7 <> 0
     System::Call "*$R5(i .r8, i, i)"
   ${EndIf}
   System::Free $R5
-  IntCmp $R7 0 un.CCS_SecFailAclInfo
+  ${If} $R7 == 0
+    Pop $R7
+    Goto un.CCS_SecFailAclInfo
+  ${EndIf}
+  Pop $R7
   StrCmp $CCSCheckRootAppend "1" un.CCS_SecRootMask
   StrCpy $R6 0x520D0156
   Goto un.CCS_SecMaskDone
@@ -611,6 +647,8 @@ un.CCS_SecAceBody:
   Goto un.CCS_SecAceSidDecoded
 un.CCS_SecAceSidDecoded:
   StrCmp $3 0 un.CCS_SecFailAceSidDecode
+  Push $R7
+  Push $R8
   System::Call "kernel32::lstrlenW(p r3) i .R7"
   IntOp $R7 $R7 + 1
   IntCmp $R7 1024 +2
@@ -618,12 +656,16 @@ un.CCS_SecAceSidDecoded:
   System::Alloc 4096
   Pop $R8
   ${If} $R8 = 0
+    Pop $R8
+    Pop $R7
     System::Call "kernel32::LocalFree(p r3)"
     Goto un.CCS_SecFailAceSidDecode
   ${EndIf}
   System::Call "kernel32::lstrcpynW(p R8, p r3, i R7) i .r0"
   System::Call "*$R8(&w1024 .r6)"
   System::Free $R8
+  Pop $R8
+  Pop $R7
   System::Call "kernel32::LocalFree(p r3)"
   StrCmp $6 "S-1-5-18" un.CCS_SecAceNext
   StrCmp $6 "S-1-5-32-544" un.CCS_SecAceNext
@@ -636,6 +678,8 @@ un.CCS_SecStrictBody:
   Goto un.CCS_SecStrictDecoded
 un.CCS_SecStrictDecoded:
   StrCmp $3 0 un.CCS_SecFailAceSidDecode
+  Push $R7
+  Push $R8
   System::Call "kernel32::lstrlenW(p r3) i .R7"
   IntOp $R7 $R7 + 1
   IntCmp $R7 1024 +2
@@ -643,12 +687,16 @@ un.CCS_SecStrictDecoded:
   System::Alloc 4096
   Pop $R8
   ${If} $R8 = 0
+    Pop $R8
+    Pop $R7
     System::Call "kernel32::LocalFree(p r3)"
     Goto un.CCS_SecFailAceSidDecode
   ${EndIf}
   System::Call "kernel32::lstrcpynW(p R8, p r3, i R7) i .r0"
   System::Call "*$R8(&w1024 .r6)"
   System::Free $R8
+  Pop $R8
+  Pop $R7
   System::Call "kernel32::LocalFree(p r3)"
   IntOp $0 $4 & $R6
   IntCmp $0 0 un.CCS_SecStrictAllowed
