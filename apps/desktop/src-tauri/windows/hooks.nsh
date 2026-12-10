@@ -1259,9 +1259,8 @@ FunctionEnd
 ; prefix is opened by handle (no reparse points, exact final path) and must
 ; have a trusted owner with no non-admin writable ACE. The drive root uses
 ; the root-append allowance; deeper ancestors use the strict write mask.
-!macro CCS_VALIDATE_ANCESTOR_CHAIN DIR_PATH FAIL_MODE
-  StrCpy $CCSChainPath "${DIR_PATH}"
-  StrCpy $CCSChainRest $CCSChainPath
+!macro CCS_VALIDATE_ANCESTOR_CHAIN TARGETPATH FAIL_MODE
+  StrCpy $CCSChainPath "${TARGETPATH}"
   ; Drive root prefix ("C:\\" from the first three characters).
   StrCpy $CCSChainPrefix $CCSChainPath 3
   !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
