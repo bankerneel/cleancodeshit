@@ -85,6 +85,8 @@ Var CCSCheckFailMode
 !macroend
 
 
+
+
 ; GetFileAttributesW with the Win32 error captured in the same System call
 ; (`?e` option pushes GetLastError onto the stack at procedure end), instead
 ; of a separate GetLastError call whose result earlier NSIS activity may have
@@ -240,8 +242,8 @@ CCS_SecSkipProtected:
 CCS_SecDoOwner:
   StrCpy $R5 0
   System::Call "advapi32::ConvertSidToStringSidW(p R2, *p .R5) i .r0"
-  IntCmp $0 0 CCS_SecOwnerOk
-  Goto CCS_SecFailOwnerDecode
+  IntCmp $0 0 CCS_SecFailOwnerDecode
+  Goto CCS_SecOwnerOk
 CCS_SecOwnerOk:
   StrCmp $R5 0 CCS_SecFailOwnerDecode
   System::Call "*$R5(&w128 .r6)"
@@ -269,8 +271,8 @@ CCS_SecAceLoop:
   IntCmp $7 $8 CCS_SecDone
   StrCpy $R5 0
   System::Call "advapi32::GetAce(p R3, i r7, *p .R5) i .r0"
-  IntCmp $0 0 CCS_SecAceOk
-  Goto CCS_SecFailGetAce
+  IntCmp $0 0 CCS_SecFailGetAce
+  Goto CCS_SecAceOk
 CCS_SecAceOk:
   StrCmp $R5 0 CCS_SecFailGetAce
   System::Call "*$R5(&i1 .r1, &i1 .r2, &i2 .r3, i .r4)"
@@ -288,16 +290,16 @@ CCS_SecAceCheck:
 CCS_SecAceSidOk:
   IntOp $5 $R5 + 8
   System::Call "advapi32::IsValidSid(p r5) i .r0"
-  IntCmp $0 0 CCS_SecAceBody
-  Goto CCS_SecFailAceSid
+  IntCmp $0 0 CCS_SecFailAceSid
+  Goto CCS_SecAceBody
 CCS_SecAceBody:
   StrCmp $CCSCheckStrictSids "1" CCS_SecStrictBody
   IntOp $0 $4 & $R6
   IntCmp $0 0 CCS_SecAceNext
   StrCpy $3 0
   System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
-  IntCmp $0 0 CCS_SecAceSidDecoded
-  Goto CCS_SecFailAceSidDecode
+  IntCmp $0 0 CCS_SecFailAceSidDecode
+  Goto CCS_SecAceSidDecoded
 CCS_SecAceSidDecoded:
   StrCmp $3 0 CCS_SecFailAceSidDecode
   System::Call "*$3(&w128 .r6)"
@@ -309,8 +311,8 @@ CCS_SecAceSidDecoded:
 CCS_SecStrictBody:
   StrCpy $3 0
   System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
-  IntCmp $0 0 CCS_SecStrictDecoded
-  Goto CCS_SecFailAceSidDecode
+  IntCmp $0 0 CCS_SecFailAceSidDecode
+  Goto CCS_SecStrictDecoded
 CCS_SecStrictDecoded:
   StrCmp $3 0 CCS_SecFailAceSidDecode
   System::Call "*$3(&w128 .r6)"
@@ -444,8 +446,8 @@ un.CCS_SecSkipProtected:
 un.CCS_SecDoOwner:
   StrCpy $R5 0
   System::Call "advapi32::ConvertSidToStringSidW(p R2, *p .R5) i .r0"
-  IntCmp $0 0 un.CCS_SecOwnerOk
-  Goto un.CCS_SecFailOwnerDecode
+  IntCmp $0 0 un.CCS_SecFailOwnerDecode
+  Goto un.CCS_SecOwnerOk
 un.CCS_SecOwnerOk:
   StrCmp $R5 0 un.CCS_SecFailOwnerDecode
   System::Call "*$R5(&w128 .r6)"
@@ -473,8 +475,8 @@ un.CCS_SecAceLoop:
   IntCmp $7 $8 un.CCS_SecDone
   StrCpy $R5 0
   System::Call "advapi32::GetAce(p R3, i r7, *p .R5) i .r0"
-  IntCmp $0 0 un.CCS_SecAceOk
-  Goto un.CCS_SecFailGetAce
+  IntCmp $0 0 un.CCS_SecFailGetAce
+  Goto un.CCS_SecAceOk
 un.CCS_SecAceOk:
   StrCmp $R5 0 un.CCS_SecFailGetAce
   System::Call "*$R5(&i1 .r1, &i1 .r2, &i2 .r3, i .r4)"
@@ -492,16 +494,16 @@ un.CCS_SecAceCheck:
 un.CCS_SecAceSidOk:
   IntOp $5 $R5 + 8
   System::Call "advapi32::IsValidSid(p r5) i .r0"
-  IntCmp $0 0 un.CCS_SecAceBody
-  Goto un.CCS_SecFailAceSid
+  IntCmp $0 0 un.CCS_SecFailAceSid
+  Goto un.CCS_SecAceBody
 un.CCS_SecAceBody:
   StrCmp $CCSCheckStrictSids "1" un.CCS_SecStrictBody
   IntOp $0 $4 & $R6
   IntCmp $0 0 un.CCS_SecAceNext
   StrCpy $3 0
   System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
-  IntCmp $0 0 un.CCS_SecAceSidDecoded
-  Goto un.CCS_SecFailAceSidDecode
+  IntCmp $0 0 un.CCS_SecFailAceSidDecode
+  Goto un.CCS_SecAceSidDecoded
 un.CCS_SecAceSidDecoded:
   StrCmp $3 0 un.CCS_SecFailAceSidDecode
   System::Call "*$3(&w128 .r6)"
@@ -513,8 +515,8 @@ un.CCS_SecAceSidDecoded:
 un.CCS_SecStrictBody:
   StrCpy $3 0
   System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
-  IntCmp $0 0 un.CCS_SecStrictDecoded
-  Goto un.CCS_SecFailAceSidDecode
+  IntCmp $0 0 un.CCS_SecFailAceSidDecode
+  Goto un.CCS_SecStrictDecoded
 un.CCS_SecStrictDecoded:
   StrCmp $3 0 un.CCS_SecFailAceSidDecode
   System::Call "*$3(&w128 .r6)"
