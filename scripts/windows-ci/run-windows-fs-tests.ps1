@@ -244,6 +244,8 @@ $toolStandardTests = @(
     'tool::tests::a_node_com_match_is_refused'
     'tool::tests::a_shim_in_a_folder_with_cmd_metacharacters_is_refused'
     'tool::tests::shim_parser_refuses_non_ascii_text'
+    'tool::tests::the_shipped_npm_template_is_matched_exactly'
+    'tool::tests::npm_shipped_template_cleans_with_a_fake_node'
     'tool::tests::shim_parser_refuses_absolute_or_escaping_script_remainders'
     'tool::tests::a_shim_with_a_drive_rooted_remainder_is_refused_in_a_trusted_bin_dir'
     'tool::tests::a_node_path_shim_runs_node_directly_and_the_child_gets_no_node_path'
