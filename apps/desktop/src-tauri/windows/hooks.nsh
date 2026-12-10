@@ -277,7 +277,8 @@ Var CCSChainSaveRoot
   !endif
 
   StrCpy $7 0
-  ${While} $7 < $8
+  .CCSAceLoop:
+    IntCmp $7 $8 .CCSAceDone .CCSAceDone
     StrCpy $R5 0
     System::Call "advapi32::GetAce(p R3, i r7, *p .R5) i .r0"
     ${If} $0 = 0
@@ -338,7 +339,8 @@ Var CCSChainSaveRoot
       ${EndIf}
     ${EndIf}
     IntOp $7 $7 + 1
-  ${EndWhile}
+    Goto .CCSAceLoop
+  .CCSAceDone:
 
   System::Call "kernel32::LocalFree(p R4)"
 !macroend
@@ -935,6 +937,7 @@ Var CCSChainSaveRoot
 !macro CCS_VALIDATE_ANCESTOR_CHAIN DIR_PATH FAIL_MODE
   StrCpy $CCSChainPath "${DIR_PATH}"
   StrCpy $CCSChainPrefix ""
+  StrCpy $CCSChainSaveIndex ""
   StrCpy $CCSChainRoot "1"
   StrLen $CCSChainLen $CCSChainPath
   StrCpy $CCSChainIndex "0"
@@ -943,9 +946,14 @@ Var CCSChainSaveRoot
   ; which clobber $R registers. Labels are global so the loop shape is
   ; identical at every expansion site.
   .CCSChainLoop:
+    StrCmp $CCSChainSaveIndex "" .CCSChainHeadOk
+    StrCpy $CCSChainIndex $CCSChainSaveIndex
+  .CCSChainHeadOk:
     IntCmp $CCSChainIndex $CCSChainLen .CCSChainDone .CCSChainDone
+    StrCpy $R9 $CCSChainIndex
     StrCpy $CCSChainChar $CCSChainPath 1 $CCSChainIndex
     IntOp $CCSChainIndex $CCSChainIndex + 1
+    StrCpy $CCSChainSaveIndex $CCSChainIndex
     StrCmp $CCSChainChar "\\" .CCSChainSeparator
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
     Goto .CCSChainLoop
