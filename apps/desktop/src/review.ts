@@ -17,7 +17,6 @@ export const NOT_SUPPORTED_TEXT = "Not supported in this version yet";
 export const DOCKER_TEXT = "Docker cleanup comes in a later version";
 export const STALE_TEXT = "Project folders are cleaned in a later version";
 export const SCAN_AGAIN_TEXT = "Scan again to clean this item";
-export const INCLUDE_STALE_TEXT = "Include stale folders above to select this item";
 export const INCOMPLETE_TEXT = "Scanning did not finish for this item";
 
 export function platformGenericText(platform: ReasonPlatform | undefined): string {
@@ -162,10 +161,10 @@ export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions):
   if (opts.withReason === false) {
     return { cleanable: false, hidden: item.status === "unavailable" && !raw, reasonText: null };
   }
-  // Sample stale folders are cleanable once the person opts in above. That is
-  // the only blocker, so say so instead of a backend reason.
+  // Stale folders are not offered for selection yet. Say so in plain words
+  // instead of a backend reason.
   if (item.kind === "stale" && !opts.includeStale && item.status === "complete" && selectableOk) {
-    return { cleanable: false, hidden: false, reasonText: INCLUDE_STALE_TEXT };
+    return { cleanable: false, hidden: false, reasonText: STALE_TEXT };
   }
   const mapped = mapReason(raw, { id: item.info.id, platform: opts.platform });
   if (mapped.hidden) return { cleanable: false, hidden: true, reasonText: null };

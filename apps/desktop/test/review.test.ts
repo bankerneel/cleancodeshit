@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  DOCKER_TEXT, INCLUDE_STALE_TEXT, KNOWN_RAW_REASONS, NOT_SUPPORTED_TEXT, STALE_TEXT,
+  DOCKER_TEXT, KNOWN_RAW_REASONS, NOT_SUPPORTED_TEXT, STALE_TEXT,
   buildReviewRows, classifyReviewItem, countReviewItems, mapReason, presetSelectionIds,
 } from "../src/review.ts";
 import type { ReviewItemLike } from "../src/review.ts";
@@ -125,8 +125,8 @@ test("classification separates cleanable rows, explained rows and hidden rows", 
   });
   assert.equal(classifyReviewItem(noTool, opts).reasonText, "npm is not installed");
   const stale = item("stale", { kind: "stale" });
-  // Sample stale folders are selectable once the person opts in.
-  assert.equal(classifyReviewItem(stale, opts).reasonText, INCLUDE_STALE_TEXT);
+  // Stale folders are not offered for selection yet, in plain words.
+  assert.equal(classifyReviewItem(stale, opts).reasonText, STALE_TEXT);
   assert.equal(classifyReviewItem(stale, { ...opts, includeStale: true }).cleanable, true);
   // Plan-only mode ignores the selectable flag, as the presets always have.
   assert.equal(classifyReviewItem(blocked, { ...opts, interactive: false }).cleanable, true);

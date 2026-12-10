@@ -193,8 +193,12 @@ export class LiveClean {
   }
 
   private restoreFocus(): void {
-    const target = this.opener?.isConnected && !(this.opener as HTMLButtonElement).disabled
-      ? this.opener : document.getElementById("title");
+    const openerVisible = this.opener?.isConnected
+      && !(this.opener as HTMLButtonElement).disabled
+      && !this.opener.closest("[hidden]");
+    const target = openerVisible
+      ? this.opener
+      : document.getElementById("flush") ?? document.getElementById("title");
     this.opener = null;
     target?.focus({ preventScroll: true });
   }

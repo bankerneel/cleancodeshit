@@ -1,4 +1,4 @@
-const rowHeight = 52;
+const defaultRowHeight = 52;
 const overscan = 5;
 
 export interface RowView<T> {
@@ -25,10 +25,12 @@ export class VirtualList<T> {
 
   readonly viewport: HTMLElement;
   private readonly createRow: () => RowView<T>;
+  private readonly rowHeight: number;
 
-  constructor(viewport: HTMLElement, createRow: () => RowView<T>) {
+  constructor(viewport: HTMLElement, createRow: () => RowView<T>, rowHeight = defaultRowHeight) {
     this.viewport = viewport;
     this.createRow = createRow;
+    this.rowHeight = rowHeight;
     this.spacer.className = "spacer";
     this.spacer.setAttribute("role", "presentation");
     viewport.append(this.spacer);
@@ -43,7 +45,7 @@ export class VirtualList<T> {
     this.mounted.forEach(view => this.pool.push(view));
     this.mounted.clear();
     this.spacer.replaceChildren();
-    this.spacer.style.height = `${rows.length * rowHeight}px`;
+    this.spacer.style.height = `${rows.length * this.rowHeight}px`;
     this.viewport.scrollTop = 0;
     this.invalidate();
   }
@@ -77,9 +79,9 @@ export class VirtualList<T> {
 
   private render(): void {
     if (this.viewport.hidden) return;
-    const visible = Math.floor(this.viewport.scrollTop / rowHeight);
+    const visible = Math.floor(this.viewport.scrollTop / this.rowHeight);
     this.first = Math.max(0, visible - overscan);
-    this.end = Math.min(this.rows.length, visible + Math.ceil(this.viewport.clientHeight / rowHeight) + overscan + 1);
+    this.end = Math.min(this.rows.length, visible + Math.ceil(this.viewport.clientHeight / this.rowHeight) + overscan + 1);
     // Resolve the focused row once, instead of testing every view with contains().
     this.focusIndex = -1;
     const active = document.activeElement;
@@ -97,7 +99,7 @@ export class VirtualList<T> {
       if (!view) {
         view = this.pool.pop() ?? this.createRow();
         // Plain offsets keep each row out of its own transform layer.
-        view.node.style.top = `${index * rowHeight}px`;
+        view.node.style.top = `${index * this.rowHeight}px`;
         view.node.dataset.index = String(index);
         view.node.setAttribute("aria-posinset", String(index + 1));
         if (view.setSize !== this.rows.length) {
@@ -122,7 +124,7 @@ export class VirtualList<T> {
 
   private navigate(event: KeyboardEvent): void {
     const target = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-index]") : null;
-    const current = target ? Number(target.dataset.index) : Math.floor(this.viewport.scrollTop / rowHeight);
+    const current = target ? Number(target.dataset.index) : Math.floor(this.viewport.scrollTop / this.rowHeight);
     const last = this.rows.length - 1;
     if (last < 0) return;
     let index: number;
@@ -131,15 +133,15 @@ export class VirtualList<T> {
       case "ArrowUp": index = Math.max(0, current - 1); break;
       case "Home": index = 0; break;
       case "End": index = last; break;
-      case "PageDown": index = Math.min(last, current + Math.max(1, Math.floor(this.viewport.clientHeight / rowHeight))); break;
-      case "PageUp": index = Math.max(0, current - Math.max(1, Math.floor(this.viewport.clientHeight / rowHeight))); break;
+      case "PageDown": index = Math.min(last, current + Math.max(1, Math.floor(this.viewport.clientHeight / this.rowHeight))); break;
+      case "PageUp": index = Math.max(0, current - Math.max(1, Math.floor(this.viewport.clientHeight / this.rowHeight))); break;
       default: return;
     }
     event.preventDefault();
-    const top = index * rowHeight;
+    const top = index * this.rowHeight;
     if (top < this.viewport.scrollTop) this.viewport.scrollTop = top;
-    if (top + rowHeight > this.viewport.scrollTop + this.viewport.clientHeight) {
-      this.viewport.scrollTop = top + rowHeight - this.viewport.clientHeight;
+    if (top + this.rowHeight > this.viewport.scrollTop + this.viewport.clientHeight) {
+      this.viewport.scrollTop = top + this.rowHeight - this.viewport.clientHeight;
     }
     this.render();
     const node = this.mounted.get(index)?.node;
