@@ -85,7 +85,6 @@ Var CCSCheckFailMode
 !macroend
 
 
-
 ; GetFileAttributesW with the Win32 error captured in the same System call
 ; (`?e` option pushes GetLastError onto the stack at procedure end), instead
 ; of a separate GetLastError call whose result earlier NSIS activity may have
@@ -634,36 +633,43 @@ FunctionEnd
   !else
     Call CCS_HandleSecurityCheck
   !endif
-  IntCmp $0 0 +30
-  IntCmp $0 1 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Failed reading owner or DACL from verified AllUsers handle."
-  IntCmp $0 2 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory reading DACL control flags."
-  IntCmp $0 3 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "GetSecurityDescriptorControl failed on verified handle."
-  IntCmp $0 4 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unprotected DACL on AllUsers target."
-  IntCmp $0 5 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Could not decode owner SID from verified handle."
-  IntCmp $0 6 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Untrusted owner SID during AllUsers install."
-  IntCmp $0 7 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory reading ACE size information."
-  IntCmp $0 8 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "GetAclInformation failed on verified handle."
-  IntCmp $0 9 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "GetAce failed on verified handle."
-  IntCmp $0 10 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unexpected ACE type on AllUsers target."
-  IntCmp $0 11 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing truncated ACE on AllUsers target."
-  IntCmp $0 12 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing invalid ACE SID on AllUsers target."
-  IntCmp $0 13 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Could not decode ACE SID on verified handle."
-  IntCmp $0 14 +2
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Untrusted writable ACE SID during AllUsers install."
-  !insertmacro CCS_FAIL "${FAIL_MODE}" "Unexpected explicit ACE SID on AllUsers target."
+  ; Dispatch on the reason code with a LogicLib chain, not a relative
+  ; jump over the fail blocks: CCS_FAIL expands to several instructions,
+  ; so a counted jump lands at the wrong block whenever its size changes
+  ; and a passing check (code 0) would abort inside a failure block.
+  ${If} $0 != 0
+    ${If} $0 == 1
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Failed reading owner or DACL from verified AllUsers handle."
+    ${ElseIf} $0 == 2
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory reading DACL control flags."
+    ${ElseIf} $0 == 3
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "GetSecurityDescriptorControl failed on verified handle."
+    ${ElseIf} $0 == 4
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unprotected DACL on AllUsers target."
+    ${ElseIf} $0 == 5
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Could not decode owner SID from verified handle."
+    ${ElseIf} $0 == 6
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Untrusted owner SID during AllUsers install."
+    ${ElseIf} $0 == 7
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Out of memory reading ACE size information."
+    ${ElseIf} $0 == 8
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "GetAclInformation failed on verified handle."
+    ${ElseIf} $0 == 9
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "GetAce failed on verified handle."
+    ${ElseIf} $0 == 10
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unexpected ACE type on AllUsers target."
+    ${ElseIf} $0 == 11
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing truncated ACE on AllUsers target."
+    ${ElseIf} $0 == 12
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing invalid ACE SID on AllUsers target."
+    ${ElseIf} $0 == 13
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Could not decode ACE SID on verified handle."
+    ${ElseIf} $0 == 14
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Untrusted writable ACE SID during AllUsers install."
+    ${Else}
+      !insertmacro CCS_FAIL "${FAIL_MODE}" "Unexpected explicit ACE SID on AllUsers target."
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 !macro CCS_VALIDATE_ROOT_AND_ANCESTORS FAIL_MODE
