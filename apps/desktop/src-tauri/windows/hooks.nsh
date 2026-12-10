@@ -762,14 +762,18 @@ Var CCSChainRoot
   StrCpy $CCSFlagHasUnderscoreEquals "0"
   StrLen $R0 $CMDLINE
   StrCpy $1 "0"
-  ${While} $1 < $R0
+  CCS_UnderscoreScan:
+    ${If} $1 >= $R0
+      Goto CCS_UnderscoreDone
+    ${EndIf}
     StrCpy $R2 $CMDLINE 3 $1
     ${If} $R2 == "_?="
       StrCpy $CCSFlagHasUnderscoreEquals "1"
-      ${Break}
+      Goto CCS_UnderscoreDone
     ${EndIf}
     IntOp $1 $1 + 1
-  ${EndWhile}
+    Goto CCS_UnderscoreScan
+  CCS_UnderscoreDone:
 
   ; Scope determination: own directory against the registered machine
   ; install directory (HKLM manufacturer/product default value), read in
@@ -934,7 +938,12 @@ Var CCSChainRoot
   StrCpy $CCSChainRoot "1"
   StrLen $CCSChainLen $CCSChainPath
   StrCpy $CCSChainIndex "0"
-  ${While} $CCSChainIndex < $CCSChainLen
+  ; Label loop (not LogicLib While): the scan state lives in named vars and
+  ; must survive the handle/security macros, which clobber $R registers.
+  CCS_ChainLoop_${FAIL_MODE}:
+    ${If} $CCSChainIndex >= $CCSChainLen
+      Goto CCS_ChainDone_${FAIL_MODE}
+    ${EndIf}
     StrCpy $CCSChainChar $CCSChainPath 1 $CCSChainIndex
     IntOp $CCSChainIndex $CCSChainIndex + 1
     ${If} $CCSChainChar == "\\"
@@ -958,7 +967,8 @@ Var CCSChainRoot
     ${Else}
       StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
     ${EndIf}
-  ${EndWhile}
+    Goto CCS_ChainLoop_${FAIL_MODE}
+  CCS_ChainDone_${FAIL_MODE}:
   ${If} $CCSChainPrefix != ""
     !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
     !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
