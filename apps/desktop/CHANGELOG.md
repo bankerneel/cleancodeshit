@@ -7,6 +7,7 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 ### Added
 
 - Desktop preview builds for Windows x64 (NSIS `.exe`), macOS arm64 and x64 (`.dmg`), and Linux x64 (`.AppImage` and `.deb`, experimental).
+- Gradle caches can be cleaned on macOS and Linux. The whole `~/.gradle/caches` folder goes, as with the Bash cleaner, and nothing else in the Gradle user home. There is no running Gradle check, so finish builds first. The item stays disabled when `GRADLE_USER_HOME` is set, and on Windows.
 - Live filesystem scan across Windows, macOS, and Linux for supported catalog locations under the current user's profile, with `Safe | All` presets, risk filters, virtualized item details, and a sample demo mode (`CCS_DESKTOP_DEMO=1`).
 - Real cleanup on Windows, macOS, and Linux for the direct items live per system in the core, with an explicit per-item confirmation sheet and typed `yes` confirmation for danger items. Tool-driven cleaning (items cleaned through their own CLI commands) runs for npm, pnpm, uv, and go on all three systems, for brew on macOS and Linux, and for NuGet on Windows. On macOS and Linux, `npx` cleanup is not supported yet. On Windows, `npx` uses the default `%LOCALAPPDATA%\npm-cache\_npx` folder. Docker, editor caches (VS Code, Cursor, Windsurf), agent histories, stale folders, and model-weight items without a verified action stay disabled, with the reason shown in the app.
 

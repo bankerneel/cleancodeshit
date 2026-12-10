@@ -89,6 +89,44 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
     assert_eq!(fs::read(outside.join("sentinel")).unwrap(), [0; 31]);
 }
 
+/// The Bash cleaner follows `GRADLE_USER_HOME` and leaves the default caches
+/// alone. This build does not verify overrides, so it must bind neither.
+#[test]
+fn a_configured_gradle_user_home_binds_no_gradle_root() {
+    let (_space, home, backend) = fixture();
+    let caches = home.join(".gradle/caches");
+    fs::create_dir_all(&caches).unwrap();
+    fs::write(caches.join("module.bin"), b"data").unwrap();
+
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Linux);
+    let item = candidates
+        .iter()
+        .find(|item| item.info.id == "gradle")
+        .unwrap();
+    let probe = |configured: fn(&str) -> bool| {
+        backend.probe_with(
+            item,
+            item.direct_deletion(Platform::Linux),
+            &CancellationToken::default(),
+            &mut |_| {},
+            configured,
+        )
+    };
+
+    let default = probe(|_| false);
+    assert_eq!(default.status, ItemStatus::Complete);
+    assert!(default.evidence.is_some());
+
+    let overridden = probe(|name| name == "GRADLE_USER_HOME");
+    assert_eq!(overridden.status, ItemStatus::Unavailable);
+    assert_eq!(
+        overridden.detail.as_deref(),
+        Some("configured cache location verification pending")
+    );
+    assert!(overridden.evidence.is_none());
+}
+
 #[test]
 fn a_completed_approved_item_is_sealed_with_what_needs_elevation_and_nothing_else() {
     use crate::unix_fs::elevated::Candidates;

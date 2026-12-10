@@ -1619,6 +1619,7 @@ mod tests {
             ],
         );
         stage_tree("torch_hub", &[".cache/torch/hub".to_owned()]);
+        stage_tree("gradle", &[".gradle/caches".to_owned()]);
         if platform == Platform::Macos {
             stage_tree("xcode", &["Library/Developer/Xcode/DerivedData".to_owned()]);
             stage_tree("cocoapods", &["Library/Caches/CocoaPods".to_owned()]);
@@ -1645,14 +1646,14 @@ mod tests {
         f.write(vscode_log, b"vscode");
         f.write(windsurf_log, b"windsurf");
         f.write(&format!("{cache_base}/pip/http/p.bin"), b"pip");
-        f.write(".gradle/caches/modules.bin", b"gradle");
+        f.write(".gradle/gradle.properties", b"gradle");
         f.write(".npm/_cacache/index", b"npm");
         f.write(".npm/_npx/tool.js", b"npx");
 
         let mut clean_ids: Vec<&str> = expected_freed.keys().map(String::as_str).collect();
         clean_ids.sort_unstable();
         let mut scan_ids = clean_ids.clone();
-        scan_ids.extend(["vscode", "windsurf", "pip", "gradle", "npm", "npx"]);
+        scan_ids.extend(["vscode", "windsurf", "pip", "npm", "npx"]);
 
         let snapshot = f.scan(&scan_ids);
         let blockers: HashMap<String, Option<String>> =
@@ -1674,13 +1675,6 @@ mod tests {
         );
         assert_eq!(
             blockers.get("pip"),
-            Some(&Some(
-                "entry filter pending; whole-root deletion is not verified for this item"
-                    .to_owned()
-            ))
-        );
-        assert_eq!(
-            blockers.get("gradle"),
             Some(&Some(
                 "entry filter pending; whole-root deletion is not verified for this item"
                     .to_owned()
@@ -1730,9 +1724,86 @@ mod tests {
         f.assert_intact(vscode_log, b"vscode");
         f.assert_intact(windsurf_log, b"windsurf");
         f.assert_intact(&format!("{cache_base}/pip/http/p.bin"), b"pip");
-        f.assert_intact(".gradle/caches/modules.bin", b"gradle");
+        f.assert_intact(".gradle/gradle.properties", b"gradle");
         f.assert_intact(".npm/_cacache/index", b"npm");
         f.assert_intact(".npm/_npx/tool.js", b"npx");
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn gradle_clean_removes_only_the_caches_root_and_keeps_siblings_and_link_targets() {
+        let f = Fixture::new();
+        let removed = [
+            ".gradle/caches/modules-2/files-2.1/org.example/lib/1.0/hash/lib-1.0.jar",
+            ".gradle/caches/8.10/fileHashes/fileHashes.bin",
+            ".gradle/caches/build-cache-1/0123abcd",
+            ".gradle/caches/journal-1/file-access.bin",
+        ];
+        for path in removed {
+            f.write(path, &[6u8; 8192]);
+        }
+        // Everything else the Gradle user home, a project and the home hold.
+        let kept = [
+            ".gradle/gradle.properties",
+            ".gradle/init.d/company.gradle",
+            ".gradle/wrapper/dists/gradle-8.10-bin/hash/gradle-8.10-bin.zip",
+            ".gradle/daemon/8.10/daemon-1.out.log",
+            ".gradle/jdks/jdk-21/release",
+            ".gradle/caches-backup/keep.bin",
+            ".m2/repository/org/example/lib.jar",
+            "project/.gradle/caches/keep.bin",
+            "project/build/outputs/app.bin",
+        ];
+        for path in kept {
+            f.write(path, b"keep");
+        }
+        let outside_file = f.path(".gradle/caches/escape-file");
+        let outside_dir = f.path(".gradle/caches/modules-2/escape-dir");
+        let sibling_dir = f.path(".gradle/caches/link-to-wrapper");
+        symlink(f.outside.join("sentinel.txt"), &outside_file).unwrap();
+        symlink(&f.outside, &outside_dir).unwrap();
+        symlink(f.path(".gradle/wrapper"), &sibling_dir).unwrap();
+
+        let snapshot = f.scan(&["gradle"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        assert_eq!(
+            snapshot.items()[0].totals.logical_bytes,
+            removed.len() as u64 * 8192,
+            "only the regular files under the root are sized, never a link target"
+        );
+        assert_eq!(snapshot.live_blockers(), [("gradle".to_owned(), None)]);
+
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "gradle");
+        // The links stay in place, so the root is only partly emptied.
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("protected or skipped"), "{detail}");
+        assert_eq!(freed, snapshot.items()[0].totals.allocated_bytes);
+        for path in removed {
+            f.assert_gone(path);
+        }
+        for path in kept {
+            f.assert_intact(path, b"keep");
+        }
+        for link in [&outside_file, &outside_dir, &sibling_dir] {
+            assert!(
+                fs::symlink_metadata(link).unwrap().file_type().is_symlink(),
+                "{} should still be a link",
+                link.display()
+            );
+        }
+        f.assert_sentinel();
+
+        // A root that is itself a link out of the home is never followed.
+        let f = Fixture::new();
+        fs::create_dir(f.path(".gradle")).unwrap();
+        symlink(&f.outside, f.path(".gradle/caches")).unwrap();
+        let snapshot = f.scan(&["gradle"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Incomplete);
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "gradle");
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert_eq!(freed, None);
         f.assert_sentinel();
     }
 
