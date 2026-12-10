@@ -21,7 +21,7 @@ Signing is off by default in CI. The signed files, their checksums, the release 
 
 ## Roles
 
-- Approver: the repository owner, `bankerneel`, is the only approver. He approves every signing request in SignPath before signing can complete. There are no other approvers.
+- Approver: the repository owner, `bankerneel`, is the only approver and approves every signing request in SignPath before signing can complete. There are no other approvers.
 - Authors and reviewers: the repository owner is the maintainer and the only person trusted to commit code to this repository at present. Changes proposed by other people are reviewed by the repository owner before they are merged.
 - Submitters: only the GitHub Actions workflows in this repository submit signing requests, using a SignPath API token held as a repository secret. No person submits signing requests by hand.
 
@@ -35,7 +35,7 @@ The cleaner sends nothing anywhere. It reads local caches, reports their sizes, 
 
 ## System changes and uninstall
 
-Installers say where files go before anything is installed. The Windows terminal installer installs for the current user only and adds that folder to the user `PATH` only. The desktop installer is a current-user NSIS install. Both Windows paths provide uninstallation: the terminal installer with `-Uninstall`, and the desktop app through its NSIS uninstaller.
+Installers say where files go before anything is installed. The Windows terminal installer installs for the current user only and adds that folder to the user `PATH` only. The desktop installer is an NSIS installer that shows where it installs before it starts. Both Windows paths provide uninstallation: the terminal installer with `-Uninstall`, and the desktop app through its NSIS uninstaller.
 
 ## Artifact configuration in SignPath
 
