@@ -1290,8 +1290,12 @@ FunctionEnd
   ; Every StrCpy maxlen/offset operand below is a literal, as makensis
   ; requires. $CCSChainRest holds the not-yet-consumed remainder and
   ; $CCSChainPrefix the validated prefix built so far.
-  StrCpy $CCSChainRest $CCSChainPath 0 3
-  StrCpy $CCSChainIndex "0"
+  ; Remainder after the drive prefix: drop the first three chars by
+  ; consuming a scratch copy one literal-offset char at a time.
+  StrCpy $CCSChainRest $CCSChainPath
+  StrCpy $CCSChainRest $CCSChainRest 0 1
+  StrCpy $CCSChainRest $CCSChainRest 0 1
+  StrCpy $CCSChainRest $CCSChainRest 0 1
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
     StrCpy $CCSChainSavePrefix $CCSChainPrefix
@@ -1300,21 +1304,12 @@ FunctionEnd
     StrCpy $CCSChainChar $CCSChainRest 1 -2
     StrCmp $CCSChainChar "" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
-    ; Append the char to the prefix and drop it from the remainder by
-    ; rebuilding the remainder char by char (literal offsets only).
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    StrCpy $R2 $CCSChainRest
-    StrCpy $CCSChainRest ""
-    StrCpy $R4 "0"
-  .CCSChainShift:
-    StrCpy $R6 $R2 1 -1
-    StrCmp $R6 "" .CCSChainShiftDone
-    StrCpy $CCSChainRest "$CCSChainRest$R6"
-    StrCpy $R2 $R2 0 1
-    Goto .CCSChainShift
-  .CCSChainShiftDone:
+    StrCpy $CCSChainRest $CCSChainRest 0 1
     Goto .CCSChainFind
   .CCSChainFound:
+    StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
+    StrCpy $CCSChainRest $CCSChainRest 0 1
     Goto .CCSChainValidate
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
@@ -1323,7 +1318,6 @@ FunctionEnd
     !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
     !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace12)
     !insertmacro CCS_CLOSE_HANDLE $R1
-    StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
     Goto .CCSChainLoop
   .CCSChainFinished:
   StrCpy $CCSChainPrefix "$CCSChainSavePrefix"
