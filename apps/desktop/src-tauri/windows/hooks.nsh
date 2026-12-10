@@ -286,7 +286,7 @@ CCS_SecNotInherited:
   IntCmp $1 0 CCS_SecAceCheck
   Goto CCS_SecFailAceType
 CCS_SecAceCheck:
-  IntCmp $3 12 CCS_SecAceTruncated CCS_SecAceSidOk
+  IntCmp $3 12 CCS_SecFailAceTruncated CCS_SecAceSidOk
   Goto CCS_SecFailAceTruncated
 CCS_SecAceSidOk:
   IntOp $5 $R5 + 8
@@ -490,7 +490,7 @@ un.CCS_SecNotInherited:
   IntCmp $1 0 un.CCS_SecAceCheck
   Goto un.CCS_SecFailAceType
 un.CCS_SecAceCheck:
-  IntCmp $3 12 un.CCS_SecAceTruncated un.CCS_SecAceSidOk
+  IntCmp $3 12 un.CCS_SecFailAceTruncated un.CCS_SecAceSidOk
   Goto un.CCS_SecFailAceTruncated
 un.CCS_SecAceSidOk:
   IntOp $5 $R5 + 8
