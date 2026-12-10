@@ -1270,7 +1270,7 @@ FunctionEnd
   ; loop guard is a bounded component counter compared with kernel IntCmp;
   ; remaining-path emptiness is tested with StrCmp. Loop state lives in
   ; named vars saved around each validation macro expansion.
-  StrCpy $CCSChainRest $CCSChainPath "" 3
+  StrCpy $CCSChainRest $CCSChainPath 0 3
   StrCpy $CCSChainIndex "0"
   .CCSChainLoop:
     StrCmp $CCSChainRest "" .CCSChainFinished
@@ -1287,10 +1287,10 @@ FunctionEnd
   .CCSChainFound:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest" $CCSChainSaveIndex
     IntOp $CCSChainSaveIndex $CCSChainSaveIndex - 1
-    StrCpy $R0 $CCSChainRest "" $CCSChainSaveIndex
+    StrCpy $R0 $CCSChainRest 0 $CCSChainSaveIndex
     StrLen $R0 $R0
     IntOp $R0 $R0 + 1
-    StrCpy $CCSChainRest $CCSChainSaveRest "" $R0
+    StrCpy $CCSChainRest $CCSChainSaveRest 0 $R0
     Goto .CCSChainValidate
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
