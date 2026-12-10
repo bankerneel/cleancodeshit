@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ReviewScreen } from "../src/review-screen.ts";
-import type { ReviewElements } from "../src/review-screen.ts";
+import type { ReviewElements, ReviewRenderState } from "../src/review-screen.ts";
 import type { ReviewGroup } from "../src/space-map.ts";
 import { computeTotals } from "../src/totals.ts";
 import type { TotalRow } from "../src/totals.ts";
@@ -305,7 +305,7 @@ function makeGroups(): ReviewGroup[] {
   ];
 }
 
-function makeScreen() {
+function makeScreen(groupsOverride?: ReviewGroup[]) {
   const el = (tag: string) => shimDocument.createElement(tag) as AnyElement;
   const root = el("section");
   const svg = el("svg");
@@ -340,7 +340,7 @@ function makeScreen() {
   };
   root.append(svg, listViewport);
   shimBody.append(root);
-  const groups = makeGroups();
+  const groups = groupsOverride ?? makeGroups();
   const allItems = groups.flatMap(group => group.items.map(item => ({ group, item })));
   const safeIds = new Set(allItems.filter(({ item }) =>
     item.cleanable && !item.caution && !item.danger).map(({ item }) => item.id));
@@ -372,7 +372,7 @@ function makeScreen() {
     onFlush: () => { flushes++; },
   });
 
-  function render(): void {
+  function render(extra: Partial<ReviewRenderState> = {}): void {
     const rows: TotalRow[] = allItems.map(({ group, item }) => ({
       id: item.id,
       category: group.categoryId,
@@ -394,6 +394,7 @@ function makeScreen() {
       allOn: !safeOn && sameAs(allIds),
       flushDisabled: selected.size === 0,
       liveNote: "",
+      ...extra,
     });
     flushFrames();
   }
@@ -568,4 +569,116 @@ test("hovering a slice and a row writes the caption and clears on leave", () => 
 
   h.sliceByItem("gradle").dispatchEvent({ type: "mouseleave" });
   assert.equal(h.elements.capName.textContent, "Click a cache to put it in the flush bin");
+});
+
+test("the bin flush button asks once per click and shows the bin total", () => {
+  const h = makeScreen();
+  h.render();
+  assert.match(h.elements.flushBtn.textContent, /^Flush /);
+  h.elements.flushBtn.click();
+  flushFrames();
+  assert.equal(h.flushes, 1, "one click asks the owner to open the ready step once");
+});
+
+test("escape during the countdown does not zoom the chart back out", () => {
+  const h = makeScreen();
+  h.render();
+  h.sliceByItem("pnpm");
+  const category = h.elements.svg.querySelectorAll("path")
+    .find(node => node.getAttribute("data-slice-key") === "c:packages");
+  assert(category, "category slice should exist");
+  category.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  flushFrames();
+  assert.equal(h.focus, "packages");
+  // While the countdown runs, Escape belongs to stopping it (handled by
+  // the owner), so the chart stays zoomed here.
+  h.render({ countdownActive: true });
+  h.elements.root.dispatchEvent({ type: "keydown", key: "Escape", repeat: false, preventDefault() {} });
+  flushFrames();
+  assert.equal(h.focus, "packages", "escape did not zoom out during the countdown");
+  h.render({ countdownActive: false });
+  h.elements.root.dispatchEvent({ type: "keydown", key: "Escape", repeat: false, preventDefault() {} });
+  flushFrames();
+  assert.equal(h.focus, null, "escape zooms out again once no countdown runs");
+});
+
+test("draining slices spiral, and fade instead under reduced motion", () => {
+  const h = makeScreen();
+  h.render({ drainingIds: new Set(["pnpm"]) });
+  const draining = h.sliceByItem("pnpm").getAttribute("class") ?? "";
+  assert.match(draining, /draining/);
+  assert.doesNotMatch(draining, /fading/);
+  h.render({ drainingIds: new Set(["pnpm"]), reducedMotion: true });
+  assert.match(h.sliceByItem("pnpm").getAttribute("class") ?? "", /draining fading/);
+  h.render({ drainingIds: new Set<string>() });
+  assert.doesNotMatch(h.sliceByItem("pnpm").getAttribute("class") ?? "", /draining/);
+});
+
+test("cleaning rows show plain status and cannot toggle, scanning rows hide their boxes", () => {
+  const h = makeScreen();
+  h.render({
+    interactiveList: false,
+    rowStatus: new Map([["cargo", "Needs admin"], ["npm", "Done"]]),
+  });
+  const cargo = h.rowByLabel("Cargo registry cache");
+  assert.match(cargo.textContent, /Needs admin/);
+  assert.equal(cargo.querySelector(".rv-check")!.hidden, true);
+  assert.equal(cargo.querySelector("input")!.hidden, true);
+  const before = new Set(h.selected);
+  cargo.querySelector("input")!.click();
+  flushFrames();
+  assert.deepEqual(h.selected, before, "a cleaning row never toggles the selection");
+
+  const npm = h.rowByLabel("npm cache");
+  assert.match(npm.textContent, /Done/);
+  assert.equal(npm.querySelector("input")!.hidden, true);
+});
+
+test("caption override speaks for a stopped scan while a hover still wins", () => {
+  const h = makeScreen();
+  h.render({
+    interactiveList: false,
+    captionOverride: { name: "Scan stopped", size: "", detail: "What was found so far is shown." },
+    sideSubOverride: "Scan stopped. What was found so far is shown.",
+  });
+  assert.equal(h.elements.capName.textContent, "Scan stopped");
+  assert.equal(h.elements.sideSub.textContent, "Scan stopped. What was found so far is shown.");
+  h.sliceByItem("npm").dispatchEvent({ type: "mouseenter" });
+  assert.equal(h.elements.capName.textContent, "npm cache");
+});
+
+test("25 cleanable rows toggle by mouse and keyboard across the recycled list", () => {
+  const items = Array.from({ length: 25 }, (_, index) => ({
+    id: `cache-${index + 1}`,
+    label: `Cache ${String(index + 1).padStart(2, "0")}`,
+    bytes: (25 - index) * 100 * MB,
+    cleanable: true, caution: false, danger: false, reasonText: null,
+  }));
+  const groups: ReviewGroup[] = [{
+    categoryId: "build", name: "Build caches", index: 0,
+    items,
+    found: items.reduce((sum, item) => sum + item.bytes, 0),
+    canBeFreed: items.reduce((sum, item) => sum + item.bytes, 0),
+  }];
+  const h = makeScreen(groups);
+  h.render();
+  assert.equal(h.selected.size, 25, "the Safe preset starts with every safe row in the bin");
+  for (const item of items) {
+    const box = h.rowByLabel(item.label).querySelector("input")!;
+    assert.equal(box.checked, true, `${item.label} starts checked`);
+    box.click();
+    flushFrames();
+    assert.equal(h.selected.has(item.id), false, `${item.label} toggles off by mouse`);
+  }
+  assert.equal(h.selected.size, 0);
+  assert.equal(h.elements.binTotal.textContent, "0 MB");
+  for (const item of items) {
+    const box = h.rowByLabel(item.label).querySelector("input")!;
+    box.focus();
+    box.click();
+    flushFrames();
+    assert.equal(h.selected.has(item.id), true, `${item.label} toggles back on`);
+  }
+  assert.equal(h.selected.size, 25);
+  assert.equal(h.elements.bowlCount.textContent, "25");
 });

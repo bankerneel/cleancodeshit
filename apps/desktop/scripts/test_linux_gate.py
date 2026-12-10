@@ -183,7 +183,7 @@ class SummarizeTest(unittest.TestCase):
             self.assertTrue(Path(logs, "x11-summary.md").exists())
             data = json.loads(Path(logs, "x11-summary.json").read_text(encoding="utf-8"))
             self.assertFalse(data["outcome"]["passed"])
-            self.assertTrue(any("Flush vortex" in issue for issue in data["outcome"]["issues"]))
+            self.assertTrue(any("Cleaning" in issue for issue in data["outcome"]["issues"]))
             self.assertEqual(data["workload"]["entries"], 10000)
             self.assertIsNone(data["workload"]["mounted_rows"])
             self.assertEqual(data["frames"]["scan_and_scroll"]["p95_ms"], 16.0)

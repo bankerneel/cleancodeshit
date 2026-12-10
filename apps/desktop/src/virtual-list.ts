@@ -40,13 +40,20 @@ export class VirtualList<T> {
   }
 
   setRows(rows: readonly T[]): void {
+    this.replaceRows(rows, false);
+  }
+
+  // Swap the rows without jumping back to the top. Used while a scan is
+  // still filling the list in, so the scroll position the person (or the
+  // gate) chose survives each new batch.
+  replaceRows(rows: readonly T[], preserveScroll: boolean): void {
     this.rows = rows;
     this.generation++;
     this.mounted.forEach(view => this.pool.push(view));
     this.mounted.clear();
     this.spacer.replaceChildren();
     this.spacer.style.height = `${rows.length * this.rowHeight}px`;
-    this.viewport.scrollTop = 0;
+    if (!preserveScroll) this.viewport.scrollTop = 0;
     this.invalidate();
   }
 

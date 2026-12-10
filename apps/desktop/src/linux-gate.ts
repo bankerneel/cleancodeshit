@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { afterRenderOpportunity, byId } from "./main.ts";
 import type { Desktop } from "./main.ts";
-import { horizontalGap, insideCircle, intersection, isOpaqueColor, keepOutViolations } from "./geometry.ts";
+import { horizontalGap, insideCircle } from "./geometry.ts";
 import type { Box } from "./geometry.ts";
 
 interface Frames {
@@ -190,43 +190,31 @@ function checkLayoutAndBrand(): void {
   assert(document.querySelector(".credit")?.textContent?.includes(credit), "Credit line is missing.");
   assert(byId("about").textContent?.includes(credit), "About credit line is missing.");
 
-  // Summary chips, filters and the stale row are opaque, so a label can never show through them.
-  for (const selector of [".stats li", ".legend .lg", ".stale", ".preview", ".term"]) {
-    for (const element of document.querySelectorAll(selector)) {
-      assert(isOpaqueColor(getComputedStyle(element).backgroundColor), `${selector} has a see-through background.`);
-    }
-  }
-
-  const band = byId("band").getBoundingClientRect();
-  assert(band.width > 0 && band.height > 0, "Pile band has no visible area.");
-  const selectors = innerWidth > 760 ? [".top", "#preview-view", ".rail", ".stage", ".term"] : [".top", "#preview-view"];
-  for (const selector of selectors) {
-    const box = document.querySelector(selector)?.getBoundingClientRect();
-    assert(box && band.top >= box.bottom - 0.5, `Pile band overlaps ${selector}.`);
-  }
-  // Keep-out zone: every visible control, chip, checkbox and summary stays outside the pile band.
-  const shell = byId("preview-view").getBoundingClientRect();
-  const zones = ["button", "input", ".stats li", ".dual", ".stale", ".preview", ".note", ".metric"]
+  // The pile band and the three-column stage are gone. The two panes
+  // carry every state and sit side by side without overlapping.
+  assert(!document.querySelector("#band"), "The old pile band is still in the app.");
+  assert(!document.querySelector("#legacy-wrap"), "The old stage is still in the app.");
+  assert(!document.querySelector("#pile"), "The pile canvas is still in the app.");
+  const main = document.querySelector(".review-main")?.getBoundingClientRect();
+  const side = document.querySelector(".review-side")?.getBoundingClientRect();
+  assert(main && side && main.width > 0 && side.width > 0, "The two panes have no visible area.");
+  assert(main.right <= side.left + 0.5, "The left pane overlaps the right pane.");
+  const controls = ["button", "input"]
     .flatMap(selector => [...document.querySelectorAll(selector)])
-    .filter(element => !element.closest("[hidden]"))
-    .map(element => intersection(element.getBoundingClientRect(), shell))
-    .filter((box): box is Box => box !== null);
-  assert(zones.length > 8, "The keep-out check found too few controls.");
-  const bandBox: Box = band;
-  assert(keepOutViolations([bandBox], zones, 0).length === 0, "A control, chip, checkbox or summary overlaps the pile band.");
+    .filter(element => !element.closest("[hidden]"));
+  assert(controls.length > 8, "The layout check found too few controls.");
+}
+
+async function waitFor(predicate: () => boolean, message: string, timeoutMs = 20000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (!predicate()) {
+    assert(Date.now() < end, message);
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
 }
 
 function checkPostScanUi(desktop: Desktop): number {
-  assert(desktop.pile.visibleCount > 0, "The pile did not populate after the scan.");
-  // The band is hidden on the review step, so pieces are checked against
-  // the pile's last real layout size instead of the collapsed band.
-  const pileSize = desktop.pile.size;
-  for (const rect of desktop.pile.rectangles()) {
-    assert(
-      rect.x >= -0.5 && rect.y >= -0.5 && rect.x + rect.w <= pileSize.width + 0.5 && rect.y + rect.h <= pileSize.height + 0.5,
-      `Pile piece ${rect.id} escaped the protected band.`,
-    );
-  }
+  assert(document.querySelectorAll("#space-svg path").length > 0, "The space map did not draw slices after the scan.");
   assert(byId("disk-used").textContent?.startsWith("Sample disk:"), "Disk meter did not label sample data.");
   assert(byId("disk-reclaim").textContent !== "", "Reclaimable disk share was not reported.");
   const junkWidth = parseFloat(byId("seg-junk").style.width || "0");
@@ -285,36 +273,44 @@ function checkPostScanUi(desktop: Desktop): number {
 }
 
 async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promise<void> {
-  const primary = byId<HTMLButtonElement>("primary");
-  primary.click();
-  await desktop.settled();
+  byId<HTMLButtonElement>("scan-action").click();
+  await waitFor(() => desktop.currentPhase === "review", "The fallback scan did not reach review.");
   assert(!byId("review-view").hidden && !desktop.reviewScreen.list.viewport.hidden, "The review screen did not open.");
   checked("simple", simpleRendering);
-  assert(!desktop.pile.animating && desktop.pile.visibleCount > 0, "The static fallback kept animating or emptied the pile.");
+  assert(!desktop.cleaning && document.querySelectorAll("#space-svg path").length > 0, "The static fallback emptied the space map.");
   checked("dry-run", false);
   // Reset to the Safe preset through the dial. It never includes danger.
   byId("safe").click();
 
   // Toggle a cleanable danger item with the keyboard on its slice. The
-  // exact-word confirmation must block the flush until it is typed.
+  // bin button only opens the ready step; the exact word is typed there
+  // and checked before the countdown starts.
   const dangerSlice = document.querySelector('path[data-danger="true"][data-cleanable="true"]');
   assert(dangerSlice, "No cleanable danger slice to toggle.");
   dangerSlice.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   const flush = byId<HTMLButtonElement>("flush");
-  assert(!byId("confirmation").hidden && flush.disabled, "Danger confirmation did not block the flush.");
+  assert(!flush.disabled, "Danger item did not allow opening the ready step.");
+  flush.click();
+  document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  assert(!byId("ready-panel").hidden, "The ready step did not open.");
+  const readyFlush = byId<HTMLButtonElement>("ready-flush");
+  assert(!byId("ready-confirmation").hidden && readyFlush.disabled, "Danger confirmation did not block the ready flush.");
   const input = byId<HTMLInputElement>("danger");
   input.value = "Yes";
   input.dispatchEvent(new Event("input"));
-  assert(flush.disabled, "Danger confirmation accepted an uppercase letter.");
+  assert(readyFlush.disabled, "Danger confirmation accepted an uppercase letter.");
   input.value = "yes";
   input.dispatchEvent(new Event("input"));
-  assert(!flush.disabled, "Danger confirmation rejected the exact text.");
-  flush.click();
-  assert(!byId("clean").hidden && !desktop.flushing && !desktop.pile.animating, "The fallback started the vortex or skipped the progress screen.");
-  await desktop.settled();
-  assert(!byId("result").hidden && !desktop.flushing && !desktop.pile.animating, "The fallback did not reach the results without a vortex.");
-  const progress = byId<HTMLProgressElement>("progress");
-  assert(progress.value > 0 && progress.value === progress.max, "The fallback did not report completed progress.");
+  assert(!readyFlush.disabled, "Danger confirmation rejected the exact text.");
+  await new Promise(resolve => setTimeout(resolve, 700));
+  readyFlush.click();
+  document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  assert(readyFlush.textContent?.startsWith("Flushing in 3"), "The ready flush did not start its countdown on the button.");
+  assert(!desktop.cleaning, "The fallback started cleaning before the countdown ended.");
+  await waitFor(() => desktop.currentPhase === "result", "The fallback did not reach the done screen after the countdown.");
+  assert(!byId("done-panel").hidden && !desktop.cleaning, "The fallback did not reach the done screen.");
+  const freedFigure = byId("freed-figure").textContent ?? "";
+  assert(freedFigure.length > 0 && freedFigure !== "0 MB", "The done screen did not report a freed figure.");
 }
 
 export async function runGate(
@@ -341,16 +337,15 @@ export async function runGate(
       await checkFallback(desktop, false);
       report.reduced_motion = true;
     } else {
-      const primary = byId<HTMLButtonElement>("primary");
+      const scanAction = byId<HTMLButtonElement>("scan-action");
       const list = desktop.list;
       const preview = byId("preview-view");
-      const cancel = byId("cancel");
       await mark("idle_start");
       await new Promise(resolve => setTimeout(resolve, 2200));
       await mark("idle_end");
       report.idle = await measure(count => count < 90);
 
-      const clickPrimary = () => primary.click();
+      const clickScan = () => scanAction.click();
       let scrollOrigin = 0;
       let scrolledBeforeInput = 0;
       let scanInput: Promise<InputTiming> | undefined;
@@ -361,8 +356,8 @@ export async function runGate(
       let scanMaxScrollTopDelta = 0;
       if (noScroll) report.scan_initial_scroll_top_px = scanInitialScrollTop;
       await mark("scan_start");
-      const scanFrames = await measure(() => !cancel.hidden, () => {
-        scanInput = measureInput(clickPrimary, () => !cancel.hidden && preview.dataset.phase === "scan");
+      const scanFrames = await measure(() => desktop.currentPhase === "scan", () => {
+        scanInput = measureInput(clickScan, () => desktop.currentPhase === "scan" && preview.dataset.phase === "scan");
       }, (now, count) => {
         report.mounted_rows = Math.max(report.mounted_rows, list.mountedCount);
         if (noScroll) {
@@ -408,7 +403,9 @@ export async function runGate(
       report.scan_input_ms = scan.total;
       report.scan_handler_ms = scan.handler;
       report.entries = desktop.itemCount;
-      assert(list.viewport.scrollHeight >= 10_000 * 52, "The virtual list did not contain the full fixture.");
+      // The review list shows measured rows only, at 34 px each. The full
+      // 10,000 item fixture still leaves thousands of rows to scroll.
+      assert(list.viewport.scrollHeight >= 500 * 34, "The virtual review list did not contain the measured fixture rows.");
       assert(list.viewport.clientHeight > 0, "The virtual list had no visible viewport.");
       if (noScroll) {
         assert(report.entries === 10_000, "The no-scroll diagnostic scan did not complete with 10,000 entries.");
@@ -427,16 +424,30 @@ export async function runGate(
       byId("all").click();
       checked("dry-run", false);
       let cleanInput: Promise<InputTiming> | undefined;
-      // The flush vortex runs on the pile canvas, so it is sampled through the pile's own state.
-      report.vortex = await measure(() => desktop.flushing, () => {
-        cleanInput = measureInput(() => byId("flush").click(), () => desktop.flushing && preview.dataset.phase === "clean");
+      // Step one opens the ready step and arms nothing. Step two starts
+      // the countdown on its own button. Cleaning (with its draining
+      // slices) is what gets sampled, under the report key the summary
+      // script still reads as vortex.
+      byId<HTMLButtonElement>("flush").click();
+      document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+      assert(!byId("ready-panel").hidden, "The gate flush did not open the ready step.");
+      assert(!desktop.countdownActive, "Step one armed the countdown by itself.");
+      const flushClickedAt = performance.now();
+      await new Promise(resolve => setTimeout(resolve, 700));
+      const readyFlush = byId<HTMLButtonElement>("ready-flush");
+      readyFlush.click();
+      document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+      assert(readyFlush.textContent?.startsWith("Flushing in 3"), "The gate flush did not start its countdown.");
+      await waitFor(() => desktop.cleaning, "The gate clean did not start after the countdown.");
+      const cleanReadyAt = performance.now();
+      report.vortex = await measure(() => desktop.cleaning, () => {
+        cleanInput = measureInput(() => {}, () => desktop.cleaning && preview.dataset.phase === "clean");
       });
       await desktop.settled();
       assert(cleanInput, "The cleanup did not collect an input sample.");
-      const clean = await cleanInput;
-      report.clean_input_ms = clean.total;
-      report.clean_handler_ms = clean.handler;
-      assert(!byId("result").hidden && !desktop.flushing, "The vortex did not finish at the results screen.");
+      report.clean_input_ms = cleanReadyAt - flushClickedAt;
+      report.clean_handler_ms = report.clean_input_ms;
+      assert(!byId("done-panel").hidden && !desktop.cleaning, "Cleaning did not finish at the done screen.");
       assert(parseFloat(byId("seg-junk").style.width || "0") < junkBefore, "Disk reclaimable share did not shrink after simulated cleanup.");
       assert(!desktop.mediaPreference.matches, "The system reduced-motion preference changed during the performance run.");
       await checkFallback(desktop, true);

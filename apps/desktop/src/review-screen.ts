@@ -43,7 +43,7 @@ export interface ReviewCallbacks {
   onPreset: (preset: "safe" | "all") => void;
   onZoom: (categoryId: string | null) => void;
   onHover: (key: string | null) => void;
-  onFlush: () => void;
+  onFlush: (event?: MouseEvent) => void;
 }
 
 export interface ReviewRenderState {
@@ -57,6 +57,29 @@ export interface ReviewRenderState {
   allOn: boolean;
   flushDisabled: boolean;
   liveNote: string;
+  // True while the ready step countdown runs. Escape then belongs to
+  // the countdown first, not to zooming the chart back out.
+  countdownActive?: boolean;
+  // The dial presets only work in review. Disabled in every other state.
+  dialDisabled?: boolean;
+  // False while scanning, stopped or cleaning: rows inform, never toggle.
+  interactiveList?: boolean;
+  // Plain status per item while cleaning. Present rows show it in place
+  // of a checkbox.
+  rowStatus?: ReadonlyMap<string, string>;
+  // Items whose slices are draining into the centre right now.
+  drainingIds?: ReadonlySet<string>;
+  // Reduced motion or simple rendering: draining slices fade, no spiral.
+  reducedMotion?: boolean;
+  // Chart-only groups. The list always reads groups, so a huge scan can
+  // keep its list live while the chart waits for the finished scan.
+  chartGroups?: ReviewGroup[];
+  // Caption words for states with no hover meaning of their own. A hover
+  // still wins while this is set.
+  captionOverride?: { name: string; size: string; detail: string } | null;
+  sideSubOverride?: string | null;
+  // Keep the list scroll position when new scan rows arrive.
+  preserveScroll?: boolean;
 }
 
 export type ReviewScreenRow =
@@ -127,7 +150,7 @@ export class ReviewScreen {
     this.list = new VirtualList<ReviewScreenRow>(els.listViewport, () => this.createRow(), 34);
     els.dialSafe.addEventListener("click", () => callbacks.onPreset("safe"));
     els.dialAll.addEventListener("click", () => callbacks.onPreset("all"));
-    els.flushBtn.addEventListener("click", () => callbacks.onFlush());
+    els.flushBtn.addEventListener("click", event => callbacks.onFlush(event));
     els.crumbAll.addEventListener("click", () => callbacks.onZoom(null));
     els.binEl.addEventListener("dragover", event => {
       event.preventDefault();
@@ -142,10 +165,13 @@ export class ReviewScreen {
       els.binEl.classList.remove("over");
       const transfer = (event as DragEvent).dataTransfer;
       const id = transfer?.getData("text/plain") ?? "";
-      if (id && this.findItem(id)?.cleanable) callbacks.onToggleItem(id, true);
+      if (id && this.state?.interactiveList !== false && this.findItem(id)?.cleanable) {
+        callbacks.onToggleItem(id, true);
+      }
     });
     els.root.addEventListener("keydown", event => {
-      if (event.key !== "Escape" || !this.state?.focusCategory) return;
+      if (event.key !== "Escape" || event.repeat || this.state?.countdownActive) return;
+      if (!this.state?.focusCategory) return;
       const previous = this.state.focusCategory;
       callbacks.onZoom(null);
       focusNode(this.pathRefs.get(`c:${previous}`));
@@ -162,7 +188,7 @@ export class ReviewScreen {
     const box = this.els.chartBox;
     const fit = Math.min(box.clientWidth, box.clientHeight);
     if (fit <= 0) return;
-    const size = Math.min(760, Math.max(360, fit));
+    const size = Math.min(760, Math.max(300, fit));
     this.els.spaceMap.style.width = `${size}px`;
     this.els.spaceMap.style.height = `${size}px`;
   }
@@ -191,14 +217,18 @@ export class ReviewScreen {
     const activeKey = active instanceof Element
       ? active.getAttribute("data-slice-key")
       : null;
-    const segments = buildSegments(state.groups, state.selectedIds, state.focusCategory, state.dark);
+    const chartGroups = state.chartGroups ?? state.groups;
+    const segments = buildSegments(chartGroups, state.selectedIds, state.focusCategory, state.dark);
     this.pathRefs.clear();
     const paths: Element[] = [];
     for (const segment of segments) {
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
       path.setAttribute("d", segment.d);
       path.setAttribute("fill", segment.fill);
-      path.setAttribute("class", "slice-path");
+      const draining = segment.itemId !== null && (state.drainingIds?.has(segment.itemId) ?? false);
+      path.setAttribute("class", draining
+        ? `slice-path draining${state.reducedMotion ? " fading" : ""}`
+        : "slice-path");
       path.setAttribute("tabindex", "0");
       path.setAttribute("role", "button");
       path.setAttribute("data-slice-key", segment.key);
@@ -247,6 +277,7 @@ export class ReviewScreen {
   }
 
   private activate(segment: SliceSegment): void {
+    if (this.state?.interactiveList === false) return;
     if (segment.kind === "category") {
       this.callbacks.onZoom(segment.categoryId);
       return;
@@ -269,7 +300,9 @@ export class ReviewScreen {
   }
 
   private renderCaption(state: ReviewRenderState): void {
-    const caption = captionFor(state.hoverKey, state.groups, state.selectedIds, state.focusCategory);
+    const caption = !state.hoverKey && state.captionOverride
+      ? state.captionOverride
+      : captionFor(state.hoverKey, state.groups, state.selectedIds, state.focusCategory);
     this.els.capName.textContent = caption.name;
     this.els.capSize.textContent = caption.size;
     this.els.capDetail.textContent = caption.detail;
@@ -297,7 +330,9 @@ export class ReviewScreen {
     if (shownRisky > 0) {
       sub += `${sub ? ". " : ""}${formatDecimalSize(shownRisky)} of it is risky, so pick those yourself.`;
     }
-    this.els.sideSub.textContent = sub || "Nothing was found";
+    this.els.sideSub.textContent = state.sideSubOverride ?? (sub || "Nothing was found");
+    this.els.dialSafe.disabled = state.dialDisabled === true;
+    this.els.dialAll.disabled = state.dialDisabled === true;
     this.els.dialSafeSize.textContent = formatDecimalSize(state.totals.safePreset);
     this.els.dialAllSize.textContent = formatDecimalSize(state.totals.allPreset);
     this.els.dialSafe.setAttribute("aria-pressed", String(state.safeOn));
@@ -315,7 +350,7 @@ export class ReviewScreen {
       this.list.invalidate(true);
     } else {
       this.rowSignature = signature;
-      this.list.setRows(rows);
+      this.list.replaceRows(rows, state.preserveScroll === true);
     }
   }
 
@@ -418,9 +453,12 @@ export class ReviewScreen {
     hatch.className = "rv-hatch";
     const blockedName = document.createElement("span");
     blockedName.className = "rv-name rv-blocked-name";
+    const status = document.createElement("span");
+    status.className = "rv-status";
+    status.hidden = true;
     const size = document.createElement("span");
     size.className = "num rv-size";
-    itemWrap.append(checkLabel, caution, hatch, blockedName, size);
+    itemWrap.append(checkLabel, caution, hatch, blockedName, status, size);
     node.append(header, itemWrap);
 
     let current: ReviewScreenRow | undefined;
@@ -435,7 +473,9 @@ export class ReviewScreen {
       if (current?.kind === "category") this.callbacks.onZoom(current.group.categoryId);
     });
     box.addEventListener("change", () => {
-      if (current?.kind !== "item" || !current.item.cleanable) {
+      if (current?.kind !== "item" || !current.item.cleanable
+        || this.state?.interactiveList === false
+        || (current.item.id !== undefined && this.state?.rowStatus?.has(current.item.id))) {
         box.checked = current?.kind === "item" && !!this.state?.selectedIds.has(current.item.id);
         return;
       }
@@ -474,25 +514,32 @@ export class ReviewScreen {
           return;
         }
         const item = row.item;
+        const statusText = state?.rowStatus?.get(item.id);
+        const interactive = state?.interactiveList !== false && !statusText;
         track(item.id);
         node.classList.toggle("is-category", false);
-        node.classList.toggle("is-blocked", !item.cleanable);
+        node.classList.toggle("is-blocked", !item.cleanable && !statusText);
         header.hidden = true;
         itemWrap.hidden = false;
         if (item.cleanable) {
           box.checked = !!state?.selectedIds.has(item.id);
           itemName.textContent = item.label;
-        } else {
-          blockedName.textContent = item.label;
         }
-        checkLabel.hidden = !item.cleanable;
-        caution.hidden = !(item.cleanable && item.caution);
-        hatch.hidden = item.cleanable;
-        blockedName.hidden = item.cleanable;
+        if (!item.cleanable || statusText) blockedName.textContent = item.label;
+        // Cleaning rows name the item plainly and show its status word.
+        // Scanning and stopped rows keep the name and hide the box.
+        checkLabel.hidden = !item.cleanable || !!statusText;
+        box.hidden = !interactive;
+        box.disabled = !interactive;
+        caution.hidden = !(item.cleanable && item.caution) || !!statusText;
+        hatch.hidden = item.cleanable || !!statusText;
+        blockedName.hidden = item.cleanable && !statusText;
+        status.hidden = !statusText;
+        if (statusText) status.textContent = statusText;
         size.textContent = formatDecimalSize(item.bytes);
-        size.classList.toggle("is-muted", !item.cleanable);
-        node.setAttribute("draggable", String(item.cleanable));
-        (node as HTMLElement).draggable = item.cleanable;
+        size.classList.toggle("is-muted", !item.cleanable && !statusText);
+        node.setAttribute("draggable", String(item.cleanable && interactive));
+        (node as HTMLElement).draggable = item.cleanable && interactive;
       },
     };
   }
