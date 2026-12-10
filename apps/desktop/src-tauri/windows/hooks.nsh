@@ -277,8 +277,8 @@ Var CCSChainSaveRoot
   !endif
 
   StrCpy $7 0
-  .CCSAceLoop:
-    IntCmp $7 $8 .CCSAceDone .CCSAceDone
+  .CCSAceLoop${__LINE__}:
+    IntCmp $7 $8 .CCSAceDone${__LINE__} .CCSAceDone${__LINE__}
     StrCpy $R5 0
     System::Call "advapi32::GetAce(p R3, i r7, *p .R5) i .r0"
     ${If} $0 = 0
@@ -339,8 +339,8 @@ Var CCSChainSaveRoot
       ${EndIf}
     ${EndIf}
     IntOp $7 $7 + 1
-    Goto .CCSAceLoop
-  .CCSAceDone:
+    Goto .CCSAceLoop${__LINE__}
+  .CCSAceDone${__LINE__}:
 
   System::Call "kernel32::LocalFree(p R4)"
 !macroend
