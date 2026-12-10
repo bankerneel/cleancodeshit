@@ -191,6 +191,8 @@ $trustStandardTests = @(
     'process::trust::tests::windows_policy::program_that_users_can_change_is_refused_in_a_private_folder'
     'process::trust::tests::windows_policy::read_and_execute_for_everyone_is_allowed'
     'process::trust::tests::windows_policy::delete_child_and_change_permission_rights_are_refused'
+    'process::trust::tests::windows_policy::append_on_a_grandparent_does_not_refuse_a_program'
+    'process::trust::tests::windows_trusted_accounts::delete_child_on_a_grandparent_refuses_the_program_until_the_account_is_trusted'
     'process::trust::tests::windows_junctions::a_junction_is_refused_before_it_is_resolved'
     'process::trust::tests::windows_trusted_accounts::a_listed_local_sid_is_treated_like_the_user_and_an_unlisted_one_is_refused'
     'process::trust::tests::windows_trusted_accounts::a_foreign_entry_is_still_refused_when_a_different_account_is_trusted'

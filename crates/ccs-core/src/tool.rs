@@ -1788,10 +1788,9 @@ fn check_shim_interpreter(
         let refused = |reason: String| {
             format!("the script {script_name} that {name} starts was refused: {reason}")
         };
+        // `check_executable` judges the script, the folder holding it, and
+        // every folder above that one, so no second walk is needed here.
         trust::check_executable(&script).map_err(refused)?;
-        if let Some(parent) = script.parent() {
-            trust::check_ancestor_chain(parent).map_err(refused)?;
-        }
     }
     // A configured NODE_PATH puts module folders on node's search path
     // for this launch, so every entry is judged like a folder a tool

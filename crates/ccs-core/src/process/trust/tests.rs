@@ -422,7 +422,7 @@ mod windows_policy {
 
     use crate::process::tests::temp_dir;
 
-    use super::super::{check_directory, check_executable};
+    use super::super::{check_ancestor_chain, check_directory, check_executable};
 
     fn grant(path: &Path, sid: &str, rights: &str, inherit: &str) {
         let status = Command::new("icacls")
@@ -501,6 +501,36 @@ mod windows_policy {
         grant(&exe2, EVERYONE, "(WDAC)", "");
         assert!(check_executable(&exe2).is_err());
         drop(exe);
+    }
+
+    #[test]
+    fn append_on_a_grandparent_does_not_refuse_a_program() {
+        // The shape of the volume root: on a folder above the one holding
+        // the program, adding a sub-folder alone (append) does not let
+        // another account replace what is below it. The walks below also
+        // pass through the volume root, whose own access list carries that
+        // append entry for Authenticated Users and an inherit-only modify
+        // entry, neither of which counts against the root. An ordinary
+        // per-user tool folder under such a grandparent stays trusted.
+        let root = temp_dir();
+        let grandparent = root.path().join("grandparent");
+        let bin = grandparent.join("parent").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+
+        grant(&grandparent, AUTHENTICATED_USERS, "(AD)", "");
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+
+        // An inherit-only modify entry does not count against the folder it
+        // sits on (the volume root carries one for Authenticated Users).
+        // Judged as a folder above a program, the grandparent stays trusted
+        // even with both entries on it.
+        grant(&grandparent, EVERYONE, "(M)", "(IO)(OI)(CI)");
+        check_ancestor_chain(&grandparent).unwrap();
     }
 }
 
@@ -670,9 +700,20 @@ mod windows_trusted_accounts {
     /// Adds an allow entry for a raw SID with the Win32 security calls,
     /// because `icacls` refuses a SID that maps to no account and that is
     /// exactly the case under test (the unnamed account of a removed sandbox
-    /// user). The existing entries, inherited ones included, are kept.
-    #[allow(unsafe_code)]
+    /// user). The existing entries, inherited ones included, are kept. The
+    /// entry inherits to containers and objects below, as
+    /// [`grant_raw_sid`] does.
     fn grant_raw_sid(path: &Path, sid: &str, mask: u32) {
+        grant_raw_sid_with_inheritance(path, sid, mask, 3);
+    }
+
+    /// [`grant_raw_sid`] with chosen inheritance flags (`EXPLICIT_ACCESS_W`
+    /// `grfInheritance`: 1 object, 2 container, 8 inherit-only). Zero puts
+    /// the entry on `path` only, with nothing propagated to the folders
+    /// below it, which is how a test tells an entry on one folder apart
+    /// from the same entry materialized on every folder under it.
+    #[allow(unsafe_code)]
+    fn grant_raw_sid_with_inheritance(path: &Path, sid: &str, mask: u32, inheritance: u32) {
         use std::ffi::c_void;
         use std::os::windows::ffi::OsStrExt;
         use std::ptr::null_mut;
@@ -714,8 +755,7 @@ mod windows_trusted_accounts {
         let entry = EXPLICIT_ACCESS_W {
             grfAccessPermissions: mask,
             grfAccessMode: GRANT_ACCESS,
-            // Container and object inherit, so the entry covers files created below.
-            grfInheritance: 3,
+            grfInheritance: inheritance,
             Trustee: TRUSTEE_W {
                 pMultipleTrustee: null_mut(),
                 MultipleTrusteeOperation: 0,
@@ -931,6 +971,50 @@ mod windows_trusted_accounts {
         let exe = dir.path().join("tool.exe");
         fs::write(&exe, b"MZ").unwrap();
         check_directory(dir.path()).unwrap();
+        check_executable(&exe).unwrap();
+        not_trusting();
+    }
+
+    #[test]
+    fn delete_child_on_a_grandparent_refuses_the_program_until_the_account_is_trusted() {
+        // FILE_DELETE_CHILD on a folder two levels above the program: with
+        // it another local account could delete the folder holding the
+        // program and put its own in its place. The folder holding the
+        // program and the program file carry no such entry, so the refusal
+        // has to come from the grandparent.
+        const DELETE_CHILD: u32 = 0x0000_0040;
+        let sandbox = local_sid(4243);
+        not_trusting();
+        let root = temp_dir();
+        let grandparent = root.path().join("grandparent");
+        let bin = grandparent.join("parent").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("tool.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        // An ordinary per-user tool folder is trusted.
+        check_directory(&bin).unwrap();
+        check_executable(&exe).unwrap();
+
+        // No inheritance flags: the entry sits on the grandparent only and
+        // is not propagated onto the folders or the file below it.
+        grant_raw_sid_with_inheritance(&grandparent, &sandbox, DELETE_CHILD, 0);
+
+        let reason = check_executable(&exe).unwrap_err();
+        assert!(reason.contains("folder above the program"), "{reason}");
+        assert!(reason.contains(&sandbox), "{reason}");
+        assert!(reason.contains("can be changed by"), "{reason}");
+        assert!(
+            reason.contains("CLEANCODESHIT_TRUSTED_ACCOUNTS"),
+            "{reason}"
+        );
+        // A folder kept for the child PATH is judged the same way.
+        let reason = check_directory(&bin).unwrap_err();
+        assert!(reason.contains("folder above the folder"), "{reason}");
+        assert!(reason.contains(&sandbox), "{reason}");
+
+        // Listing the account treats it like the user at every level.
+        trusting(&sandbox);
+        check_directory(&bin).unwrap();
         check_executable(&exe).unwrap();
         not_trusting();
     }

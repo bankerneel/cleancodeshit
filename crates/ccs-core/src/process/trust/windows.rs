@@ -63,11 +63,11 @@ const CHANGE_RIGHTS: u32 = FILE_WRITE_DATA
     | GENERIC_ALL
     | GENERIC_WRITE;
 
-/// Rights that let a principal replace, remove or re-permission a folder that
-/// holds the scratch base: write (add a file), delete, delete a child, change
-/// the access list, take ownership. Adding a sub-folder alone is not one: the
-/// root of a volume lets Authenticated Users do that, and it cannot replace a
-/// folder that already exists.
+/// Rights that let a principal replace, remove or re-permission a folder on
+/// the way to something else: write (add a file), delete, delete a child,
+/// change the access list, take ownership. Adding a sub-folder alone is not
+/// one: the root of a volume lets Authenticated Users do that, and it cannot
+/// replace a folder that already exists.
 const ANCESTOR_RIGHTS: u32 = FILE_WRITE_DATA
     | FILE_DELETE_CHILD
     | DELETE
@@ -607,13 +607,12 @@ impl Drop for Descriptor {
 /// Fails when `path` is owned by, or grants change rights to, a principal
 /// outside the allowed set. The reasons name the principal and its SID and say
 /// whether it can be added to `CLEANCODESHIT_TRUSTED_ACCOUNTS`.
-fn check_object(path: &Path, what: &str) -> Result<(), String> {
-    check_object_rights(path, what, CHANGE_RIGHTS)
-}
-
-/// [`check_object`] with the set of rights that count as change rights.
-fn check_object_rights(path: &Path, what: &str, rights: u32) -> Result<(), String> {
-    let allowed = Allowed::current()?;
+fn check_object_with(
+    allowed: &Allowed,
+    path: &Path,
+    what: &str,
+    rights: u32,
+) -> Result<(), String> {
     let descriptor = Descriptor::read(path).map_err(|reason| format!("the {what} {reason}"))?;
     if descriptor.owner.is_null() || !allowed.contains(descriptor.owner) {
         let who = if descriptor.owner.is_null() {
@@ -641,6 +640,28 @@ fn check_object_rights(path: &Path, what: &str, rights: u32) -> Result<(), Strin
         }
         Ok(())
     })
+}
+
+/// Every folder strictly above `folder`, up to and including the volume
+/// root. For `C:\a\b` this is `C:\a` and then `C:\`; for the root itself it
+/// is empty.
+fn folders_above(folder: &Path) -> impl Iterator<Item = &Path> {
+    folder.ancestors().skip(1)
+}
+
+/// Checks every folder above `folder` up to the volume root with
+/// [`ANCESTOR_RIGHTS`], under the same allowed principals and owner rule as
+/// the object itself: the user, SYSTEM, Administrators, TrustedInstaller,
+/// and the accounts listed in `CLEANCODESHIT_TRUSTED_ACCOUNTS` count, and
+/// every level must be owned by one of those. Adding a sub-folder alone
+/// (append) does not count at these levels, which is what lets the volume
+/// root pass with its usual access list, and an inherit-only entry does not
+/// count against the folder it sits on (see `for_each_allow`).
+fn check_folders_above(allowed: &Allowed, folder: &Path, what: &str) -> Result<(), String> {
+    for level in folders_above(folder) {
+        check_object_with(allowed, level, what, ANCESTOR_RIGHTS)?;
+    }
+    Ok(())
 }
 
 /// Refuses a path with a reparse point (a junction, a symbolic link, a mount
@@ -681,24 +702,37 @@ pub(super) fn reject_reparse_points(path: &Path) -> Result<(), String> {
 /// holds a handle on the folder, so it cannot be replaced after this returns.
 pub(super) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
     reject_reparse_points(dir).map_err(|reason| format!("a folder above the home: {reason}"))?;
-    for level in dir.ancestors() {
-        check_object_rights(level, "folder above the scratch base", ANCESTOR_RIGHTS)?;
-    }
-    Ok(())
+    let allowed = Allowed::current()?;
+    check_object_with(
+        &allowed,
+        dir,
+        "folder above the scratch base",
+        ANCESTOR_RIGHTS,
+    )?;
+    check_folders_above(&allowed, dir, "folder above the scratch base")
 }
 
 pub(super) fn check_directory(dir: &Path) -> Result<(), String> {
     reject_reparse_points(dir).map_err(|reason| format!("the folder: {reason}"))?;
-    check_object(dir, "folder")
+    let allowed = Allowed::current()?;
+    check_object_with(&allowed, dir, "folder", CHANGE_RIGHTS)?;
+    check_folders_above(&allowed, dir, "folder above the folder")
 }
 
 pub(super) fn check_executable(path: &Path) -> Result<(), String> {
     // The path as written, never a canonical form. In particular the
     // immediate parent must be a real folder, not a junction.
     reject_reparse_points(path).map_err(|reason| format!("the program: {reason}"))?;
-    check_object(path, "program file")?;
+    let allowed = Allowed::current()?;
+    check_object_with(&allowed, path, "program file", CHANGE_RIGHTS)?;
     if let Some(parent) = path.parent() {
-        check_object(parent, "folder holding the program")?;
+        check_object_with(
+            &allowed,
+            parent,
+            "folder holding the program",
+            CHANGE_RIGHTS,
+        )?;
+        check_folders_above(&allowed, parent, "folder above the program")?;
     }
     Ok(())
 }
@@ -734,4 +768,54 @@ pub(super) fn check_private_directory(dir: &Path) -> Result<(), String> {
             ))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        ANCESTOR_RIGHTS, CHANGE_RIGHTS, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD,
+        FILE_WRITE_DATA, GENERIC_ALL, GENERIC_WRITE, WRITE_DAC, WRITE_OWNER, folders_above,
+    };
+
+    #[test]
+    fn ancestor_rights_cover_replacement_but_not_append_alone() {
+        // Replacing, removing or re-permitting a folder on the way to a
+        // program counts at every level above the folder holding it.
+        for rights in [
+            FILE_WRITE_DATA,
+            FILE_DELETE_CHILD,
+            DELETE,
+            WRITE_DAC,
+            WRITE_OWNER,
+            GENERIC_ALL,
+            GENERIC_WRITE,
+        ] {
+            assert_ne!(ANCESTOR_RIGHTS & rights, 0, "{rights:#x}");
+        }
+        // Adding a sub-folder alone does not count above the holder: the
+        // volume root lets Authenticated Users do that by default. It still
+        // counts on the program file and the folder holding it, through
+        // CHANGE_RIGHTS.
+        assert_eq!(ANCESTOR_RIGHTS & FILE_APPEND_DATA, 0);
+        assert_ne!(CHANGE_RIGHTS & FILE_APPEND_DATA, 0);
+        assert_eq!(CHANGE_RIGHTS | ANCESTOR_RIGHTS, CHANGE_RIGHTS);
+    }
+
+    #[test]
+    fn folders_above_run_to_the_volume_root_and_skip_the_folder_itself() {
+        let collected: Vec<PathBuf> = folders_above(Path::new(r"C:\a\b\c"))
+            .map(Path::to_path_buf)
+            .collect();
+        assert_eq!(
+            collected,
+            vec![
+                PathBuf::from(r"C:\a\b"),
+                PathBuf::from(r"C:\a"),
+                PathBuf::from(r"C:\"),
+            ]
+        );
+        assert_eq!(folders_above(Path::new(r"C:\")).count(), 0);
+    }
 }

@@ -44,20 +44,19 @@
 //!   access lists must not grant write, append, delete, change-permission or
 //!   take-ownership rights to any other SID (Everyone, Users and
 //!   Authenticated Users included). Deny entries are ignored, which is
-//!   conservative. For a tool, folders higher up are not inspected, because
-//!   the root of a volume normally lets Authenticated Users create folders.
-//!   The folders above the private scratch base are judged separately, before
-//!   anything is created, by `check_ancestor_chain`: no reparse point, and no
-//!   write, delete, delete-child, change-permission or take-ownership right for
-//!   another principal (adding a sub-folder alone does not count).
+//!   conservative. Every folder above the parent, up to the volume root, is
+//!   judged the same way for ownership, with no allow entry for write,
+//!   delete, delete-child, change-permission or take-ownership for another
+//!   principal: adding a sub-folder alone (append) does not count at those
+//!   levels, which is what lets the volume root pass with the access list it
+//!   normally carries, and an inherit-only entry does not count against the
+//!   folder it sits on. The same rule covers a folder kept on the child
+//!   `PATH`, every interpreter a shim or script starts, and the folders
+//!   above the private scratch base, judged before anything is created by
+//!   `check_ancestor_chain`.
 //!
 //! # Accepted residue
 //!
-//! - **Windows grandparent replacement.** An account that may delete or
-//!   replace a folder two or more levels above the tool (for example by
-//!   holding delete-child on a grandparent) can swap the whole subtree. Only
-//!   the file and its parent are inspected, as above. A user running the same
-//!   command in a terminal is exposed to the same replacement.
 //! - **NSS group exclusivity.** The private-group test reads local files.
 //!   Directory services behind NSS (LDAP, SSSD) can add members or records
 //!   that are not in those files, so a group that looks private can have
@@ -89,8 +88,8 @@ use unix as imp;
 #[cfg(windows)]
 use windows as imp;
 
-/// Checks a folder that may hold tools, for example a `PATH` entry. The error
-/// is a short reason without any path in it.
+/// Checks a folder that may hold tools, for example a `PATH` entry, and every
+/// folder above it. The error is a short reason without any path in it.
 pub(crate) fn check_directory(dir: &Path) -> Result<(), String> {
     imp::check_directory(dir)
 }
@@ -145,7 +144,9 @@ pub(crate) fn check_ancestor_chain(dir: &Path) -> Result<(), String> {
     imp::check_ancestor_chain(dir)
 }
 
-/// Checks one executable file and the folder it lives in.
+/// Checks one executable file, the folder it lives in, and every folder
+/// above that one. Interpreter and shim targets go through this same check
+/// at their call sites, so a folder above any of them is judged too.
 pub(crate) fn check_executable(path: &Path) -> Result<(), String> {
     imp::check_executable(path)
 }
