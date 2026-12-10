@@ -428,9 +428,9 @@ Function un.CCS_HandleSecurityCheck
   StrCmp $R2 0 un.CCS_SecFailInfo
   StrCmp $R3 0 un.CCS_SecFailInfo
   StrCmp $R4 0 un.CCS_SecFailInfo
-  StrCmp $CCSCheckProtected "1" CCS_SecDoProtected
+  StrCmp $CCSCheckProtected "1" un.CCS_SecDoProtected
   Goto un.CCS_SecSkipProtected
-CCS_SecDoProtected:
+un.CCS_SecDoProtected:
   System::Alloc 4
   Pop $R5
   StrCmp $R5 0 un.CCS_SecFailAllocFlags
@@ -439,25 +439,25 @@ CCS_SecDoProtected:
   System::Free $R5
   IntCmp $1 0 un.CCS_SecFailDescControl
   IntOp $2 $2 & 0x1000
-  IntCmp $2 0x1000 CCS_SecSkipProtected
+  IntCmp $2 0x1000 un.CCS_SecSkipProtected
   Goto un.CCS_SecFailUnprotected
-CCS_SecSkipProtected:
-  StrCmp $CCSCheckOwner "1" CCS_SecDoOwner
+un.CCS_SecSkipProtected:
+  StrCmp $CCSCheckOwner "1" un.CCS_SecDoOwner
   Goto un.CCS_SecSkipOwner
-CCS_SecDoOwner:
+un.CCS_SecDoOwner:
   StrCpy $R5 0
   System::Call "advapi32::ConvertSidToStringSidW(p R2, *p .R5) i .r0"
-  IntCmp $0 0 CCS_SecOwnerOk
+  IntCmp $0 0 un.CCS_SecOwnerOk
   Goto un.CCS_SecFailOwnerDecode
-CCS_SecOwnerOk:
+un.CCS_SecOwnerOk:
   StrCmp $R5 0 un.CCS_SecFailOwnerDecode
   System::Call "*$R5(&w128 .r6)"
   System::Call "kernel32::LocalFree(p R5)"
-  StrCmp $6 "S-1-5-18" CCS_SecSkipOwner
-  StrCmp $6 "S-1-5-32-544" CCS_SecSkipOwner
-  StrCmp $6 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" CCS_SecSkipOwner
+  StrCmp $6 "S-1-5-18" un.CCS_SecSkipOwner
+  StrCmp $6 "S-1-5-32-544" un.CCS_SecSkipOwner
+  StrCmp $6 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" un.CCS_SecSkipOwner
   Goto un.CCS_SecFailOwnerUntrusted
-CCS_SecSkipOwner:
+un.CCS_SecSkipOwner:
   System::Alloc 12
   Pop $R5
   StrCmp $R5 0 un.CCS_SecFailAllocAcl
@@ -465,89 +465,89 @@ CCS_SecSkipOwner:
   IntCmp $0 0 un.CCS_SecFailAclInfo
   System::Call "*$R5(i .r8, i, i)"
   System::Free $R5
-  StrCmp $CCSCheckRootAppend "1" CCS_SecRootMask
+  StrCmp $CCSCheckRootAppend "1" un.CCS_SecRootMask
   StrCpy $R6 0x520D0156
   Goto un.CCS_SecMaskDone
-CCS_SecRootMask:
+un.CCS_SecRootMask:
   StrCpy $R6 0x520D0152
-CCS_SecMaskDone:
+un.CCS_SecMaskDone:
   StrCpy $7 0
-CCS_SecAceLoop:
-  IntCmp $7 $8 CCS_SecDone
+un.CCS_SecAceLoop:
+  IntCmp $7 $8 un.CCS_SecDone
   StrCpy $R5 0
   System::Call "advapi32::GetAce(p R3, i r7, *p .R5) i .r0"
-  IntCmp $0 0 CCS_SecAceOk
+  IntCmp $0 0 un.CCS_SecAceOk
   Goto un.CCS_SecFailGetAce
-CCS_SecAceOk:
+un.CCS_SecAceOk:
   StrCmp $R5 0 un.CCS_SecFailGetAce
   System::Call "*$R5(&i1 .r1, &i1 .r2, &i2 .r3, i .r4)"
   IntOp $3 $3 & 0xFFFF
   IntOp $5 $2 & 0x08
-  IntCmp $5 0 CCS_SecNotInherited
+  IntCmp $5 0 un.CCS_SecNotInherited
   Goto un.CCS_SecAceNext
-CCS_SecNotInherited:
-  IntCmp $1 1 CCS_SecAceNext
-  IntCmp $1 0 CCS_SecAceCheck
+un.CCS_SecNotInherited:
+  IntCmp $1 1 un.CCS_SecAceNext
+  IntCmp $1 0 un.CCS_SecAceCheck
   Goto un.CCS_SecFailAceType
-CCS_SecAceCheck:
-  IntCmp $3 12 CCS_SecAceTruncated CCS_SecAceSidOk
+un.CCS_SecAceCheck:
+  IntCmp $3 12 un.CCS_SecAceTruncated un.CCS_SecAceSidOk
   Goto un.CCS_SecFailAceTruncated
-CCS_SecAceSidOk:
+un.CCS_SecAceSidOk:
   IntOp $5 $R5 + 8
   System::Call "advapi32::IsValidSid(p r5) i .r0"
-  IntCmp $0 0 CCS_SecAceBody
+  IntCmp $0 0 un.CCS_SecAceBody
   Goto un.CCS_SecFailAceSid
-CCS_SecAceBody:
-  StrCmp $CCSCheckStrictSids "1" CCS_SecStrictBody
+un.CCS_SecAceBody:
+  StrCmp $CCSCheckStrictSids "1" un.CCS_SecStrictBody
   IntOp $0 $4 & $R6
-  IntCmp $0 0 CCS_SecAceNext
+  IntCmp $0 0 un.CCS_SecAceNext
   StrCpy $3 0
   System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
-  IntCmp $0 0 CCS_SecAceSidDecoded
+  IntCmp $0 0 un.CCS_SecAceSidDecoded
   Goto un.CCS_SecFailAceSidDecode
-CCS_SecAceSidDecoded:
+un.CCS_SecAceSidDecoded:
   StrCmp $3 0 un.CCS_SecFailAceSidDecode
   System::Call "*$3(&w128 .r6)"
   System::Call "kernel32::LocalFree(p r3)"
-  StrCmp $6 "S-1-5-18" CCS_SecAceNext
-  StrCmp $6 "S-1-5-32-544" CCS_SecAceNext
-  StrCmp $6 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" CCS_SecAceNext
+  StrCmp $6 "S-1-5-18" un.CCS_SecAceNext
+  StrCmp $6 "S-1-5-32-544" un.CCS_SecAceNext
+  StrCmp $6 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" un.CCS_SecAceNext
   Goto un.CCS_SecFailWritableSid
-CCS_SecStrictBody:
+un.CCS_SecStrictBody:
   StrCpy $3 0
   System::Call "advapi32::ConvertSidToStringSidW(p r5, *p .r3) i .r0"
-  IntCmp $0 0 CCS_SecStrictDecoded
+  IntCmp $0 0 un.CCS_SecStrictDecoded
   Goto un.CCS_SecFailAceSidDecode
-CCS_SecStrictDecoded:
+un.CCS_SecStrictDecoded:
   StrCmp $3 0 un.CCS_SecFailAceSidDecode
   System::Call "*$3(&w128 .r6)"
   System::Call "kernel32::LocalFree(p r3)"
   IntOp $0 $4 & $R6
-  IntCmp $0 0 CCS_SecStrictAllowed
-  StrCmp $6 "S-1-5-18" CCS_SecWritableOk
-  StrCmp $6 "S-1-5-32-544" CCS_SecWritableOk
-  StrCmp $6 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" CCS_SecWritableOk
+  IntCmp $0 0 un.CCS_SecStrictAllowed
+  StrCmp $6 "S-1-5-18" un.CCS_SecWritableOk
+  StrCmp $6 "S-1-5-32-544" un.CCS_SecWritableOk
+  StrCmp $6 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" un.CCS_SecWritableOk
   Goto un.CCS_SecFailWritableSid
-CCS_SecWritableOk:
-CCS_SecStrictAllowed:
-  StrCmp $6 "S-1-5-18" CCS_SecAceNext
-  StrCmp $6 "S-1-5-32-544" CCS_SecAceNext
-  StrCmp $6 "S-1-5-32-545" CCS_SecAceNext
-  StrCmp $6 "S-1-15-2-1" CCS_SecAceNext
-  StrCmp $6 "S-1-15-2-2" CCS_SecAceNext
+un.CCS_SecWritableOk:
+un.CCS_SecStrictAllowed:
+  StrCmp $6 "S-1-5-18" un.CCS_SecAceNext
+  StrCmp $6 "S-1-5-32-544" un.CCS_SecAceNext
+  StrCmp $6 "S-1-5-32-545" un.CCS_SecAceNext
+  StrCmp $6 "S-1-15-2-1" un.CCS_SecAceNext
+  StrCmp $6 "S-1-15-2-2" un.CCS_SecAceNext
   Goto un.CCS_SecFailAceSidUnexpected
-CCS_SecAceNext:
+un.CCS_SecAceNext:
   IntOp $7 $7 + 1
   Goto un.CCS_SecAceLoop
-CCS_SecDone:
+un.CCS_SecDone:
   System::Call "kernel32::LocalFree(p R4)"
   StrCpy $0 0
   Return
 
 un.CCS_SecFailInfo:
-  StrCmp $R4 0 CCS_SecRetInfo
+  StrCmp $R4 0 un.CCS_SecRetInfo
   System::Call "kernel32::LocalFree(p R4)"
-CCS_SecRetInfo:
+un.CCS_SecRetInfo:
   StrCpy $0 1
   Return
 
