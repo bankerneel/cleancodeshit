@@ -92,6 +92,16 @@ makepkg -si
 
 Packages built from releases that include it also install the short name `ccsh`. The AUR package is coming. `yay -S cleancodeshit` and `paru -S cleancodeshit` will be available once it is published.
 
+## Verify a download
+
+Check the checksum first (see the manual install steps above). Releases also carry GitHub artifact attestations, which say which workflow run produced the file. With the [GitHub CLI](https://cli.github.com) installed, verify any release file like this:
+
+```sh
+gh attestation verify <file> --repo bankerneel/cleancodeshit
+```
+
+For example, `gh attestation verify cleancodeshit --repo bankerneel/cleancodeshit` in the folder holding the downloaded files. Attestations cover the 1.x release assets (`cleancodeshit`, `cleancodeshit.sha256`, `install.sh`, `PKGBUILD`, `SRCINFO`, and the Homebrew bottle), the Windows preview files, and the desktop release installers. Releases published before attestations were added have none.
+
 ## Usage
 
 When `ccsh` is installed alongside `cleancodeshit` (or aliased to it), every command works under that short name too: `ccsh --help` shows `ccsh` in its usage text, while `--version` always prints `cleancodeshit` with the version.
@@ -292,6 +302,7 @@ Unsigned preview builds of the desktop app for Windows, macOS, and Linux are pub
 - [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)
+- [Code signing policy](CODE_SIGNING_POLICY.md)
 - [License](LICENSE)
 
 Released under the MIT License. Copyright (c) 2026 Neel Banker.
