@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { RunEvent } from "../src/events.ts";
-import { gateCatalog, isPresetItem, replayClean, replayScan } from "../src/mock.ts";
+import { gateCatalog, isPresetItem, replayClean, replayScan, sampleNeedsAdminPaths } from "../src/mock.ts";
 import type { SampleItem, ScannedItem } from "../src/mock.ts";
 
 const sample: SampleItem[] = [
@@ -52,7 +52,8 @@ test("danger confirmation is exact, a dry run preserves disk free, and admin rep
   const clean: RunEvent[] = [];
   await replayClean("clean-test", items, false, "yes", batch => clean.push(...batch), controller.signal);
   assert.deepEqual(clean.find(event => event.type === "needs_elevation"), {
-    type: "needs_elevation", run_id: "clean-test", item_id: "cargo", bytes: 200, bytes_exact: true, paths: [],
+    type: "needs_elevation", run_id: "clean-test", item_id: "cargo", bytes: 200, bytes_exact: true,
+    paths: sampleNeedsAdminPaths,
   });
 });
 
