@@ -508,6 +508,7 @@ fn captures_bounded_output_and_inherits_only_allowlisted_env() {
         timeout: Duration::from_secs(10),
         max_capture_bytes: 4096,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     let ProcessExit::Exited {
@@ -557,6 +558,7 @@ fn env_clear_prevents_inheriting_unlisted_parent_env() {
         timeout: Duration::from_secs(10),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     assert!(matches!(exit, ProcessExit::Exited { code: Some(0), .. }));
@@ -621,6 +623,7 @@ fn timeout_kills_entire_process_tree() {
         timeout: Duration::from_millis(600),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     assert!(matches!(exit, ProcessExit::TimedOut), "{exit:?}");
@@ -711,6 +714,7 @@ fn cancellation_kills_entire_process_tree() {
         timeout: Duration::from_secs(30),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let started = Instant::now();
     let exit = run(&spec, &cancel).unwrap();
@@ -760,6 +764,7 @@ fn a_program_open_for_writing_by_another_program_is_refused() {
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let error = run(&spec, &CancellationToken::default()).unwrap_err();
     assert!(
@@ -773,6 +778,51 @@ fn a_program_open_for_writing_by_another_program_is_refused() {
         "{error}"
     );
     assert!(!log.exists(), "the refused tool ran");
+}
+
+#[cfg(windows)]
+#[test]
+fn pins_are_held_until_after_exit_on_the_cancel_path() {
+    // While a cancelled tool is still running, its program file stays
+    // pinned (rename fails); only after the run returns, with the child
+    // handle signalled, can it be renamed.
+    let dir = temp_dir();
+    let exe = dir.path().join("tool.exe");
+    fs::copy(fake_binary(), &exe).unwrap();
+    let ready = dir.path().join("ready");
+    fs::write(
+        exe.with_extension("cfg"),
+        format!("mode=holder\nhold_secs=60\nready={}\n", ready.display()),
+    )
+    .unwrap();
+    let spec = ProcessSpec {
+        executable: exe.clone(),
+        args: vec![],
+        env: base_env(&[]),
+        timeout: Duration::from_secs(30),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
+        pins: vec![],
+    };
+    let cancel = CancellationToken::default();
+    let run_cancel = cancel.clone();
+    let runner = std::thread::spawn(move || run(&spec, &run_cancel));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready.exists(), "the holder tool never started");
+    let aside = dir.path().join("tool-aside.exe");
+    assert!(
+        fs::rename(&exe, &aside).is_err(),
+        "the running program was renamed under its pin"
+    );
+
+    cancel.cancel();
+    let result = runner.join().expect("the run thread panicked");
+    assert!(matches!(result, Ok(ProcessExit::Cancelled)), "{result:?}");
+    fs::rename(&exe, &aside).expect("the program is free after the run");
 }
 
 #[cfg(windows)]
@@ -801,6 +851,7 @@ fn windows_batch_scripts_reject_unsafe_cmd_characters() {
             timeout: Duration::from_secs(5),
             max_capture_bytes: MAX_OUTPUT_BYTES,
             scratch: scratch_in(&dir),
+            pins: vec![],
         };
         let err = run(&spec, &CancellationToken::default()).unwrap_err();
         assert!(
@@ -809,7 +860,12 @@ fn windows_batch_scripts_reject_unsafe_cmd_characters() {
         );
     }
 
-    let ok_spec = ProcessSpec {
+    // With safe arguments the batch path checks pass, and the launch is
+    // then refused by the `.exe`-only rule: process spawning would probe
+    // for an appended `.exe` before a `.cmd` path, so this layer launches
+    // no batch scripts at all (recognised shims run as direct `node`
+    // launches from the tool layer instead).
+    let batch_spec = ProcessSpec {
         executable: shim,
         args: vec![
             OsString::from("--cache"),
@@ -819,9 +875,36 @@ fn windows_batch_scripts_reject_unsafe_cmd_characters() {
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
-    let exit = run(&ok_spec, &CancellationToken::default()).unwrap();
-    assert!(matches!(exit, ProcessExit::Exited { code: Some(0), .. }));
+    let err = run(&batch_spec, &CancellationToken::default()).unwrap_err();
+    assert!(
+        matches!(err, ProcessError::InvalidExecutable(_)),
+        "expected InvalidExecutable for the batch launch, got {err:?}"
+    );
+    assert!(err.to_string().contains("must be a .exe program"), "{err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_launch_of_a_non_exe_program_is_refused() {
+    let dir = temp_dir();
+    let exe = dir.path().join("tool.com");
+    fs::copy(fake_binary(), &exe).unwrap();
+    let log = dir.path().join("never.log");
+    let spec = ProcessSpec {
+        executable: exe,
+        args: vec![],
+        env: base_env(&[("CCS_TEST_LOG", log.to_str().unwrap())]),
+        timeout: Duration::from_secs(5),
+        max_capture_bytes: MAX_OUTPUT_BYTES,
+        scratch: scratch_in(&dir),
+        pins: vec![],
+    };
+    let err = run(&spec, &CancellationToken::default()).unwrap_err();
+    assert!(matches!(err, ProcessError::InvalidExecutable(_)), "{err:?}");
+    assert!(err.to_string().contains("must be a .exe program"), "{err}");
+    assert!(!log.exists(), "the refused program ran");
 }
 
 #[test]
@@ -833,6 +916,7 @@ fn relative_executable_is_refused() {
         timeout: Duration::from_secs(1),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: ScratchBase::for_home(std::env::temp_dir()),
+        pins: vec![],
     };
     let err = run(&spec, &CancellationToken::default()).unwrap_err();
     assert!(matches!(err, ProcessError::InvalidExecutable(_)), "{err:?}");
@@ -853,6 +937,7 @@ fn refuses_elevated_process() {
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: ScratchBase::for_home(std::env::temp_dir()),
+        pins: vec![],
     };
     assert!(matches!(
         run(&spec, &CancellationToken::default()),
@@ -871,6 +956,7 @@ fn child_runs_in_an_empty_private_directory_that_is_removed_afterwards() {
         timeout: Duration::from_secs(10),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     assert!(matches!(exit, ProcessExit::Exited { code: Some(0), .. }));
@@ -929,6 +1015,7 @@ fn linux_child_has_no_new_privs_set() {
         timeout: Duration::from_secs(10),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     run(&spec, &CancellationToken::default()).unwrap();
     let logged = fs::read_to_string(&log).unwrap();
@@ -955,6 +1042,7 @@ fn setuid_executable_is_refused_before_it_is_spawned() {
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let error = run(&spec, &CancellationToken::default()).unwrap_err();
     assert!(
@@ -984,6 +1072,7 @@ fn executable_in_a_world_writable_folder_is_refused_before_it_is_spawned() {
         timeout: Duration::from_secs(5),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let error = run(&spec, &CancellationToken::default()).unwrap_err();
     assert!(
@@ -1030,6 +1119,7 @@ fn wrapper_that_spawns_a_grandchild_and_exits_leaves_nothing_running() {
         timeout: Duration::from_secs(20),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let exit = run(&spec, &CancellationToken::default()).unwrap();
     assert!(
@@ -1073,6 +1163,7 @@ fn pipe_holder_that_left_the_group_does_not_hang_the_run_past_the_deadline() {
         timeout: Duration::from_secs(30),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     let started = Instant::now();
     let exit = run(&spec, &CancellationToken::default()).unwrap();
@@ -1435,6 +1526,7 @@ fn run_with_failing_reader(fail_at: usize) -> ProcessError {
         timeout: Duration::from_secs(60),
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: scratch_in(&dir),
+        pins: vec![],
     };
     // Wait long enough for the grandchild to be running before the failure.
     FAIL_DRAIN_SPAWN_AT.with(|at| at.set((fail_at, 1500)));

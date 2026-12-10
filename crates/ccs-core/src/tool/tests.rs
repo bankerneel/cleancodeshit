@@ -3039,15 +3039,12 @@ fn a_batch_wrapper_as_first_node_is_refused_as_not_native() {
     )
     .unwrap();
     let reason = target.resolved_tool.unwrap_err();
-    assert!(
-        reason.contains("node must be a native executable"),
-        "{reason}"
-    );
+    assert!(reason.contains("node must be a .exe program"), "{reason}");
 }
 
 #[cfg(windows)]
 #[test]
-fn node_com_is_accepted_only_when_pathext_lists_it_before_exe() {
+fn a_node_com_match_is_refused() {
     let setup = FakeToolSetup::new();
     write_stock_npm_script(&setup);
     fs::write(
@@ -3072,16 +3069,62 @@ fn node_com_is_accepted_only_when_pathext_lists_it_before_exe() {
         .unwrap()
         .resolved_tool
     };
-    assert!(
-        resolve(".COM;.EXE;.CMD").is_ok(),
-        "{:?}",
-        resolve(".COM;.EXE;.CMD")
-    );
-    let reason = resolve(".EXE;.COM;.CMD").unwrap_err();
-    assert!(
-        reason.contains("node must be a native executable"),
-        "{reason}"
-    );
+    // A `node.com` match is refused in either PATHEXT order: launching a
+    // path that does not end in `.exe` would let process spawning probe
+    // for an appended `.exe` and run a different file than the match.
+    for pathext in [".COM;.EXE;.CMD", ".EXE;.COM;.CMD"] {
+        let reason = resolve(pathext).unwrap_err();
+        assert!(
+            reason.contains("node must be a .exe program"),
+            "{pathext}: {reason}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_shim_in_a_folder_with_cmd_metacharacters_is_refused() {
+    // The stock templates expand their own folder variables into unquoted
+    // `SET` lines, so a metacharacter in the shim folder path changes how
+    // the template would expand. Such a shim is refused like any other
+    // unsupported form, whatever the metacharacter.
+    for dir_name in ["100%bin", "a&b", "a(b", "a!b"] {
+        let setup = FakeToolSetup::new();
+        let bin = setup.dir.path().join(dir_name);
+        fs::create_dir_all(&bin).unwrap();
+        setup.install_fake_in(&bin, "node", &[]);
+        let script_dir = bin.join("node_modules").join("npm").join("bin");
+        fs::create_dir_all(&script_dir).unwrap();
+        fs::write(script_dir.join("npm-cli.js"), "// fake cli\n").unwrap();
+        fs::write(
+            bin.join("npm.cmd"),
+            MODERN_CMD_SHIM.replace("SCRIPT", r"node_modules\npm\bin\npm-cli.js"),
+        )
+        .unwrap();
+        let env = ToolEnv::for_test(setup.home.clone())
+            .with_var("PATH", path_of(&[&bin]))
+            .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+        let target = resolve_tool_target(
+            ToolAction::NpmCacheClean,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let reason = target.resolved_tool.unwrap_err();
+        assert!(
+            reason.contains("unrecognised command shim"),
+            "{dir_name}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn shim_parser_refuses_non_ascii_text() {
+    assert!(parse_cmd_shim(MODERN_CURRENT_SHIM_TEXT).is_ok());
+    let accented = MODERN_CURRENT_SHIM_TEXT.replace("SETLOCAL", "SETLOC\u{e1}L");
+    assert_ne!(accented, MODERN_CURRENT_SHIM_TEXT);
+    assert_eq!(parse_cmd_shim(&accented), Err("unrecognised command shim"));
 }
 
 const NPM6_CMD_SHIM: &str = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n) ELSE (\r\n  @SETLOCAL\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  \"%~dp0\\node_modules\\npm\\bin\\npm-cli.js\" %*\r\n)";

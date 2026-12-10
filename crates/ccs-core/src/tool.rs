@@ -376,7 +376,7 @@ struct LaunchPlan {
     // Held, never read: keeping the handles open for the length of the
     // run is the whole purpose, and they close when the plan drops.
     #[allow(dead_code)]
-    pins: Vec<fs::File>,
+    pins: Vec<std::sync::Arc<fs::File>>,
     node: Option<(PathBuf, PathBuf)>,
 }
 
@@ -590,6 +590,7 @@ fn discover_npm_cache(
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: env.scratch_base(),
+        pins: plan.pins,
     };
     let result = match process::run(&spec, cancel) {
         Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
@@ -715,6 +716,7 @@ fn discover_pnpm_store(
         timeout: env.discovery_timeout,
         max_capture_bytes: MAX_OUTPUT_BYTES,
         scratch: env.scratch_base(),
+        pins: plan.pins,
     };
     match process::run(&spec, cancel) {
         Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
@@ -1460,6 +1462,9 @@ const MAX_SHIM_BYTES: usize = 16 * 1024;
 /// and expects the older ones refused.
 #[cfg(any(windows, test))]
 fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
+    if !text.is_ascii() {
+        return Err("unrecognised command shim");
+    }
     const SCRIPT: &str = "{SCRIPT}";
     const NODE_PATH: &str = "{NODE_PATH}";
 
@@ -1741,10 +1746,10 @@ fn scoop_refusal(path: &Path, tool: &str) -> Option<String> {
 ///   built, in effective `PATHEXT` order (the lookup `cmd.exe` would do
 ///   from the empty private working directory, then along the child's
 ///   `PATH`). It must exist and pass the
-///   policy, or the shim is refused. The match must also be a native
-///   executable (`node.exe`, or `node.com` when `PATHEXT` lists `.com`
-///   before `.exe`): a batch wrapper is refused rather than followed,
-///   because what it starts was never checked.
+///   policy, or the shim is refused. The match must also end in `.exe`:
+///   a batch wrapper or a `node.com` match is refused rather than
+///   followed, because what process spawning would run for such a path
+///   was never the pinned match.
 ///
 /// The script the shim hands to `node` is code the launch will run, so it
 /// must pass the same trust policy as an executable: the file itself and
@@ -1778,6 +1783,19 @@ fn check_shim_interpreter(
         trust::pin_file(&binary.path).map_err(|reason| format!("{name} was refused: {reason}"))?;
     trust::check_pinned_file(&shim_pin, "program file")
         .map_err(|reason| format!("{name} was refused: {reason}"))?;
+    // The stock templates expand their own folder variables into
+    // unquoted `SET` lines, so a shim folder whose path carries a `cmd`
+    // metacharacter would change how the template itself expands. Such a
+    // folder is refused like any other unsupported shim form.
+    if binary.path.parent().is_some_and(|dir| {
+        dir.to_string_lossy()
+            .chars()
+            .any(|ch| "&|<>^%!()\"".contains(ch))
+    }) {
+        return Err(format!(
+            "{name} was refused: its form is not supported (unrecognised command shim)"
+        ));
+    }
     let mut head = Vec::new();
     let read = (&shim_pin)
         .take(MAX_SHIM_BYTES as u64 + 1)
@@ -1854,40 +1872,29 @@ fn check_shim_interpreter(
         if let Some(reason) = scoop_refusal(&resolved.path, "node") {
             return Err(reason);
         }
-        // A batch wrapper would start a second, unchecked program, so the
-        // first match must be a native executable: `node.exe`, or `node.com`
-        // when the effective PATHEXT lists `.com` before `.exe`.
-        let extension = resolved
+        // Only a `.exe` match is launched: process spawning probes for an
+        // appended `.exe` before a path without that ending (a `node.com`
+        // launch could become a `node.com.exe` launch), which would run a
+        // file other than the pinned match. A batch wrapper would start a
+        // second, unchecked program and is refused by the same rule.
+        let is_exe = resolved
             .path
             .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase());
-        let pathext = windows_allowed_pathext(env);
-        let position = |ext: &str| {
-            pathext
-                .iter()
-                .position(|item| item.eq_ignore_ascii_case(ext))
-        };
-        let native = match extension.as_deref() {
-            Some("exe") => true,
-            Some("com") => match (position(".com"), position(".exe")) {
-                (Some(com), Some(exe)) => com < exe,
-                (Some(_), None) => true,
-                _ => false,
-            },
-            _ => false,
-        };
-        if !native {
-            return Err(format!(
-                "{name} needs node, but node must be a native executable (the first match is {})",
-                resolved.path.display()
-            ));
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            return Err("node must be a .exe program".to_owned());
         }
         trust::check_executable_pinned(&resolved.path, &pin)
             .map_err(|reason| format!("{name} needs node, but {reason}"))?;
         (resolved.path, pin)
     };
     Ok(LaunchPlan {
-        pins: vec![shim_pin, script_pin, node_pin],
+        pins: vec![
+            std::sync::Arc::new(shim_pin),
+            std::sync::Arc::new(script_pin),
+            std::sync::Arc::new(node_pin),
+        ],
         node: Some((node, script)),
     })
 }
@@ -1923,6 +1930,17 @@ fn check_interpreter(
             "{} is installed through a script wrapper this version cannot check",
             action.binary_name()
         ));
+    }
+    // Every other program launched on Windows must end in `.exe` (see
+    // `process::validate_spec`): spawning a path without that ending
+    // would let the standard library probe for a different file.
+    if !binary
+        .path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(format!("{} must be a .exe program", action.binary_name()));
     }
     Ok(LaunchPlan::plain())
 }
@@ -2931,6 +2949,7 @@ impl ToolRun<'_> {
             timeout,
             max_capture_bytes: MAX_OUTPUT_BYTES,
             scratch: self.env.scratch_base(),
+            pins: plan.pins,
         };
         let result = process::run(&proc_spec, self.cancel).map_err(map_process_error);
         drop(logs_dir);
