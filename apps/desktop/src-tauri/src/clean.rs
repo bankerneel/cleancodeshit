@@ -22,7 +22,7 @@ use crate::PreviewMode;
 /// The core refuses a scan older than 30 minutes. This build refuses a little
 /// earlier, because it starts counting after the scan returns, so a scan the
 /// core would refuse is never offered.
-const STALE_AFTER: Duration = Duration::from_secs(29 * 60);
+pub(crate) const STALE_AFTER: Duration = Duration::from_secs(29 * 60);
 const MAX_SELECTED: usize = 512;
 const MAX_ID_LEN: usize = 64;
 const MAX_TYPED_LEN: usize = 16;
@@ -136,7 +136,7 @@ impl<S: Scanned> Scans<S> {
         self.store_at(snapshot, Instant::now());
     }
 
-    fn store_at(&self, snapshot: S, stored: Instant) {
+    pub(crate) fn store_at(&self, snapshot: S, stored: Instant) {
         if let Ok(mut held) = self.0.lock() {
             *held = Some(Held {
                 snapshot: Arc::new(snapshot),
@@ -152,7 +152,7 @@ impl<S: Scanned> Scans<S> {
         }
     }
 
-    fn get(&self, scan_id: &str) -> Option<(Arc<S>, Instant)> {
+    pub(crate) fn get(&self, scan_id: &str) -> Option<(Arc<S>, Instant)> {
         let held = self.0.lock().ok()?;
         let held = held.as_ref()?;
         (held.snapshot.run_id() == scan_id).then(|| (Arc::clone(&held.snapshot), held.stored))
@@ -469,7 +469,7 @@ fn plan<S: Scanned>(
     })
 }
 
-fn remaining(stored: Instant, now: Instant) -> Option<Duration> {
+pub(crate) fn remaining(stored: Instant, now: Instant) -> Option<Duration> {
     STALE_AFTER
         .checked_sub(now.saturating_duration_since(stored))
         .filter(|left| !left.is_zero())
@@ -793,6 +793,7 @@ pub(crate) async fn clean(
     mode: State<'_, PreviewMode>,
     scans: State<'_, SealedScans>,
     runs: State<'_, CleanRuns>,
+    lists: State<'_, crate::manual_list::SealedManualLists>,
     request: CleanRequest,
     events: Channel<CleanBatch>,
 ) -> Result<CleanReport, CleanError> {
@@ -803,13 +804,26 @@ pub(crate) async fn clean(
         &request,
         Instant::now(),
     )?;
-    tauri::async_runtime::spawn_blocking(move || {
+    // A new clean supersedes any earlier copy list. The finished report
+    // records its held paths below, for the Done screen to copy.
+    lists.clear();
+    let lists = lists.inner().clone();
+    let scan_id = request.scan_id.clone();
+    let clean_run_id = request.run_id.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
         execute(&*snapshot, &lease, request, |batch| {
             events.send(batch).map_err(|_| CleanError::ReceiverClosed)
         })
     })
     .await
-    .map_err(|_| CleanError::WorkerFailed)?
+    .map_err(|_| CleanError::WorkerFailed)??;
+    let held_paths = report
+        .items
+        .iter()
+        .filter_map(|item| item.held.as_ref())
+        .flat_map(|held| held.paths.iter().cloned());
+    lists.store_held_entries(&clean_run_id, &scan_id, held_paths);
+    Ok(report)
 }
 
 #[tauri::command]

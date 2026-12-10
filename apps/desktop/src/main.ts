@@ -14,6 +14,8 @@ import {
   FlushCountdown, PressGuard, countdownBindingMatches, flushReady, previewForMode,
 } from "./flush-countdown.ts";
 import type { CountdownBinding } from "./flush-countdown.ts";
+import { AMBIGUOUS_PATH_NOTE, copyListLabel, copyManualList, manualPathNeedsNote } from "./copy-list.ts";
+import type { ManualElevatedList } from "./copy-list.ts";
 import { buildDoneSummary, failureScreenText, readyFlushLabel, readyRowsFor } from "./done.ts";
 import type { DoneRowInput, DoneSummary, ReadyPlan } from "./done.ts";
 import {
@@ -30,7 +32,7 @@ type TerminalEvent = Extract<RunEvent, { type: "done" | "cancelled" | "error" }>
 type Run = { id: string; control: AbortController; terminal?: TerminalEvent };
 type Preset = "safe" | "all" | "clear";
 
-type Item = ReviewItemLike & { reason: string | null; heldExact?: boolean };
+type Item = ReviewItemLike & { reason: string | null; heldExact?: boolean; heldPaths?: string[] };
 
 const shown = new WeakMap<Node, string>();
 const recountDelay = 350;
@@ -126,6 +128,9 @@ export class Desktop {
   private doneDiskAfter: number | null = null;
   private doneShowDial = false;
   private doneListOpen = false;
+  private liveCleanRunId = "";
+  private doneCopyBusy = false;
+  private doneCopyStatus = "";
   private errorText = "Something went wrong. Try again.";
   private updatingSelection = false;
   // Huge scans (the gate fixture) reuse one grouping across progress
@@ -642,6 +647,7 @@ export class Desktop {
           if (item) {
             item.held = event.bytes;
             item.heldExact = event.bytes_exact;
+            item.heldPaths = [...event.paths];
             this.line(this.format("!", item.info.label, `needs admin, ${formatDecimalSize(event.bytes)} held`), "red");
           }
           break;
@@ -1072,6 +1078,7 @@ export class Desktop {
     if (state.phase === "idle") return;
     if (state.phase === "running") {
       this.liveRunStarted = true;
+      this.liveCleanRunId = state.runId;
       this.liveCurrentId = state.current;
       const drainedNow: string[] = [];
       let doneCount = 0;
@@ -1156,6 +1163,8 @@ export class Desktop {
       if (this.doneDiskAfter !== null) this.diskFree = this.doneDiskAfter;
       this.doneShowDial = false;
       this.doneListOpen = false;
+      this.doneCopyBusy = false;
+      this.doneCopyStatus = "";
       this.terminal.write(`clean done, ${this.doneData.headline}`, "tot");
       this.recount();
       this.setPhase("result");
@@ -1213,6 +1222,7 @@ export class Desktop {
       scannedBytes: measured(item.totals),
       heldBytes: item.held,
       heldExact: item.heldExact,
+      paths: item.heldPaths,
     }));
     this.doneData = buildDoneSummary({
       rows,
@@ -1225,6 +1235,9 @@ export class Desktop {
     this.doneDiskAfter = this.diskFree;
     this.doneShowDial = false;
     this.doneListOpen = false;
+    this.doneCopyBusy = false;
+    this.doneCopyStatus = "";
+    this.liveCleanRunId = "";
     this.recount();
     this.setPhase("result");
   }
@@ -1247,6 +1260,36 @@ export class Desktop {
       return;
     }
     this.lastAction = this.scan();
+  }
+
+  // Copy the needs-admin held paths. In live mode the backend is asked
+  // at click time, so the list is re-verified against the sealed scan
+  // then. In sample mode there is no backend list, so the sample paths
+  // already shown in this Done summary are copied instead.
+  private async copyDoneList(): Promise<void> {
+    if (this.doneCopyBusy) return;
+    this.doneCopyBusy = true;
+    this.doneCopyStatus = "";
+    this.renderDonePanel();
+    const liveCleanRunId = this.liveCleanRunId;
+    const outcome = await copyManualList({
+      fetchList: async () => {
+        if (this.catalog === null && liveCleanRunId) {
+          return invoke<ManualElevatedList>("manual_elevated_list", { cleanRunId: liveCleanRunId });
+        }
+        const paths = this.doneData?.attention
+          .filter(row => row.kind === "admin")
+          .flatMap(row => row.paths) ?? [];
+        return { clean_run_id: liveCleanRunId, paths: [...paths], remaining_secs: 0 };
+      },
+      writeText: async text => {
+        await navigator.clipboard.writeText(text);
+      },
+    });
+    this.doneCopyBusy = false;
+    this.doneCopyStatus = outcome.message;
+    this.renderDonePanel();
+    setText(byId("announcer"), outcome.message);
   }
 
   /* ---------- the one render path for every state ---------- */
@@ -1489,6 +1532,9 @@ export class Desktop {
         if (kind !== "admin") {
           list.append(el("p", "done-attention__reason", row.reasonText));
         }
+        if (kind === "admin" && row.paths.some(path => manualPathNeedsNote(path))) {
+          list.append(el("p", "done-attention__reason", AMBIGUOUS_PATH_NOTE));
+        }
         if (row.paths.length) {
           const paths = el("details", "done-paths");
           paths.append(el("summary", "", `Show entries${row.pathsOmitted ? ` (first ${row.paths.length})` : ""}`));
@@ -1505,6 +1551,22 @@ export class Desktop {
         list.append(el("p", "done-attention__reason", rows[0].reasonText));
       }
       card.append(list);
+      // Windows only: copy the held paths the backend re-verifies at
+      // click time. Other systems keep the card exactly as it is.
+      if (kind === "admin" && this.platform === "windows") {
+        const copyRow = el("div", "done-copy");
+        const copyButton = el("button", "ghost panel-ghost done-copy-btn", copyListLabel(this.doneCopyBusy));
+        copyButton.type = "button";
+        copyButton.disabled = this.doneCopyBusy;
+        copyButton.addEventListener("click", () => {
+          void this.copyDoneList();
+        });
+        copyRow.append(copyButton);
+        if (this.doneCopyStatus) {
+          copyRow.append(el("p", "done-copy-status", this.doneCopyStatus));
+        }
+        card.append(copyRow);
+      }
       attentionHost.append(card);
     }
     byId("done-all-good").hidden = data.attention.length > 0 || data.dryRun;

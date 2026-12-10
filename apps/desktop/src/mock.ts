@@ -7,6 +7,13 @@ const MiB = 1024 ** 2;
 // Sample disk numbers for the demo and the gate. They are labelled as a sample wherever they show.
 export const sampleDiskTotal = 256 * 1024 ** 3;
 export const sampleDiskFree = 79 * 1024 ** 3;
+// Sample held paths for the cargo needs-admin row. Labelled sample data:
+// full paths in the shape the copy list hands over, never a real path.
+export const sampleNeedsAdminPaths: readonly string[] = [
+  "C:\\Users\\sample\\.cargo\\registry\\cache\\blocked-1.0.0.crate",
+  "C:\\Users\\sample\\.cargo\\registry\\cache\\held-2.0.0.crate",
+];
+
 const replayInterval = 100;
 const maxBatchSize = 250;
 
@@ -111,7 +118,7 @@ export async function replayClean(
       const held = !dryRun && item_id === "cargo";
       const bytes = totals.allocated_bytes ?? totals.logical_bytes;
       events.push({ type: "clean_progress", run_id, item_id, entries_done: totals.entries, entries_total: totals.entries });
-      if (held) events.push({ type: "needs_elevation", run_id, item_id, bytes, bytes_exact: true, paths: [] });
+      if (held) events.push({ type: "needs_elevation", run_id, item_id, bytes, bytes_exact: true, paths: [...sampleNeedsAdminPaths] });
       const freed_bytes = held || dryRun ? 0 : bytes;
       freed += freed_bytes;
       events.push({
