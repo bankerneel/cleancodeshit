@@ -1282,17 +1282,16 @@ FunctionEnd
   !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
   !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}" Ace11)
   !insertmacro CCS_CLOSE_HANDLE $R1
-  ; Remainder after the drive prefix: reverse twice to drop the first
-  ; three chars, then walk by consuming the tail one char at a time.
-  ; Only two-operand copies are used.
+  ; Remainder after the drive prefix. Every copy below is two-operand:
+  ; reverse into a scratch string (last char via -1 maxlen), drop the
+  ; drive-prefix tail, reverse back, then walk components head-first.
   StrCpy $R0 ""
   StrCpy $R1 $CCSChainPath
   .CCSChainRev1:
     StrCpy $R2 $R1 -1
     StrCmp $R2 "" .CCSChainRev1Done
     StrCpy $R0 "$R0$R2"
-    StrCpy $R4 $R1
-    StrCpy $R4 $R4 -1
+    StrCpy $R4 $R1 -1
     StrCpy $R1 $R4
     Goto .CCSChainRev1
   .CCSChainRev1Done:
@@ -1304,8 +1303,7 @@ FunctionEnd
     StrCpy $R4 $R1 -1
     StrCmp $R4 "" .CCSChainDrop3Done
     StrCpy $R0 "$R0$R4"
-    StrCpy $R5 $R1
-    StrCpy $R5 $R5 -1
+    StrCpy $R5 $R1 -1
     StrCpy $R1 $R5
     Goto .CCSChainDrop3
   .CCSChainDrop3Done:
@@ -1316,8 +1314,7 @@ FunctionEnd
     StrCpy $R2 $R1 -1
     StrCmp $R2 "" .CCSChainRev2Done
     StrCpy $R0 "$R0$R2"
-    StrCpy $R4 $R1
-    StrCpy $R4 $R4 -1
+    StrCpy $R4 $R1 -1
     StrCpy $R1 $R4
     Goto .CCSChainRev2
   .CCSChainRev2Done:
@@ -1331,15 +1328,15 @@ FunctionEnd
     StrCmp $CCSChainChar "" .CCSChainLast
     StrCmp $CCSChainChar "\\" .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    StrCpy $R2 $CCSChainRest
-    StrCpy $R2 $R2 -1
-    StrCpy $CCSChainRest $R2
+    StrCpy $R1 $CCSChainRest
+    StrCpy $R1 $R1 -1
+    StrCpy $CCSChainRest $R1
     Goto .CCSChainFind
   .CCSChainFound:
     StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
-    StrCpy $R2 $CCSChainRest
-    StrCpy $R2 $R2 -1
-    StrCpy $CCSChainRest $R2
+    StrCpy $R1 $CCSChainRest
+    StrCpy $R1 $R1 -1
+    StrCpy $CCSChainRest $R1
     Goto .CCSChainValidate
   .CCSChainLast:
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
