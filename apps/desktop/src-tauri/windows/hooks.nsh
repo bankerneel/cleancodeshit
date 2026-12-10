@@ -89,6 +89,8 @@ Var CCSCheckFailMode
 
 
 
+
+
 ; GetFileAttributesW with the Win32 error captured in the same System call
 ; (`?e` option pushes GetLastError onto the stack at procedure end), instead
 ; of a separate GetLastError call whose result earlier NSIS activity may have
@@ -1120,16 +1122,23 @@ FunctionEnd
     StrCpy $CCSFlagHasUnderscoreEquals "1"
   .CCSUnderscoreDone:
 
-  ; Scope determination: own directory against the registered machine
-  ; install directory (HKLM manufacturer/product default value), read in
-  ; the 64-bit view. Machine scope additionally requires the registered
-  ; directory to be the Program Files product directory or nested in it.
+  ; Scope determination: the original install directory ($INSTDIR as set
+  ; by _?= or by NSIS temp-copy handling, saved above) against the
+  ; registered machine install directory (HKLM manufacturer/product
+  ; default value), read in the 64-bit view. Comparing $INSTDIR rather
+  ; than $EXEDIR keeps a genuine installed uninstaller copied to TEMP
+  ; in machine scope, and puts a copy running elsewhere but pointed at
+  ; the machine directory (via _?=) in machine scope too, where it
+  ; refuses or relaunches only the verified installed copy instead of
+  ; uninstalling the machine install as per-user. Machine scope
+  ; additionally requires the registered directory to be the Program
+  ; Files product directory or nested in it.
   ReadRegStr $CCSMachineDir HKLM "${MANUPRODUCTKEY}" ""
   StrCpy $CCSIsMachineScope "0"
   ${If} $CCSMachineDir != ""
     StrCpy $CCSMachineDirLower $CCSMachineDir
     !insertmacro CCS_LOWER_INPLACE $CCSMachineDirLower
-    StrCpy $CCSExeDirLower $EXEDIR
+    StrCpy $CCSExeDirLower $CCSOrigInstDir
     !insertmacro CCS_LOWER_INPLACE $CCSExeDirLower
     ${If} $CCSExeDirLower == $CCSMachineDirLower
       StrCpy $CCSPfProduct "$PROGRAMFILES64\${PRODUCTNAME}"
