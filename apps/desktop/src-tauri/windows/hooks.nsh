@@ -91,6 +91,8 @@ Var CCSCheckFailMode
 
 
 
+
+
 ; GetFileAttributesW with the Win32 error captured in the same System call
 ; (`?e` option pushes GetLastError onto the stack at procedure end), instead
 ; of a separate GetLastError call whose result earlier NSIS activity may have
@@ -1162,7 +1164,7 @@ FunctionEnd
         StrCpy $R2 $R6 1
         StrLen $R3 $CCSMachineDirLower
         ${If} $R3 == $R0
-        ${OrIf} $R2 == "\\"
+        ${OrIf} $R2 == '\'
           StrCpy $CCSIsMachineScope "1"
         ${EndIf}
       ${EndIf}
@@ -1323,7 +1325,7 @@ FunctionEnd
   .CCSChainFind:
     StrCpy $CCSChainChar $CCSChainRest 1
     StrCmp $CCSChainChar "" .CCSChainLast
-    StrCmp $CCSChainChar "\\" .CCSChainFound
+    StrCmp $CCSChainChar '\' .CCSChainFound
     StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
     StrCpy $R1 $CCSChainRest "" 1
     StrCpy $CCSChainRest $R1
@@ -1332,7 +1334,7 @@ FunctionEnd
     !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
     !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace12)
     !insertmacro CCS_CLOSE_HANDLE $R1
-    StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
+    StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
     StrCpy $R1 $CCSChainRest "" 1
     StrCpy $CCSChainRest $R1
     Goto .CCSChainLoop
