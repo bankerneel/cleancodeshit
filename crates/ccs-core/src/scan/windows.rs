@@ -4,7 +4,6 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::{Candidate, Probe};
-use crate::RootKey;
 use crate::live::windows::{Evidence, ItemEvidence, RootBinding, ToolBinding};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
 use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
@@ -13,6 +12,7 @@ use crate::windows_fs::{
     Directory, DirectoryEntry, Entries, EntryKind, FileIdentity, FsError, WindowsHome,
     current_principal,
 };
+use crate::{Platform, RootKey};
 
 pub(crate) struct Backend {
     home: WindowsHome,
@@ -89,6 +89,11 @@ impl Backend {
     ) -> Probe {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
+        }
+        // An editor item whose application is running is unavailable at
+        // scan time, with the plain reason, and binds nothing.
+        if let Some(reason) = crate::live::open_reason(Platform::Windows, candidate.must_close) {
+            return Probe::unavailable(reason);
         }
         // `npx` keeps its reviewed Windows behaviour: the fixed default
         // `%LOCALAPPDATA%\npm-cache\_npx` root from `paths`, with no npm

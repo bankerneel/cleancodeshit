@@ -26,6 +26,19 @@ test("backend reasons map to the plain words the owner was promised", () => {
   assert.equal(mapReason("go is not installed").text, "go is not installed");
   assert.equal(mapReason("tool is not installed").text, "The tool for this item is not installed");
   assert.equal(mapReason("uv was refused: it is inside the cache being cleaned").text, "uv could not be verified");
+  assert.deepEqual(mapReason("VS Code is open. Close it, then scan again."), {
+    text: "VS Code is open. Close it, then scan again.",
+    hidden: false,
+    known: true,
+  });
+  assert.equal(
+    mapReason("Windsurf is open. Close it, then scan again.").known,
+    true,
+  );
+  assert.equal(
+    mapReason("Devin Desktop is open. Close it, then scan again.").text,
+    "Devin Desktop is open. Close it, then scan again.",
+  );
 });
 
 test("nothing-found reasons hide the row, and unknown reasons never leak raw text", () => {
