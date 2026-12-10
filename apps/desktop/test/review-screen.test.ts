@@ -571,18 +571,35 @@ test("hovering a slice and a row writes the caption and clears on leave", () => 
   assert.equal(h.elements.capName.textContent, "Click a cache to put it in the flush bin");
 });
 
-test("the flush button shows the countdown words and stays clickable to stop", () => {
+test("the bin flush button asks once per click and shows the bin total", () => {
   const h = makeScreen();
-  h.render({ flushLabel: "Flushing in 3. Click to stop", flushDisabled: false });
-  assert.equal(h.elements.flushBtn.textContent, "Flushing in 3. Click to stop");
-  assert.equal(h.elements.flushBtn.disabled, false);
+  h.render();
+  assert.match(h.elements.flushBtn.textContent, /^Flush /);
   h.elements.flushBtn.click();
   flushFrames();
-  assert.equal(h.flushes, 1, "clicking during the countdown asks the owner to stop it");
-  h.render({ flushLabel: "Flushing in 2. Click to stop", flushDisabled: false });
-  assert.equal(h.elements.flushBtn.textContent, "Flushing in 2. Click to stop");
-  h.render({ flushLabel: null });
-  assert.match(h.elements.flushBtn.textContent, /^Flush /);
+  assert.equal(h.flushes, 1, "one click asks the owner to open the ready step once");
+});
+
+test("escape during the countdown does not zoom the chart back out", () => {
+  const h = makeScreen();
+  h.render();
+  h.sliceByItem("pnpm");
+  const category = h.elements.svg.querySelectorAll("path")
+    .find(node => node.getAttribute("data-slice-key") === "c:packages");
+  assert(category, "category slice should exist");
+  category.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  flushFrames();
+  assert.equal(h.focus, "packages");
+  // While the countdown runs, Escape belongs to stopping it (handled by
+  // the owner), so the chart stays zoomed here.
+  h.render({ countdownActive: true });
+  h.elements.root.dispatchEvent({ type: "keydown", key: "Escape", repeat: false, preventDefault() {} });
+  flushFrames();
+  assert.equal(h.focus, "packages", "escape did not zoom out during the countdown");
+  h.render({ countdownActive: false });
+  h.elements.root.dispatchEvent({ type: "keydown", key: "Escape", repeat: false, preventDefault() {} });
+  flushFrames();
+  assert.equal(h.focus, null, "escape zooms out again once no countdown runs");
 });
 
 test("draining slices spiral, and fade instead under reduced motion", () => {

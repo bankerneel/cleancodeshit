@@ -57,8 +57,9 @@ export interface ReviewRenderState {
   allOn: boolean;
   flushDisabled: boolean;
   liveNote: string;
-  // Words for the flush button while its countdown runs. Null in review.
-  flushLabel?: string | null;
+  // True while the ready step countdown runs. Escape then belongs to
+  // the countdown first, not to zooming the chart back out.
+  countdownActive?: boolean;
   // The dial presets only work in review. Disabled in every other state.
   dialDisabled?: boolean;
   // False while scanning, stopped or cleaning: rows inform, never toggle.
@@ -169,7 +170,8 @@ export class ReviewScreen {
       }
     });
     els.root.addEventListener("keydown", event => {
-      if (event.key !== "Escape" || !this.state?.focusCategory) return;
+      if (event.key !== "Escape" || event.repeat || this.state?.countdownActive) return;
+      if (!this.state?.focusCategory) return;
       const previous = this.state.focusCategory;
       callbacks.onZoom(null);
       focusNode(this.pathRefs.get(`c:${previous}`));
@@ -414,8 +416,9 @@ export class ReviewScreen {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(fitChips);
     else fitChips();
     this.els.flushBtn.disabled = state.flushDisabled;
-    this.els.flushBtn.textContent = state.flushLabel
-      ?? (bin.count ? `Flush ${formatDecimalSize(bin.bytes)}` : "The bin is empty");
+    this.els.flushBtn.textContent = bin.count
+      ? `Flush ${formatDecimalSize(bin.bytes)}`
+      : "The bin is empty";
   }
 
   private createRow(): RowView<ReviewScreenRow> {

@@ -5,6 +5,8 @@
 // plus held, skipped and failed bytes, where a partly cleaned failed item
 // counts only the bytes that were not freed.
 import type { CleanOutcome } from "./events.ts";
+import { buildConfirm } from "./clean-flow.ts";
+import type { CleanCandidate } from "./clean-flow.ts";
 import { cleanReasonText, cleanStatusText } from "./review.ts";
 import { formatDecimalSize } from "./totals.ts";
 
@@ -132,8 +134,8 @@ export function buildDoneSummary(input: DoneInput): DoneSummary {
         }),
         sizeText: kind === "admin"
           ? (held > 0 && row.heldExact === false
-            ? `at least ${formatDecimalSize(held)} held`
-            : `${formatDecimalSize(held)} held`)
+            ? `at least ${formatDecimalSize(held)}`
+            : formatDecimalSize(held))
           : formatDecimalSize(Math.max(0, row.scannedBytes)),
         paths: row.paths ?? [],
         pathsOmitted: Math.max(0, row.pathsOmitted ?? 0),
@@ -173,5 +175,69 @@ export function buildDoneSummary(input: DoneInput): DoneSummary {
     adminCount: attention.filter(row => row.kind === "admin").length,
     attention,
     allRows,
+  };
+}
+
+/* ---------- ready to flush ---------- */
+
+export interface ReadyRow {
+  id: string;
+  label: string;
+  sizeText: string;
+  risk: CleanCandidate["risk"];
+  note: string | null;
+}
+
+export interface ReadyPlan {
+  rows: ReadyRow[];
+  totalBytes: number;
+  hasDanger: boolean;
+}
+
+// The complete list for the ready step: every selected item, in the same
+// safest-first order the old sheet used, each with its size, risk and
+// scope note. Built from the selection itself, never from the visible
+// (possibly zoomed) list, so items outside a zoomed category are here.
+export function readyRowsFor(candidates: readonly CleanCandidate[]): ReadyPlan {
+  const plan = buildConfirm(candidates);
+  return {
+    rows: plan.rows.map(row => ({
+      id: row.id,
+      label: row.label,
+      sizeText: formatDecimalSize(row.bytes),
+      risk: row.risk,
+      note: row.note ?? null,
+    })),
+    totalBytes: plan.totalBytes,
+    hasDanger: plan.hasDanger,
+  };
+}
+
+/* ---------- failure screen words ---------- */
+
+export interface FailureScreenText {
+  sentence: string;
+  scanAgain: boolean;
+}
+
+// Once a run has started, a failure may already have deleted something,
+// so the screen must never claim nothing was removed. A refusal before
+// the run (a stale scan) honestly says nothing was removed.
+export function failureScreenText(kind: string, runStarted: boolean): FailureScreenText {
+  if (kind === "stale_scan") {
+    return {
+      sentence: "This scan is too old to clean. Scan again to see what is there now. Nothing was removed.",
+      scanAgain: true,
+    };
+  }
+  if (runStarted || kind === "worker_failed" || kind === "receiver_closed") {
+    return {
+      sentence: "Cleaning stopped part way. Some items may already be gone. Scan again to see what is left.",
+      scanAgain: true,
+    };
+  }
+  return {
+    sentence: "Something went wrong. Nothing was removed.",
+    scanAgain: false,
   };
 }

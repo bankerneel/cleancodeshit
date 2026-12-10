@@ -7,7 +7,6 @@
 // strings never reach a row. This module is the only place that knows them.
 import type { CleanOutcome, ItemInfo, ItemStatus, Totals } from "./events.ts";
 import { isPresetItem } from "./mock.ts";
-import { formatDecimalSize } from "./totals.ts";
 import { measured } from "./view.ts";
 import type { Kind } from "./view.ts";
 
@@ -251,16 +250,11 @@ export interface CleanReasonInput {
 // string, path or template can reach the screen from here.
 export function cleanReasonText(input: CleanReasonInput): string {
   switch (input.outcome) {
-    case "needs_elevation": {
-      const held = input.heldBytes ?? 0;
-      if (held > 0 && input.heldExact === false) {
-        return `Still on disk. Needs administrator rights. At least ${formatDecimalSize(held)} held.`;
-      }
-      if (held > 0) {
-        return `Still on disk. Needs administrator rights. ${formatDecimalSize(held)} held.`;
-      }
-      return "Still on disk. Needs administrator rights.";
-    }
+    case "needs_elevation":
+      // One sentence on what to do next. The card title already says the
+      // item needs administrator rights and the row shows its size, so
+      // neither is repeated here.
+      return "Still on disk. Remove these files by hand, or sign in with administrator rights and scan again.";
     case "skipped":
       return "Skipped. Nothing was removed from this item.";
     case "failed":

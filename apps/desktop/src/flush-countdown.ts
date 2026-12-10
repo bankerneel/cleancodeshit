@@ -24,6 +24,60 @@ export function countdownLabel(remaining: number, preview: boolean): string {
     : `Flushing in ${seconds}. Click to stop`;
 }
 
+// One press, one activation. A flush button activation is accepted only
+// after the previous press was released (a pointer up or a key up) and at
+// least the guard window has passed since the last accepted activation.
+// A double click therefore never re-arms a stopped countdown, and held
+// key auto-repeat (which fires activations with no release between them)
+// is ignored. The countdown Stop button goes through the same guard:
+// the click that started the countdown cannot stop it in the same breath.
+export class PressGuard {
+  private readonly windowMs: number;
+  private lastAt: number | null = null;
+  private released = true;
+
+  constructor(windowMs = 600) {
+    this.windowMs = windowMs;
+  }
+
+  release(): void {
+    this.released = true;
+  }
+
+  accept(now: number = Date.now(), repeat = false): boolean {
+    if (repeat) return false;
+    if (this.lastAt !== null && now - this.lastAt < this.windowMs) return false;
+    if (!this.released) return false;
+    this.lastAt = now;
+    this.released = false;
+    return true;
+  }
+}
+
+// What one countdown run is bound to, captured when it starts. At zero the
+// current values must still match, or the flush aborts with nothing sent:
+// a new scan, a new expiry, a changed selection, a changed typed word or
+// a changed preview flag each mean the person is no longer looking at
+// exactly what they confirmed.
+export interface CountdownBinding {
+  scanId: string;
+  expiresAt: number | null;
+  selectionIds: readonly string[];
+  typed: string;
+  preview: boolean;
+}
+
+export function countdownBindingMatches(
+  captured: CountdownBinding, current: CountdownBinding,
+): boolean {
+  return captured.scanId === current.scanId
+    && captured.expiresAt === current.expiresAt
+    && captured.typed === current.typed
+    && captured.preview === current.preview
+    && captured.selectionIds.length === current.selectionIds.length
+    && captured.selectionIds.every((id, index) => id === current.selectionIds[index]);
+}
+
 // A flush may only start with a non-empty bin, and a bin holding a danger
 // item only after the exact word has been typed. The typed word is checked
 // before the countdown starts, never during it.

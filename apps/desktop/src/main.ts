@@ -3,16 +3,19 @@ import type { RunEvent } from "./events.ts";
 import { LiveClean } from "./clean.ts";
 import type { FlowState } from "./clean-flow.ts";
 import { liveRunId, scanLive } from "./live.ts";
-import { categoryIndex, categoryOf } from "./categories.ts";
+import { CATEGORIES, categoryIndex, categoryOf } from "./categories.ts";
 import { gateCatalog, isPresetItem, replayClean, replayScan, sampleDiskFree, sampleDiskTotal } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
 import { ReviewScreen } from "./review-screen.ts";
 import type { ReviewGroup } from "./space-map.ts";
 import { computeTotals, formatDecimalSize, formatDiskUsed } from "./totals.ts";
 import type { ReviewTotals, TotalRow } from "./totals.ts";
-import { FlushCountdown, flushReady } from "./flush-countdown.ts";
-import { buildDoneSummary } from "./done.ts";
-import type { DoneRowInput, DoneSummary } from "./done.ts";
+import {
+  FlushCountdown, PressGuard, countdownBindingMatches, flushReady,
+} from "./flush-countdown.ts";
+import type { CountdownBinding } from "./flush-countdown.ts";
+import { buildDoneSummary, failureScreenText, readyRowsFor } from "./done.ts";
+import type { DoneRowInput, DoneSummary, ReadyPlan } from "./done.ts";
 import {
   classifyReviewItem, cleanStatusText, detectPlatform, presetSelectionIds, reviewItemVisible,
 } from "./review.ts";
@@ -22,7 +25,7 @@ import type { LineClass } from "./terminal.ts";
 import { diskShares, kindOf, measured, scanProgressAnnouncement, summarizePlan } from "./view.ts";
 import "./styles.css";
 
-type Phase = "idle" | "scan" | "stopped" | "review" | "clean" | "result" | "empty" | "error";
+type Phase = "idle" | "scan" | "stopped" | "review" | "ready" | "clean" | "result" | "empty" | "error";
 type TerminalEvent = Extract<RunEvent, { type: "done" | "cancelled" | "error" }>;
 type Run = { id: string; control: AbortController; terminal?: TerminalEvent };
 type Preset = "safe" | "all" | "clear";
@@ -101,6 +104,15 @@ export class Desktop {
   private lineOverflow = 0;
   private scanAnnouncedDecile = -1;
   private readonly countdown = new FlushCountdown();
+  private readonly pressGuard = new PressGuard();
+  private readyPlan: ReadyPlan | null = null;
+  private readyPlanKey = "";
+  private readySnapshotIds: string[] = [];
+  private currentScanId = "";
+  private planLoading = false;
+  private liveRunStarted = false;
+  private errorScanAgain = false;
+  private flushNotice = "";
   private readonly drainingIds = new Set<string>();
   private drainTimers: ReturnType<typeof setTimeout>[] = [];
   private drainWaiters: Promise<void>[] = [];
@@ -192,15 +204,25 @@ export class Desktop {
     this.crumbsEl = document.querySelector<HTMLElement>(".crumbs");
     this.legendEl = document.querySelector<HTMLElement>(".chart-legend");
     byId("done-cleaned-line").setAttribute("tabindex", "-1");
+    for (const name of [
+      "Build caches", "Package managers", "AI agent logs", "AI models",
+      "Test browsers", "Containers", "Editors",
+    ]) {
+      if (!CATEGORIES.some(category => category.name === name)) continue;
+      const line = document.createElement("li");
+      line.textContent = name;
+      byId("idle-categories").append(line);
+    }
     const scanAction = byId<HTMLButtonElement>("scan-action");
     scanAction.addEventListener("click", () => {
       if (this.phase === "scan") this.run?.control.abort();
-      else if (this.phase === "idle" || this.phase === "stopped") this.lastAction = this.scan();
+      else if (this.phase === "idle" || this.phase === "stopped" || this.phase === "empty") {
+        this.lastAction = this.scan();
+      }
     });
     byId<HTMLButtonElement>("clean-stop").addEventListener("click", () => this.stopClean());
-    byId<HTMLButtonElement>("empty-scan").addEventListener("click", () => {
-      this.lastAction = this.scan();
-    });
+    byId<HTMLButtonElement>("ready-back").addEventListener("click", () => this.backToReview());
+    byId<HTMLButtonElement>("ready-flush").addEventListener("click", () => this.readyFlushPressed());
     byId<HTMLButtonElement>("error-retry").addEventListener("click", () => this.retryFromError());
     byId<HTMLButtonElement>("error-log").addEventListener("click", () => this.setLogOpen(true));
     byId<HTMLButtonElement>("done-scan").addEventListener("click", () => this.scanAgainFromDone());
@@ -212,13 +234,25 @@ export class Desktop {
       this.doneShowDial = true;
       this.renderScreen();
     });
+    // A release between presses is what makes the next press a fresh one.
+    document.addEventListener("pointerup", () => this.pressGuard.release());
+    document.addEventListener("keyup", event => {
+      if (event.key === " " || event.key === "Enter") this.pressGuard.release();
+    });
     this.danger.addEventListener("input", () => {
       // Editing the word mid-countdown stops it: what was confirmed is no
       // longer what is typed.
-      if (this.countdown.active) this.countdown.stop();
-      this.renderScreen();
+      if (this.countdown.active) this.stopCountdownToReview();
+      else this.renderScreen();
     });
-    this.dry.addEventListener("change", () => this.updateSelection());
+    this.dry.addEventListener("change", () => {
+      if (this.phase === "ready") {
+        if (this.countdown.active) this.stopCountdownToReview();
+        else this.renderScreen();
+      } else {
+        this.updateSelection();
+      }
+    });
     this.simple.addEventListener("change", () => this.updateMotion());
     this.mediaPreference.addEventListener("change", () => this.updateMotion());
     this.applyTheme();
@@ -239,11 +273,13 @@ export class Desktop {
       }
     });
     document.addEventListener("keydown", event => {
-      if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
-      if (this.countdown.active && byId("log-drawer").hidden) {
-        this.countdown.stop();
-        this.renderScreen();
-      } else if (!byId("log-drawer").hidden) this.setLogOpen(false);
+      if (event.key !== "Escape" || event.repeat || document.querySelector("dialog[open]")) return;
+      // The countdown stops first, before the log drawer or any menu.
+      if (this.countdown.active) {
+        this.stopCountdownToReview();
+        return;
+      }
+      if (!byId("log-drawer").hidden) this.setLogOpen(false);
       else if (!byId("more-menu").hidden) this.setMoreOpen(false, true);
     });
     this.updateMotion();
@@ -323,6 +359,7 @@ export class Desktop {
     byId("preview-view").dataset.phase = phase;
     document.body.dataset.phase = phase;
     if (phase !== previous && phase === "result") byId("done-cleaned-line").focus({ preventScroll: true });
+    if (phase !== previous && phase === "ready") byId("ready-title").focus({ preventScroll: true });
     if (phase !== previous && phase === "error") byId("error-title").focus({ preventScroll: true });
     this.renderScreen();
   }
@@ -505,6 +542,36 @@ export class Desktop {
     return this.live?.canClean === true;
   }
 
+  // Step one gate: opening the ready step needs stock and (live) a plan
+  // that allows cleaning. The typed word is checked in the ready step,
+  // where its box now lives, so it does not hold this button closed.
+  private canOpenReady(): boolean {
+    if (this.selectedIds.size === 0) return false;
+    return this.catalog !== null || this.live?.canClean === true;
+  }
+
+  // Step two gate, against the ready snapshot: the word must be exact
+  // when the snapshot holds a danger item.
+  private readyFlushReady(): boolean {
+    if (!this.readyPlan) return false;
+    if (!flushReady({
+      count: this.readyPlan.rows.length,
+      hasDanger: this.readyPlan.hasDanger,
+      typed: this.danger.value,
+    })) return false;
+    return this.catalog !== null || this.live?.canClean === true;
+  }
+
+  private currentBinding(): CountdownBinding {
+    return {
+      scanId: this.currentScanId,
+      expiresAt: this.live?.planExpiresAt ?? null,
+      selectionIds: [...this.selectedIds].sort(),
+      typed: this.danger.value,
+      preview: this.dry.checked,
+    };
+  }
+
   private liveNoteText(): string {
     if (this.catalog) return "";
     const note = this.live?.noteText ?? "";
@@ -670,9 +737,16 @@ export class Desktop {
     return status;
   }
 
+  private cleanAllDone(): boolean {
+    const total = this.cleanIds.size;
+    const doneCount = this.catalog ? this.done : this.cleanDoneCount;
+    return total > 0 && doneCount >= total;
+  }
+
   private cleanLineText(): string {
     const total = this.cleanIds.size;
     const doneCount = this.catalog ? this.done : this.cleanDoneCount;
+    if (this.cleanAllDone()) return "Finishing up";
     const liveState = this.live?.current;
     if (liveState?.phase === "running" && liveState.cancelling) {
       return `Stopping after the current item. ${doneCount} of ${total} items done.`;
@@ -685,10 +759,15 @@ export class Desktop {
   }
 
   private async scan(): Promise<void> {
-    if (this.run) return;
+    if (this.run || this.planLoading) return;
     if (this.phase === "clean") return;
     if (this.live?.current.phase === "running") return;
     this.countdown.stop();
+    this.readyPlan = null;
+    this.flushNotice = "";
+    this.liveRunStarted = false;
+    this.errorScanAgain = false;
+    this.currentScanId = "";
     this.clearDrains(false);
     this.items.clear();
     this.selectedIds.clear();
@@ -713,6 +792,7 @@ export class Desktop {
     this.setPhase("scan");
     this.live?.reset();
     const run = this.startRun("scan");
+    this.currentScanId = run.id;
     this.renderDisk();
     if (this.catalog) await replayScan(run.id, this.catalog, this.receive, run.control.signal);
     else await scanLive(run.id, this.receive, run.control.signal);
@@ -726,7 +806,10 @@ export class Desktop {
       // The backend keeps this scan sealed. Ask which items a cleanup can act
       // on, and why it would skip each other item. The reason is translated
       // for display in review.ts; the raw text never reaches a row.
+      this.planLoading = true;
+      this.renderScreen();
       const plan = await this.live.load(run.id);
+      this.planLoading = false;
       for (const item of this.items.values()) {
         item.info.selectable = plan.cleanable.has(item.info.id);
         item.reason = plan.reasons.get(item.info.id) ?? null;
@@ -773,6 +856,7 @@ export class Desktop {
   private updateSelection(): void {
     // Any selection change mid-countdown stops it. Nothing was sent yet.
     if (this.countdown.active) this.countdown.stop();
+    this.flushNotice = "";
     const selected = this.selectedItems();
     this.typedNeeded = selected.some(item => item.info.risk === "danger");
     const plan = summarizePlan(selected);
@@ -839,34 +923,98 @@ export class Desktop {
 
   /* ---------- flush countdown and the two clean paths ---------- */
 
-  // Pressing Flush starts the countdown on the button itself; pressing it
-  // again stops and returns to review with nothing changed and nothing
-  // sent. A danger item's typed yes is checked before the countdown
-  // starts (flushReadyNow), in both modes, in the bin above the button.
+  // Step one: the bin Flush button only swaps the right pane to the
+  // ready step. It arms nothing and sends nothing. The complete list
+  // there is built from the selection itself, so it includes items
+  // outside any zoomed category.
   private flushFromBin(): void {
+    if (this.phase !== "review") return;
+    if (!this.pressGuard.accept()) return;
+    if (!this.canOpenReady()) return;
+    const candidates = this.selectedItems().map(item => ({
+      id: item.info.id,
+      label: item.info.label,
+      group: item.info.group,
+      risk: item.info.risk,
+      bytes: measured(item.totals),
+    }));
+    this.readyPlan = readyRowsFor(candidates);
+    this.readyPlanKey = "";
+    this.readySnapshotIds = candidates.map(candidate => candidate.id).sort();
+    this.flushNotice = "";
+    this.danger.value = "";
+    this.setPhase("ready");
+  }
+
+  private backToReview(): void {
+    if (this.countdown.active) this.countdown.stop();
+    this.danger.value = "";
+    this.readyPlan = null;
+    if (this.phase === "ready") this.setPhase("review");
+    else this.renderScreen();
+  }
+
+  // Stop is idempotent. Once stopped, the next activation must be a
+  // fresh press of the bin button (step one), after a release and
+  // outside the guard window. A double click on Stop never re-arms.
+  private stopCountdownToReview(
+    message = "Countdown stopped. Nothing was removed.",
+  ): void {
+    this.countdown.stop();
+    this.danger.value = "";
+    this.readyPlan = null;
+    setText(byId("announcer"), message);
+    if (this.phase === "ready") this.setPhase("review");
+    else this.renderScreen();
+  }
+
+  // Step two: only this button starts the countdown, on itself. Pressing
+  // it again while counting is the stop press.
+  private readyFlushPressed(): void {
     if (this.countdown.active) {
-      this.countdown.stop();
-      this.renderScreen();
+      if (this.pressGuard.accept()) this.stopCountdownToReview();
       return;
     }
-    if (this.phase !== "review" || !this.flushReadyNow()) return;
-    const typed = this.danger.value;
-    const preview = this.catalog ? this.dry.checked : false;
+    if (this.phase !== "ready" || !this.readyFlushReady()) return;
+    if (!this.pressGuard.accept()) return;
+    const binding: CountdownBinding = {
+      scanId: this.currentScanId,
+      expiresAt: this.live?.planExpiresAt ?? null,
+      selectionIds: [...this.readySnapshotIds],
+      typed: this.danger.value,
+      preview: this.dry.checked,
+    };
     this.countdown.start({
-      preview,
-      onTick: () => this.renderScreen(),
-      onDone: () => { void this.beginFlushAfterCountdown(typed); },
+      preview: binding.preview,
+      onTick: () => {
+        setText(byId("announcer"), this.countdown.label);
+        this.renderScreen();
+      },
+      onDone: () => { void this.beginFlushAfterCountdown(binding); },
     });
   }
 
-  // The countdown has run out. This ends in exactly the calls the old
-  // sheet and buttons made, with no new path to the backend: the sample
-  // clean function, or the live controller confirm inside LiveClean.
-  private async beginFlushAfterCountdown(typed: string): Promise<void> {
-    if (this.phase !== "review") {
+  // The countdown has run out. First the binding captured at its start
+  // is compared with now: a new scan, a new expiry, a changed selection,
+  // word or preview flag aborts with a plain message and nothing sent.
+  // A match ends in exactly the calls the old sheet and buttons made,
+  // with no new path to the backend: the sample clean function, or the
+  // live controller confirm inside LiveClean.
+  private async beginFlushAfterCountdown(binding: CountdownBinding): Promise<void> {
+    const current = this.currentBinding();
+    if (!countdownBindingMatches(binding, current)) {
+      const scanGone = binding.scanId !== current.scanId || binding.expiresAt !== current.expiresAt;
+      this.flushNotice = scanGone
+        ? "This scan is no longer available. Scan again. Nothing was removed."
+        : "Selection changed. Nothing was removed. Flush again when ready.";
+      this.stopCountdownToReview(this.flushNotice);
+      return;
+    }
+    if (this.phase !== "ready" && this.phase !== "review") {
       this.renderScreen();
       return;
     }
+    this.setPhase("review");
     if (this.catalog) {
       this.lastAction = this.clean();
       await this.lastAction;
@@ -877,8 +1025,12 @@ export class Desktop {
     this.cleanIds = new Set(this.selectedIds);
     this.cleanDoneCount = 0;
     this.freed = 0;
-    const began = this.live.beginInline(typed);
-    if (!began && this.phase === "review") this.renderScreen();
+    this.liveRunStarted = false;
+    const began = this.live.beginInline(binding.typed);
+    if (!began && this.phase === "review") {
+      this.flushNotice = this.liveNoteText();
+      this.renderScreen();
+    }
   }
 
   private stopClean(): void {
@@ -895,6 +1047,7 @@ export class Desktop {
     if (state.phase === "confirm") return;
     if (state.phase === "idle") return;
     if (state.phase === "running") {
+      this.liveRunStarted = true;
       this.liveCurrentId = state.current;
       const drainedNow: string[] = [];
       let doneCount = 0;
@@ -985,11 +1138,15 @@ export class Desktop {
       return;
     }
     if (state.phase === "failed") {
-      this.clearDrains(false);
+      this.clearDrains(true);
+      this.groupsVersion++;
+      this.recount();
+      // The backend reason stays in the log. The screen gets plain words:
+      // once a run has started, something may already be gone.
       this.terminal.write(`! ${state.failure.message}`, "red");
-      this.errorText = state.failure.kind === "stale_scan"
-        ? "This scan is too old to clean. Scan again to see what is there now. Nothing was removed."
-        : "Something went wrong. Nothing was removed.";
+      const screen = failureScreenText(state.failure.kind, this.liveRunStarted);
+      this.errorText = screen.sentence;
+      this.errorScanAgain = screen.scanAgain;
       this.setPhase("error");
     }
   }
@@ -997,7 +1154,7 @@ export class Desktop {
   // The sample clean. Same validation and same replay the primary button
   // drove before, minus the pile vortex that no longer exists.
   private async clean(): Promise<void> {
-    if (!this.catalog || this.run || this.phase !== "review" || !this.flushReadyNow()) return;
+    if (!this.catalog || this.run || (this.phase !== "review" && this.phase !== "ready") || !this.flushReadyNow()) return;
     const items = this.selectedItems();
     if (!items.length) return;
     const dryRun = this.dry.checked;
@@ -1080,7 +1237,15 @@ export class Desktop {
     byId("empty-panel").hidden = phase !== "empty";
     byId("error-panel").hidden = phase !== "error";
     byId("done-panel").hidden = phase !== "result";
-    if (phase === "error") setText(byId("error-sentence"), this.errorText);
+    byId("ready-panel").hidden = phase !== "ready";
+    if (phase === "error") {
+      setText(byId("error-sentence"), this.errorText);
+      byId<HTMLButtonElement>("error-retry").textContent = this.errorScanAgain ? "Scan again" : "Retry";
+    }
+    // About never covers a running clean, and Scan again waits while a
+    // plan is still loading.
+    byId<HTMLButtonElement>("about-open").disabled = phase === "clean" || this.countdown.active;
+    byId<HTMLButtonElement>("scan-again").disabled = this.planLoading;
     const sideModes = phase === "scan" || phase === "stopped" || phase === "review" || phase === "clean";
     byId("side-head").hidden = !sideModes;
     byId("review-items").hidden = !sideModes;
@@ -1093,7 +1258,8 @@ export class Desktop {
       this.crumbsEl.style.visibility = sideModes ? "" : "hidden";
     }
     if (this.legendEl) {
-      this.legendEl.style.visibility = phase === "idle" || phase === "empty" || phase === "error" ? "hidden" : "";
+      this.legendEl.style.visibility = phase === "idle" || phase === "empty"
+        || phase === "error" || phase === "result" ? "hidden" : "";
     }
 
     const groups = phase === "idle" || phase === "empty" || phase === "error" ? [] : this.reviewGroupsCached();
@@ -1109,7 +1275,7 @@ export class Desktop {
     byId("ring-outline").hidden = !(groupItems === 0
       && (phase === "idle" || phase === "scan" || phase === "stopped" || phase === "empty" || phase === "error"));
     const spaceMap = byId("space-map");
-    spaceMap.classList.toggle("is-idle", phase === "idle");
+    spaceMap.classList.toggle("is-idle", phase === "idle" || phase === "error");
     if (phase === "result" && this.doneData) {
       const lead = this.doneData.dryRun
         ? "Would free"
@@ -1118,30 +1284,18 @@ export class Desktop {
       setText(byId("freed-figure"), this.doneData.figureText);
     }
 
+    // The primary action for idle, scanning, stopped, empty and error
+    // sits at the bottom of the right pane, like Flush and Scan again do.
+    const footerModes = phase === "idle" || phase === "scan" || phase === "stopped"
+      || phase === "empty" || phase === "error";
+    byId("pane-footer").hidden = !footerModes;
     const scanAction = byId<HTMLButtonElement>("scan-action");
-    const note = byId("pane-action-note");
-    if (phase === "idle") {
-      scanAction.hidden = false;
-      scanAction.disabled = false;
-      scanAction.textContent = "Scan";
-      setText(note, "Finds developer caches in your home. Nothing is deleted until you flush.");
-    } else if (phase === "scan") {
-      scanAction.hidden = false;
-      scanAction.disabled = false;
-      scanAction.textContent = "Stop";
-      setText(note, "");
-    } else if (phase === "stopped") {
-      scanAction.hidden = false;
-      scanAction.disabled = false;
-      scanAction.textContent = "Scan again";
-      setText(note, "");
-    } else {
-      scanAction.hidden = true;
-      setText(note, "");
-    }
-
-    const confirmation = byId("confirmation");
-    confirmation.hidden = phase !== "review" || !this.typedNeeded;
+    scanAction.hidden = phase === "error" || !footerModes;
+    scanAction.disabled = this.planLoading;
+    scanAction.textContent = phase === "scan" ? "Stop"
+      : phase === "stopped" || phase === "empty" ? "Scan again" : "Scan";
+    byId<HTMLButtonElement>("error-retry").hidden = phase !== "error";
+    byId<HTMLButtonElement>("error-log").hidden = phase !== "error";
 
     let captionOverride: { name: string; size: string; detail: string } | null = null;
     let sideSubOverride: string | null = null;
@@ -1157,25 +1311,22 @@ export class Desktop {
     } else if (phase === "stopped") {
       captionOverride = { name: "Scan stopped", size: "", detail: "What was found so far is shown." };
       sideSubOverride = "Scan stopped. What was found so far is shown.";
+    } else if (phase === "ready") {
+      captionOverride = { name: "Ready to flush", size: "", detail: "" };
     } else if (phase === "clean") {
       // The cleaning strip under the list carries the progress sentence.
-      captionOverride = { name: "Cleaning", size: "", detail: "" };
+      captionOverride = { name: this.cleanAllDone() ? "Finishing up" : "Cleaning", size: "", detail: "" };
     } else if (phase === "result" && this.doneData) {
       captionOverride = { name: "", size: "", detail: "" };
     } else if (phase === "empty") {
       captionOverride = { name: "Your caches are already tidy", size: "", detail: "" };
     }
 
-    let flushLabel: string | null = null;
     let flushDisabled = true;
     let liveNote = "";
-    if (this.countdown.active) {
-      flushLabel = this.countdown.label;
-      flushDisabled = false;
-      liveNote = "Click the button again to stop. Nothing has been removed yet.";
-    } else if (phase === "review") {
-      flushDisabled = !this.flushReadyNow();
-      liveNote = this.liveNoteText();
+    if (phase === "review") {
+      flushDisabled = !this.canOpenReady();
+      liveNote = this.flushNotice || this.liveNoteText();
     }
 
     const sameAs = (ids: ReadonlySet<string>) =>
@@ -1197,7 +1348,7 @@ export class Desktop {
       allOn: phase === "review" && !safeOn && sameAs(this.presetAllIds),
       flushDisabled,
       liveNote,
-      flushLabel,
+      countdownActive: this.countdown.active,
       dialDisabled: phase !== "review",
       interactiveList: phase === "review",
       rowStatus: phase === "clean" ? this.buildCleanRowStatus() : undefined,
@@ -1217,7 +1368,46 @@ export class Desktop {
       byId<HTMLButtonElement>("clean-stop").disabled =
         liveState?.phase === "running" && liveState.cancelling;
     }
+    if (phase === "ready") this.renderReadyPanel();
     if (phase === "result" && this.doneData) this.renderDonePanel();
+  }
+
+  private renderReadyPanel(): void {
+    const plan = this.readyPlan;
+    if (!plan) return;
+    byId("ready-confirmation").hidden = !plan.hasDanger;
+    const note = this.catalog ? "" : this.liveNoteText();
+    setText(byId("ready-note"), note);
+    const key = plan.rows.map(row => row.id).join("\n");
+    if (key !== this.readyPlanKey) {
+      this.readyPlanKey = key;
+      const el = <K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = ""): HTMLElementTagNameMap[K] => {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text) node.textContent = text;
+        return node;
+      };
+      byId("ready-list").replaceChildren(...plan.rows.map(row => {
+        const line = el("div", "ready-row");
+        const top = el("div", "ready-row__top");
+        top.append(el("span", "ready-row__name", row.label));
+        if (row.risk === "caution") top.append(el("span", "ready-tag", "Caution"));
+        if (row.risk === "danger") top.append(el("span", "ready-tag ready-tag--danger", "Danger"));
+        top.append(el("span", "num ready-row__size", row.sizeText));
+        line.append(top);
+        if (row.note) line.append(el("p", "ready-row__note", row.note));
+        return line;
+      }));
+    }
+    const button = byId<HTMLButtonElement>("ready-flush");
+    if (this.countdown.active) {
+      button.textContent = this.countdown.label;
+      button.disabled = false;
+    } else {
+      const size = formatDecimalSize(plan.totalBytes);
+      button.textContent = this.dry.checked ? `Preview ${size}` : `Flush ${size}`;
+      button.disabled = !this.readyFlushReady();
+    }
   }
 
   private renderDonePanel(): void {
@@ -1258,25 +1448,26 @@ export class Desktop {
         : kind === "skipped"
           ? `${plural(rows.length, "item")} skipped`
           : `${plural(rows.length, "item")} could not be fully cleaned`;
-      head.append(
-        el("p", "done-attention__title", title),
-        el("span", "num done-attention__size", `${formatDecimalSize(total)}${unit ? ` ${unit}` : ""}`),
-      );
+      // The admin card says administrator rights once: in its title.
+      // Its rows are name and size only, with one next-step sentence.
+      head.append(el("p", "done-attention__title", title));
+      if (kind !== "admin") {
+        head.append(el("span", "num done-attention__size", `${formatDecimalSize(total)}${unit ? ` ${unit}` : ""}`));
+      }
       card.append(head);
       const list = el("div", "done-rows");
       for (const row of rows) {
         const line = el("div", "done-row");
-        line.append(
-          el("span", "done-row__name", row.label),
-          el("span", "done-row__status", row.statusText),
-          el("span", "num done-row__size", row.sizeText),
-        );
+        line.append(el("span", "done-row__name", row.label));
+        if (kind !== "admin") line.append(el("span", "done-row__status", row.statusText));
+        line.append(el("span", "num done-row__size", row.sizeText));
         list.append(line);
-        const reason = el("p", "done-attention__reason", row.reasonText);
-        list.append(reason);
+        if (kind !== "admin") {
+          list.append(el("p", "done-attention__reason", row.reasonText));
+        }
         if (row.paths.length) {
           const paths = el("details", "done-paths");
-          paths.append(el("summary", "", `Show entries held${row.pathsOmitted ? ` (first ${row.paths.length})` : ""}`));
+          paths.append(el("summary", "", `Show entries${row.pathsOmitted ? ` (first ${row.paths.length})` : ""}`));
           const inner = el("ul");
           for (const path of row.paths) inner.append(el("li", "", path));
           paths.append(inner);
@@ -1285,6 +1476,9 @@ export class Desktop {
           }
           list.append(paths);
         }
+      }
+      if (kind === "admin" && rows[0]) {
+        list.append(el("p", "done-attention__reason", rows[0].reasonText));
       }
       card.append(list);
       attentionHost.append(card);
@@ -1397,6 +1591,10 @@ async function start(): Promise<void> {
     byId<HTMLButtonElement>("error-log").addEventListener("click", () => {
       byId("log-drawer").hidden = false;
     });
+    byId("pane-footer").hidden = false;
+    byId("ready-panel").hidden = true;
+    byId("error-retry").hidden = false;
+    byId("error-log").hidden = false;
     byId("scan-action").hidden = true;
   }
 }

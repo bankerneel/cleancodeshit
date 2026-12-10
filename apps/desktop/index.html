@@ -126,10 +126,6 @@
             <span class="chart-legend__item"><span class="sw sw-plain"></span>Not selected</span>
             <span class="chart-legend__item"><span class="sw sw-hatch"></span>Not cleanable yet</span>
           </div>
-          <div class="pane-action">
-            <button type="button" id="scan-action" class="flush pane-action-btn" disabled>Scan</button>
-            <p id="pane-action-note" class="pane-action-note"></p>
-          </div>
         </div>
         <aside class="review-side">
           <div class="side-head" id="side-head">
@@ -142,21 +138,17 @@
           <section id="idle-panel" class="side-panel">
             <h1 class="panel-title">Find caches worth flushing</h1>
             <p class="panel-text">Clean Code Shit looks for developer caches and logs in your home.</p>
-            <p class="panel-text">You choose what goes in the flush bin. Nothing is deleted until you flush.</p>
+            <ul id="idle-categories" class="idle-categories" aria-label="Places checked"></ul>
+            <p class="panel-text">You choose what goes in the flush bin.</p>
             <p id="preview-label" class="panel-note"></p>
           </section>
           <section id="empty-panel" class="side-panel" hidden>
             <h1 class="panel-title">Nothing to clean</h1>
             <p class="panel-text">We checked the usual cache places in your home and found nothing measurable to clean.</p>
-            <button type="button" id="empty-scan" class="flush panel-btn">Scan again</button>
           </section>
           <section id="error-panel" class="side-panel" hidden>
             <h1 class="panel-title" id="error-title" tabindex="-1">Something went wrong</h1>
             <p id="error-sentence" class="panel-text">Something went wrong. Try again.</p>
-            <div class="panel-actions">
-              <button type="button" id="error-retry" class="flush panel-btn">Retry</button>
-              <button type="button" id="error-log" class="ghost panel-ghost">Show log</button>
-            </div>
           </section>
           <section id="done-panel" class="done-panel" hidden aria-label="Clean result">
             <div class="done-head">
@@ -183,6 +175,25 @@
               <button type="button" id="done-scan" class="flush done-scan-btn">Scan again</button>
             </div>
           </section>
+          <section id="ready-panel" class="ready-panel" hidden aria-label="Ready to flush">
+            <div class="ready-head">
+              <h1 id="ready-title" class="panel-title" tabindex="-1">Ready to flush</h1>
+              <p class="panel-text">These are deleted for good. Most tools download them again when needed.</p>
+            </div>
+            <div id="ready-list" class="ready-list" tabindex="0" aria-label="Items that will be flushed"></div>
+            <div class="ready-controls">
+              <div id="ready-confirmation" class="confirmation" hidden>
+                <label for="danger">Type <strong>yes</strong> to confirm danger items</label>
+                <input id="danger" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+              </div>
+              <label class="toggle dryrun" id="dry-run-label"><input id="dry-run" type="checkbox" checked> Preview first, delete nothing</label>
+              <p id="ready-note" class="ready-note"></p>
+            </div>
+            <div class="ready-actions">
+              <button type="button" id="ready-back" class="ghost panel-ghost">Back</button>
+              <button type="button" id="ready-flush" class="flush num ready-flush-btn" disabled>Flush</button>
+            </div>
+          </section>
           <div id="review-items" class="review-items" tabindex="0" role="list" aria-label="Scan items by category"></div>
           <div id="clean-panel" class="clean-panel" hidden>
             <div class="clean-panel__row">
@@ -203,12 +214,12 @@
               <span id="bin-total" class="num bin-total">0 MB</span>
             </div>
             <div id="bin-chips" class="bin__chips"></div>
-            <div id="confirmation" class="confirmation" hidden>
-              <label for="danger">Type <strong>yes</strong> to confirm danger items</label>
-              <input id="danger" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
-            </div>
-            <label class="toggle dryrun" id="dry-run-label"><input id="dry-run" type="checkbox" checked> Preview first, delete nothing</label>
             <button type="button" id="flush" class="flush num" disabled>The bin is empty</button>
+          </div>
+          <div id="pane-footer" class="pane-footer" hidden>
+            <button type="button" id="scan-action" class="flush pane-footer-btn" disabled>Scan</button>
+            <button type="button" id="error-retry" class="flush pane-footer-btn" hidden>Retry</button>
+            <button type="button" id="error-log" class="ghost panel-ghost" hidden>Show log</button>
           </div>
         </aside>
       </section>

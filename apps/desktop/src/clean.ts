@@ -69,6 +69,11 @@ export class LiveClean {
     return this.controller.current;
   }
 
+  /** When the sealed scan stops authorizing a clean, or null without a plan. */
+  get planExpiresAt(): number | null {
+    return this.expiresAt;
+  }
+
   /** The same enable rule the old sheet button used, from the same plan. */
   get canClean(): boolean {
     return !buttonState({

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CleanController } from "../src/clean-controller.ts";
 import type { CleanApi } from "../src/clean-controller.ts";
-import { FlushCountdown, countdownLabel, flushReady } from "../src/flush-countdown.ts";
+import {
+  FlushCountdown, PressGuard, countdownBindingMatches, countdownLabel, flushReady,
+} from "../src/flush-countdown.ts";
 import type { CleanCandidate, CleanReport, CleanRequest } from "../src/clean-flow.ts";
 
 // A manual clock: timers fire only when the test ticks them.
@@ -90,6 +92,40 @@ test("preview countdown words say Previewing in 3", () => {
   assert.equal(countdownLabel(3, true), "Previewing in 3. Click to stop");
   assert.equal(countdownLabel(1, true), "Previewing in 1. Click to stop");
   assert.equal(countdownLabel(3, false), "Flushing in 3. Click to stop");
+});
+
+test("a double click never re-arms: second click inside the window is ignored", () => {
+  const guard = new PressGuard();
+  assert.equal(guard.accept(1000), true, "first press accepted");
+  guard.release();
+  assert.equal(guard.accept(1300), false, "second click 300 ms later ignored");
+  assert.equal(guard.accept(1700), true, "a fresh press after the window and a release is accepted");
+});
+
+test("held key auto-repeat never activates twice without a release", () => {
+  const guard = new PressGuard();
+  assert.equal(guard.accept(1000), true);
+  // Auto-repeat fires activations with no release between them.
+  assert.equal(guard.accept(2000), false, "no release since the last activation");
+  assert.equal(guard.accept(3000, true), false, "repeat events are always refused");
+  guard.release();
+  assert.equal(guard.accept(3100, true), false, "a repeat is refused even after a release");
+  assert.equal(guard.accept(3200), true, "the next real press after release works");
+});
+
+test("countdown binding must match on scan, expiry, selection, word and preview", () => {
+  const captured = {
+    scanId: "scan-1", expiresAt: 5000, selectionIds: ["a", "b"], typed: "yes", preview: false,
+  };
+  assert.equal(countdownBindingMatches(captured, { ...captured }), true);
+  assert.equal(countdownBindingMatches(captured, { ...captured, scanId: "scan-2" }), false);
+  assert.equal(countdownBindingMatches(captured, { ...captured, expiresAt: 6000 }), false);
+  assert.equal(countdownBindingMatches(captured, { ...captured, expiresAt: null }), false);
+  assert.equal(countdownBindingMatches(captured, { ...captured, selectionIds: ["a"] }), false);
+  assert.equal(countdownBindingMatches(captured, { ...captured, selectionIds: ["b", "a"] }), false);
+  assert.equal(countdownBindingMatches(captured, { ...captured, typed: "" }), false);
+  assert.equal(countdownBindingMatches(captured, { ...captured, typed: "Yes" }), false);
+  assert.equal(countdownBindingMatches(captured, { ...captured, preview: true }), false);
 });
 
 test("danger items need the exact typed yes before the countdown may start", () => {

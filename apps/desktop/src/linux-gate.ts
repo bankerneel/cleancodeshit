@@ -283,22 +283,29 @@ async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promis
   byId("safe").click();
 
   // Toggle a cleanable danger item with the keyboard on its slice. The
-  // exact-word confirmation must block the flush until it is typed, and
-  // the typed word is checked before the countdown starts.
+  // bin button only opens the ready step; the exact word is typed there
+  // and checked before the countdown starts.
   const dangerSlice = document.querySelector('path[data-danger="true"][data-cleanable="true"]');
   assert(dangerSlice, "No cleanable danger slice to toggle.");
   dangerSlice.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   const flush = byId<HTMLButtonElement>("flush");
-  assert(!byId("confirmation").hidden && flush.disabled, "Danger confirmation did not block the flush.");
+  assert(!flush.disabled, "Danger item did not allow opening the ready step.");
+  flush.click();
+  document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  assert(!byId("ready-panel").hidden, "The ready step did not open.");
+  const readyFlush = byId<HTMLButtonElement>("ready-flush");
+  assert(!byId("ready-confirmation").hidden && readyFlush.disabled, "Danger confirmation did not block the ready flush.");
   const input = byId<HTMLInputElement>("danger");
   input.value = "Yes";
   input.dispatchEvent(new Event("input"));
-  assert(flush.disabled, "Danger confirmation accepted an uppercase letter.");
+  assert(readyFlush.disabled, "Danger confirmation accepted an uppercase letter.");
   input.value = "yes";
   input.dispatchEvent(new Event("input"));
-  assert(!flush.disabled, "Danger confirmation rejected the exact text.");
-  flush.click();
-  assert(flush.textContent?.startsWith("Flushing in 3"), "The flush did not start its countdown on the button.");
+  assert(!readyFlush.disabled, "Danger confirmation rejected the exact text.");
+  await new Promise(resolve => setTimeout(resolve, 700));
+  readyFlush.click();
+  document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+  assert(readyFlush.textContent?.startsWith("Flushing in 3"), "The ready flush did not start its countdown on the button.");
   assert(!desktop.cleaning, "The fallback started cleaning before the countdown ended.");
   await waitFor(() => desktop.currentPhase === "result", "The fallback did not reach the done screen after the countdown.");
   assert(!byId("done-panel").hidden && !desktop.cleaning, "The fallback did not reach the done screen.");
@@ -417,12 +424,20 @@ export async function runGate(
       byId("all").click();
       checked("dry-run", false);
       let cleanInput: Promise<InputTiming> | undefined;
-      // The countdown runs first, on the button. Cleaning (with its
-      // draining slices) is what gets sampled, under the report key the
-      // summary script still reads as vortex.
-      const flushClickedAt = performance.now();
+      // Step one opens the ready step and arms nothing. Step two starts
+      // the countdown on its own button. Cleaning (with its draining
+      // slices) is what gets sampled, under the report key the summary
+      // script still reads as vortex.
       byId<HTMLButtonElement>("flush").click();
-      assert(byId("flush").textContent?.startsWith("Flushing in 3"), "The gate flush did not start its countdown.");
+      document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+      assert(!byId("ready-panel").hidden, "The gate flush did not open the ready step.");
+      assert(!desktop.countdownActive, "Step one armed the countdown by itself.");
+      const flushClickedAt = performance.now();
+      await new Promise(resolve => setTimeout(resolve, 700));
+      const readyFlush = byId<HTMLButtonElement>("ready-flush");
+      readyFlush.click();
+      document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+      assert(readyFlush.textContent?.startsWith("Flushing in 3"), "The gate flush did not start its countdown.");
       await waitFor(() => desktop.cleaning, "The gate clean did not start after the countdown.");
       const cleanReadyAt = performance.now();
       report.vortex = await measure(() => desktop.cleaning, () => {

@@ -162,9 +162,9 @@ test("clean status words are plain and admin reasons never leak raw text", () =>
   assert.equal(cleanStatusText("cancelled"), "Stopped");
   assert.equal(cleanStatusText(undefined), "Waiting");
   const admin = cleanReasonText({ outcome: "needs_elevation", heldBytes: 776 * 1_000_000, heldExact: true });
-  assert.equal(admin, "Still on disk. Needs administrator rights. 776 MB held.");
+  assert.equal(admin, "Still on disk. Remove these files by hand, or sign in with administrator rights and scan again.");
   const atLeast = cleanReasonText({ outcome: "needs_elevation", heldBytes: 100 * 1_000_000, heldExact: false });
-  assert.match(atLeast, /At least 100 MB held/);
+  assert.equal(atLeast, admin, "the admin sentence carries no repeated size");
   assert.equal(
     cleanReasonText({ outcome: "failed", freedBytes: 0 }),
     "Could not be removed. Some entries were left in place.",

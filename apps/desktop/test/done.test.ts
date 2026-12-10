@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildDoneSummary } from "../src/done.ts";
+import { buildDoneSummary, failureScreenText, readyRowsFor } from "../src/done.ts";
 import type { DoneRowInput } from "../src/done.ts";
 
 const MB = 1_000_000;
@@ -43,10 +43,10 @@ test("done totals reconcile: freed is selected minus held, skipped and failed", 
   assert.deepEqual(summary.attention.map(item => [item.kind, item.id]), [
     ["admin", "cargo"], ["skipped", "skip"], ["failed", "fail"],
   ]);
-  assert.equal(summary.attention[0].sizeText, "776 MB held");
+  assert.equal(summary.attention[0].sizeText, "776 MB");
   assert.deepEqual(summary.attention[0].paths, ["~/cargo/registry"]);
   assert.equal(summary.attention[0].pathsOmitted, 2);
-  assert.match(summary.attention[0].reasonText, /Needs administrator rights/);
+  assert.match(summary.attention[0].reasonText, /Remove these files by hand/);
   assert.deepEqual(summary.allRows.map(item => item.statusText), [
     "Done", "Done", "Needs admin", "Skipped", "Failed",
   ]);
@@ -93,7 +93,8 @@ test("done attention reasons are plain and never carry backend detail", () => {
     freedBytes: 0,
     dryRun: false,
   });
-  assert.match(summary.attention[0].reasonText, /At least 776 MB held/);
+  assert.equal(summary.attention[0].sizeText, "at least 776 MB");
+  assert.match(summary.attention[0].reasonText, /Remove these files by hand/);
   for (const item of summary.attention) {
     assert(!/pending|catalog|\$\{|_|\/\w+\//.test(item.reasonText), item.reasonText);
   }
@@ -113,6 +114,55 @@ test("a stopped clean reports freed so far and stopped rows as skipped", () => {
   assert.equal(summary.cleanedLine, "Cleaned 1 of 2 items");
   assert.deepEqual(summary.attention.map(item => [item.kind, item.statusText]), [["skipped", "Stopped"]]);
   assert.match(summary.attention[0].reasonText, /stopped/);
+});
+
+test("ready list is the complete bin, safest first, with scope notes", () => {
+  const brew = { id: "brew", label: "Homebrew downloads and old versions", group: "Packages", risk: "caution" as const, bytes: 1300 * MB };
+  const cargo = { id: "cargo", label: "Cargo registry cache", group: "Packages", risk: "safe" as const, bytes: 776 * MB };
+  const history = { id: "claude_history", label: "Claude Code session transcripts", group: "Agents", risk: "danger" as const, bytes: 1200 * MB };
+  const ready = readyRowsFor([history, brew, cargo]);
+  assert.deepEqual(ready.rows.map(row => row.id), ["cargo", "brew", "claude_history"]);
+  assert.equal(ready.hasDanger, true);
+  assert.equal(ready.totalBytes, 1300 * MB + 776 * MB + 1200 * MB);
+  assert.equal(ready.rows[0].sizeText, "776 MB");
+  assert.equal(ready.rows[0].note, null);
+  assert.match(ready.rows[1].note ?? "", /old versions of installed formulae/);
+  assert.equal(ready.rows[2].risk, "danger");
+  // No truncation to a first few: every candidate is listed.
+  const many = readyRowsFor(Array.from({ length: 30 }, (_, index) => ({
+    id: `item-${index}`, label: `Item ${index}`, group: "G", risk: "safe" as const, bytes: (index + 1) * MB,
+  })));
+  assert.equal(many.rows.length, 30);
+});
+
+test("ready list equals the bin even when a category is zoomed", () => {
+  // The bin is every selected id. The ready list is built from the same
+  // selection, not from the zoomed visible rows, so ids outside the
+  // zoomed category are present.
+  const selected = ["cargo", "brew", "claude_history", "xcode"];
+  const candidates = [
+    { id: "xcode", label: "Xcode DerivedData", group: "Build", risk: "safe" as const, bytes: 100 * MB },
+    { id: "cargo", label: "Cargo registry cache", group: "Packages", risk: "safe" as const, bytes: 776 * MB },
+    { id: "brew", label: "Homebrew downloads", group: "Packages", risk: "caution" as const, bytes: 200 * MB },
+    { id: "claude_history", label: "Claude Code session transcripts", group: "Agents", risk: "danger" as const, bytes: 300 * MB },
+  ].filter(candidate => selected.includes(candidate.id));
+  const ready = readyRowsFor(candidates);
+  assert.deepEqual(new Set(ready.rows.map(row => row.id)), new Set(selected));
+});
+
+test("partial failure never claims nothing was removed", () => {
+  const partial = failureScreenText("worker_failed", true);
+  assert.equal(partial.sentence, "Cleaning stopped part way. Some items may already be gone. Scan again to see what is left.");
+  assert.equal(partial.scanAgain, true);
+  assert.equal(failureScreenText("receiver_closed", true).sentence, partial.sentence);
+  assert.equal(failureScreenText("unknown", true).sentence, partial.sentence);
+  assert.equal(failureScreenText("worker_failed", false).sentence, partial.sentence);
+  const stale = failureScreenText("stale_scan", false);
+  assert.match(stale.sentence, /Nothing was removed/);
+  assert.equal(stale.scanAgain, true);
+  const refused = failureScreenText("busy", false);
+  assert.equal(refused.sentence, "Something went wrong. Nothing was removed.");
+  assert.equal(refused.scanAgain, false);
 });
 
 test("an inexact freed figure reads Freed at least", () => {

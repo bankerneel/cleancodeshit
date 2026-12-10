@@ -237,6 +237,9 @@ progress { width: 100%; height: 10px; accent-color: var(--yellow); }
   z-index: 50;
   box-shadow: -12px 0 32px rgb(0 0 0 / 35%);
 }
+/* While cleaning, the drawer stops above the cleaning strip so Stop
+   stays reachable and never covered. */
+body[data-phase="clean"] .log-drawer { bottom: 136px; }
 .term__head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
 .term__head-right { display: flex; align-items: center; gap: 8px; }
 .log-close {
@@ -466,19 +469,19 @@ body[data-theme="light"] .hatch-line { fill: #b9bdc6; }
 .sw-plain { background: var(--used); }
 .sw-hatch { background: repeating-linear-gradient(45deg, var(--track) 0 2px, var(--used) 2px 4px); }
 
-/* Reserved action row under the chart: Scan, Stop or Scan again in the
-   states that own it, empty space in the others. Same height always. */
-.pane-action {
+/* The primary action for states without their own bottom row (idle,
+   scanning, stopped, empty, error) sits at the bottom of the right
+   pane, where the Flush button and the done Scan again already sit. */
+.pane-footer {
   flex: none;
-  height: 86px;
-  width: min(300px, 100%);
+  border-top: 1px solid var(--line);
+  padding: 12px 24px 14px;
   display: flex;
-  flex-direction: column;
+  gap: 8px;
   align-items: stretch;
-  gap: 6px;
 }
-.pane-action-btn { width: 100%; }
-.pane-action-note { margin: 0; font-size: 12px; color: var(--muted); text-align: center; }
+.pane-footer-btn { flex: 1; }
+.pane-footer .panel-ghost { height: 46px; }
 
 .review-side {
   width: 470px;
@@ -509,8 +512,16 @@ body[data-theme="light"] .hatch-line { fill: #b9bdc6; }
 .panel-title { font-size: 22px; font-weight: 650; line-height: 1.2; }
 .panel-text { font-size: 14px; line-height: 1.55; color: var(--muted); max-width: 42ch; }
 .panel-note { font-size: 12px; line-height: 1.5; color: var(--muted); }
-.panel-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-.panel-btn { min-width: 150px; }
+.idle-categories {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 14px;
+  color: var(--muted);
+}
 .panel-ghost { height: 44px; }
 #error-title:focus { outline: none; }
 
@@ -611,6 +622,58 @@ body[data-theme="light"] .hatch-line { fill: #b9bdc6; }
 .clean-progress-wrap { flex: none; width: 150px; }
 .clean-stop-btn { width: 100%; background: var(--text); color: var(--bg); }
 .clean-stop-btn:hover:not(:disabled) { background: var(--text); opacity: .88; }
+
+/* Ready to flush: the complete bin list, the typed word, preview, then
+   Back and Flush at the bottom of the right pane. */
+.ready-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.ready-head { flex: none; padding: 18px 24px 6px; display: flex; flex-direction: column; gap: 8px; }
+.ready-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 24px 10px;
+  scrollbar-color: var(--track) transparent;
+}
+.ready-row { padding: 9px 0; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 3px; }
+.ready-row__top { display: flex; align-items: baseline; gap: 10px; }
+.ready-row__name { flex: 1; min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+.ready-row__size { flex: none; font-size: 14px; white-space: nowrap; }
+.ready-tag {
+  flex: none;
+  font-size: 11px;
+  font-weight: 650;
+  border-radius: 4px;
+  padding: 2px 7px;
+  background: var(--yellow);
+  color: #111216;
+  white-space: nowrap;
+}
+.ready-tag--danger { background: var(--red); color: #111216; }
+.ready-row__note { font-size: 12px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.ready-controls {
+  flex: none;
+  padding: 10px 24px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.ready-note { margin: 0; font-size: 12px; color: var(--muted); }
+.ready-note:empty { display: none; }
+.ready-actions {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  padding: 12px 24px 16px;
+}
+.ready-actions .panel-ghost { height: 46px; }
+.ready-flush-btn { flex: 1; }
 
 .review-items {
   position: relative;
@@ -741,9 +804,9 @@ body[data-theme="light"] .hatch-line { fill: #b9bdc6; }
 .chip:hover { background: var(--raised); border-color: var(--line); }
 .chip-size { color: var(--muted); }
 .chip-more { height: 25px; display: inline-flex; align-items: center; padding: 0 8px; font-size: 12px; color: var(--muted); }
-.bin .confirmation { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; font-size: 12px; }
-.bin .confirmation strong { color: var(--yellow); }
-.bin .confirmation input {
+.confirmation { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; font-size: 12px; }
+.confirmation strong { color: var(--yellow); }
+.confirmation input {
   width: 64px;
   min-height: 32px;
   padding: 3px 5px;
@@ -752,8 +815,8 @@ body[data-theme="light"] .hatch-line { fill: #b9bdc6; }
   color: var(--text);
   background: var(--surface);
 }
-.bin .dryrun { align-self: flex-start; font-size: 12px; color: var(--muted); min-height: 20px; }
-.bin .dryrun input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--yellow); }
+.dryrun { align-self: flex-start; font-size: 12px; color: var(--muted); min-height: 20px; }
+.dryrun input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--yellow); }
 .flush {
   height: 46px;
   min-height: 46px;
@@ -785,8 +848,6 @@ body.simple .slice-path.draining { animation: slice-fade .3s ease-out forwards !
   .crumbs { height: 20px; }
   .caption { min-height: 36px; }
   .chart-legend { display: none; }
-  .pane-action { height: 80px; }
-  .pane-action-note { font-size: 11px; line-height: 1.25; }
   .side-head { padding-top: 10px; }
 }
 @media (min-width: 1440px) {
