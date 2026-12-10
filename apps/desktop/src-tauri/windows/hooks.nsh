@@ -56,6 +56,9 @@ Var CCSChainIndex
 Var CCSChainLen
 Var CCSChainChar
 Var CCSChainRoot
+Var CCSChainSaveIndex
+Var CCSChainSavePrefix
+Var CCSChainSaveRoot
 
 !macro CCS_ASSERT_LOCAL_ATTR TARGET_PATH EXPECT_DIR
 !macroend
@@ -948,21 +951,27 @@ Var CCSChainRoot
     IntOp $CCSChainIndex $CCSChainIndex + 1
     ${If} $CCSChainChar == "\\"
       ${If} $CCSChainPrefix != ""
+        ; The handle/security macros clobber numeric and $R registers, so
+        ; the loop state is preserved around every ancestor validation.
+        StrCpy $CCSChainSaveIndex $CCSChainIndex
+        StrCpy $CCSChainSavePrefix $CCSChainPrefix
+        StrCpy $CCSChainSaveRoot $CCSChainRoot
         ${If} $CCSChainRoot == "1"
           GetTempFileName $CCSChainPrefix $R0
           !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
           !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}"
           !insertmacro CCS_CLOSE_HANDLE $R1
-          StrCpy $CCSChainRoot "0"
-          StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
         ${Else}
           !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
           !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}"
           !insertmacro CCS_CLOSE_HANDLE $R1
         ${EndIf}
-      ${EndIf}
-      ${If} $CCSChainRoot != "1"
-        StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
+        StrCpy $CCSChainIndex $CCSChainSaveIndex
+        StrCpy $CCSChainPrefix "$CCSChainSavePrefix\\"
+        StrCpy $CCSChainRoot $CCSChainSaveRoot
+        ${If} $CCSChainRoot == "1"
+          StrCpy $CCSChainRoot "0"
+        ${EndIf}
       ${EndIf}
     ${Else}
       StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
