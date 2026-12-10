@@ -277,8 +277,13 @@ Var CCSChainSaveRoot
   !endif
 
   StrCpy $7 0
-  .CCSAceLoop${__LINE__}:
-    IntCmp $7 $8 .CCSAceDone${__LINE__} .CCSAceDone${__LINE__}
+  !ifndef CCSACE_COUNTER
+    !define CCSACE_COUNTER "0"
+  !endif
+  !define CCSACE_ID${CCSACE_COUNTER} "x"
+  .CCSAceLoop${CCSACE_COUNTER}:
+    IntCmp $7 $8 .CCSAceDone${CCSACE_COUNTER} .CCSAceDone${CCSACE_COUNTER}
+  !define /redef CCSACE_COUNTER ${CCSACE_COUNTER}1
     StrCpy $R5 0
     System::Call "advapi32::GetAce(p R3, i r7, *p .R5) i .r0"
     ${If} $0 = 0
@@ -339,8 +344,8 @@ Var CCSChainSaveRoot
       ${EndIf}
     ${EndIf}
     IntOp $7 $7 + 1
-    Goto .CCSAceLoop${__LINE__}
-  .CCSAceDone${__LINE__}:
+    Goto .CCSAceLoop${CCSACE_COUNTER}
+  .CCSAceDone${CCSACE_COUNTER}:
 
   System::Call "kernel32::LocalFree(p R4)"
 !macroend
