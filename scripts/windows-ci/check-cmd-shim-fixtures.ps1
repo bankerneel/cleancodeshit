@@ -7,7 +7,9 @@ param(
 # Regenerates the committed cmd-shim fixtures with the real generators at
 # pinned versions and fails when the output differs from the fixtures under
 # crates/ccs-core/tests/fixtures/cmd-shim/. The pnpm generator is published
-# as @zkochan/cmd-shim (the package in github.com/pnpm/cmd-shim).
+# as @zkochan/cmd-shim (the package in github.com/pnpm/cmd-shim). The
+# shipped npm fixture (npm-shipped-11.6.0.cmd) is not generated output: it
+# is the bin/npm.cmd file npm ships, copied from the npm/cli v11.6.0 tag.
 # cmd-shim 2.0.0 has no NODE_PATH shebang support, so it has no NODE_PATH
 # case.
 
@@ -41,7 +43,9 @@ $cases = @(
     @{ Prefix = 'g4'; Package = 'cmd-shim@4.1.0'; Kind = 'npm'; GeneratorDir = 'g4\node_modules\cmd-shim'; NodePath = $true; File = 'cmd-shim-4.1.0-node-path.cmd' },
     @{ Prefix = 'g2'; Package = 'cmd-shim@2.0.0'; Kind = 'npm'; GeneratorDir = 'g2\node_modules\cmd-shim'; NodePath = $false; File = 'cmd-shim-2.0.0.cmd' },
     @{ Prefix = 'gp'; Package = '@zkochan/cmd-shim@9.0.8'; Kind = 'pnpm'; GeneratorDir = 'gp\node_modules\@zkochan\cmd-shim'; NodePath = $false; File = 'pnpm-cmd-shim-9.0.8.cmd' },
-    @{ Prefix = 'gp'; Package = '@zkochan/cmd-shim@9.0.8'; Kind = 'pnpm'; GeneratorDir = 'gp\node_modules\@zkochan\cmd-shim'; NodePath = $true; File = 'pnpm-cmd-shim-9.0.8-node-path.cmd' }
+    @{ Prefix = 'gp'; Package = '@zkochan/cmd-shim@9.0.8'; Kind = 'pnpm'; GeneratorDir = 'gp\node_modules\@zkochan\cmd-shim'; NodePath = $true; File = 'pnpm-cmd-shim-9.0.8-node-path.cmd' },
+    @{ Prefix = 'gp7'; Package = '@zkochan/cmd-shim@7.0.0'; Kind = 'pnpm'; GeneratorDir = 'gp7\node_modules\@zkochan\cmd-shim'; NodePath = $false; File = 'pnpm-cmd-shim-7.0.0.cmd' },
+    @{ Prefix = 'gp7'; Package = '@zkochan/cmd-shim@7.0.0'; Kind = 'pnpm'; GeneratorDir = 'gp7\node_modules\@zkochan\cmd-shim'; NodePath = $true; File = 'pnpm-cmd-shim-7.0.0-node-path.cmd' }
 )
 
 $installed = @{}
