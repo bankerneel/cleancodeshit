@@ -1036,7 +1036,7 @@ function verifyFixture(installer) {
     }
     outsideIntact(pmOutside);
     untouchedNeighbours();
-    runAsPerUser(join(installDir, "uninstall.exe"), ["/S", "/CurrentUser", `_?=${installDir}`], "coexist: per-user uninstall");
+    runAsPerUser(join(installDir, "uninstall.exe"), ["/S", "/DELETEAPPDATA", "/CurrentUser", `_?=${installDir}`], "coexist: per-user uninstall");
     need(
       !existsSync(join(installDir, "cleancodeshit-desktop.exe")),
       "coexist: per-user uninstaller did not run to its end",
