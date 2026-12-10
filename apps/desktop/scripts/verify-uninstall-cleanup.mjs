@@ -570,7 +570,7 @@ function verifyFixture(installer) {
       `$si.UseShellExecute = $false`,
       `$si.WorkingDirectory = 'C:\\'`,
       `$p = [System.Diagnostics.Process]::Start($si)`,
-      `if (-not $p.WaitForExit(${timeout})) { $p.Kill($true); exit 124 }`,
+      `if (-not $p.WaitForExit(${timeout})) { $p.Kill(); exit 124 }`,
       `exit $p.ExitCode`,
     ].join("; ");
   }

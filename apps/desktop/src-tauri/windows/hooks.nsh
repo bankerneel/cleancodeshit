@@ -59,6 +59,8 @@ Var CCSChainRoot
 Var CCSChainSaveIndex
 Var CCSChainSavePrefix
 Var CCSChainSaveRoot
+Var CCSChainSaveRest
+Var CCSChainSaveIndex2
 Var CCSCheckOwner
 Var CCSCheckProtected
 Var CCSCheckRootAppend
@@ -1259,64 +1261,54 @@ FunctionEnd
 ; the root-append allowance; deeper ancestors use the strict write mask.
 !macro CCS_VALIDATE_ANCESTOR_CHAIN DIR_PATH FAIL_MODE
   StrCpy $CCSChainPath "${DIR_PATH}"
-  StrCpy $CCSChainPrefix ""
-  StrCpy $CCSChainSaveIndex ""
-  StrCpy $CCSChainRoot "1"
-  StrLen $CCSChainLen $CCSChainPath
+  StrCpy $CCSChainRest $CCSChainPath
+  ; Drive root prefix ("C:\\" from the first three characters).
+  StrCpy $CCSChainPrefix $CCSChainPath 3
+  !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
+  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}" Ace11)
+  !insertmacro CCS_CLOSE_HANDLE $R1
+  ; Remainder after the drive prefix, walked component by component. The
+  ; loop guard is a bounded component counter compared with kernel IntCmp;
+  ; remaining-path emptiness is tested with StrCmp. Loop state lives in
+  ; named vars saved around each validation macro expansion.
+  StrCpy $CCSChainRest $CCSChainPath "" 3
   StrCpy $CCSChainIndex "0"
-  ; Label loop (kernel instructions only, no LogicLib anywhere): the scan
-  ; state lives in named vars and must survive the handle/security macros,
-  ; which clobber $R registers. Labels are global so the loop shape is
-  ; identical at every expansion site.
   .CCSChainLoop:
-    StrCmp $CCSChainSaveIndex "" .CCSChainHeadOk
-    StrCpy $CCSChainIndex $CCSChainSaveIndex
-  .CCSChainHeadOk:
-    IntCmp $CCSChainIndex $CCSChainLen .CCSChainDone .CCSChainDone
-    StrCpy $R9 $CCSChainIndex
-    StrCpy $CCSChainChar $CCSChainPath 1 $CCSChainIndex
-    IntOp $CCSChainIndex $CCSChainIndex + 1
-    StrCpy $CCSChainSaveIndex $CCSChainIndex
-    StrCmp $CCSChainChar "\\" .CCSChainSeparator
-    StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainChar"
-    Goto .CCSChainLoop
-  .CCSChainSeparator:
-    StrCmp $CCSChainPrefix "" .CCSChainNext
+    StrCmp $CCSChainRest "" .CCSChainFinished
     StrCpy $CCSChainSaveIndex $CCSChainIndex
     StrCpy $CCSChainSavePrefix $CCSChainPrefix
-    StrCpy $CCSChainSaveRoot $CCSChainRoot
-    StrCmp $CCSChainRoot "1" .CCSChainRootCheck
-    !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
-    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace11)
-    !insertmacro CCS_CLOSE_HANDLE $R1
-    Goto .CCSChainRestore
-  .CCSChainRootCheck:
-    ; The drive root alone ("C:") is not an openable path; validate "C:\\"
-    ; built from the first three characters of the full path.
-    StrCpy $CCSChainPrefix $CCSChainPath 3
-    !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
-    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 1 0 "${FAIL_MODE}" Ace12)
-    !insertmacro CCS_CLOSE_HANDLE $R1
-  .CCSChainRestore:
-    StrCpy $CCSChainIndex $CCSChainSaveIndex
-    StrCpy $CCSChainPrefix "$CCSChainSavePrefix\\"
-    StrCpy $CCSChainRoot $CCSChainSaveRoot
-    StrCmp $CCSChainRoot "1" .CCSChainRootDone
-    Goto .CCSChainNext
-  .CCSChainRootDone:
-    StrCpy $CCSChainRoot "0"
-  .CCSChainNext:
-    Goto .CCSChainLoop
+    StrCpy $CCSChainSaveRest $CCSChainRest
+  .CCSChainFind:
+    IntCmp $CCSChainIndex $CCSChainLen .CCSChainLast
+    StrCpy $CCSChainChar $CCSChainRest 1 $CCSChainIndex
+    IntOp $CCSChainIndex $CCSChainIndex + 1
+    StrCmp $CCSChainChar "\\" .CCSChainFound
+    Goto .CCSChainFind
   .CCSChainDone:
-  ; The leaf was already validated at its separator; only validate a
-  ; trailing component that no separator closed.
-  StrCpy $R0 $CCSChainPrefix "" -1
-  StrCmp $CCSChainPrefix "" .CCSChainFinished
-  StrCmp $R0 "\\" .CCSChainFinished
-  !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
-  !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace13)
-  !insertmacro CCS_CLOSE_HANDLE $R1
+  .CCSChainFound:
+    StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest" $CCSChainSaveIndex
+    IntOp $CCSChainSaveIndex $CCSChainSaveIndex - 1
+    StrCpy $R0 $CCSChainRest "" $CCSChainSaveIndex
+    StrLen $R0 $R0
+    IntOp $R0 $R0 + 1
+    StrCpy $CCSChainRest $CCSChainSaveRest "" $R0
+    Goto .CCSChainValidate
+  .CCSChainLast:
+    StrCpy $CCSChainPrefix "$CCSChainPrefix$CCSChainRest"
+    StrCpy $CCSChainRest ""
+  .CCSChainValidate:
+    StrCpy $CCSChainSaveIndex2 $CCSChainSaveIndex
+    !insertmacro CCS_OPEN_HANDLE_AT "$CCSChainPrefix" 0x00020080 1 "${FAIL_MODE}"
+    !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 0 "${FAIL_MODE}" Ace12)
+    !insertmacro CCS_CLOSE_HANDLE $R1
+    StrCpy $CCSChainIndex $CCSChainSaveIndex2
+    IntOp $CCSChainIndex $CCSChainIndex + 1
+    StrCpy $CCSChainSaveIndex $CCSChainIndex
+    StrCpy $CCSChainPrefix "$CCSChainPrefix\\"
+    Goto .CCSChainLoop
   .CCSChainFinished:
+  StrCpy $CCSChainPrefix "$CCSChainSavePrefix"
+  StrCpy $CCSChainRest $CCSChainSaveRest
 !macroend
 
 ; Validates a preexisting AllUsers install before anything may touch the
