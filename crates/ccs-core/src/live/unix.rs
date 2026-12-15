@@ -40,8 +40,10 @@ use crate::unix_fs::{
 };
 use crate::walker;
 
-/// A direct-deletion item binds at most this many roots.
-const MAX_ROOTS_PER_ITEM: usize = 8;
+/// A direct-deletion item binds at most this many roots. Items with an entry
+/// filter bind each matching entry as its own root, so the scan stops binding
+/// and reports the item incomplete beyond this many matches.
+pub(crate) const MAX_ROOTS_PER_ITEM: usize = 10_000;
 /// A bound root has at most this many components below the home.
 const MAX_ROOT_DEPTH: usize = 16;
 /// Directories deeper than this under a root are not entered.
@@ -1258,6 +1260,8 @@ mod tests {
         Selection, complete_run,
     };
     use crate::scan::{current_platform, scan_in_fixture};
+
+    mod filtered;
 
     const SENTINEL: &[u8] = b"outside-sentinel";
 

@@ -100,36 +100,52 @@ const WHOLE_ROOT_WINDOWS: &[&str] = &[
 /// item is unavailable there. Windows keeps its reviewed fixed default.
 pub(crate) const NPX_UNSUPPORTED_REASON: &str = "npx cleanup is not supported yet";
 
-/// Linux direct-deletion items whose catalog root is removed whole-root.
+/// Linux direct-deletion items whose bound roots are removed whole-root. For
+/// the items with an entry filter in the Unix scan (`scan::unix::Filter`) the
+/// scan binds only the entries below the catalog root that the filter
+/// selects, one root per entry, never the root itself.
 const WHOLE_ROOT_LINUX: &[&str] = &[
     "bun",
     "cargo",
+    "claude_debug",
     "codex_logs",
     "copilot_logs",
     "electron",
+    "hf_hub",
+    "lm_studio",
     "nodegyp",
     "opencode_logs",
     "playwright",
+    "precommit",
     "puppeteer",
     "torch_hub",
     "typescript",
+    "yarn",
 ];
 
-/// macOS direct-deletion items whose catalog root is removed whole-root.
+/// macOS direct-deletion items whose bound roots are removed whole-root. For
+/// the items with an entry filter in the Unix scan (`scan::unix::Filter`) the
+/// scan binds only the entries below the catalog root that the filter
+/// selects, one root per entry, never the root itself.
 const WHOLE_ROOT_MACOS: &[&str] = &[
     "bun",
     "cargo",
+    "claude_debug",
     "cocoapods",
     "codex_logs",
     "copilot_logs",
     "electron",
+    "hf_hub",
+    "lm_studio",
     "nodegyp",
     "opencode_logs",
     "playwright",
+    "precommit",
     "puppeteer",
     "torch_hub",
     "typescript",
     "xcode",
+    "yarn",
 ];
 
 fn whole_root_items(platform: Platform) -> &'static [&'static str] {
@@ -363,10 +379,12 @@ pub(crate) fn skip_reason(
 }
 
 /// Only catalog rules that explicitly authorize a regular-file root allow a
-/// file at the bound leaf (none on Unix today).
+/// file at the bound leaf. On Unix those are the filtered items whose 1.x
+/// Bash cleaner removes single files: Claude Code debug logs, LM Studio GGUF
+/// files and the pre-commit `db.db` index.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn allows_file_root(_id: &str) -> bool {
-    false
+pub(crate) fn allows_file_root(id: &str) -> bool {
+    matches!(id, "claude_debug" | "lm_studio" | "precommit")
 }
 
 #[derive(Clone, Copy)]
@@ -1020,19 +1038,20 @@ mod tests {
                 skip_reason(platform, "bun", ActionId::RemoveEntries, &close),
                 Some("active application check pending")
             );
-            for id in [
-                "yarn",
-                "pip",
-                "hf_hub",
-                "claude_debug",
-                "claude_history",
-                "vscode",
-                "gradle",
-                "ollama",
-            ] {
+            for id in ["pip", "claude_history", "vscode", "gradle", "ollama"] {
                 assert!(
                     skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
                     "{platform}: {id} needs an entry filter before whole-root deletion"
+                );
+            }
+            // The Unix scan binds only the entries these items' filters
+            // select, so they are cleanable on Linux and macOS and stay
+            // blocked on Windows.
+            for id in ["claude_debug", "hf_hub", "lm_studio", "precommit", "yarn"] {
+                assert_eq!(
+                    skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
+                    windows,
+                    "{platform}: {id}"
                 );
             }
             for id in whole_root_items(platform) {
