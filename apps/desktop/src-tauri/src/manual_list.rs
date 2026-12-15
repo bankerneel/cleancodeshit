@@ -49,6 +49,7 @@ fn manual_path_is_ambiguous(path: &str) -> bool {
     })
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[cfg(not(any(windows, test)))]
 fn manual_path_is_ambiguous(_path: &str) -> bool {
     false
@@ -66,6 +67,7 @@ pub(crate) struct ManualElevatedList {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) enum ManualListError {
     /// This operating system has no manual list.
     Unsupported,
@@ -124,6 +126,7 @@ impl Serialize for ManualListError {
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 struct HeldList {
     clean_run_id: String,
     scan_id: String,
@@ -174,6 +177,7 @@ impl ManualLists {
 /// Re-verify the held list against the sealed scan at copy time: the
 /// same clean run, the same scan still held, and the scan not yet too
 /// old. A failed check retires the list.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn inspect_active_list<'a, S: Scanned>(
     guard: &'a mut Option<HeldList>,
     scans: &Scans<S>,
@@ -205,6 +209,7 @@ fn inspect_active_list<'a, S: Scanned>(
 /// colon). The ambiguity check runs on the final full string, so a
 /// profile or a joined name with unusual characters is refused too.
 /// The result is display text for the clipboard only.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn join_profile_path(profile: &str, recorded: &str) -> Option<String> {
     let profile = profile.trim_end_matches(['\\', '/']);
     if profile.is_empty() || recorded.is_empty() {
@@ -227,6 +232,7 @@ fn join_profile_path(profile: &str, recorded: &str) -> Option<String> {
     (!manual_path_is_ambiguous(&joined)).then_some(joined)
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn build_manual_list<S: Scanned>(
     scans: &Scans<S>,
     lists: &ManualLists,
@@ -285,7 +291,7 @@ pub(crate) fn manual_elevated_list(
     }
     #[cfg(not(windows))]
     {
-        let _ = (scans, lists);
+        let _ = (scans, lists, clean_run_id);
         Err(ManualListError::Unsupported)
     }
 }
