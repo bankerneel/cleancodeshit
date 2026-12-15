@@ -17,6 +17,7 @@ use super::transport::{
 use super::*;
 use crate::live::Sealed;
 use crate::live::unix::Evidence;
+use crate::process::tests::retry_text_busy;
 use crate::run::{Confirmation, ScanSnapshot};
 
 pub(super) const PAYLOAD: &[u8] = b"ccs-elevation-payload";
@@ -729,7 +730,7 @@ fn launcher_arguments_scrubbed_environment_and_exit_codes() {
     assert_eq!(strings(Launcher::Pkexec, Prompt::Interactive), plain);
 
     // Nothing of the caller's environment reaches the launch tool.
-    let output = command(Path::new("/usr/bin/env"), &[]).output().unwrap();
+    let output = retry_text_busy(|| command(Path::new("/usr/bin/env"), &[]).output()).unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
         text.lines()
@@ -746,10 +747,8 @@ fn launcher_arguments_scrubbed_environment_and_exit_codes() {
     }
 
     let status = |code: &str| {
-        Command::new("/bin/sh")
-            .args(["-c", &format!("exit {code}")])
-            .status()
-            .unwrap()
+        let script = format!("exit {code}");
+        retry_text_busy(|| Command::new("/bin/sh").arg("-c").arg(&script).status()).unwrap()
     };
     assert!(matches!(
         exit_error(Launcher::Pkexec, status("126")),

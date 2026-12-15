@@ -189,6 +189,27 @@ fn wait_for_ready(cfg: &HashMap<String, String>) {
     }
 }
 
+/// Spawns a child, retrying briefly on Linux ETXTBSY (raw OS error 26):
+/// a parallel test may still hold this executable open for writing in a
+/// forked child until exec, and that window is short.
+fn spawn_retry(cmd: &mut Command) -> io::Result<std::process::Child> {
+    #[cfg(target_os = "linux")]
+    let linux = true;
+    #[cfg(not(target_os = "linux"))]
+    let linux = false;
+    let mut retries = 0_u32;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if linux && err.raw_os_error() == Some(26) && retries < 10 => {
+                retries += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn deny_dir(cfg: &HashMap<String, String>) {
     #[cfg(windows)]
     if let Some(dir) = cfg.get("deny_dir") {
@@ -286,7 +307,7 @@ fn main() {
         if let Some(v) = cfg.get("win_ready") {
             cmd.env("CCS_TEST_WIN_READY", v);
         }
-        let mut child = cmd.spawn().unwrap();
+        let mut child = spawn_retry(&mut cmd).unwrap();
         let _ = child.wait();
         return;
     }
@@ -305,7 +326,7 @@ fn main() {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let _child = cmd.spawn().unwrap();
+        let _child = spawn_retry(&mut cmd).unwrap();
         wait_for_ready(&cfg);
         return;
     }
@@ -439,22 +460,80 @@ pub(crate) fn fake_binary() -> &'static Path {
         };
         let exe = dir.path().join(exe_name);
         fs::write(&src, fake_helper_source()).expect("write fake helper source");
-        let output = std::process::Command::new("rustc")
+        let mut rustc = std::process::Command::new("rustc");
+        rustc
             .arg("--edition=2021")
             .arg("-O")
             .arg("-o")
             .arg(&exe)
-            .arg(&src)
-            .output()
-            .expect("invoke rustc for fake test helper");
+            .arg(&src);
+        let output = retry_text_busy(|| rustc.output()).expect("invoke rustc for fake test helper");
         assert!(
             output.status.success(),
             "rustc fake helper failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // rustc has exited and closed its write handle. On Unix, sync and
+        // close our own handle too, before the OnceLock publishes the path
+        // to parallel tests that spawn it.
+        #[cfg(unix)]
+        {
+            let built = fs::OpenOptions::new()
+                .write(true)
+                .open(&exe)
+                .expect("open the built fake helper");
+            built.sync_all().expect("sync the built fake helper");
+            drop(built);
+        }
         FakeBin { _dir: dir, exe }
     })
     .exe
+}
+
+#[cfg(target_os = "linux")]
+fn text_busy(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(26)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn text_busy(_err: &io::Error) -> bool {
+    false
+}
+
+/// Retries a test-only spawn that fails with ETXTBSY on Linux.
+///
+/// A parallel test can still hold a just-written executable open for
+/// writing, directly or in a forked child until exec, and Linux then
+/// refuses a new exec of that file. The window is brief, so retry a few
+/// times and then surface the error unchanged. Test code only: production
+/// spawn paths do not retry.
+pub(crate) fn retry_text_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut retries = 0_u32;
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(err) if text_busy(&err) && retries < 10 => {
+                retries += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Copies the shared fake binary to a per-test path, syncing and closing
+/// the copy before returning so no write handle remains when a test
+/// spawns it. Callers pass a path in their own temp directory, so parallel
+/// tests never write to one shared path.
+pub(crate) fn copy_fake_binary(target: &Path) {
+    let mut src = fs::File::open(fake_binary()).expect("open the fake binary");
+    let permissions = src.metadata().expect("fake binary metadata").permissions();
+    let mut dst = fs::File::create(target).expect("create the fake binary copy");
+    io::copy(&mut src, &mut dst).expect("copy the fake binary");
+    dst.sync_all().expect("sync the fake binary copy");
+    drop(dst);
+    drop(src);
+    fs::set_permissions(target, permissions).expect("set fake binary copy permissions");
 }
 
 #[cfg(unix)]
@@ -751,7 +830,7 @@ fn a_program_open_for_writing_by_another_program_is_refused() {
     // held that way, so the launch is refused before anything runs.
     let dir = temp_dir();
     let exe = dir.path().join("tool.exe");
-    fs::copy(fake_binary(), &exe).unwrap();
+    copy_fake_binary(&exe);
     let log = dir.path().join("never.log");
     let _writer = fs::OpenOptions::new()
         .write(true)
@@ -788,7 +867,7 @@ fn pins_are_held_until_after_exit_on_the_cancel_path() {
     // handle signalled, can it be renamed.
     let dir = temp_dir();
     let exe = dir.path().join("tool.exe");
-    fs::copy(fake_binary(), &exe).unwrap();
+    copy_fake_binary(&exe);
     let ready = dir.path().join("ready");
     fs::write(
         exe.with_extension("cfg"),
@@ -890,7 +969,7 @@ fn windows_batch_scripts_reject_unsafe_cmd_characters() {
 fn a_launch_of_a_non_exe_program_is_refused() {
     let dir = temp_dir();
     let exe = dir.path().join("tool.com");
-    fs::copy(fake_binary(), &exe).unwrap();
+    copy_fake_binary(&exe);
     let log = dir.path().join("never.log");
     let spec = ProcessSpec {
         executable: exe,
@@ -1033,7 +1112,7 @@ fn setuid_executable_is_refused_before_it_is_spawned() {
     let dir = temp_dir();
     let log = dir.path().join("never.log");
     let exe = dir.path().join("tool");
-    fs::copy(fake_binary(), &exe).unwrap();
+    copy_fake_binary(&exe);
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o4755)).unwrap();
     let spec = ProcessSpec {
         executable: exe,
@@ -1063,7 +1142,7 @@ fn executable_in_a_world_writable_folder_is_refused_before_it_is_spawned() {
     fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
     let log = dir.path().join("never.log");
     let exe = open.join("tool");
-    fs::copy(fake_binary(), &exe).unwrap();
+    copy_fake_binary(&exe);
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
     let spec = ProcessSpec {
         executable: exe,
@@ -1597,7 +1676,7 @@ mod windows_resume {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let child = command.spawn().unwrap();
+        let child = retry_text_busy(|| command.spawn()).unwrap();
         (dir, child)
     }
 
