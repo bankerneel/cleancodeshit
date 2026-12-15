@@ -672,6 +672,31 @@ impl Directory {
         Ok(fs::unlinkat(&self.pinned.fd, &name, flags)?)
     }
 
+    /// Read at most `limit` bytes from the start of one regular file in this
+    /// folder, without following links. The opened file must still have the
+    /// identity `expected` that a scan recorded for the name.
+    pub(crate) fn read_head(
+        &self,
+        name: &OsStr,
+        expected: FileIdentity,
+        limit: u64,
+    ) -> Result<Vec<u8>> {
+        use std::io::Read as _;
+
+        let name = component(name)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        let file = sys::regular_file(&self.pinned.fd, &name)?;
+        if metadata(&fs::fstat(&file)?, None)?.identity != expected {
+            return Err(FsError::Changed);
+        }
+        let mut head = Vec::new();
+        std::fs::File::from(file)
+            .take(limit)
+            .read_to_end(&mut head)?;
+        Ok(head)
+    }
+
     /// The account that owns one entry, without following links.
     pub(crate) fn owner_of(&self, name: &OsStr) -> Result<u32> {
         let name = component(name)?;

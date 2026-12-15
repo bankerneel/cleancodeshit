@@ -15,6 +15,9 @@ use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::{Platform, RootKey};
+use filter::{Filter, SelectError};
+
+mod filter;
 
 pub(crate) struct Backend {
     home: UnixHome,
@@ -135,6 +138,27 @@ impl Backend {
         progress: &mut dyn FnMut(Totals),
         configured: impl Fn(&str) -> bool,
     ) -> Probe {
+        self.probe_with_filter(
+            candidate,
+            direct,
+            cancel,
+            progress,
+            configured,
+            Filter::for_id(&candidate.info.id),
+        )
+    }
+
+    /// Probe with an already-resolved entry filter. Tests pass `None` for a
+    /// filtered id to prove the normal path below binds nothing for it.
+    fn probe_with_filter(
+        &self,
+        candidate: &Candidate<'_>,
+        direct: bool,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+        configured: impl Fn(&str) -> bool,
+        filter: Option<Filter>,
+    ) -> Probe {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
         }
@@ -149,6 +173,23 @@ impl Backend {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
         };
+        if let Some(filter) = filter {
+            return self.probe_filtered(
+                &candidate.info.id,
+                filter,
+                paths,
+                direct,
+                cancel,
+                progress,
+            );
+        }
+        // A filtered id whose filter mapping is missing must never fall
+        // through and bind its catalog root whole in this normal probe.
+        if crate::live::is_unix_filtered_item(&candidate.info.id)
+            || crate::live::allows_file_root(&candidate.info.id)
+        {
+            return Probe::unavailable("entry filter missing for this item");
+        }
         let allow_file = !direct || crate::live::allows_file_root(&candidate.info.id);
         let mut report = Report::default();
         let mut found = false;
@@ -180,6 +221,27 @@ impl Backend {
             }
             progress(report.totals);
         }
+        self.finish(
+            &candidate.info.id,
+            report,
+            found,
+            bindings,
+            direct,
+            cancel,
+            crate::live::unix::MAX_ROOTS_PER_ITEM,
+        )
+    }
+
+    fn finish(
+        &self,
+        id: &str,
+        report: Report,
+        found: bool,
+        bindings: Vec<Option<RootBinding>>,
+        direct: bool,
+        cancel: &CancellationToken,
+        max_roots: usize,
+    ) -> Probe {
         let status = if report.problem.is_some() {
             ItemStatus::Incomplete
         } else if found {
@@ -188,10 +250,10 @@ impl Backend {
             ItemStatus::Missing
         };
         if status == ItemStatus::Complete && !cancel.is_cancelled() {
-            self.note_elevation(&candidate.info.id, cancel);
+            self.note_elevation(id, cancel);
         }
         let evidence = (direct && status == ItemStatus::Complete)
-            .then(|| ItemEvidence::new(bindings))
+            .then(|| ItemEvidence::new(bindings, max_roots))
             .flatten();
         let detail = report.problem.or_else(|| {
             (status == ItemStatus::Complete)
@@ -205,6 +267,94 @@ impl Backend {
             evidence,
             tool_evidence: None,
         }
+    }
+
+    /// Bind each entry below the catalog root that the item's filter selects
+    /// as a root of its own, and measure only those. The catalog root itself
+    /// is never bound, so a live clean removes the selected entries and
+    /// nothing else. The item's size is the sum of its bound roots.
+    fn probe_filtered(
+        &self,
+        id: &str,
+        filter: Filter,
+        paths: Vec<PathBuf>,
+        direct: bool,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+    ) -> Probe {
+        let mut report = Report::default();
+        let mut found = false;
+        let mut bindings = Vec::new();
+        for path in paths {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let root = match resolve(self.home.root(), &path, false) {
+                Ok((Target::Directory(root), _)) => root,
+                Ok((Target::File(_), _)) => {
+                    report.note(FsError::ExpectedDirectory);
+                    continue;
+                }
+                Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    report.note(error);
+                    continue;
+                }
+            };
+            let selected = match filter::select(filter, &root, cancel) {
+                Ok(selected) => selected,
+                Err(SelectError::TooMany) => {
+                    report.note(format_args!(
+                        "more than {} entries match; none are bound",
+                        crate::live::unix::MAX_FILTERED_ROOTS
+                    ));
+                    continue;
+                }
+                Err(SelectError::Fs(error)) => {
+                    report.note(error);
+                    continue;
+                }
+            };
+            for entry in selected {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let mut target_path = path.clone();
+                target_path.extend(&entry.names);
+                let allow_file = entry.kind == EntryKind::File;
+                match resolve(self.home.root(), &target_path, allow_file) {
+                    Ok((Target::Directory(dir), binding)) if !allow_file => {
+                        found = true;
+                        bindings.push(binding);
+                        let walked = walker::walk(dir, self.workers, cancel, |current| {
+                            progress(walker::sum(report.totals, current));
+                        });
+                        report.add(walked.totals);
+                        report.skip(walked.skipped);
+                        if let Some(problem) = walked.problem {
+                            report.note(problem);
+                        }
+                    }
+                    Ok((Target::File(totals), binding)) if allow_file => {
+                        found = true;
+                        bindings.push(binding);
+                        report.add(totals);
+                    }
+                    Ok(_) => report.note(FsError::Changed),
+                    Err(error) => report.note(error),
+                }
+                progress(report.totals);
+            }
+        }
+        self.finish(
+            id,
+            report,
+            found,
+            bindings,
+            direct,
+            cancel,
+            crate::live::unix::MAX_FILTERED_ROOTS,
+        )
     }
 
     fn probe_tool(
@@ -315,12 +465,6 @@ fn paths(
     if id == "npx" {
         return Err(crate::live::NPX_UNSUPPORTED_REASON);
     }
-    if matches!(
-        id,
-        "claude_debug" | "hf_hub" | "lm_studio" | "precommit" | "yarn"
-    ) {
-        return Err("catalog entry filters pending");
-    }
 
     let mut paths = Vec::new();
     for target in candidate
@@ -328,7 +472,10 @@ fn paths(
         .iter()
         .filter(|target| target.platforms.is_empty() || target.platforms.contains(&platform))
     {
-        let cache_default = if platform == Platform::Macos && !matches!(id, "uv" | "torch_hub") {
+        // These use `$XDG_CACHE` on macOS too in the Bash cleaner, which
+        // defaults to `~/.cache` there.
+        let xdg_cache_on_macos = matches!(id, "uv" | "torch_hub" | "hf_hub" | "precommit");
+        let cache_default = if platform == Platform::Macos && !xdg_cache_on_macos {
             ("Library/Caches", None)
         } else {
             (".cache", Some("XDG_CACHE_HOME"))
@@ -339,6 +486,15 @@ fn paths(
             RootKey::ConfigHome => (".config", Some("XDG_CONFIG_HOME")),
             RootKey::DataHome => (".local/share", Some("XDG_DATA_HOME")),
             RootKey::NpmCache if id == "npm" => (".npm", None),
+            // `YARN_CACHE` in the Bash cleaner: `$CACHE_ROOT/Yarn` on macOS
+            // and `$CACHE_ROOT/yarn`, so `$XDG_CACHE/yarn`, on Linux.
+            RootKey::YarnCache if id == "yarn" && target.path.is_empty() => {
+                if platform == Platform::Macos {
+                    ("Library/Caches/Yarn", None)
+                } else {
+                    (".cache/yarn", Some("XDG_CACHE_HOME"))
+                }
+            }
             RootKey::GoCache if id == "go" && target.path.is_empty() => (
                 if platform == Platform::Macos {
                     "Library/Caches/go-build"
@@ -357,11 +513,15 @@ fn paths(
         if !target.path.is_empty() && !is_literal_leaf(&target.path) {
             return Err("no bounded catalog leaf");
         }
-        if target.path.is_empty() && target.root != RootKey::GoCache {
+        if target.path.is_empty() && !matches!(target.root, RootKey::GoCache | RootKey::YarnCache) {
             return Err("no bounded catalog leaf");
         }
 
-        let path = Path::new(base).join(&target.path);
+        let path = if target.path.is_empty() {
+            PathBuf::from(base)
+        } else {
+            Path::new(base).join(&target.path)
+        };
         if id == "pip" {
             paths.extend(["http", "http-v2", "wheels", "selfcheck"].map(|name| path.join(name)));
         } else {
