@@ -3,6 +3,7 @@
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileTypeExt;
 
 use super::*;
 
@@ -387,7 +388,7 @@ fn more_matches_than_one_item_may_bind_leave_it_incomplete_and_unbound() {
     let f = Fixture::new();
     let root = f.path(".claude/debug");
     fs::create_dir_all(&root).unwrap();
-    for index in 0..=MAX_ROOTS_PER_ITEM {
+    for index in 0..=MAX_FILTERED_ROOTS {
         fs::write(root.join(format!("claude-debug-{index}.txt")), b"x").unwrap();
     }
     let snapshot = f.scan(&["claude_debug"]);
@@ -415,5 +416,94 @@ fn more_matches_than_one_item_may_bind_leave_it_incomplete_and_unbound() {
             ..
         }
     )));
-    assert_eq!(fs::read_dir(&root).unwrap().count(), MAX_ROOTS_PER_ITEM + 1);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), MAX_FILTERED_ROOTS + 1);
+}
+
+#[test]
+fn replaced_single_file_roots_are_refused_and_left_in_place() {
+    // A bound claude_debug log replaced by a different file of the same name
+    // after the scan must not be removed by the clean that follows.
+    {
+        let f = Fixture::new();
+        let rel = format!(".claude/debug/{SESSION_LOG}");
+        f.write(&rel, &[1; 5]);
+        let snapshot = f.scan(&["claude_debug"]);
+        let item = &snapshot.items()[0];
+        assert_eq!(item.status, ItemStatus::Complete, "{:?}", item.detail);
+        assert_eq!(
+            snapshot.live_blockers(),
+            [("claude_debug".to_owned(), None)]
+        );
+
+        let path = f.path(&rel);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"replacement-data").unwrap();
+
+        let (_result, events) = f.clean(&snapshot, Selection::Ids(vec!["claude_debug".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "claude_debug");
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert_eq!(freed, None, "{detail}");
+        assert!(detail.contains("changed since the scan"), "{detail}");
+        f.assert_intact(&rel, b"replacement-data");
+        f.assert_sentinel();
+    }
+
+    // The same holds for the single-file precommit `db.db` root.
+    {
+        let f = Fixture::new();
+        f.write(&format!("{PRECOMMIT}/README"), &precommit_readme());
+        f.write(&format!("{PRECOMMIT}/db.db"), &[1; 9]);
+        let snapshot = f.scan(&["precommit"]);
+        let item = &snapshot.items()[0];
+        assert_eq!(item.status, ItemStatus::Complete, "{:?}", item.detail);
+        assert_eq!(snapshot.live_blockers(), [("precommit".to_owned(), None)]);
+
+        let path = f.path(&format!("{PRECOMMIT}/db.db"));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"replacement-db").unwrap();
+
+        let (_result, events) = f.clean(&snapshot, Selection::Ids(vec!["precommit".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "precommit");
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert_eq!(freed, None, "{detail}");
+        assert!(detail.contains("changed since the scan"), "{detail}");
+        f.assert_intact(&format!("{PRECOMMIT}/db.db"), b"replacement-db");
+        f.assert_intact(&format!("{PRECOMMIT}/README"), &precommit_readme());
+        f.assert_sentinel();
+    }
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn precommit_fifo_readme_is_missing_and_does_not_hang() {
+    let f = Fixture::new();
+    let root = f.path(PRECOMMIT);
+    fs::create_dir_all(&root).unwrap();
+    f.write(&format!("{PRECOMMIT}/db.db"), b"keep-db");
+    f.write(&format!("{PRECOMMIT}/repoabcd1234/x"), b"keep-repo");
+    let readme = root.join("README");
+    let c_readme = std::ffi::CString::new(readme.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_readme` is a NUL-terminated path that outlives the call.
+    let made = unsafe { libc::mkfifo(c_readme.as_ptr(), 0o600) };
+    assert_eq!(made, 0, "mkfifo failed: {}", io::Error::last_os_error());
+    assert!(fs::symlink_metadata(&readme).unwrap().file_type().is_fifo());
+
+    // Reaching this assertion at all proves the scan did not block opening
+    // the FIFO: `read_head` opens nonblocking and refuses non-regular
+    // files, so the store is simply not recognised.
+    let snapshot = f.scan(&["precommit"]);
+    let item = &snapshot.items()[0];
+    assert_eq!(item.status, ItemStatus::Missing, "{:?}", item.detail);
+    assert_eq!(item.totals.logical_bytes, 0);
+    assert_eq!(
+        snapshot.live_blockers(),
+        [(
+            "precommit".to_owned(),
+            Some("nothing was found at scan time".to_owned())
+        )]
+    );
+    f.assert_intact(&format!("{PRECOMMIT}/db.db"), b"keep-db");
+    f.assert_intact(&format!("{PRECOMMIT}/repoabcd1234/x"), b"keep-repo");
+    assert!(fs::symlink_metadata(&readme).unwrap().file_type().is_fifo());
+    f.assert_sentinel();
 }

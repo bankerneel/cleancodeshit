@@ -40,10 +40,12 @@ use crate::unix_fs::{
 };
 use crate::walker;
 
-/// A direct-deletion item binds at most this many roots. Items with an entry
-/// filter bind each matching entry as its own root, so the scan stops binding
-/// and reports the item incomplete beyond this many matches.
-pub(crate) const MAX_ROOTS_PER_ITEM: usize = 10_000;
+/// A direct-deletion item binds at most this many roots.
+pub(crate) const MAX_ROOTS_PER_ITEM: usize = 8;
+/// Items with an entry filter bind each matching entry as its own root, so
+/// the scan stops binding and reports the item incomplete beyond this many
+/// matches. Only filtered items may use this larger limit.
+pub(crate) const MAX_FILTERED_ROOTS: usize = 10_000;
 /// A bound root has at most this many components below the home.
 const MAX_ROOT_DEPTH: usize = 16;
 /// Directories deeper than this under a root are not entered.
@@ -131,9 +133,11 @@ pub(crate) struct ItemEvidence {
 }
 
 impl ItemEvidence {
-    /// `None` when any root could not be bound or the item has too many.
-    pub(crate) fn new(roots: Vec<Option<RootBinding>>) -> Option<Self> {
-        if roots.is_empty() || roots.len() > MAX_ROOTS_PER_ITEM {
+    /// `None` when any root could not be bound or the item has more roots
+    /// than `max_roots`. Callers pass [`MAX_ROOTS_PER_ITEM`] for ordinary
+    /// items and [`MAX_FILTERED_ROOTS`] only for entry-filtered items.
+    pub(crate) fn new(roots: Vec<Option<RootBinding>>, max_roots: usize) -> Option<Self> {
+        if roots.is_empty() || roots.len() > max_roots {
             return None;
         }
         let roots = roots.into_iter().collect::<Option<Vec<_>>>()?;
@@ -1544,10 +1548,37 @@ mod tests {
             .is_none()
         );
         let root = || make(&["a"]);
-        assert!(ItemEvidence::new(vec![root()]).is_some());
-        assert!(ItemEvidence::new(vec![]).is_none());
-        assert!(ItemEvidence::new(vec![root(), None]).is_none());
-        assert!(ItemEvidence::new((0..=MAX_ROOTS_PER_ITEM).map(|_| root()).collect()).is_none());
+        assert!(ItemEvidence::new(vec![root()], MAX_ROOTS_PER_ITEM).is_some());
+        assert!(ItemEvidence::new(vec![], MAX_ROOTS_PER_ITEM).is_none());
+        assert!(ItemEvidence::new(vec![root(), None], MAX_ROOTS_PER_ITEM).is_none());
+        assert!(
+            ItemEvidence::new(
+                (0..=MAX_ROOTS_PER_ITEM).map(|_| root()).collect(),
+                MAX_ROOTS_PER_ITEM
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn non_filtered_items_still_refuse_more_than_eight_roots() {
+        let root = || {
+            RootBinding::new(
+                vec![OsString::from("a")],
+                vec![FileIdentity::test_value(1)],
+                vec![None],
+                EntryKind::Directory,
+                0,
+                false,
+            )
+        };
+        // Nine roots exceed the general limit of eight, so an ordinary item
+        // stays unbound instead of gaining the filtered items' larger limit.
+        assert_eq!(MAX_ROOTS_PER_ITEM, 8);
+        assert!(ItemEvidence::new((0..9).map(|_| root()).collect(), MAX_ROOTS_PER_ITEM).is_none());
+        assert!(ItemEvidence::new((0..8).map(|_| root()).collect(), MAX_ROOTS_PER_ITEM).is_some());
+        // The larger limit exists only for entry-filtered items.
+        assert!(ItemEvidence::new((0..9).map(|_| root()).collect(), MAX_FILTERED_ROOTS).is_some());
     }
 
     #[test]
@@ -2224,7 +2255,10 @@ mod tests {
             false,
         );
         let mut items = HashMap::new();
-        items.insert("bun".to_owned(), ItemEvidence::new(vec![binding]).unwrap());
+        items.insert(
+            "bun".to_owned(),
+            ItemEvidence::new(vec![binding], MAX_ROOTS_PER_ITEM).unwrap(),
+        );
         let stale_evidence = Evidence::new(
             home.uid(),
             home.path().to_path_buf(),
@@ -2447,7 +2481,7 @@ mod tests {
             let mut items = HashMap::new();
             items.insert(
                 "bun".to_owned(),
-                ItemEvidence::new(vec![forged_binding]).unwrap(),
+                ItemEvidence::new(vec![forged_binding], MAX_ROOTS_PER_ITEM).unwrap(),
             );
             let forged_evidence = Evidence::new(
                 opened_mount_home.uid(),

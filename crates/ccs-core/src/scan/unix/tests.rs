@@ -252,6 +252,65 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
     for id in ["pip", "bun", "claude_history", "ollama"] {
         assert!(Filter::for_id(id).is_none(), "{id}");
     }
+    // The one filtered-items list and the filter mapping cannot drift: every
+    // listed id maps to the filter that names it, and `allows_file_root`
+    // matches the list's file-root marks.
+    for (id, file_root) in crate::live::UNIX_FILTERED_ITEMS {
+        assert_eq!(Filter::for_id(id).map(Filter::id), Some(*id), "{id}");
+        assert_eq!(crate::live::allows_file_root(id), *file_root, "{id}");
+        assert!(crate::live::is_unix_filtered_item(id), "{id}");
+    }
+}
+
+#[test]
+fn filtered_id_with_its_filter_removed_binds_nothing_in_the_normal_probe() {
+    let (_space, home, backend) = fixture();
+    // Entries the normal probe would bind whole if it ever reached them.
+    let root = home.join(".lmstudio/models");
+    fs::create_dir_all(root.join("pub/model")).unwrap();
+    fs::write(root.join("pub/model/a.gguf"), [1; 7]).unwrap();
+
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Linux);
+    for (id, _) in crate::live::UNIX_FILTERED_ITEMS {
+        let item = candidates.iter().find(|item| item.info.id == *id).unwrap();
+        // Simulate a dropped filter mapping by resolving no filter.
+        let probe = backend.probe_with_filter(
+            item,
+            true,
+            &CancellationToken::default(),
+            &mut |_| {},
+            |_| false,
+            None,
+        );
+        assert_eq!(probe.status, ItemStatus::Unavailable, "{id}");
+        assert_eq!(
+            probe.detail.as_deref(),
+            Some("entry filter missing for this item"),
+            "{id}"
+        );
+        assert!(probe.evidence.is_none(), "{id}");
+        assert_eq!(probe.totals.logical_bytes, 0, "{id}");
+        assert_eq!(probe.totals.entries, 0, "{id}");
+    }
+
+    // With its filter present the same lm_studio probe still binds only the
+    // selected file, proving the seam above removed only the mapping.
+    let item = candidates
+        .iter()
+        .find(|item| item.info.id == "lm_studio")
+        .unwrap();
+    let probe = backend.probe_with_filter(
+        item,
+        true,
+        &CancellationToken::default(),
+        &mut |_| {},
+        |_| false,
+        Filter::for_id("lm_studio"),
+    );
+    assert_eq!(probe.status, ItemStatus::Complete);
+    assert_eq!(probe.totals.logical_bytes, 7);
+    assert!(probe.evidence.is_some());
 }
 
 #[test]

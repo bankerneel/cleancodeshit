@@ -10,7 +10,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 
-use crate::live::unix::MAX_ROOTS_PER_ITEM;
+use crate::live::unix::MAX_FILTERED_ROOTS;
 use crate::run::CancellationToken;
 use crate::scan::names;
 use crate::unix_fs::{Directory, DirectoryEntry, EntryKind, FsError};
@@ -27,6 +27,14 @@ pub(super) enum Filter {
 
 impl Filter {
     pub(super) fn for_id(id: &str) -> Option<Self> {
+        // The ids in [`crate::live::UNIX_FILTERED_ITEMS`] are the one list
+        // of filtered items, shared with the whole-root lists and
+        // `allows_file_root`. An id on that list with no mapping below
+        // returns `None` here, and the normal probe then refuses it instead
+        // of binding its catalog root whole.
+        if !crate::live::is_unix_filtered_item(id) {
+            return None;
+        }
         Some(match id {
             "claude_debug" => Self::ClaudeDebug,
             "hf_hub" => Self::HfHub,
@@ -35,6 +43,17 @@ impl Filter {
             "yarn" => Self::Yarn,
             _ => return None,
         })
+    }
+
+    /// The catalog id this filter selects entries for.
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::ClaudeDebug => "claude_debug",
+            Self::HfHub => "hf_hub",
+            Self::LmStudio => "lm_studio",
+            Self::PreCommit => "precommit",
+            Self::Yarn => "yarn",
+        }
     }
 }
 
@@ -146,7 +165,7 @@ fn push(
     names: Vec<OsString>,
     kind: EntryKind,
 ) -> Result<(), SelectError> {
-    if found.len() >= MAX_ROOTS_PER_ITEM {
+    if found.len() >= MAX_FILTERED_ROOTS {
         return Err(SelectError::TooMany);
     }
     found.push(Selected { names, kind });

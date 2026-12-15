@@ -138,6 +138,27 @@ impl Backend {
         progress: &mut dyn FnMut(Totals),
         configured: impl Fn(&str) -> bool,
     ) -> Probe {
+        self.probe_with_filter(
+            candidate,
+            direct,
+            cancel,
+            progress,
+            configured,
+            Filter::for_id(&candidate.info.id),
+        )
+    }
+
+    /// Probe with an already-resolved entry filter. Tests pass `None` for a
+    /// filtered id to prove the normal path below binds nothing for it.
+    fn probe_with_filter(
+        &self,
+        candidate: &Candidate<'_>,
+        direct: bool,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+        configured: impl Fn(&str) -> bool,
+        filter: Option<Filter>,
+    ) -> Probe {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
         }
@@ -152,7 +173,7 @@ impl Backend {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
         };
-        if let Some(filter) = Filter::for_id(&candidate.info.id) {
+        if let Some(filter) = filter {
             return self.probe_filtered(
                 &candidate.info.id,
                 filter,
@@ -161,6 +182,13 @@ impl Backend {
                 cancel,
                 progress,
             );
+        }
+        // A filtered id whose filter mapping is missing must never fall
+        // through and bind its catalog root whole in this normal probe.
+        if crate::live::is_unix_filtered_item(&candidate.info.id)
+            || crate::live::allows_file_root(&candidate.info.id)
+        {
+            return Probe::unavailable("entry filter missing for this item");
         }
         let allow_file = !direct || crate::live::allows_file_root(&candidate.info.id);
         let mut report = Report::default();
@@ -193,7 +221,15 @@ impl Backend {
             }
             progress(report.totals);
         }
-        self.finish(&candidate.info.id, report, found, bindings, direct, cancel)
+        self.finish(
+            &candidate.info.id,
+            report,
+            found,
+            bindings,
+            direct,
+            cancel,
+            crate::live::unix::MAX_ROOTS_PER_ITEM,
+        )
     }
 
     fn finish(
@@ -204,6 +240,7 @@ impl Backend {
         bindings: Vec<Option<RootBinding>>,
         direct: bool,
         cancel: &CancellationToken,
+        max_roots: usize,
     ) -> Probe {
         let status = if report.problem.is_some() {
             ItemStatus::Incomplete
@@ -216,7 +253,7 @@ impl Backend {
             self.note_elevation(id, cancel);
         }
         let evidence = (direct && status == ItemStatus::Complete)
-            .then(|| ItemEvidence::new(bindings))
+            .then(|| ItemEvidence::new(bindings, max_roots))
             .flatten();
         let detail = report.problem.or_else(|| {
             (status == ItemStatus::Complete)
@@ -269,7 +306,7 @@ impl Backend {
                 Err(SelectError::TooMany) => {
                     report.note(format_args!(
                         "more than {} entries match; none are bound",
-                        crate::live::unix::MAX_ROOTS_PER_ITEM
+                        crate::live::unix::MAX_FILTERED_ROOTS
                     ));
                     continue;
                 }
@@ -309,7 +346,15 @@ impl Backend {
                 progress(report.totals);
             }
         }
-        self.finish(id, report, found, bindings, direct, cancel)
+        self.finish(
+            id,
+            report,
+            found,
+            bindings,
+            direct,
+            cancel,
+            crate::live::unix::MAX_FILTERED_ROOTS,
+        )
     }
 
     fn probe_tool(
