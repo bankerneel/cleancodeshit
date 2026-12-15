@@ -21,11 +21,14 @@
 //! existing pending reason.
 //!
 //! Matching is a pure function of an injected process list. Production
-//! enumeration is read only and needs no privilege beyond what the current
-//! user can already see; entries that cannot be read are skipped. In
-//! tests, [`current_processes`] returns the list a test installed through
-//! [`ProcessGuard`], which is empty unless a test says otherwise, so a
-//! test never decides from the real process list.
+//! enumeration is read only and fails closed, like the Bash `ps` failure:
+//! any enumeration error, a list cut at the size cap, or a list that does
+//! not include this process's own pid is a failed check, never an empty
+//! list. Entries whose own reads fail (a process that exited, or a name
+//! this user cannot read) are skipped. In tests, [`current_processes`]
+//! returns the result a test installed through [`ProcessGuard`], which is
+//! an empty list unless a test says otherwise, so a test never decides
+//! from the real process list.
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -103,9 +106,25 @@ pub(crate) fn is_editor_app(label: &str) -> bool {
     rule_for(label).is_some()
 }
 
-/// Whether any catalog label asks for this check.
+/// Whether this check covers every catalog label. An item mixing an
+/// editor label with a label this check does not cover stays on the
+/// pending reason, never on a partial check.
 pub(crate) fn has_editor_check(must_close: &[String]) -> bool {
-    must_close.iter().any(|label| is_editor_app(label))
+    !must_close.is_empty() && must_close.iter().all(|label| is_editor_app(label))
+}
+
+/// The display name of the first recognised catalog label, for naming the
+/// application in a failure reason.
+pub(crate) fn first_display(must_close: &[String]) -> Option<&'static str> {
+    must_close
+        .iter()
+        .find_map(|label| rule_for(label).map(|rule| rule.display))
+}
+
+/// Whether `pids` includes `pid`. Every platform enumeration must list
+/// this process itself; a list without it cannot be trusted as complete.
+fn contains_pid(pids: &[u32], pid: u32) -> bool {
+    pids.contains(&pid)
 }
 
 /// The display name of the first catalog app found in `processes`, in
@@ -159,21 +178,28 @@ fn normalized(platform: Platform, raw: &str) -> String {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_PROCESSES: RefCell<Vec<ProcessInfo>> =
-        const { RefCell::new(Vec::new()) };
+    static TEST_PROCESSES: RefCell<Result<Vec<ProcessInfo>, ()>> =
+        const { RefCell::new(Ok(Vec::new())) };
 }
 
-/// Installs a fake process list for one test and clears it on drop. Tests
-/// run on their own threads and every check this module makes for them
-/// happens on the thread that calls it, so the list cannot leak across
-/// tests.
+/// Installs a fake process result for one test and clears it on drop.
+/// Tests run on their own threads and every check this module makes for
+/// them happens on the thread that calls it, so the result cannot leak
+/// across tests.
 #[cfg(test)]
 pub(crate) struct ProcessGuard;
 
 #[cfg(test)]
 impl ProcessGuard {
     pub(crate) fn set(processes: Vec<ProcessInfo>) -> Self {
-        TEST_PROCESSES.with(|list| *list.borrow_mut() = processes);
+        TEST_PROCESSES.with(|list| *list.borrow_mut() = Ok(processes));
+        Self
+    }
+
+    /// Installs a failed enumeration, as when the platform process list
+    /// cannot be read, is cut at its cap, or omits this process.
+    pub(crate) fn fail() -> Self {
+        TEST_PROCESSES.with(|list| *list.borrow_mut() = Err(()));
         Self
     }
 }
@@ -181,50 +207,67 @@ impl ProcessGuard {
 #[cfg(test)]
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        TEST_PROCESSES.with(|list| list.borrow_mut().clear());
+        TEST_PROCESSES.with(|list| *list.borrow_mut() = Ok(Vec::new()));
     }
 }
 
-/// The processes a decision may look at: the installed fake list in tests,
-/// the live snapshot in production.
+/// The processes a decision may look at: the installed fake result in
+/// tests, the live snapshot in production. `Err` means the check failed
+/// and the caller must block, never proceed as if nothing was open.
 #[cfg(test)]
-pub(crate) fn current_processes() -> Vec<ProcessInfo> {
+pub(crate) fn current_processes() -> Result<Vec<ProcessInfo>, ()> {
     TEST_PROCESSES.with(|list| list.borrow().clone())
 }
 
 /// The processes a decision may look at in production.
 #[cfg(not(test))]
-pub(crate) fn current_processes() -> Vec<ProcessInfo> {
+pub(crate) fn current_processes() -> Result<Vec<ProcessInfo>, ()> {
     native_processes()
+}
+
+/// One Linux process from whatever could be read for it. There is no
+/// ownership filter: the Bash `ps -ax` sees every user's processes, and
+/// `/proc/<pid>` owner checks would also drop non-dumpable processes
+/// that show as root-owned. A missing command name still counts when
+/// the executable link answered, and a missing executable (another
+/// user's process, say) still counts when the command name answered.
+/// Only a process neither read answered for is skipped, as one that
+/// exited during the listing.
+#[cfg(any(target_os = "linux", test))]
+fn linux_candidate(comm: Option<String>, exe: Option<String>) -> Option<ProcessInfo> {
+    match (comm, exe) {
+        (None, None) => None,
+        (Some(comm), exe) => Some(ProcessInfo { comm, exe }),
+        (None, Some(exe)) => Some(ProcessInfo {
+            comm: String::new(),
+            exe: Some(exe),
+        }),
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[cfg_attr(test, allow(dead_code))]
-fn native_processes() -> Vec<ProcessInfo> {
-    use std::os::unix::fs::MetadataExt;
-
+fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
+    let entries = std::fs::read_dir("/proc").map_err(|_| ())?;
+    let own = std::process::id();
+    let mut pids = Vec::new();
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return out;
-    };
-    let uid = rustix::process::geteuid().as_raw();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|_| ())?;
         let name = entry.file_name();
         let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
             continue;
         };
-        let _ = pid;
-        // Only this user's processes are needed. The owner of
-        // `/proc/<pid>` is the process owner; a failed read means the
-        // process exited (or is hidden), so it is skipped either way.
-        if !entry.metadata().is_ok_and(|meta| meta.uid() == uid) {
-            continue;
-        }
+        pids.push(pid);
         let root = entry.path();
-        let Ok(comm) = std::fs::read_to_string(root.join("comm")) else {
-            continue;
-        };
-        let comm = comm.trim_end_matches(['\r', '\n']).to_owned();
+        // The command name can hold arbitrary bytes, so it is read as
+        // bytes and decoded lossily; the executable link is read even
+        // when the command name cannot be (see `linux_candidate`).
+        let comm = std::fs::read(root.join("comm")).ok().map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned()
+        });
         let exe = std::fs::read_link(root.join("exe")).ok().map(|path| {
             let text = path.to_string_lossy().into_owned();
             // A deleted executable reads back with this suffix; the name
@@ -235,14 +278,19 @@ fn native_processes() -> Vec<ProcessInfo> {
                 text
             }
         });
-        out.push(ProcessInfo { comm, exe });
+        if let Some(info) = linux_candidate(comm, exe) {
+            out.push(info);
+        }
     }
-    out
+    if !contains_pid(&pids, own) {
+        return Err(());
+    }
+    Ok(out)
 }
 
 #[cfg(target_os = "macos")]
 #[cfg_attr(test, allow(dead_code))]
-fn native_processes() -> Vec<ProcessInfo> {
+fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
     use std::ffi::c_void;
 
     let pid_size = std::mem::size_of::<libc::pid_t>();
@@ -250,11 +298,12 @@ fn native_processes() -> Vec<ProcessInfo> {
     // The return count is not needed to size the result: the buffer starts
     // zeroed and libproc writes whole pids from the front, so a zero last
     // slot means the list fit. A full buffer may have missed processes
-    // while it was read, so it grows and retries, within a sane bound.
+    // while it was read, so it grows and retries, within a sane bound; a
+    // list still cut at the bound is a failed check, not a partial list.
     let pids = loop {
         let buffer_len = capacity.saturating_mul(pid_size);
         let Ok(buffer_bytes) = libc::c_int::try_from(buffer_len) else {
-            return Vec::new();
+            return Err(());
         };
         let mut pids = vec![0 as libc::pid_t; capacity];
         // SAFETY: `pids` is a writable buffer of exactly `buffer_len`
@@ -262,16 +311,24 @@ fn native_processes() -> Vec<ProcessInfo> {
         let count =
             unsafe { libc::proc_listallpids(pids.as_mut_ptr() as *mut c_void, buffer_bytes) };
         if count < 0 {
-            return Vec::new();
+            return Err(());
         }
         if pids.last().is_some_and(|pid| *pid == 0) {
             break pids;
         }
         capacity = capacity.saturating_mul(2);
         if capacity > 1 << 20 {
-            break pids;
+            return Err(());
         }
     };
+    let listed: Vec<u32> = pids
+        .iter()
+        .filter(|pid| **pid > 0)
+        .filter_map(|pid| u32::try_from(*pid).ok())
+        .collect();
+    if !contains_pid(&listed, std::process::id()) {
+        return Err(());
+    }
     let mut out = Vec::with_capacity(pids.len());
     for pid in pids {
         if pid <= 0 {
@@ -285,7 +342,7 @@ fn native_processes() -> Vec<ProcessInfo> {
         }
         out.push(ProcessInfo { comm, exe });
     }
-    out
+    Ok(out)
 }
 
 #[cfg(target_os = "macos")]
@@ -346,19 +403,21 @@ fn proc_name(pid: libc::pid_t) -> Option<String> {
 
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
-fn native_processes() -> Vec<ProcessInfo> {
+fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
     let mut out = Vec::new();
+    let mut pids = Vec::new();
     // SAFETY: the flags and process id are the documented constants for a
     // snapshot of every process; no pointer input is involved.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-        return out;
+        return Err(());
     }
     // SAFETY: PROCESSENTRY32W is plain data (integers and a fixed UTF-16
     // array), so an all-zero value is valid before its size is set.
@@ -368,7 +427,16 @@ fn native_processes() -> Vec<ProcessInfo> {
     // writable PROCESSENTRY32W whose dwSize was just set, as the API
     // requires. Both calls below keep that contract while it is open.
     let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    if ok == 0 {
+        // SAFETY: `snapshot` is still the handle opened above and has not
+        // been closed yet, so closing it once here is the matching release.
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        return Err(());
+    }
     while ok != 0 {
+        pids.push(entry.th32ProcessID);
         let end = entry
             .szExeFile
             .iter()
@@ -377,7 +445,9 @@ fn native_processes() -> Vec<ProcessInfo> {
         out.push(ProcessInfo::new(String::from_utf16_lossy(
             &entry.szExeFile[..end],
         )));
-        // SAFETY: same snapshot and entry contract as the first call.
+        // SAFETY: same snapshot and entry contract as the first call. A
+        // zero return here is the documented end of the snapshot, not a
+        // failure; only the first call failing means no list was read.
         ok = unsafe { Process32NextW(snapshot, &mut entry) };
     }
     // SAFETY: `snapshot` is still the handle opened above and has not been
@@ -385,13 +455,18 @@ fn native_processes() -> Vec<ProcessInfo> {
     unsafe {
         CloseHandle(snapshot);
     }
-    out
+    // SAFETY: GetCurrentProcessId takes no arguments and cannot fail.
+    let own = unsafe { GetCurrentProcessId() };
+    if !contains_pid(&pids, own) {
+        return Err(());
+    }
+    Ok(out)
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[cfg_attr(test, allow(dead_code))]
-fn native_processes() -> Vec<ProcessInfo> {
-    Vec::new()
+fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
+    Err(())
 }
 
 #[cfg(test)]
@@ -543,6 +618,20 @@ mod tests {
             &["Windsurf", "Devin Desktop"],
             &[ProcessInfo::new("devin-desktop.exe")]
         ));
+        // The current Devin Desktop release appears as Devin.exe on
+        // Windows (Devin FAQ, MDM section), which the exact `devin` name
+        // already covers. No "Devin Desktop.exe" process name is added:
+        // no broad prefix matching beyond the verified exact names.
+        assert!(matched(
+            Platform::Windows,
+            &["Windsurf", "Devin Desktop"],
+            &[ProcessInfo::new("Devin.exe")]
+        ));
+        assert!(!matched(
+            Platform::Windows,
+            &["Windsurf", "Devin Desktop"],
+            &[ProcessInfo::new("Devin Desktop.exe")]
+        ));
         assert!(!matched(
             Platform::Windows,
             &["Code"],
@@ -577,6 +666,45 @@ mod tests {
             &["VS Code"],
             &[ProcessInfo::new("  code  ")]
         ));
+    }
+
+    #[test]
+    fn an_editor_label_mixed_with_an_unchecked_label_is_not_checked() {
+        assert!(!has_editor_check(&labels(&["VS Code", "gradle"])));
+        assert!(!has_editor_check(&labels(&["gradle", "VS Code"])));
+        assert!(!has_editor_check(&labels(&[])));
+        assert!(has_editor_check(&labels(&["Cursor"])));
+    }
+
+    #[test]
+    fn first_display_and_own_pid_presence_name_the_failure_cases() {
+        assert_eq!(
+            first_display(&labels(&["Windsurf", "Devin Desktop"])),
+            Some("Windsurf")
+        );
+        assert_eq!(first_display(&labels(&["Code"])), Some("VS Code"));
+        assert_eq!(first_display(&labels(&["gradle"])), None);
+        assert_eq!(first_display(&labels(&[])), None);
+        assert!(contains_pid(&[0, 42, 7], 42));
+        assert!(!contains_pid(&[0, 42, 7], 99));
+        assert!(!contains_pid(&[], 42));
+    }
+
+    #[test]
+    fn a_linux_process_counts_whichever_read_answered() {
+        // Another user's editor: the command name reads, the executable
+        // link does not. The Bash `ps -ax` check counts it, so this
+        // check does too, with no ownership filter.
+        let foreign = linux_candidate(Some("code".to_owned()), None)
+            .expect("a readable command name is enough");
+        assert!(matched(Platform::Linux, &["VS Code"], &[foreign]));
+        // The command name could not be read, but the executable could:
+        // the executable name still decides.
+        let by_exe = linux_candidate(None, Some("/usr/share/code/code".to_owned()))
+            .expect("a readable executable is enough");
+        assert!(matched(Platform::Linux, &["VS Code"], &[by_exe]));
+        // Neither read answered (the process exited mid-listing).
+        assert_eq!(linux_candidate(None, None), None);
     }
 
     #[test]

@@ -39,6 +39,15 @@ test("backend reasons map to the plain words the owner was promised", () => {
     mapReason("Devin Desktop is open. Close it, then scan again.").text,
     "Devin Desktop is open. Close it, then scan again.",
   );
+  assert.deepEqual(mapReason("Could not check whether VS Code is open. Close it, then scan again."), {
+    text: "Could not check whether VS Code is open. Close it, then scan again.",
+    hidden: false,
+    known: true,
+  });
+  assert.equal(
+    mapReason("Could not check whether Windsurf is open. Close it, then scan again.").known,
+    true,
+  );
 });
 
 test("nothing-found reasons hide the row, and unknown reasons never leak raw text", () => {

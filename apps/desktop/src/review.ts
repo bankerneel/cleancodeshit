@@ -110,6 +110,13 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
       known: true,
     };
   }
+  // The core could not check whether the editor is open. Only catalog app
+  // names can reach this branch, and it must come before the open branch
+  // below, whose capture would otherwise swallow the whole prefix.
+  const unchecked = /^Could not check whether ([A-Za-z0-9][A-Za-z0-9 .+\-]{0,39}) is open\. Close it, then scan again\.$/.exec(text);
+  if (unchecked) {
+    return { text: `Could not check whether ${unchecked[1]} is open. Close it, then scan again.`, hidden: false, known: true };
+  }
   // The core names the editor application itself ("VS Code is open...").
   // Only catalog app names can reach this branch, and the character set
   // and length bound keep anything else on the generic fallback below.

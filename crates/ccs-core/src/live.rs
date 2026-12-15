@@ -383,14 +383,22 @@ pub(crate) fn skip_reason(
 
 /// Why an editor item is blocked right now, or `None` when its application
 /// is closed (or the item names no editor application). Reads the process
-/// list afresh on every call and only when a label is recognised, so a
-/// scan, a blocker plan and the moment before a deletion can each ask.
+/// list afresh on every call and only when every label is recognised, so
+/// a scan, a blocker plan and the moment before a deletion can each ask.
+/// A failed process check blocks with its own reason, like the Bash
+/// cleaner's failed `ps`: never read as closed.
 pub(crate) fn open_reason(platform: Platform, must_close: &[String]) -> Option<String> {
     if !running::has_editor_check(must_close) {
         return None;
     }
-    running::matched_display(platform, must_close, &running::current_processes())
-        .map(|app| format!("{app} is open. Close it, then scan again."))
+    let app = running::first_display(must_close)?;
+    match running::current_processes() {
+        Ok(processes) => running::matched_display(platform, must_close, &processes)
+            .map(|app| format!("{app} is open. Close it, then scan again.")),
+        Err(()) => Some(format!(
+            "Could not check whether {app} is open. Close it, then scan again."
+        )),
+    }
 }
 
 /// Only catalog rules that explicitly authorize a regular-file root allow a
@@ -1078,6 +1086,15 @@ mod tests {
                 Some("active application check pending".to_owned()),
                 "{platform}: gradle check pending"
             );
+            // A recognised label mixed with an unchecked one keeps the
+            // pending reason: the check covers an item only when it
+            // covers every label.
+            let mixed = vec!["VS Code".to_owned(), "gradle".to_owned()];
+            assert_eq!(
+                skip_reason(platform, "vscode", ActionId::RemoveEntries, &mixed),
+                Some("active application check pending".to_owned()),
+                "{platform}: mixed labels stay pending"
+            );
             for id in [
                 "yarn",
                 "pip",
@@ -1190,6 +1207,42 @@ mod tests {
         );
         // An unrelated must-close label is not this check.
         assert_eq!(open_reason(Platform::Windows, &["gradle".to_owned()]), None);
+    }
+
+    #[test]
+    fn a_failed_process_check_blocks_instead_of_reading_as_closed() {
+        let _running = running::ProcessGuard::fail();
+        assert_eq!(
+            open_reason(Platform::Linux, &["VS Code".to_owned()]),
+            Some("Could not check whether VS Code is open. Close it, then scan again.".to_owned())
+        );
+        assert_eq!(
+            skip_reason(
+                Platform::Windows,
+                "vscode",
+                ActionId::RemoveEntries,
+                &["Code".to_owned()]
+            ),
+            Some("Could not check whether VS Code is open. Close it, then scan again.".to_owned())
+        );
+        assert_eq!(
+            open_reason(
+                Platform::Macos,
+                &["Windsurf".to_owned(), "Devin Desktop".to_owned()]
+            ),
+            Some("Could not check whether Windsurf is open. Close it, then scan again.".to_owned())
+        );
+        // Items outside this check are untouched by the failure.
+        assert_eq!(open_reason(Platform::Linux, &["gradle".to_owned()]), None);
+        assert_eq!(
+            skip_reason(
+                Platform::Linux,
+                "vscode",
+                ActionId::RemoveEntries,
+                &["VS Code".to_owned(), "gradle".to_owned()]
+            ),
+            Some("active application check pending".to_owned())
+        );
     }
 
     #[test]

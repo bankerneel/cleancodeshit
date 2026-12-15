@@ -1577,6 +1577,7 @@ mod tests {
 
     struct EditorCase {
         id: &'static str,
+        app: &'static str,
         roots: Vec<String>,
         decoy: String,
         process: &'static str,
@@ -1589,6 +1590,7 @@ mod tests {
         if platform == Platform::Macos {
             cases.push(EditorCase {
                 id: "cursor",
+                app: "Cursor",
                 roots: [
                     "Library/Application Support/Cursor/logs",
                     "Library/Application Support/Cursor/CachedData",
@@ -1616,6 +1618,7 @@ mod tests {
         };
         cases.push(EditorCase {
             id: "vscode",
+            app: "VS Code",
             roots: ["logs", "CachedData", "Cache", "CachedExtensionVSIXs"]
                 .iter()
                 .map(|name| format!("{code_prefix}/{name}"))
@@ -1626,6 +1629,7 @@ mod tests {
         });
         cases.push(EditorCase {
             id: "windsurf",
+            app: "Windsurf",
             roots: vec![
                 format!("{windsurf_prefix}/logs"),
                 format!("{windsurf_prefix}/crashpad"),
@@ -1734,6 +1738,78 @@ mod tests {
             assert_eq!(outcome, CleanOutcome::Cleaned, "{}: {detail}", case.id);
             for root in &case.roots {
                 f.assert_gone(root);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
+    }
+
+    #[test]
+    fn failed_process_check_at_scan_is_unavailable_and_binds_nothing() {
+        use crate::live::running::ProcessGuard;
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let reason = format!(
+                "Could not check whether {} is open. Close it, then scan again.",
+                case.app
+            );
+            let snapshot = {
+                let _running = ProcessGuard::fail();
+                f.scan(&[case.id])
+            };
+            let item = snapshot
+                .items()
+                .iter()
+                .find(|item| item.info.id == case.id)
+                .unwrap();
+            assert_eq!(item.status, ItemStatus::Unavailable, "{}", case.id);
+            assert_eq!(item.detail.as_deref(), Some(reason.as_str()), "{}", case.id);
+            assert_eq!(
+                snapshot.live_blockers(),
+                [(case.id.to_owned(), Some(reason))],
+                "{}",
+                case.id
+            );
+            for root in &case.roots {
+                f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
+    }
+
+    #[test]
+    fn failed_process_check_before_clean_skips_and_deletes_nothing() {
+        use crate::live::running::ProcessGuard;
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let snapshot = {
+                let _running = ProcessGuard::set(Vec::new());
+                f.scan(&[case.id])
+            };
+            let (result, events) = {
+                let _running = ProcessGuard::fail();
+                f.clean(&snapshot, Selection::Ids(vec![case.id.to_owned()]))
+            };
+            assert_eq!(result.items.len(), 1, "{}", case.id);
+            let (outcome, freed, detail) = item_event(&events, case.id);
+            assert_eq!(outcome, CleanOutcome::Skipped, "{}: {detail}", case.id);
+            assert_eq!(freed, None, "{}", case.id);
+            assert_eq!(
+                detail,
+                format!(
+                    "Could not check whether {} is open. Close it, then scan again.",
+                    case.app
+                ),
+                "{}",
+                case.id
+            );
+            for root in &case.roots {
+                f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
             }
             f.assert_intact(&case.decoy, b"keep-me");
             f.assert_sentinel();
