@@ -22,6 +22,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
         platform: Platform::Linux,
         workers: 2,
         tool_env: ToolEnv::for_test(home.clone()),
+        child_sizes: false,
         hermetic: true,
         elevation: std::sync::Mutex::default(),
     };
@@ -204,4 +205,58 @@ fn cancellation_during_fake_home_scan_emits_one_terminal_event() {
             Event::Cancelled { .. }
         ]
     ));
+}
+
+#[test]
+fn child_sizes_rank_real_folders_and_never_follow_a_symlink() {
+    let (space, home, backend) = fixture();
+    let backend = backend.with_child_sizes(true);
+    let cache = home.join(".bun/install/cache");
+    fs::create_dir_all(cache.join("big")).unwrap();
+    fs::create_dir_all(cache.join("mid/nested")).unwrap();
+    for index in 0..3 {
+        fs::write(cache.join(format!("big/blob-{index}")), [1; 65_536]).unwrap();
+    }
+    for index in 0..2 {
+        fs::write(cache.join(format!("mid/nested/blob-{index}")), [1; 20_480]).unwrap();
+    }
+    fs::write(cache.join("loose.bin"), [1; 12_288]).unwrap();
+    let outside = space.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("huge"), vec![1; 1 << 20]).unwrap();
+    symlink(&outside, cache.join("link-dir")).unwrap();
+    symlink(outside.join("huge"), cache.join("link-file")).unwrap();
+
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Linux);
+    let item = candidates
+        .iter()
+        .find(|item| item.info.id == "bun")
+        .unwrap();
+    let direct = item.direct_deletion(Platform::Linux);
+    let result = backend.probe_with(
+        item,
+        direct,
+        &CancellationToken::default(),
+        &mut |_| {},
+        |_| false,
+    );
+    assert_eq!(result.status, ItemStatus::Complete);
+    assert_eq!(
+        result.totals.logical_bytes,
+        3 * 65_536 + 2 * 20_480 + 12_288,
+        "symlink targets are not measured"
+    );
+    let children = result
+        .children
+        .expect("a complete scan reports its folders");
+    let names: Vec<_> = children.top.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["big", "mid", "loose.bin"]);
+    assert_eq!(children.top[1].totals.entries, 1 + 1 + 2);
+    let named: u64 = children.top.iter().map(|c| c.totals.logical_bytes).sum();
+    assert_eq!(
+        named + children.other.logical_bytes,
+        result.totals.logical_bytes
+    );
+    assert_eq!(fs::read(outside.join("huge")).unwrap().len(), 1 << 20);
 }
