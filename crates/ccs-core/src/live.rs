@@ -110,6 +110,7 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
     "gradle",
     "nodegyp",
     "opencode_logs",
+    "pip",
     "playwright",
     "puppeteer",
     "torch_hub",
@@ -127,6 +128,7 @@ const WHOLE_ROOT_MACOS: &[&str] = &[
     "gradle",
     "nodegyp",
     "opencode_logs",
+    "pip",
     "playwright",
     "puppeteer",
     "torch_hub",
@@ -1024,7 +1026,6 @@ mod tests {
             );
             for id in [
                 "yarn",
-                "pip",
                 "hf_hub",
                 "claude_debug",
                 "claude_history",
@@ -1059,14 +1060,24 @@ mod tests {
         assert!(skip_reason(Platform::Linux, "cocoapods", ActionId::RemoveEntries, none).is_some());
         // The Bash cleaner removes the whole Gradle `caches` folder on Linux and
         // macOS. The Windows entry names a must-close process and is not listed.
+        // For pip it removes `http`, `http-v2`, `wheels` and `selfcheck`, the
+        // four folders the Unix scan binds as separate roots. Windows pip is a
+        // different catalog entry and is not listed.
         for platform in [Platform::Linux, Platform::Macos] {
-            assert_eq!(
-                skip_reason(platform, "gradle", ActionId::RemoveEntries, none),
-                None,
-                "{platform}: gradle"
+            for id in ["gradle", "pip"] {
+                assert_eq!(
+                    skip_reason(platform, id, ActionId::RemoveEntries, none),
+                    None,
+                    "{platform}: {id}"
+                );
+            }
+        }
+        for id in ["gradle", "pip"] {
+            assert!(
+                skip_reason(Platform::Windows, id, ActionId::RemoveEntries, none).is_some(),
+                "windows: {id}"
             );
         }
-        assert!(skip_reason(Platform::Windows, "gradle", ActionId::RemoveEntries, none).is_some());
         // `npx` is whole-root on Windows only. On Linux and macOS it stays
         // blocked with the static reason, whatever a scan might resolve.
         assert_eq!(

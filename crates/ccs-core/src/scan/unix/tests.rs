@@ -74,14 +74,15 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
     assert!(codex.evidence.is_none());
     assert_eq!(codex.totals.entries, 0);
     assert_eq!(probe("cargo", |_| false).status, ItemStatus::Missing);
+    // pip binds only the four Bash folders that exist (here `wheels`), never
+    // the file at the cache root, so it is sealed for direct deletion.
     let pip = probe("pip", |_| false);
     assert_eq!(pip.status, ItemStatus::Complete);
-    assert!(pip.evidence.is_none());
+    assert!(pip.evidence.is_some());
     assert_eq!(pip.totals.logical_bytes, 5);
-    assert_eq!(
-        probe("pip", |name| name == "XDG_CACHE_HOME").status,
-        ItemStatus::Unavailable
-    );
+    let overridden = probe("pip", |name| name == "XDG_CACHE_HOME");
+    assert_eq!(overridden.status, ItemStatus::Unavailable);
+    assert!(overridden.evidence.is_none());
     assert_eq!(
         probe("codex_history", |_| false).status,
         ItemStatus::Unavailable
