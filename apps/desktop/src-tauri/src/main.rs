@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
 mod clean;
+mod manual_list;
 mod scan;
 
 #[derive(Serialize)]
@@ -285,6 +286,7 @@ fn main() -> ExitCode {
         .manage(scan::ScanRuns::default())
         .manage(clean::SealedScans::default())
         .manage(clean::CleanRuns::default())
+        .manage(manual_list::SealedManualLists::default())
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {
                 window.state::<scan::ScanRuns>().cancel_active();
@@ -300,6 +302,7 @@ fn main() -> ExitCode {
             clean::clean_plan,
             clean::clean,
             clean::cancel_clean,
+            manual_list::manual_elevated_list,
             mark_linux_gate_phase,
             finish_linux_gate,
             open_creator_website

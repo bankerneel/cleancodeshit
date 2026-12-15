@@ -595,6 +595,9 @@ body[data-theme="light"] .hatch-line { fill: #b9bdc6; }
 .done-paths { margin: 2px 0 8px 2px; font-size: 12px; color: var(--muted); }
 .done-paths summary { cursor: pointer; color: var(--text); font-size: 13px; }
 .done-paths ul { margin: 6px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
+.done-copy { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 8px; }
+.done-copy-btn { flex: none; }
+.done-copy-status { font-size: 13px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
 .done-all-good { font-size: 14px; color: var(--muted); }
 .done-full { display: flex; flex-direction: column; }
 .done-actions {
