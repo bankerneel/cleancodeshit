@@ -1519,9 +1519,16 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
     // runs `npm-prefix.js` through node at `cmd.exe` runtime to relocate
     // the CLI under a computed prefix; that branch is never executed or
     // modelled here, because the shim is never executed at all. Only the
-    // template-default script path is derived, and it is pin-checked
-    // like every other script, so a relocated install whose default
-    // script is missing is refused rather than guessed at.
+    // template-default script path is derived (pinned to the one stock
+    // remainder in `TEMPLATES` below), and it is pin-checked like every
+    // other script, so a relocated install whose default script is
+    // missing is refused rather than guessed at. Where the user has
+    // updated npm globally (for example `npm i -g npm@11` into
+    // `%APPDATA%\npm`) the terminal runs that npm while the cleaner runs
+    // the bundled `npm-cli.js` beside the verified `node.exe`; the
+    // bundled folder is admin-owned, which is less exposed than a
+    // per-user folder, both read the same config files, and the cache
+    // path is pinned in argv, so the folder cleaned is the same.
     const NPM_SHIPPED: &[&str] = &[
         ":: Created by npm, please don't edit manually.",
         "@ECHO OFF",
@@ -1581,13 +1588,23 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
     // defining it.
     // The third element is whether this template's script argument is a
     // quoted argument (the generated forms) or the bare value inside a
-    // `SET "..."` assignment (the shipped npm form).
-    const TEMPLATES: &[(&[&str], &str, bool)] = &[
-        (NPM_CURRENT, "%dp0%\\", true),
-        (NPM_CURRENT_NODE_PATH, "%dp0%\\", true),
-        (NPM_SHIPPED, "%~dp0\\", false),
-        (PNPM_PLAIN, "%~dp0\\", true),
-        (PNPM_NODE_PATH, "%~dp0\\", true),
+    // `SET "..."` assignment (the shipped npm form). The fourth element,
+    // where present, pins the captured remainder to one exact stock
+    // path: the shipped npm form's default script is always
+    // `node_modules\npm\bin\npm-cli.js`, so any other remainder there
+    // (a quoted assignment, a `%dp0%` prefix, expansion characters, a
+    // `..` run, or any other path) is refused whole.
+    const TEMPLATES: &[(&[&str], &str, bool, Option<&str>)] = &[
+        (NPM_CURRENT, "%dp0%\\", true, None),
+        (NPM_CURRENT_NODE_PATH, "%dp0%\\", true, None),
+        (
+            NPM_SHIPPED,
+            "%~dp0\\",
+            false,
+            Some(r"node_modules\npm\bin\npm-cli.js"),
+        ),
+        (PNPM_PLAIN, "%~dp0\\", true, None),
+        (PNPM_NODE_PATH, "%~dp0\\", true, None),
     ];
 
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1647,7 +1664,7 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
             && !value.contains(['"', '&', '|', '<', '>', '^', '!'])
     };
 
-    for (template, script_prefix, script_quoted) in TEMPLATES {
+    for (template, script_prefix, script_quoted, exact_rest) in TEMPLATES {
         if template.len() != lines.len() {
             continue;
         }
@@ -1702,7 +1719,10 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
                 node_path = Some(value);
             }
         }
-        if matched && let Some(rest) = script_rest_value {
+        if matched
+            && let Some(rest) = script_rest_value
+            && exact_rest.is_none_or(|exact| rest == exact)
+        {
             // Every stock template tests for the sibling `node.exe` first
             // and falls back to `node` on `PATH`, and every launch branch
             // names the same target script.

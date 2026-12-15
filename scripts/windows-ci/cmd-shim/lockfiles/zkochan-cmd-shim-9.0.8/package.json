@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@zkochan/cmd-shim": "^9.0.8"
+  }
+}

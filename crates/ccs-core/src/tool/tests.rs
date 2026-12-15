@@ -3546,6 +3546,66 @@ fn the_shipped_npm_template_is_matched_exactly() {
     }
 }
 
+#[test]
+fn the_shipped_npm_template_script_line_is_pinned() {
+    // The shipped form's default script line is pinned to the one stock
+    // remainder. Every deviation on that line alone is refused whole,
+    // even when the rest of the template is stock.
+    assert!(parse_cmd_shim(NPM_SHIPPED_TEXT).is_ok());
+    let cli_line = r#"SET "NPM_CLI_JS=%~dp0\node_modules\npm\bin\npm-cli.js""#;
+    for (what, variant) in [
+        (
+            "a quoted assignment value",
+            NPM_SHIPPED_TEXT.replace(
+                cli_line,
+                r#"SET "NPM_CLI_JS="%~dp0\node_modules\npm\bin\npm-cli.js""#,
+            ),
+        ),
+        (
+            "a %dp0% prefix",
+            NPM_SHIPPED_TEXT.replace(
+                r#"NPM_CLI_JS=%~dp0\node_modules\npm\bin\npm-cli.js"#,
+                r#"NPM_CLI_JS=%dp0%\node_modules\npm\bin\npm-cli.js"#,
+            ),
+        ),
+        (
+            "a percent in the remainder",
+            NPM_SHIPPED_TEXT.replace(
+                r#"%~dp0\node_modules\npm\bin\npm-cli.js""#,
+                r#"%~dp0\node_modules\npm\bin\npm-cl%i.js""#,
+            ),
+        ),
+        (
+            "an exclamation in the remainder",
+            NPM_SHIPPED_TEXT.replace(
+                r#"%~dp0\node_modules\npm\bin\npm-cli.js""#,
+                r#"%~dp0\node_modules\npm\bin\npm-cl!i.js""#,
+            ),
+        ),
+        (
+            "a parent-run remainder",
+            NPM_SHIPPED_TEXT.replace(
+                r#"%~dp0\node_modules\npm\bin\npm-cli.js""#,
+                r#"%~dp0\..\node_modules\npm\bin\npm-cli.js""#,
+            ),
+        ),
+        (
+            "a non-stock remainder",
+            NPM_SHIPPED_TEXT.replace(
+                r#"%~dp0\node_modules\npm\bin\npm-cli.js""#,
+                r#"%~dp0\other\tool.js""#,
+            ),
+        ),
+    ] {
+        assert_ne!(variant, NPM_SHIPPED_TEXT, "{what} did not change the text");
+        assert_eq!(
+            parse_cmd_shim(&variant),
+            Err("unrecognised command shim"),
+            "{what} was accepted"
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn npm_shipped_template_cleans_with_a_fake_node() {

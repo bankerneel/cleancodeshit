@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "cmd-shim": "^9.0.2"
+  }
+}
