@@ -6,8 +6,10 @@
 // rebuilds the slices and refreshes the recycled list rows.
 import { VirtualList } from "./virtual-list.ts";
 import type { RowView } from "./virtual-list.ts";
-import { DARK_GREYS, LIGHT_GREYS, buildSegments, captionFor } from "./space-map.ts";
-import type { ReviewGroup, SliceSegment } from "./space-map.ts";
+import {
+  DARK_GREYS, LIGHT_GREYS, buildSegments, captionFor, childOwner, shortenMiddle,
+} from "./space-map.ts";
+import type { ReviewGroup, ReviewGroupItem, SliceSegment } from "./space-map.ts";
 import { formatDecimalSize } from "./totals.ts";
 import type { ReviewTotals } from "./totals.ts";
 
@@ -128,6 +130,18 @@ export function binSelection(
   };
 }
 
+/**
+ * Words for a screen reader about the folders inside a cache. The child
+ * arcs are not tab stops, so the cache slice says what they show. Long
+ * names are shortened in the middle here; the caption shows them whole.
+ */
+export function childrenDescription(item: ReviewGroupItem, limit = 3): string {
+  const children = (item.children ?? []).filter(child => child.bytes > 0).slice(0, limit);
+  if (!children.length) return "";
+  const parts = children.map(child => `${shortenMiddle(child.name)}, ${formatDecimalSize(child.bytes)}`);
+  return ` Largest folders: ${parts.join("; ")}.`;
+}
+
 function focusNode(node: Element | undefined): void {
   const focusable = node as { focus?: (options?: { preventScroll?: boolean }) => void } | undefined;
   focusable?.focus?.({ preventScroll: true });
@@ -226,9 +240,25 @@ export class ReviewScreen {
       path.setAttribute("d", segment.d);
       path.setAttribute("fill", segment.fill);
       const draining = segment.itemId !== null && (state.drainingIds?.has(segment.itemId) ?? false);
+      const kindClass = segment.kind === "child" ? "slice-path slice-child" : "slice-path";
       path.setAttribute("class", draining
-        ? `slice-path draining${state.reducedMotion ? " fading" : ""}`
-        : "slice-path");
+        ? `${kindClass} draining${state.reducedMotion ? " fading" : ""}`
+        : kindClass);
+      if (segment.kind === "child") {
+        // A folder arc is part of its cache: hover names it, a click acts on
+        // the whole cache. It is not a tab stop and screen readers skip it;
+        // the cache slice describes its largest folders instead.
+        path.setAttribute("aria-hidden", "true");
+        path.setAttribute("data-slice-key", segment.key);
+        path.setAttribute("data-category-id", segment.categoryId);
+        path.setAttribute("data-child-of", segment.itemId ?? "");
+        path.addEventListener("click", () => this.activate(segment));
+        path.addEventListener("mouseenter", () => this.hover(segment.key));
+        path.addEventListener("mouseleave", () => this.hover(null));
+        this.pathRefs.set(segment.key, path);
+        paths.push(path);
+        continue;
+      }
       path.setAttribute("tabindex", "0");
       path.setAttribute("role", "button");
       path.setAttribute("data-slice-key", segment.key);
@@ -268,12 +298,13 @@ export class ReviewScreen {
     }
     const item = this.findItem(segment.itemId ?? "");
     if (!item) return segment.itemId ?? "";
+    const folders = childrenDescription(item);
     if (!item.cleanable) {
-      return `${item.label}, ${formatDecimalSize(item.bytes)}, not cleanable yet. ${item.reasonText ?? ""}`;
+      return `${item.label}, ${formatDecimalSize(item.bytes)}, not cleanable yet. ${item.reasonText ?? ""}${folders}`;
     }
     return state.selectedIds.has(item.id)
-      ? `${item.label}, ${formatDecimalSize(item.bytes)}, in the flush bin. Click to take it out.`
-      : `${item.label}, ${formatDecimalSize(item.bytes)}, not selected. Click to put it in the flush bin.`;
+      ? `${item.label}, ${formatDecimalSize(item.bytes)}, in the flush bin. Click to take it out.${folders}`
+      : `${item.label}, ${formatDecimalSize(item.bytes)}, not selected. Click to put it in the flush bin.${folders}`;
   }
 
   private activate(segment: SliceSegment): void {
@@ -294,8 +325,10 @@ export class ReviewScreen {
 
   setHover(key: string | null): void {
     this.hoverKey = key;
+    // A folder arc lights its cache's list row: the row is what a click acts on.
+    const rowKeyFor = childOwner(key)?.itemId ?? key;
     for (const [pathKey, path] of this.pathRefs) path.classList.toggle("hl", pathKey === key);
-    for (const [rowKey, node] of this.rowNodes) node.classList.toggle("hl", rowKey === key);
+    for (const [rowKey, node] of this.rowNodes) node.classList.toggle("hl", rowKey === rowKeyFor);
     if (this.state) this.renderCaption({ ...this.state, hoverKey: key });
   }
 
@@ -306,6 +339,21 @@ export class ReviewScreen {
     this.els.capName.textContent = caption.name;
     this.els.capSize.textContent = caption.size;
     this.els.capDetail.textContent = caption.detail;
+    this.fitCaption();
+  }
+
+  // A long folder name can wrap the name line. The caption then gives its
+  // detail line to the name, so its height and the chart's size stay put.
+  private fitCaption(): void {
+    const caption = this.els.capName.parentElement?.parentElement;
+    if (!caption) return;
+    caption.classList.remove("is-long");
+    const rects = (el: Element) => (el as Element & { getClientRects?: () => DOMRectList })
+      .getClientRects?.() ?? [];
+    const tops = new Set([...rects(this.els.capName), ...rects(this.els.capSize)]
+      .filter(rect => rect.width > 0)
+      .map(rect => Math.round(rect.top)));
+    if (tops.size > 1) caption.classList.add("is-long");
   }
 
   private renderTexts(state: ReviewRenderState): void {
@@ -467,7 +515,7 @@ export class ReviewScreen {
       if (currentKey && this.rowNodes.get(currentKey) === node) this.rowNodes.delete(currentKey);
       currentKey = key;
       if (key) this.rowNodes.set(key, node);
-      node.classList.toggle("hl", this.hoverKey === key);
+      node.classList.toggle("hl", (childOwner(this.hoverKey)?.itemId ?? this.hoverKey) === key);
     };
     header.addEventListener("click", () => {
       if (current?.kind === "category") this.callbacks.onZoom(current.group.categoryId);

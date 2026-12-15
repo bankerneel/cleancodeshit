@@ -66,6 +66,7 @@ impl Engine for Fake {
                 totals: item.totals,
                 status: item.status,
                 detail: item.detail.clone(),
+                children: None,
             });
         }
         Ok(Box::new(FakeScan {

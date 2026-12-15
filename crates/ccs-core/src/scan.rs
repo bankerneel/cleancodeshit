@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use crate::live;
 use crate::run::{
-    CancellationToken, Event, EventSink, ItemInfo, ItemStatus, Operation, RunError, ScanRequest,
-    ScanSnapshot, ScannedItem, Totals, complete_run,
+    CancellationToken, ChildSizes, Event, EventSink, ItemInfo, ItemStatus, Operation, RunError,
+    ScanOptions, ScanRequest, ScanSnapshot, ScannedItem, Totals, complete_run,
 };
 use crate::{ActionId, Catalog, Platform, Target, WindowsStatus};
 
@@ -69,6 +69,8 @@ struct Probe {
     totals: Totals,
     status: ItemStatus,
     detail: Option<String>,
+    /// The largest direct children of the roots, when the scan tallies them.
+    children: Option<ChildSizes>,
     /// Identities of the resolved roots, kept only for direct-deletion items
     /// whose scan was complete.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -84,6 +86,7 @@ impl Probe {
             totals: Totals::default(),
             status: ItemStatus::Unavailable,
             detail: Some(reason.into()),
+            children: None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             evidence: None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -94,15 +97,17 @@ impl Probe {
 
 pub(crate) fn scan(
     request: ScanRequest,
+    options: ScanOptions,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
-    let result = scan_items(&request, events, cancel);
+    let result = scan_items(&request, options, events, cancel);
     complete_run(request.run_id, Operation::Scan, events, result)
 }
 
 fn scan_items(
     request: &ScanRequest,
+    options: ScanOptions,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
@@ -110,6 +115,7 @@ fn scan_items(
     {
         scan_with(request, events, cancel, || {
             windows::Backend::open(request.workers)
+                .map(|backend| backend.with_child_sizes(options.child_sizes))
         })
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -117,10 +123,12 @@ fn scan_items(
         scan_unix(request, events, cancel, || {
             let platform = current_platform()?;
             unix::Backend::open(platform, request.workers)
+                .map(|backend| backend.with_child_sizes(options.child_sizes))
         })
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
+        let _ = options;
         cancel.check()?;
         let catalog = load_catalog()?;
         let (_, candidates) = select(request, &catalog)?;
@@ -270,6 +278,7 @@ fn collect(
             totals: probe.totals,
             status: probe.status,
             detail: probe.detail.clone(),
+            children: probe.children.take(),
         });
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(found) = probe.evidence.take() {

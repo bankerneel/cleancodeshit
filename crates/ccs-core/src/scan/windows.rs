@@ -18,6 +18,8 @@ pub(crate) struct Backend {
     home: WindowsHome,
     workers: usize,
     tool_env: ToolEnv,
+    /// Whether walks also tally the largest direct children of each root.
+    child_sizes: bool,
     /// Fixtures ignore ambient tool overrides so results do not depend on the
     /// machine running them. Production builds have no such switch.
     #[cfg(test)]
@@ -35,9 +37,30 @@ impl Backend {
             home,
             workers,
             tool_env,
+            child_sizes: false,
             #[cfg(test)]
             hermetic: false,
         })
+    }
+
+    /// Tally the largest direct children of each root during the walks.
+    pub(crate) fn with_child_sizes(mut self, on: bool) -> Self {
+        self.child_sizes = on;
+        self
+    }
+
+    /// Walk one verified directory, tallying its direct children when asked.
+    fn walk(
+        &self,
+        dir: Directory,
+        cancel: &CancellationToken,
+        progress: impl FnMut(Totals),
+    ) -> walker::Report {
+        if self.child_sizes {
+            walker::walk_tallied(dir, self.workers, cancel, progress)
+        } else {
+            walker::walk(dir, self.workers, cancel, progress)
+        }
     }
 
     #[cfg(test)]
@@ -48,6 +71,7 @@ impl Backend {
             home,
             workers,
             tool_env,
+            child_sizes: false,
             hermetic: true,
         })
     }
@@ -62,6 +86,7 @@ impl Backend {
             home: WindowsHome::open_fixture(path)?,
             workers,
             tool_env,
+            child_sizes: false,
             hermetic: true,
         })
     }
@@ -140,11 +165,12 @@ impl Backend {
                     bindings.push(binding);
                     match target {
                         Target::Directory(dir) => {
-                            let walked = walker::walk(dir, self.workers, cancel, |current| {
+                            let walked = self.walk(dir, cancel, |current| {
                                 progress(walker::sum(report.totals, current));
                             });
                             report.add(walked.totals);
                             report.skip(walked.skipped);
+                            report.children.merge(walked.children);
                             if let Some(problem) = walked.problem {
                                 report.note(problem);
                             }
@@ -174,10 +200,12 @@ impl Backend {
                 .then(|| skipped_note(report.skipped))
                 .flatten()
         });
+        let children = report.children.finish(report.totals);
         Probe {
             totals: report.totals,
             status,
             detail,
+            children,
             evidence,
             tool_evidence: None,
         }
@@ -207,6 +235,7 @@ impl Backend {
                     totals: Totals::default(),
                     status: ItemStatus::Missing,
                     detail: Some("cache folder not found".to_owned()),
+                    children: None,
                     evidence: None,
                     tool_evidence: None,
                 };
@@ -230,14 +259,16 @@ impl Backend {
             }
             None => None,
         };
-        let walked = walker::walk(dir, self.workers, cancel, &mut *progress);
+        let walked = self.walk(dir, cancel, &mut *progress);
         progress(walked.totals);
+        let children = walked.children.finish(walked.totals);
         if walked.problem.is_some() || walked.skipped > 0 {
             let detail = walked.problem.or_else(|| skipped_note(walked.skipped));
             return Probe {
                 totals: walked.totals,
                 status: ItemStatus::Incomplete,
                 detail,
+                children,
                 evidence: None,
                 tool_evidence: None,
             };
@@ -260,6 +291,7 @@ impl Backend {
             totals: walked.totals,
             status: ItemStatus::Complete,
             detail,
+            children,
             evidence: None,
             tool_evidence: Some(ToolBinding {
                 spec,
@@ -456,6 +488,10 @@ impl WalkEntries for Entries<'_> {
         }
     }
 
+    fn name(entry: &Self::Entry) -> Option<&std::ffi::OsStr> {
+        Some(&entry.name)
+    }
+
     fn open_dir(&self, entry: &Self::Entry) -> Result<Self::Directory, Self::Error> {
         self.open_verified_dir(entry)
     }
@@ -532,4 +568,108 @@ pub(crate) fn scan_in_fixture_with_env(
             .map_err(|error| RunError::Refused(error.to_string()))
     });
     crate::run::complete_run(request.run_id, crate::run::Operation::Scan, events, result)
+}
+
+#[cfg(test)]
+mod child_size_tests {
+    use super::*;
+    use crate::run::{Event, ScanRequest};
+
+    /// Removes the junction before the temporary home goes away.
+    struct Junction(PathBuf);
+
+    impl Drop for Junction {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    fn junction(link: &Path, target: &Path) -> Junction {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.as_os_str())
+            .arg(target.as_os_str())
+            .output()
+            .expect("spawn cmd mklink /J");
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Junction(link.to_path_buf())
+    }
+
+    #[test]
+    fn child_sizes_rank_real_folders_and_never_follow_a_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        // Native separators: `mklink` reads a `/` in a path as a switch.
+        let cache = home.join(".bun").join("install").join("cache");
+        std::fs::create_dir_all(cache.join("big")).unwrap();
+        std::fs::create_dir_all(cache.join("mid").join("nested")).unwrap();
+        for index in 0..3 {
+            std::fs::write(cache.join(format!("big/blob-{index}")), [1; 65_536]).unwrap();
+        }
+        for index in 0..2 {
+            std::fs::write(cache.join(format!("mid/nested/blob-{index}")), [1; 20_480]).unwrap();
+        }
+        std::fs::write(cache.join("loose.bin"), [1; 12_288]).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("huge"), vec![1; 1 << 20]).unwrap();
+        let _link = junction(&cache.join("link"), &outside);
+
+        let catalog = crate::Catalog::builtin().unwrap();
+        let candidates = super::super::candidates(&catalog, crate::Platform::Windows);
+        let item = candidates
+            .iter()
+            .find(|item| item.info.id == "bun")
+            .unwrap();
+        let backend = Backend::fixture(&home, 4).unwrap().with_child_sizes(true);
+        let result = backend.probe(item, true, &CancellationToken::default(), &mut |_| {});
+        assert_eq!(result.status, ItemStatus::Complete);
+        assert_eq!(
+            result.totals.logical_bytes,
+            3 * 65_536 + 2 * 20_480 + 12_288,
+            "the junction target is not measured"
+        );
+        let children = result
+            .children
+            .expect("a complete scan reports its folders");
+        let names: Vec<_> = children.top.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["big", "mid", "loose.bin"]);
+        assert_eq!(children.top[0].totals.logical_bytes, 3 * 65_536);
+        assert_eq!(children.top[1].totals.entries, 1 + 1 + 2);
+        let named: u64 = children.top.iter().map(|c| c.totals.logical_bytes).sum();
+        assert_eq!(
+            named + children.other.logical_bytes,
+            result.totals.logical_bytes
+        );
+        assert_eq!(children.other.logical_bytes, 0);
+
+        let plain = Backend::fixture(&home, 4).unwrap();
+        let result = plain.probe(item, true, &CancellationToken::default(), &mut |_| {});
+        assert_eq!(
+            result.children, None,
+            "a scan that did not ask tallies nothing"
+        );
+
+        let mut done = Vec::new();
+        scan_in_fixture(
+            &home,
+            ScanRequest {
+                run_id: "children".to_owned(),
+                item_ids: vec!["bun".to_owned()],
+                workers: None,
+            },
+            &mut |event| {
+                if let Event::ItemDone { children, .. } = event {
+                    done.push(children);
+                }
+            },
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert_eq!(done, [None], "default scans emit no child names");
+    }
 }
