@@ -239,13 +239,15 @@ fn build_manual_list<S: Scanned>(
     }
     let mut guard = lists.0.lock().map_err(|_| ManualListError::WorkerFailed)?;
     let (held, remaining_secs) = inspect_active_list(&mut guard, scans, clean_run_id, now)?;
-    let profile = profile.to_string_lossy();
+    // A profile path that is not valid Unicode cannot be shown or pasted as
+    // it is, so no list is offered rather than a lossy one.
+    let profile = profile.to_str().ok_or(ManualListError::WorkerFailed)?;
     Ok(ManualElevatedList {
         clean_run_id: clean_run_id.to_owned(),
         paths: held
             .paths
             .iter()
-            .filter_map(|path| join_profile_path(&profile, path))
+            .filter_map(|path| join_profile_path(profile, path))
             .collect(),
         remaining_secs,
     })
