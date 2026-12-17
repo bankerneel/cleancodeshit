@@ -48,6 +48,16 @@ test("backend reasons map to the plain words the owner was promised", () => {
     mapReason("Could not check whether Windsurf is open. Close it, then scan again.").known,
     true,
   );
+  assert.deepEqual(mapReason("Ollama is open. Close it, then scan again."), {
+    text: "Ollama is open. Close it, then scan again.",
+    hidden: false,
+    known: true,
+  });
+  assert.deepEqual(mapReason("Could not check whether Ollama is open. Close it, then scan again."), {
+    text: "Could not check whether Ollama is open. Close it, then scan again.",
+    hidden: false,
+    known: true,
+  });
 });
 
 test("nothing-found reasons hide the row, and unknown reasons never leak raw text", () => {

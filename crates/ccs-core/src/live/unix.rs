@@ -1640,6 +1640,24 @@ mod tests {
             process: "windsurf",
             reason: "Windsurf is open. Close it, then scan again.",
         });
+        // Ollama is gated by the same check, and the Bash `clean_ollama`
+        // removes these three model store leaves whole. The decoy sits in
+        // the model store itself, next to the leaves.
+        cases.push(EditorCase {
+            id: "ollama",
+            app: "Ollama",
+            roots: [
+                ".ollama/models/blobs",
+                ".ollama/models/manifests",
+                ".ollama/models/manifests-v2",
+            ]
+            .iter()
+            .map(|root| (*root).to_owned())
+            .collect(),
+            decoy: ".ollama/models/keep.txt".to_owned(),
+            process: "ollama",
+            reason: "Ollama is open. Close it, then scan again.",
+        });
         cases
     }
 

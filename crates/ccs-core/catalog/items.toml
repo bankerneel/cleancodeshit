@@ -896,6 +896,7 @@ risk = "caution"
 label = "Ollama models"
 action_id = "remove_entries"
 platforms = ["linux", "macos"]
+must_close = ["Ollama"]
 roots = [
   { root = "home", path = ".ollama/models/blobs", overrides = ["OLLAMA_MODELS"] },
   { root = "home", path = ".ollama/models/manifests", overrides = ["OLLAMA_MODELS"] },
