@@ -145,6 +145,11 @@ impl Backend {
         if candidate.info.id == "npx" {
             return Probe::unavailable(crate::live::NPX_UNSUPPORTED_REASON);
         }
+        // An editor item whose application is running is unavailable at
+        // scan time, with the plain reason, and binds nothing.
+        if let Some(reason) = crate::live::open_reason(self.platform, candidate.must_close) {
+            return Probe::unavailable(reason);
+        }
         let paths = match paths(candidate, self.platform, configured) {
             Ok(paths) => paths,
             Err(reason) => return Probe::unavailable(reason),
