@@ -108,6 +108,9 @@ const WHOLE_ROOT_WINDOWS: &[&str] = &[
 pub(crate) const NPX_UNSUPPORTED_REASON: &str = "npx cleanup is not supported yet";
 
 /// Linux direct-deletion items whose catalog root is removed whole-root.
+/// `ollama` binds the model store's `blobs`, `manifests` and
+/// `manifests-v2` leaves, each removed whole, as the Bash `clean_ollama`
+/// removes the same leaves; the running check below gates it.
 const WHOLE_ROOT_LINUX: &[&str] = &[
     "bun",
     "cargo",
@@ -116,6 +119,7 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
     "electron",
     "gradle",
     "nodegyp",
+    "ollama",
     "opencode_logs",
     "pip",
     "playwright",
@@ -127,6 +131,7 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
 ];
 
 /// macOS direct-deletion items whose catalog root is removed whole-root.
+/// `ollama` is gated and bound as on Linux.
 const WHOLE_ROOT_MACOS: &[&str] = &[
     "bun",
     "cargo",
@@ -137,6 +142,7 @@ const WHOLE_ROOT_MACOS: &[&str] = &[
     "electron",
     "gradle",
     "nodegyp",
+    "ollama",
     "opencode_logs",
     "pip",
     "playwright",
@@ -1109,7 +1115,6 @@ mod tests {
                 "claude_history",
                 "precommit",
                 "lm_studio",
-                "ollama",
             ] {
                 assert!(
                     skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
@@ -1132,6 +1137,19 @@ mod tests {
                 none
             )
             .is_some()
+        );
+        // `ollama` is whole-root on Linux and macOS only, where the Bash
+        // cleaner removes the same three model store leaves. The Windows
+        // item keeps its entry filter and its unchecked `ollama` label.
+        assert!(skip_reason(Platform::Windows, "ollama", ActionId::RemoveEntries, none).is_some());
+        assert_eq!(
+            skip_reason(
+                Platform::Windows,
+                "ollama",
+                ActionId::RemoveEntries,
+                &["ollama".to_owned()]
+            ),
+            Some("active application check pending".to_owned())
         );
         assert!(skip_reason(Platform::Linux, "xcode", ActionId::RemoveEntries, none).is_some());
         assert!(skip_reason(Platform::Linux, "cocoapods", ActionId::RemoveEntries, none).is_some());
@@ -1298,6 +1316,39 @@ mod tests {
             ),
             Some("active application check pending".to_owned())
         );
+    }
+
+    #[test]
+    fn ollama_blocks_while_open_and_when_the_check_fails() {
+        let close = ["Ollama".to_owned()];
+        for platform in [Platform::Linux, Platform::Macos] {
+            {
+                let _running =
+                    running::ProcessGuard::set(vec![running::ProcessInfo::new("ollama")]);
+                assert_eq!(
+                    skip_reason(platform, "ollama", ActionId::RemoveEntries, &close),
+                    Some("Ollama is open. Close it, then scan again.".to_owned()),
+                    "{platform}"
+                );
+            }
+            {
+                let _running = running::ProcessGuard::fail();
+                assert_eq!(
+                    skip_reason(platform, "ollama", ActionId::RemoveEntries, &close),
+                    Some(
+                        "Could not check whether Ollama is open. Close it, then scan again."
+                            .to_owned()
+                    ),
+                    "{platform}"
+                );
+            }
+            let _running = running::ProcessGuard::set(vec![running::ProcessInfo::new("code")]);
+            assert_eq!(
+                skip_reason(platform, "ollama", ActionId::RemoveEntries, &close),
+                None,
+                "{platform}: an editor is not Ollama"
+            );
+        }
     }
 
     #[test]

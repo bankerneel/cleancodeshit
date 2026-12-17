@@ -36,6 +36,18 @@
 //! is `Gradle`; the Windows item's lowercase `gradle` label stays outside
 //! this check.
 //!
+//! Ollama has no Bash check: the Bash `clean_ollama` removes the model
+//! store without asking whether Ollama runs. The 2.0 core is stricter and
+//! blocks the `ollama` item on macOS and Linux while any process named
+//! `ollama` is visible, compared the same way (last path part, trimmed,
+//! lowercased, exact). That one name covers every process Ollama's own
+//! documentation names: the server the Linux service starts
+//! (`ExecStart=/usr/bin/ollama serve`, https://docs.ollama.com/linux), a
+//! manual `ollama serve`, the CLI inside the macOS app
+//! (`Ollama.app/Contents/Resources/ollama`, https://docs.ollama.com/macos),
+//! and the `Ollama` application itself. The catalog label is `Ollama`;
+//! the Windows item's lowercase `ollama` label stays outside this check.
+//!
 //! This module applies the same names to a process list read without any
 //! external command: `/proc/<pid>/comm` plus the `exe` link on Linux,
 //! libproc (`proc_listallpids` plus `proc_pidpath`, with `proc_name` as a
@@ -43,8 +55,8 @@
 //! catalog `must_close` labels name the applications (`VS Code`, `Cursor`,
 //! `Windsurf`, `Devin Desktop`); the Windows VS Code item names its
 //! executable, `Code`, for the same application. No other `must_close`
-//! label is recognised here apart from `Gradle` above, so items outside
-//! this check keep their existing pending reason.
+//! label is recognised here apart from `Gradle` and `Ollama` above, so
+//! items outside this check keep their existing pending reason.
 //!
 //! Matching is a pure function of an injected process list. Production
 //! enumeration is read only and fails closed, like the Bash `ps` failure:
@@ -207,11 +219,25 @@ const GRADLE_MAIN_CLASSES: &[&str] = &[
     "GradleWorkerMain",
 ];
 
+/// Ollama, which the Bash cleaner does not check (see the module notes).
+/// Exact `ollama` only: no prefix, so `ollama-webui` or `ollamac` never
+/// block.
+const OLLAMA: Rule = Rule {
+    display: "Ollama",
+    matcher: Matcher::Names {
+        exact: &["ollama"],
+        prefixes: &[],
+    },
+};
+
 fn rule_for(label: &str) -> Option<&'static Rule> {
     match label {
         // The macOS and Linux catalog item only. The Windows item names
         // `gradle` and keeps its pending reason until Windows is reviewed.
         "Gradle" => Some(&GRADLE),
+        // The macOS and Linux catalog item only. The Windows item names
+        // `ollama` and keeps its pending reason until Windows is reviewed.
+        "Ollama" => Some(&OLLAMA),
         // The Windows catalog names the VS Code executable itself.
         "VS Code" | "Code" => Some(&VS_CODE),
         "Cursor" => Some(&CURSOR),
@@ -1231,6 +1257,52 @@ mod tests {
     }
 
     #[test]
+    fn ollama_documented_names_match_on_unix() {
+        for platform in [Platform::Linux, Platform::Macos] {
+            for name in [
+                "ollama",
+                "Ollama",
+                "OLLAMA",
+                "/usr/bin/ollama",
+                "/usr/local/bin/ollama",
+                "/Applications/Ollama.app/Contents/Resources/ollama",
+                "/Applications/Ollama.app/Contents/MacOS/Ollama",
+            ] {
+                assert!(
+                    matched(platform, &["Ollama"], &[ProcessInfo::new(name)]),
+                    "{platform}: {name}"
+                );
+            }
+            assert!(matched(
+                platform,
+                &["Ollama"],
+                &[ProcessInfo::with_exe("", "/usr/bin/ollama")]
+            ));
+            for name in [
+                "ollama-webui",
+                "ollamac",
+                "llama-server",
+                "ollama serve",
+                "code",
+            ] {
+                assert!(
+                    !matched(platform, &["Ollama"], &[ProcessInfo::new(name)]),
+                    "{platform}: {name} must not match"
+                );
+            }
+            // Editors do not stand in for Ollama, nor Ollama for editors.
+            assert!(!matched(
+                platform,
+                &["VS Code"],
+                &[ProcessInfo::new("ollama")]
+            ));
+        }
+        assert!(is_editor_app("Ollama"));
+        assert!(has_editor_check(&labels(&["Ollama"])));
+        assert_eq!(first_display(&labels(&["Ollama"])), Some("Ollama"));
+    }
+
+    #[test]
     fn the_first_catalog_app_in_the_list_names_the_reason() {
         let processes = [ProcessInfo::new("devin")];
         assert_eq!(
@@ -1315,6 +1387,8 @@ mod tests {
 
     #[test]
     fn unrecognised_labels_keep_the_pending_check() {
+        // The Windows catalog's lowercase `ollama` label is not the
+        // macOS and Linux `Ollama` label, so it stays pending.
         for label in ["gradle", "ollama"] {
             assert!(!is_editor_app(label), "{label}");
             assert!(!has_editor_check(&labels(&[label])), "{label}");
