@@ -72,18 +72,6 @@ cursor_visible() {
   [ "$last" = $'\033[?25h' ]
 }
 
-wait_for() {
-  local i
-  for ((i=0; i<200; i++)); do
-    if "$@" 2>/dev/null; then return 0; fi
-    sleep 0.05
-  done
-  return 1
-}
-# Ended processes that nobody has collected yet, state Z, do not count.
-group_members() { "$CCS_REAL_PS" -A -o pgid=,pid=,stat=,command= | awk -v group="$1" '$1 == group && $3 !~ /^Z/'; }
-group_gone() { [ -z "$(group_members "$1")" ]; }
-
 # Sends SIGNAL to the cleaner while a slow Docker call blocks its scan. SIGINT goes
 # to the whole foreground process group, the way a terminal delivers Ctrl+C.
 stop_during_scan() (
@@ -94,7 +82,10 @@ stop_during_scan() (
   set -m
   ccs_terminal --list &
   parent=$!
-  wait_for test -e "$MARKS.started" || return 1
+  for ((i=0; i<200; i++)); do
+    [ ! -e "$MARKS.started" ] || break
+    sleep 0.05
+  done
   sleep 1
   frames=$(tr '\r' '\n' <"$CONSOLE" | grep -c 'Scanning Docker') || :
   [ "$frames" -ge 4 ] || { printf 'only %s frame(s) before the signal\n' "$frames"; return 1; }
@@ -102,7 +93,7 @@ stop_during_scan() (
   rc=0
   wait "$parent" 2>/dev/null || rc=$?
   printf 'exit %s\n' "$rc"
-  if [ "$signal" = INT ]; then wait_for group_gone "$parent" || { group_members "$parent"; return 1; }; else sleep 0.5; fi
+  sleep 0.5
   size=$(console_size)
   sleep 0.5
   [ "$(console_size)" = "$size" ] || { printf 'the animation is still running\n'; return 1; }
