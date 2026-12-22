@@ -8,7 +8,7 @@ try {
   for (const [width, height, mobile, dpr] of [[320, 640, true, 2], [390, 844, true, 2], [700, 900, true, 1], [820, 1100, true, 1], [1024, 768, false, 1], [1440, 900, false, 1]]) {
     await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
     await send('Page.navigate', { url: origin + '/' });
-    await sleep(2500);
+    await sleep(1800);
     const { result, exceptionDetails } = await send('Runtime.evaluate', { awaitPromise: true, returnByValue: true, expression: `(async () => {
       const el = document.getElementById('desktop'); const before = el.offsetHeight;
       for (const img of el.querySelectorAll('img')) { img.scrollIntoView({ behavior: 'instant' }); await img.decode(); }
