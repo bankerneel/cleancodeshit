@@ -5,9 +5,17 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $expected = (Get-Content (Join-Path $Stage 'account.txt')).Trim()
 $userHome = [Environment]::GetFolderPath('UserProfile')
-if ($env:USERNAME -ne $expected -or (Split-Path $userHome -Leaf) -ne $expected) { throw "refusing: $userHome is not the disposable account $expected" }
+$who = [Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\')[-1]
+if ($who -ne $expected -or (Split-Path $userHome -Leaf) -ne $expected) { throw "refusing: $userHome is not the disposable account $expected" }
 $local = [Environment]::GetFolderPath('LocalApplicationData')
 $roaming = [Environment]::GetFolderPath('ApplicationData')
+# The environment came from the runner account. Point it at this one.
+$env:USERNAME = $who
+$env:USERPROFILE = $userHome
+$env:LOCALAPPDATA = $local
+$env:APPDATA = $roaming
+$env:TEMP = $env:TMP = Join-Path $local 'Temp'
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
 "profile: $userHome"
 Add-Type @'
 using System; using System.Runtime.InteropServices; using System.Text;
