@@ -2,7 +2,7 @@
 // functions. The centre dial is an HTML overlay; these segments are the
 // rings around it. Angles are degrees, starting at the top, sweeping
 // clockwise, exactly as the approved mockup draws them.
-import { formatDecimalSize } from "./totals.ts";
+import { formatByteSize } from "./totals.ts";
 
 export interface ReviewGroupItem {
   id: string;
@@ -160,8 +160,8 @@ export function captionFor(
     if (!group) return idle;
     return {
       name: group.name,
-      size: formatDecimalSize(group.found),
-      detail: `${formatDecimalSize(group.canBeFreed)} can be cleaned. Click to zoom in.`,
+      size: formatByteSize(group.found),
+      detail: `${formatByteSize(group.canBeFreed)} can be cleaned. Click to zoom in.`,
     };
   }
   for (const group of groups) {
@@ -173,7 +173,7 @@ export function captionFor(
         ? "In the flush bin. Click to take it out."
         : "Click to put it in the flush bin.")
         + (item.caution ? " Downloads again when needed." : "");
-    return { name: item.label, size: formatDecimalSize(item.bytes), detail };
+    return { name: item.label, size: formatByteSize(item.bytes), detail };
   }
   return idle;
 }

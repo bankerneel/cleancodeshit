@@ -8,7 +8,7 @@ import type { CleanOutcome } from "./events.ts";
 import { buildConfirm } from "./clean-flow.ts";
 import type { CleanCandidate } from "./clean-flow.ts";
 import { cleanReasonText, cleanStatusText } from "./review.ts";
-import { formatDecimalSize } from "./totals.ts";
+import { formatByteSize } from "./totals.ts";
 
 export interface DoneRowInput {
   id: string;
@@ -117,7 +117,7 @@ export function buildDoneSummary(input: DoneInput): DoneSummary {
       id: row.id,
       label: row.label,
       statusText,
-      sizeText: formatDecimalSize(sizeBytes),
+      sizeText: formatByteSize(sizeBytes),
     });
     if (kind) {
       const held = Math.max(0, row.heldBytes ?? 0);
@@ -134,9 +134,9 @@ export function buildDoneSummary(input: DoneInput): DoneSummary {
         }),
         sizeText: kind === "admin"
           ? (held > 0 && row.heldExact === false
-            ? `at least ${formatDecimalSize(held)}`
-            : formatDecimalSize(held))
-          : formatDecimalSize(Math.max(0, row.scannedBytes)),
+            ? `at least ${formatByteSize(held)}`
+            : formatByteSize(held))
+          : formatByteSize(Math.max(0, row.scannedBytes)),
         paths: row.paths ?? [],
         pathsOmitted: Math.max(0, row.pathsOmitted ?? 0),
       });
@@ -151,7 +151,7 @@ export function buildDoneSummary(input: DoneInput): DoneSummary {
     : input.cancelled
       ? "Freed before stopping"
       : input.freedExact === false ? "Freed at least" : "Freed";
-  const figureText = formatDecimalSize(figureBytes);
+  const figureText = formatByteSize(figureBytes);
   const headline = `${lead} ${figureText}`;
   const cleanedLine = input.dryRun
     ? `Preview only. Nothing was removed. ${cleanedCount} of ${rows.length} items would be cleaned.`
@@ -204,7 +204,7 @@ export function readyRowsFor(candidates: readonly CleanCandidate[]): ReadyPlan {
     rows: plan.rows.map(row => ({
       id: row.id,
       label: row.label,
-      sizeText: formatDecimalSize(row.bytes),
+      sizeText: formatByteSize(row.bytes),
       risk: row.risk,
       note: row.note ?? null,
     })),
@@ -216,7 +216,7 @@ export function readyRowsFor(candidates: readonly CleanCandidate[]): ReadyPlan {
 // The ready step button words. Preview appears only when the preview
 // flag is set, which in live mode it never is.
 export function readyFlushLabel(preview: boolean, totalBytes: number): string {
-  return preview ? `Preview ${formatDecimalSize(totalBytes)}` : `Flush ${formatDecimalSize(totalBytes)}`;
+  return preview ? `Preview ${formatByteSize(totalBytes)}` : `Flush ${formatByteSize(totalBytes)}`;
 }
 
 /* ---------- failure screen words ---------- */

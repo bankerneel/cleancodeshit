@@ -8,7 +8,7 @@ import { VirtualList } from "./virtual-list.ts";
 import type { RowView } from "./virtual-list.ts";
 import { DARK_GREYS, LIGHT_GREYS, buildSegments, captionFor } from "./space-map.ts";
 import type { ReviewGroup, ReviewGroupItem, SliceSegment } from "./space-map.ts";
-import { formatDecimalSize } from "./totals.ts";
+import { formatByteSize } from "./totals.ts";
 import type { ReviewTotals } from "./totals.ts";
 
 export interface ReviewElements {
@@ -272,17 +272,17 @@ export class ReviewScreen {
     if (segment.kind === "category") {
       const group = state.groups.find(entry => entry.categoryId === segment.categoryId);
       return group
-        ? `${group.name}, ${formatDecimalSize(group.found)}. Click to zoom in.`
+        ? `${group.name}, ${formatByteSize(group.found)}. Click to zoom in.`
         : segment.categoryId;
     }
     const item = this.findItem(segment.itemId ?? "");
     if (!item) return segment.itemId ?? "";
     if (!item.cleanable) {
-      return `${item.label}, ${formatDecimalSize(item.bytes)}, not cleanable yet. ${item.reasonText ?? ""}`;
+      return `${item.label}, ${formatByteSize(item.bytes)}, not cleanable yet. ${item.reasonText ?? ""}`;
     }
     return state.selectedIds.has(item.id)
-      ? `${item.label}, ${formatDecimalSize(item.bytes)}, in the flush bin. Click to take it out.`
-      : `${item.label}, ${formatDecimalSize(item.bytes)}, not selected. Click to put it in the flush bin.`;
+      ? `${item.label}, ${formatByteSize(item.bytes)}, in the flush bin. Click to take it out.`
+      : `${item.label}, ${formatByteSize(item.bytes)}, not selected. Click to put it in the flush bin.`;
   }
 
   private activate(segment: SliceSegment): void {
@@ -329,21 +329,21 @@ export class ReviewScreen {
     const shownRisky = focused
       ? state.totals.byCategory.find(part => part.category === focused.categoryId)?.risky ?? 0
       : state.totals.risky;
-    this.els.sideSize.textContent = formatDecimalSize(shownFound);
+    this.els.sideSize.textContent = formatByteSize(shownFound);
     const parts: string[] = [];
-    if (shownCleanable > 0) parts.push(`${formatDecimalSize(shownCleanable)} can be cleaned`);
+    if (shownCleanable > 0) parts.push(`${formatByteSize(shownCleanable)} can be cleaned`);
     if (shownFound - shownCleanable > 0) {
-      parts.push(`${formatDecimalSize(shownFound - shownCleanable)} not yet`);
+      parts.push(`${formatByteSize(shownFound - shownCleanable)} not yet`);
     }
     let sub = parts.join(", ");
     if (shownRisky > 0) {
-      sub += `${sub ? ". " : ""}${formatDecimalSize(shownRisky)} of it is risky, so pick those yourself.`;
+      sub += `${sub ? ". " : ""}${formatByteSize(shownRisky)} of it is risky, so pick those yourself.`;
     }
     this.els.sideSub.textContent = state.sideSubOverride ?? (sub || "Nothing was found");
     this.els.dialSafe.disabled = state.dialDisabled === true;
     this.els.dialAll.disabled = state.dialDisabled === true;
-    this.els.dialSafeSize.textContent = formatDecimalSize(state.totals.safePreset);
-    this.els.dialAllSize.textContent = formatDecimalSize(state.totals.allPreset);
+    this.els.dialSafeSize.textContent = formatByteSize(state.totals.safePreset);
+    this.els.dialAllSize.textContent = formatByteSize(state.totals.allPreset);
     this.els.dialSafe.setAttribute("aria-pressed", String(state.safeOn));
     this.els.dialAll.setAttribute("aria-pressed", String(state.allOn));
     this.els.dialSafe.classList.toggle("on", state.safeOn);
@@ -367,7 +367,7 @@ export class ReviewScreen {
     const bin = binSelection(state.groups, state.selectedIds);
     this.els.bowlCount.textContent = String(bin.count);
     this.els.bowl.classList.toggle("filled", bin.count > 0);
-    this.els.binTotal.textContent = formatDecimalSize(bin.bytes);
+    this.els.binTotal.textContent = formatByteSize(bin.bytes);
     this.els.binHint.textContent = state.liveNote
       || (bin.count
         ? "Drag more in, or click a chip to take it out"
@@ -381,7 +381,7 @@ export class ReviewScreen {
       name.textContent = chip.label;
       const size = document.createElement("span");
       size.className = "num chip-size";
-      size.textContent = formatDecimalSize(chip.bytes);
+      size.textContent = formatByteSize(chip.bytes);
       const cross = document.createElement("span");
       cross.setAttribute("aria-hidden", "true");
       cross.textContent = "×";
@@ -426,7 +426,7 @@ export class ReviewScreen {
     else fitChips();
     this.els.flushBtn.disabled = state.flushDisabled;
     this.els.flushBtn.textContent = bin.count
-      ? `Flush ${formatDecimalSize(bin.bytes)}`
+      ? `Flush ${formatByteSize(bin.bytes)}`
       : "The bin is empty";
   }
 
@@ -518,7 +518,7 @@ export class ReviewScreen {
           const greys = state?.dark ? DARK_GREYS : LIGHT_GREYS;
           dot.style.background = greys[row.group.index % greys.length];
           catName.textContent = row.group.name;
-          catSize.textContent = formatDecimalSize(row.group.found);
+          catSize.textContent = formatByteSize(row.group.found);
           node.removeAttribute("draggable");
           return;
         }
@@ -545,7 +545,7 @@ export class ReviewScreen {
         blockedName.hidden = item.cleanable && !statusText;
         status.hidden = !statusText;
         if (statusText) status.textContent = statusText;
-        size.textContent = formatDecimalSize(item.bytes);
+        size.textContent = formatByteSize(item.bytes);
         size.classList.toggle("is-muted", !item.cleanable && !statusText);
         node.setAttribute("draggable", String(item.cleanable && interactive));
         (node as HTMLElement).draggable = item.cleanable && interactive;
