@@ -14,6 +14,11 @@ setup_progress() {
   unset NO_COLOR
 }
 
+teardown() {
+  local dir="$HOME/.npm/_cacache/private"
+  [ ! -d "$dir" ] || chmod u+rwx "$dir"
+}
+
 # Wraps a tool or shim so calls whose arguments match PATTERN block for SECONDS.
 # Each slow call records how much the cleaner had printed before and after it.
 slow_tool() {
@@ -146,7 +151,8 @@ stop_during_scan() (
 
 @test "the animation waits for the admin prompts and moves during the admin removal" {
   setup_progress
-  export CCS_SUDO_CASE=success
+  # The removal uses the real rm, so the platform must match the host.
+  export CCS_SUDO_CASE=success CCS_FAKE_UNAME="$CCS_REAL_UNAME"
   fixture "$HOME/.npm/_cacache/private/package"
   chmod 555 "$HOME/.npm/_cacache/private"
   [ ! -w "$HOME/.npm/_cacache/private" ] || skip "fixture filesystem does not enforce Unix permissions"
