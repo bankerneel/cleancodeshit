@@ -58,8 +58,8 @@ foreach ($variant in $variants) {
     $manifest = (Get-Content -Raw (Join-Path $PSScriptRoot 'AppxManifest.xml.in')).Replace('@NAME@', $variant.Name).Replace('@LOWER@', $variant.Name.ToLowerInvariant()).Replace('@PROPERTIES@', $variant.Properties).Replace('@CAPABILITIES@', $variant.Capabilities)
     [IO.File]::WriteAllText((Join-Path $root 'AppxManifest.xml'), $manifest)
     $msix = Join-Path $stage "$($variant.Name).msix"
-    & $sdk.FullName pack /o /d $root /p $msix | Select-Object -Last 2
-    if ($LASTEXITCODE -ne 0) { throw "makeappx failed for $($variant.Name)" }
+    & $sdk.FullName pack /o /d $root /p $msix 2>&1 | Tee-Object -Variable packLog | Out-Null
+    if ($LASTEXITCODE -ne 0) { $packLog | Out-String; throw "makeappx failed for $($variant.Name)" }
     & $signtool sign /q /fd SHA256 /sha1 $cert.Thumbprint $msix
     if ($LASTEXITCODE -ne 0) { throw "signtool failed for $($variant.Name)" }
 }

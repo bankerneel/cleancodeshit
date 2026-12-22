@@ -6,39 +6,12 @@ on:
     paths: ['scripts/windows-ci/store-probe/**', '.github/workflows/store-probe.yml']
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: store-probe
   cancel-in-progress: true
 jobs:
-  build:
-    runs-on: windows-2025
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: store-probe
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24'
-      - name: Build the desktop app and the CLI
-        shell: bash
-        run: |
-          set -eu
-          rustup toolchain install 1.100.0 --profile minimal --no-self-update
-          rustup override set 1.100.0
-          (cd apps/desktop && npm ci && npm run tauri -- build --ci --no-bundle -- --locked)
-          cargo build --release --locked -p cleancodeshit
-          mkdir out && cp target/release/cleancodeshit.exe target/release/cleancodeshit-desktop.exe out/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: store-probe-binaries
-          path: out/
-          retention-days: 7
   probe:
-    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +26,9 @@ jobs:
         with:
           name: store-probe-binaries
           path: probe-bin
+          # Built from this branch by the first run of this workflow.
+          run-id: 50931953606
+          github-token: ${{ github.token }}
       - name: Package, install and test on this disposable runner
         shell: pwsh
         run: ./scripts/windows-ci/store-probe/run.ps1 -Binaries probe-bin -Icons apps/desktop/src-tauri/icons
