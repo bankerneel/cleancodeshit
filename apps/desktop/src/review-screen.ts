@@ -7,7 +7,7 @@
 import { VirtualList } from "./virtual-list.ts";
 import type { RowView } from "./virtual-list.ts";
 import { DARK_GREYS, LIGHT_GREYS, buildSegments, captionFor } from "./space-map.ts";
-import type { ReviewGroup, SliceSegment } from "./space-map.ts";
+import type { ReviewGroup, ReviewGroupItem, SliceSegment } from "./space-map.ts";
 import { formatDecimalSize } from "./totals.ts";
 import type { ReviewTotals } from "./totals.ts";
 
@@ -140,6 +140,9 @@ export class ReviewScreen {
   private readonly pathRefs = new Map<string, Element>();
   private readonly rowNodes = new Map<string, HTMLElement>();
   private rowSignature = "";
+  // Items by id for the groups on screen, rebuilt when the groups change.
+  private readonly itemIndex = new Map<string, ReviewGroupItem>();
+  private indexedGroups: readonly ReviewGroup[] | undefined;
   private readonly els: ReviewElements;
   private readonly callbacks: ReviewCallbacks;
 
@@ -193,12 +196,18 @@ export class ReviewScreen {
     this.els.spaceMap.style.height = `${size}px`;
   }
 
-  private findItem(id: string) {
-    for (const group of this.state?.groups ?? []) {
-      const item = group.items.find(entry => entry.id === id);
-      if (item) return item;
+  // Every slice looks its item up while the chart is drawn, so a walk
+  // over the groups would cost the square of the item count.
+  private findItem(id: string): ReviewGroupItem | undefined {
+    const groups = this.state?.groups;
+    if (groups !== this.indexedGroups) {
+      this.indexedGroups = groups;
+      this.itemIndex.clear();
+      for (const group of groups ?? []) {
+        for (const item of group.items) this.itemIndex.set(item.id, item);
+      }
     }
-    return undefined;
+    return this.itemIndex.get(id);
   }
 
   render(state: ReviewRenderState): void {
