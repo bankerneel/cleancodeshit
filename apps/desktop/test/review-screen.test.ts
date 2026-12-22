@@ -682,3 +682,48 @@ test("25 cleanable rows toggle by mouse and keyboard across the recycled list", 
   assert.equal(h.selected.size, 25);
   assert.equal(h.elements.bowlCount.textContent, "25");
 });
+
+test("drawing a huge space map reads each item a bounded number of times", () => {
+  // Counted reads, not a clock, so the check is the same on every machine.
+  // A walk over the rows for each slice would read ids millions of times.
+  const total = 2000;
+  let reads = 0;
+  const items = Array.from({ length: total }, (_, index) => ({
+    get id() { reads++; return `cache-${index}`; },
+    label: `Cache ${index}`,
+    bytes: (total - index) * MB,
+    cleanable: true, caution: false, danger: false, reasonText: null,
+  }));
+  const found = items.reduce((sum, item) => sum + item.bytes, 0);
+  const h = makeScreen([{ categoryId: "build", name: "Build caches", index: 0, items, found, canBeFreed: found }]);
+  reads = 0;
+  h.render();
+  assert.equal(h.elements.svg.children.length, total + 1, "one slice per item and one for the category");
+  assert(reads < total * 60, `${reads} id reads for ${total} items`);
+});
+
+test("slices act on the newest groups, not on the ones drawn before", () => {
+  const h = makeScreen();
+  h.render();
+  assert.equal(h.sliceByItem("npm").getAttribute("data-cleanable"), "true");
+
+  // The same item turns into one that cannot be cleaned, and another leaves.
+  const next = makeGroups().map(group => ({
+    ...group,
+    items: group.items.filter(item => item.id !== "pnpm").map(item => item.id === "npm"
+      ? { ...item, cleanable: false, reasonText: "npm is not installed" } : item),
+  }));
+  h.render({ groups: next });
+  const slice = h.sliceByItem("npm");
+  assert.equal(slice.getAttribute("data-cleanable"), "false");
+  assert(slice.getAttribute("aria-label")!.includes("npm is not installed"));
+  const before = new Set(h.selected);
+  slice.click();
+  flushFrames();
+  assert.deepEqual(h.selected, before, "an item that is no longer cleanable cannot be picked");
+  // A drop of an item that is gone is ignored too.
+  h.elements.binEl.dispatchEvent({
+    type: "drop", preventDefault() {}, dataTransfer: { getData: () => "pnpm" },
+  } as any);
+  assert.deepEqual(h.selected, before, "an item that left the scan cannot be dropped in the bin");
+});

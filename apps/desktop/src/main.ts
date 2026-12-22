@@ -362,7 +362,9 @@ export class Desktop {
     if (!open && restoreFocus) byId("more-open").focus({ preventScroll: true });
   }
 
-  private setPhase(phase: Phase): void {
+  // Pass render as false only when the caller draws the new phase itself
+  // before it returns, so a huge chart is not built twice in a row.
+  private setPhase(phase: Phase, render = true): void {
     const previous = this.phase;
     this.phase = phase;
     byId("preview-view").dataset.phase = phase;
@@ -370,7 +372,7 @@ export class Desktop {
     if (phase !== previous && phase === "result") byId("done-cleaned-line").focus({ preventScroll: true });
     if (phase !== previous && phase === "ready") byId("ready-title").focus({ preventScroll: true });
     if (phase !== previous && phase === "error") byId("error-title").focus({ preventScroll: true });
-    this.renderScreen();
+    if (render) this.renderScreen();
   }
 
   private startRun(operation: "scan" | "clean"): Run {
@@ -601,6 +603,7 @@ export class Desktop {
   private readonly receive = (events: RunEvent[]): void => {
     if (!this.run) return;
     let lastCleanProgress: Extract<RunEvent, { type: "clean_progress" }> | undefined;
+    const drained: string[] = [];
     for (const event of events) {
       if (event.run_id !== this.run.id || this.run.terminal) continue;
       switch (event.type) {
@@ -656,7 +659,7 @@ export class Desktop {
             item.outcome = event.outcome;
             if (event.outcome === "cleaned") {
               if (this.catalog && !this.previewMode) this.diskFree = this.cleanBaseFree + this.freed;
-              this.scheduleDrain([item.info.id]);
+              drained.push(item.info.id);
             }
             if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatDecimalSize(measured(item.totals))}`), "mute");
             else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, event.freed_estimated ? `freed about ${formatDecimalSize(event.freed_bytes)} (estimate)` : `freed ${formatDecimalSize(event.freed_bytes)}`), "ok");
@@ -681,6 +684,8 @@ export class Desktop {
       }
     }
     this.endBatch();
+    // One drain per batch: each drain regroups and redraws every row when it ends.
+    this.scheduleDrain(drained);
     if (this.phase === "scan") {
       this.renderDisk();
       const announcement = scanProgressAnnouncement(this.scanned, this.items.size, this.scanAnnouncedDecile);
@@ -840,7 +845,8 @@ export class Desktop {
       if (measuredItems === 0) {
         this.setPhase("empty");
       } else {
-        this.setPhase("review");
+        // Both branches end in updateSelection, which draws the screen.
+        this.setPhase("review", false);
         if (this.catalog) this.preset("safe");
         else this.updateSelection();
       }

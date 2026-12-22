@@ -199,10 +199,11 @@ function checkLayoutAndBrand(): void {
   const side = document.querySelector(".review-side")?.getBoundingClientRect();
   assert(main && side && main.width > 0 && side.width > 0, "The two panes have no visible area.");
   assert(main.right <= side.left + 0.5, "The left pane overlaps the right pane.");
-  const controls = ["button", "input"]
-    .flatMap(selector => [...document.querySelectorAll(selector)])
-    .filter(element => !element.closest("[hidden]"));
-  assert(controls.length > 8, "The layout check found too few controls.");
+  // Before the first scan only these controls are on screen.
+  for (const id of ["log-open", "more-open", "safe", "all", "scan-action"]) {
+    const box = byId(id).getBoundingClientRect();
+    assert(box.width > 0 && box.height > 0, `The ${id} control is not visible before the first scan.`);
+  }
 }
 
 async function waitFor(predicate: () => boolean, message: string, timeoutMs = 20000): Promise<void> {
@@ -273,7 +274,8 @@ function checkPostScanUi(desktop: Desktop): number {
 }
 
 async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promise<void> {
-  byId<HTMLButtonElement>("scan-action").click();
+  // The done screen starts a new scan from its own button.
+  byId<HTMLButtonElement>(desktop.currentPhase === "result" ? "done-scan" : "scan-action").click();
   await waitFor(() => desktop.currentPhase === "review", "The fallback scan did not reach review.");
   assert(!byId("review-view").hidden && !desktop.reviewScreen.list.viewport.hidden, "The review screen did not open.");
   checked("simple", simpleRendering);
@@ -369,14 +371,16 @@ export async function runGate(
         }
         // Keep the scroll speed independent of the number of callbacks the display delivers.
         if (count === 0) scrollOrigin = now;
-        if (count === 10) {
+        // The list has no rows until the first measured batch is drawn, so
+        // the key waits for a scrolled list. Rows are read only during a
+        // scan, so the key moves the list and no row takes the focus.
+        if (!scrollInput && count >= 10 && list.viewport.scrollTop >= 44) {
           const viewport = list.viewport;
           scrolledBeforeInput = viewport.scrollTop;
           viewport.focus({ preventScroll: true });
           scrollInput = measureInput(
             () => viewport.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })),
-            () => viewport.scrollTop === 0
-              && document.activeElement !== viewport && viewport.contains(document.activeElement),
+            () => viewport.scrollTop === 0,
           );
           scrollOrigin = now;
         } else {
@@ -445,6 +449,10 @@ export async function runGate(
       });
       await desktop.settled();
       assert(cleanInput, "The cleanup did not collect an input sample.");
+      // The fixture cleans in 24 batches 100 ms apart. A redraw for each item
+      // instead of each batch once stretched that to most of a minute.
+      const cleanSeconds = (performance.now() - cleanReadyAt) / 1000;
+      assert(cleanSeconds < 15, `Cleaning the fixture took ${Math.round(cleanSeconds)} seconds.`);
       report.clean_input_ms = cleanReadyAt - flushClickedAt;
       report.clean_handler_ms = report.clean_input_ms;
       assert(!byId("done-panel").hidden && !desktop.cleaning, "Cleaning did not finish at the done screen.");
