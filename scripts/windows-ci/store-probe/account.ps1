@@ -7,8 +7,8 @@ $expected = (Get-Content (Join-Path $Stage 'account.txt')).Trim()
 $userHome = [Environment]::GetFolderPath('UserProfile')
 $who = [Security.Principal.WindowsIdentity]::GetCurrent().Name.Split('\')[-1]
 if ($who -ne $expected -or (Split-Path $userHome -Leaf) -ne $expected) { throw "refusing: $userHome is not the disposable account $expected" }
-$local = [Environment]::GetFolderPath('LocalApplicationData')
-$roaming = [Environment]::GetFolderPath('ApplicationData')
+$local = Join-Path $userHome 'AppData\Local'
+$roaming = Join-Path $userHome 'AppData\Roaming'
 # The environment came from the runner account. Point it at this one.
 $env:USERNAME = $who
 $env:USERPROFILE = $userHome
