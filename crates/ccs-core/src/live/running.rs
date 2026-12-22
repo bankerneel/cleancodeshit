@@ -10,6 +10,32 @@
 //! - Windsurf and Devin Desktop: `windsurf`, `devin`, `devin-desktop`, or a
 //!   name starting with `windsurf helper` or `devin helper`.
 //!
+//! Gradle has no Bash check either: the Bash `clean_gradle` removes the
+//! caches folder without asking whether a build runs. The 2.0 core is
+//! stricter and blocks the macOS and Linux `gradle` item while a Gradle
+//! process runs. Every Gradle process is a JVM whose command name is just
+//! `java`, so names are not enough; the check reads each process's
+//! arguments instead, the way `jps` names a JVM by its main class. The
+//! Gradle docs say live daemons appear in `jps` as `GradleDaemon`
+//! (https://docs.gradle.org/current/userguide/gradle_daemon.html). The
+//! other Gradle JVMs are the client, `org.gradle.launcher.GradleMain`, and
+//! the wrapper, `org.gradle.wrapper.GradleWrapperMain`
+//! (https://blog.gradle.org/how-gradle-works-1), and the worker processes
+//! the daemon forks for compilation and tests,
+//! `worker.org.gradle.process.internal.worker.GradleWorkerMain`. A
+//! process matches when any argument after the first is one of those main
+//! classes (compared by the part after the last `.`, as `jps` shows it),
+//! or when it runs a `-jar` whose file name starts with `gradle-` and ends
+//! with `.jar` (the wrapper and launcher jars). The arguments come from
+//! `/proc/<pid>/cmdline` on Linux and the `KERN_PROCARGS2` sysctl on
+//! macOS, both read only. The check fails closed: a process that is still
+//! running, is not a zombie, and whose arguments cannot be read counts as
+//! a failed check when it belongs to this user or is named `java`. Other
+//! users' processes with unreadable arguments are skipped, because macOS
+//! never shows them and they use their own Gradle home. The catalog label
+//! is `Gradle`; the Windows item's lowercase `gradle` label stays outside
+//! this check.
+//!
 //! This module applies the same names to a process list read without any
 //! external command: `/proc/<pid>/comm` plus the `exe` link on Linux,
 //! libproc (`proc_listallpids` plus `proc_pidpath`, with `proc_name` as a
@@ -17,8 +43,8 @@
 //! catalog `must_close` labels name the applications (`VS Code`, `Cursor`,
 //! `Windsurf`, `Devin Desktop`); the Windows VS Code item names its
 //! executable, `Code`, for the same application. No other `must_close`
-//! label is recognised here, so items outside this check keep their
-//! existing pending reason.
+//! label is recognised here apart from `Gradle` above, so items outside
+//! this check keep their existing pending reason.
 //!
 //! Matching is a pure function of an injected process list. Production
 //! enumeration is read only and fails closed, like the Bash `ps` failure:
@@ -35,12 +61,20 @@ use std::cell::RefCell;
 
 use crate::Platform;
 
-/// One visible process: its command name and, when the platform gives it,
-/// the full executable path.
+/// One visible process: its command name, the full executable path when
+/// the platform gives it, and its arguments when they could be read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProcessInfo {
     pub(crate) comm: String,
     pub(crate) exe: Option<String>,
+    /// The process arguments, the first being the program as started.
+    /// Empty when they were not read (Windows, another user's process on
+    /// macOS, a zombie) or when the process has none.
+    pub(crate) args: Vec<String>,
+    /// The arguments could not be read for a process that still runs and
+    /// belongs to this user or is named `java`. The Gradle check treats
+    /// such a process as a failed check, never as closed.
+    pub(crate) args_unread: bool,
 }
 
 impl ProcessInfo {
@@ -48,7 +82,7 @@ impl ProcessInfo {
     pub(crate) fn new(comm: impl Into<String>) -> Self {
         Self {
             comm: comm.into(),
-            exe: None,
+            ..Self::default()
         }
     }
 
@@ -57,41 +91,127 @@ impl ProcessInfo {
         Self {
             comm: comm.into(),
             exe: Some(exe.into()),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_args(comm: impl Into<String>, args: &[&str]) -> Self {
+        Self {
+            comm: comm.into(),
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unread_args(comm: impl Into<String>) -> Self {
+        Self {
+            comm: comm.into(),
+            args_unread: true,
+            ..Self::default()
         }
     }
 }
 
-/// The Bash editor rules for one catalog `must_close` label.
-struct Rule {
+/// How a rule recognises its processes.
+enum Matcher {
+    /// The Bash editor names: exact names and name prefixes, compared on
+    /// the command name and the executable path.
+    Names {
+        exact: &'static [&'static str],
+        prefixes: &'static [&'static str],
+    },
+    /// The Gradle JVMs, recognised by their arguments (see the module
+    /// notes).
+    GradleArgs,
+}
+
+/// The running-application rule for one catalog `must_close` label.
+pub(crate) struct Rule {
     /// Plain app name shown in the open reason.
     display: &'static str,
-    exact: &'static [&'static str],
-    prefixes: &'static [&'static str],
+    matcher: Matcher,
 }
+
+impl Rule {
+    /// The plain reason an item is blocked while this application runs.
+    pub(crate) fn open_reason(&self) -> String {
+        match self.matcher {
+            Matcher::Names { .. } => {
+                format!("{} is open. Close it, then scan again.", self.display)
+            }
+            Matcher::GradleArgs => GRADLE_RUNNING_REASON.to_owned(),
+        }
+    }
+
+    /// The plain reason an item is blocked when the check could not run.
+    pub(crate) fn failed_reason(&self) -> String {
+        match self.matcher {
+            Matcher::Names { .. } => format!(
+                "Could not check whether {} is open. Close it, then scan again.",
+                self.display
+            ),
+            Matcher::GradleArgs => GRADLE_UNCHECKED_REASON.to_owned(),
+        }
+    }
+}
+
+/// The reason the Gradle item is blocked while a Gradle JVM runs.
+pub(crate) const GRADLE_RUNNING_REASON: &str =
+    "A Gradle build or daemon is running. Stop it, then scan again.";
+/// The reason the Gradle item is blocked when the check could not run.
+pub(crate) const GRADLE_UNCHECKED_REASON: &str =
+    "Could not check whether Gradle is running. Stop any Gradle build or daemon, then scan again.";
 
 const VS_CODE: Rule = Rule {
     display: "VS Code",
-    exact: &["code", "electron", "visual studio code"],
-    prefixes: &["code helper"],
+    matcher: Matcher::Names {
+        exact: &["code", "electron", "visual studio code"],
+        prefixes: &["code helper"],
+    },
 };
 const CURSOR: Rule = Rule {
     display: "Cursor",
-    exact: &["cursor"],
-    prefixes: &["cursor helper"],
+    matcher: Matcher::Names {
+        exact: &["cursor"],
+        prefixes: &["cursor helper"],
+    },
 };
 const WINDSURF: Rule = Rule {
     display: "Windsurf",
-    exact: &["windsurf"],
-    prefixes: &["windsurf helper"],
+    matcher: Matcher::Names {
+        exact: &["windsurf"],
+        prefixes: &["windsurf helper"],
+    },
 };
 const DEVIN: Rule = Rule {
     display: "Devin Desktop",
-    exact: &["devin", "devin-desktop"],
-    prefixes: &["devin helper"],
+    matcher: Matcher::Names {
+        exact: &["devin", "devin-desktop"],
+        prefixes: &["devin helper"],
+    },
 };
+/// Gradle, which the Bash cleaner does not check (see the module notes).
+const GRADLE: Rule = Rule {
+    display: "Gradle",
+    matcher: Matcher::GradleArgs,
+};
+
+/// The simple names of the Gradle main classes: the daemon, the client,
+/// the wrapper and the worker processes.
+const GRADLE_MAIN_CLASSES: &[&str] = &[
+    "GradleDaemon",
+    "GradleMain",
+    "GradleWrapperMain",
+    "GradleWorkerMain",
+];
 
 fn rule_for(label: &str) -> Option<&'static Rule> {
     match label {
+        // The macOS and Linux catalog item only. The Windows item names
+        // `gradle` and keeps its pending reason until Windows is reviewed.
+        "Gradle" => Some(&GRADLE),
         // The Windows catalog names the VS Code executable itself.
         "VS Code" | "Code" => Some(&VS_CODE),
         "Cursor" => Some(&CURSOR),
@@ -113,12 +233,16 @@ pub(crate) fn has_editor_check(must_close: &[String]) -> bool {
     !must_close.is_empty() && must_close.iter().all(|label| is_editor_app(label))
 }
 
-/// The display name of the first recognised catalog label, for naming the
+/// The rule of the first recognised catalog label, for naming the
 /// application in a failure reason.
+pub(crate) fn first_rule(must_close: &[String]) -> Option<&'static Rule> {
+    must_close.iter().find_map(|label| rule_for(label))
+}
+
+/// The display name of the first recognised catalog label.
+#[cfg(test)]
 pub(crate) fn first_display(must_close: &[String]) -> Option<&'static str> {
-    must_close
-        .iter()
-        .find_map(|label| rule_for(label).map(|rule| rule.display))
+    first_rule(must_close).map(|rule| rule.display)
 }
 
 /// Whether `pids` includes `pid`. Every platform enumeration must list
@@ -127,35 +251,117 @@ fn contains_pid(pids: &[u32], pid: u32) -> bool {
     pids.contains(&pid)
 }
 
+/// What a check of the catalog labels found in one process list.
+#[derive(Clone, Copy)]
+pub(crate) enum Check {
+    /// Every named application is closed, or no label is recognised.
+    Closed,
+    /// This application runs.
+    Open(&'static Rule),
+    /// No named application was seen running, but this one could not be
+    /// checked in full, so the item must stay blocked.
+    Unknown(&'static Rule),
+}
+
+/// Checks the catalog labels against `processes`, in catalog order. The
+/// first running application decides; a label that could not be checked
+/// in full blocks only when nothing was seen running.
+pub(crate) fn check(platform: Platform, must_close: &[String], processes: &[ProcessInfo]) -> Check {
+    let mut unknown = None;
+    for label in must_close {
+        let Some(rule) = rule_for(label) else {
+            continue;
+        };
+        match rule.matcher {
+            Matcher::Names { exact, prefixes } => {
+                if processes.iter().any(|process| {
+                    name_matches(exact, prefixes, platform, &process.comm)
+                        || process
+                            .exe
+                            .as_deref()
+                            .is_some_and(|exe| name_matches(exact, prefixes, platform, exe))
+                }) {
+                    return Check::Open(rule);
+                }
+            }
+            Matcher::GradleArgs => {
+                if processes
+                    .iter()
+                    .any(|process| gradle_args_match(&process.args))
+                {
+                    return Check::Open(rule);
+                }
+                if unknown.is_none() && processes.iter().any(|process| process.args_unread) {
+                    unknown = Some(rule);
+                }
+            }
+        }
+    }
+    unknown.map_or(Check::Closed, Check::Unknown)
+}
+
 /// The display name of the first catalog app found in `processes`, in
 /// catalog order, or `None` when every named app is closed (or no label
 /// is recognised).
+#[cfg(test)]
 pub(crate) fn matched_display(
     platform: Platform,
     must_close: &[String],
     processes: &[ProcessInfo],
 ) -> Option<&'static str> {
-    for label in must_close {
-        let Some(rule) = rule_for(label) else {
-            continue;
-        };
-        if processes.iter().any(|process| {
-            name_matches(rule, platform, &process.comm)
-                || process
-                    .exe
-                    .as_deref()
-                    .is_some_and(|exe| name_matches(rule, platform, exe))
-        }) {
-            return Some(rule.display);
-        }
+    match check(platform, must_close, processes) {
+        Check::Open(rule) => Some(rule.display),
+        Check::Closed | Check::Unknown(_) => None,
     }
-    None
 }
 
-fn name_matches(rule: &Rule, platform: Platform, raw: &str) -> bool {
+fn name_matches(exact: &[&str], prefixes: &[&str], platform: Platform, raw: &str) -> bool {
     let name = normalized(platform, raw);
-    rule.exact.contains(&name.as_str())
-        || rule.prefixes.iter().any(|prefix| name.starts_with(prefix))
+    exact.contains(&name.as_str()) || prefixes.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether a process's arguments show a Gradle JVM: a Gradle main class
+/// anywhere after the program itself, or a `-jar` run of a Gradle jar.
+/// Matching is deliberately broad, because a false match only blocks the
+/// Gradle item until the process ends, while a missed one could delete
+/// the caches under a running build.
+fn gradle_args_match(args: &[String]) -> bool {
+    let mut after_jar = false;
+    for arg in args.iter().skip(1) {
+        if after_jar && is_gradle_jar(arg) {
+            return true;
+        }
+        after_jar = arg == "-jar";
+        let simple = arg.rsplit('.').next().unwrap_or(arg);
+        if GRADLE_MAIN_CLASSES.contains(&simple) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a `-jar` argument names a Gradle jar, such as the wrapper's
+/// `gradle-wrapper.jar` or a distribution's `gradle-launcher-<version>.jar`.
+fn is_gradle_jar(arg: &str) -> bool {
+    let base = match arg.rfind(['/', '\\']) {
+        Some(index) => &arg[index + 1..],
+        None => arg,
+    };
+    let base = base.to_lowercase();
+    base.starts_with("gradle-") && base.ends_with(".jar")
+}
+
+/// Whether a process with unreadable arguments must fail the Gradle check:
+/// it still runs, is not a zombie, and belongs to this user or is named
+/// `java` (every Gradle JVM is started through the `java` launcher).
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn unread_args_count(running: bool, own: bool, comm: &str, exe: Option<&str>) -> bool {
+    running && (own || is_java(comm) || exe.is_some_and(is_java))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn is_java(raw: &str) -> bool {
+    normalized(Platform::Linux, raw) == "java"
 }
 
 /// The Bash normalisation: keep the part after the last path separator
@@ -237,10 +443,14 @@ pub(crate) fn current_processes() -> Result<Vec<ProcessInfo>, ()> {
 fn linux_candidate(comm: Option<String>, exe: Option<String>) -> Option<ProcessInfo> {
     match (comm, exe) {
         (None, None) => None,
-        (Some(comm), exe) => Some(ProcessInfo { comm, exe }),
+        (Some(comm), exe) => Some(ProcessInfo {
+            comm,
+            exe,
+            ..ProcessInfo::default()
+        }),
         (None, Some(exe)) => Some(ProcessInfo {
-            comm: String::new(),
             exe: Some(exe),
+            ..ProcessInfo::default()
         }),
     }
 }
@@ -250,6 +460,8 @@ fn linux_candidate(comm: Option<String>, exe: Option<String>) -> Option<ProcessI
 fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
     let entries = std::fs::read_dir("/proc").map_err(|_| ())?;
     let own = std::process::id();
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
     let mut pids = Vec::new();
     let mut out = Vec::new();
     for entry in entries {
@@ -278,7 +490,27 @@ fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
                 text
             }
         });
-        if let Some(info) = linux_candidate(comm, exe) {
+        if let Some(mut info) = linux_candidate(comm, exe) {
+            // The arguments, NUL separated, for the Gradle check. A
+            // kernel thread or a zombie reads as empty. A read that fails
+            // for a process that still runs counts against the check when
+            // the process is this user's or is named `java`; a process
+            // that exited in the meantime is skipped.
+            match std::fs::read(root.join("cmdline")) {
+                Ok(bytes) => info.args = split_nul_args(&bytes),
+                Err(_) => {
+                    let owner = std::fs::metadata(&root).ok().map(|meta| {
+                        use std::os::unix::fs::MetadataExt;
+                        meta.uid()
+                    });
+                    info.args_unread = unread_args_count(
+                        owner.is_some(),
+                        owner == Some(euid),
+                        &info.comm,
+                        info.exe.as_deref(),
+                    );
+                }
+            }
             out.push(info);
         }
     }
@@ -286,6 +518,47 @@ fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
         return Err(());
     }
     Ok(out)
+}
+
+/// Splits a NUL-separated argument block, as `/proc/<pid>/cmdline` stores
+/// it, into its arguments. Bytes are decoded
+/// lossily, and a trailing terminator adds no empty argument.
+#[cfg(any(target_os = "linux", test))]
+fn split_nul_args(bytes: &[u8]) -> Vec<String> {
+    let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    bytes
+        .split(|byte| *byte == 0)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
+/// Parses a macOS `KERN_PROCARGS2` area: a native-endian `int` argument
+/// count, the executable path and its NUL padding, then that many
+/// NUL-terminated arguments (the environment follows and is ignored).
+/// `None` when the area is too short or holds fewer arguments than its
+/// count, so a malformed area is a failed read, never an empty list.
+#[cfg(any(target_os = "macos", test))]
+fn parse_procargs2(area: &[u8]) -> Option<Vec<String>> {
+    let count_len = std::mem::size_of::<i32>();
+    let count = i32::from_ne_bytes(area.get(..count_len)?.try_into().ok()?);
+    let count = usize::try_from(count).ok()?;
+    let rest = &area[count_len..];
+    // Skip the executable path, then the NUL padding after it.
+    let path_end = rest.iter().position(|byte| *byte == 0)?;
+    let mut rest = &rest[path_end..];
+    while let Some((0, tail)) = rest.split_first() {
+        rest = tail;
+    }
+    let mut args = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end + 1..];
+    }
+    Some(args)
 }
 
 #[cfg(target_os = "macos")]
@@ -329,6 +602,9 @@ fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
     if !contains_pid(&listed, std::process::id()) {
         return Err(());
     }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let area_max = arg_max();
     let mut out = Vec::with_capacity(pids.len());
     for pid in pids {
         if pid <= 0 {
@@ -340,9 +616,120 @@ fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
             // Not visible to this user, or already exited.
             continue;
         }
-        out.push(ProcessInfo { comm, exe });
+        let mut info = ProcessInfo {
+            comm,
+            exe,
+            ..ProcessInfo::default()
+        };
+        // The arguments, for the Gradle check. macOS gives them only for
+        // this user's processes. A zombie has none to read. A failed read
+        // counts against the check for a process that still runs and is
+        // this user's or is named `java`; `bsd_info` failing for a `java`
+        // process counts too, because it may still run.
+        let bsd = bsd_info(pid);
+        let zombie = bsd.is_some_and(|(_, status)| status == libc::SZOMB);
+        if !zombie {
+            match area_max.and_then(|max| proc_args(pid, max)) {
+                Some(args) => info.args = args,
+                None => {
+                    // Ask again after the failure, so a process that
+                    // exited or became a zombie meanwhile is skipped.
+                    let after = bsd_info(pid);
+                    let gone = after.is_none() && bsd.is_some();
+                    let zombie = after.is_some_and(|(_, status)| status == libc::SZOMB);
+                    info.args_unread = !gone
+                        && !zombie
+                        && unread_args_count(
+                            after.is_some() || is_java(&info.comm),
+                            after.is_some_and(|(uid, _)| uid == euid),
+                            &info.comm,
+                            info.exe.as_deref(),
+                        );
+                }
+            }
+        }
+        out.push(info);
     }
     Ok(out)
+}
+
+/// The owner and run status of one process, from libproc's BSD info.
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
+fn bsd_info(pid: libc::pid_t) -> Option<(libc::uid_t, u32)> {
+    use std::ffi::c_void;
+
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: proc_bsdinfo is plain data (integers and fixed byte arrays),
+    // so an all-zero value is valid before libproc fills it.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a writable proc_bsdinfo of exactly `size` bytes,
+    // which is the size passed for PROC_PIDTBSDINFO, so libproc writes at
+    // most that many bytes into it.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut libc::proc_bsdinfo as *mut c_void,
+            size,
+        )
+    };
+    (written == size).then_some((info.pbi_uid, info.pbi_status))
+}
+
+/// The kernel's size limit for a process argument area.
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
+fn arg_max() -> Option<usize> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    let mut value: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: `mib` names a two-level integer sysctl, `value` is a
+    // writable c_int and `size` holds its size, so the kernel writes at
+    // most that many bytes; nothing is set (null new value, length 0).
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            &mut value as *mut libc::c_int as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 || size != std::mem::size_of::<libc::c_int>() {
+        return None;
+    }
+    usize::try_from(value).ok().filter(|max| *max > 0)
+}
+
+/// The arguments of one process through the read-only `KERN_PROCARGS2`
+/// sysctl, or `None` when the kernel refuses (another user's process, an
+/// exited one) or the area cannot be parsed.
+#[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
+fn proc_args(pid: libc::pid_t, arg_max: usize) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut buffer = vec![0u8; arg_max];
+    let mut size = buffer.len();
+    // SAFETY: `mib` names the three-level KERN_PROCARGS2 sysctl for `pid`,
+    // `buffer` is writable for `size` bytes, and the kernel writes at most
+    // `size` bytes and reports how many it wrote; nothing is set.
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return None;
+    }
+    parse_procargs2(&buffer[..size.min(buffer.len())])
 }
 
 #[cfg(target_os = "macos")]
@@ -571,6 +958,269 @@ mod tests {
         }
     }
 
+    /// Argument lists as the Gradle JVMs show them. The daemon and worker
+    /// lines follow the documented main classes; the client, wrapper and
+    /// `-jar` lines follow the `gradle` and `gradlew` start scripts.
+    fn gradle_jvms() -> Vec<Vec<&'static str>> {
+        vec![
+            vec![
+                "/usr/lib/jvm/java-21/bin/java",
+                "-Xmx2g",
+                "-cp",
+                "/home/sample/.gradle/wrapper/dists/gradle-8.10-bin/x/gradle-8.10/lib/gradle-daemon-main-8.10.jar",
+                "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+                "8.10",
+            ],
+            vec![
+                "java",
+                "-classpath",
+                "/opt/gradle/lib/gradle-launcher-8.10.jar",
+                "org.gradle.launcher.GradleMain",
+                "build",
+            ],
+            vec![
+                "java",
+                "-classpath",
+                "/work/app/gradle/wrapper/gradle-wrapper.jar",
+                "org.gradle.wrapper.GradleWrapperMain",
+                "test",
+            ],
+            vec![
+                "java",
+                "-jar",
+                "/work/app/gradle/wrapper/gradle-wrapper.jar",
+                "assemble",
+            ],
+            vec![
+                "/Library/Java/JavaVirtualMachines/jdk-21.jdk/Contents/Home/bin/java",
+                "-cp",
+                "/Users/sample/.gradle/caches/8.10/workerMain/gradle-worker.jar",
+                "worker.org.gradle.process.internal.worker.GradleWorkerMain",
+                "'Gradle Worker Daemon 1'",
+            ],
+        ]
+    }
+
+    #[test]
+    fn gradle_jvms_match_by_their_arguments() {
+        for platform in [Platform::Linux, Platform::Macos] {
+            for args in gradle_jvms() {
+                let process = ProcessInfo::with_args("java", &args);
+                assert!(
+                    matched(platform, &["Gradle"], std::slice::from_ref(&process)),
+                    "{platform}: {args:?}"
+                );
+                // The name alone never decides: the arguments do.
+                assert!(
+                    matched(
+                        platform,
+                        &["Gradle"],
+                        &[ProcessInfo::with_args("anything", &args)]
+                    ),
+                    "{platform}: {args:?}"
+                );
+                // A Gradle JVM is not an editor.
+                assert!(!matched(platform, &["VS Code"], &[process]));
+            }
+            // A `-jar` run of a distribution launcher jar.
+            assert!(matched(
+                platform,
+                &["Gradle"],
+                &[ProcessInfo::with_args(
+                    "java",
+                    &["java", "-jar", "C:\\gradle\\lib\\Gradle-Launcher-8.10.jar"]
+                )]
+            ));
+        }
+    }
+
+    #[test]
+    fn other_jvms_and_lookalike_arguments_do_not_match_gradle() {
+        for platform in [Platform::Linux, Platform::Macos] {
+            for args in [
+                vec!["java", "-jar", "/opt/app/server.jar"],
+                vec!["java", "-cp", "app.jar", "com.example.Main"],
+                vec!["java", "-cp", "/x/GradleMain", "com.example.Main"],
+                vec!["java", "com.example.GradleDaemonHelper"],
+                vec!["java", "-cp", "gradle-wrapper.jar", "com.example.Main"],
+                vec!["java", "org.jetbrains.kotlin.daemon.KotlinCompileDaemon"],
+                vec!["gradle"],
+                // The program itself is not an argument.
+                vec!["GradleDaemon"],
+                vec![],
+            ] {
+                assert!(
+                    !matched(
+                        platform,
+                        &["Gradle"],
+                        &[ProcessInfo::with_args("java", &args)]
+                    ),
+                    "{platform}: {args:?} must not match"
+                );
+            }
+            // A process named `gradle` with no Gradle arguments is not a
+            // Gradle JVM either: the start scripts replace themselves with
+            // `java`, so only the arguments are checked.
+            assert!(!matched(
+                platform,
+                &["Gradle"],
+                &[ProcessInfo::new("gradle")]
+            ));
+        }
+    }
+
+    #[test]
+    fn unreadable_arguments_fail_the_gradle_check_and_nothing_else() {
+        let gradle = labels(&["Gradle"]);
+        let unread = ProcessInfo::with_unread_args("java");
+        assert!(matches!(
+            check(Platform::Linux, &gradle, std::slice::from_ref(&unread)),
+            Check::Unknown(rule) if rule.display == "Gradle"
+        ));
+        // A running Gradle JVM still reads as running, with its reason.
+        let daemon = ProcessInfo::with_args("java", &gradle_jvms()[0]);
+        assert!(matches!(
+            check(Platform::Macos, &gradle, &[unread.clone(), daemon]),
+            Check::Open(rule) if rule.display == "Gradle"
+        ));
+        // Editors are checked by name and ignore arguments.
+        assert!(matches!(
+            check(Platform::Linux, &labels(&["VS Code"]), &[unread]),
+            Check::Closed
+        ));
+        assert!(matches!(
+            check(Platform::Linux, &gradle, &[]),
+            Check::Closed
+        ));
+        assert_eq!(
+            GRADLE.open_reason(),
+            "A Gradle build or daemon is running. Stop it, then scan again."
+        );
+        assert_eq!(
+            GRADLE.failed_reason(),
+            "Could not check whether Gradle is running. Stop any Gradle build or daemon, then scan again."
+        );
+        assert_eq!(
+            VS_CODE.failed_reason(),
+            "Could not check whether VS Code is open. Close it, then scan again."
+        );
+    }
+
+    #[test]
+    fn unreadable_arguments_count_for_running_own_or_java_processes() {
+        // Still running and this user's: counts.
+        assert!(unread_args_count(true, true, "launchd", None));
+        // Still running, another user's, named java: counts.
+        assert!(unread_args_count(true, false, "java", None));
+        assert!(unread_args_count(true, false, "", Some("/usr/bin/java")));
+        assert!(unread_args_count(true, false, " Java ", None));
+        // Another user's non-Java process: skipped, it has its own home.
+        assert!(!unread_args_count(
+            true,
+            false,
+            "sshd",
+            Some("/usr/sbin/sshd")
+        ));
+        // Exited during the listing: skipped.
+        assert!(!unread_args_count(false, true, "java", None));
+        assert!(!is_java("javac"));
+        assert!(!is_java("java-wrapper"));
+    }
+
+    #[test]
+    fn nul_separated_arguments_split_like_cmdline() {
+        assert_eq!(
+            split_nul_args(b"java\0-cp\0a b.jar\0Main\0"),
+            ["java", "-cp", "a b.jar", "Main"]
+        );
+        assert_eq!(split_nul_args(b"java\0Main"), ["java", "Main"]);
+        assert!(split_nul_args(b"").is_empty());
+        assert!(split_nul_args(b"\0").is_empty());
+        assert_eq!(split_nul_args(b"\xff\0x\0"), ["\u{fffd}", "x"]);
+    }
+
+    #[test]
+    fn macos_argument_areas_parse_and_malformed_ones_fail() {
+        fn area(count: i32, body: &[u8]) -> Vec<u8> {
+            let mut bytes = count.to_ne_bytes().to_vec();
+            bytes.extend_from_slice(body);
+            bytes
+        }
+        assert_eq!(
+            parse_procargs2(&area(
+                3,
+                b"/usr/bin/java\0\0\0\0java\0-cp\0org.gradle.launcher.GradleMain\0HOME=/x\0"
+            )),
+            Some(vec![
+                "java".to_owned(),
+                "-cp".to_owned(),
+                "org.gradle.launcher.GradleMain".to_owned()
+            ])
+        );
+        assert_eq!(parse_procargs2(&area(0, b"/bin/x\0\0")), Some(Vec::new()));
+        // Fewer arguments than the count, no path terminator, a negative
+        // count or a short area: a failed read, never an empty list.
+        assert_eq!(parse_procargs2(&area(2, b"/bin/x\0\0one\0")), None);
+        assert_eq!(parse_procargs2(&area(1, b"/bin/x")), None);
+        assert_eq!(parse_procargs2(&area(-1, b"/bin/x\0a\0")), None);
+        assert_eq!(parse_procargs2(&[1, 0]), None);
+    }
+
+    /// Reads the real process list, read only, to check the native argument
+    /// reads against the kernel: this test process must appear with its
+    /// own arguments, and no process may be left unread on a plain runner.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_native_list_reads_this_process_with_its_arguments() {
+        let processes = native_processes().expect("the process list reads");
+        let own: Vec<String> = std::env::args().collect();
+        assert!(
+            processes.iter().any(|process| process.args == own),
+            "this process should be listed with its own arguments"
+        );
+        let unread = processes
+            .iter()
+            .filter(|process| process.args_unread)
+            .map(|process| process.comm.as_str())
+            .collect::<Vec<_>>();
+        assert!(unread.is_empty(), "unread arguments: {unread:?}");
+    }
+
+    /// A real child whose arguments carry the daemon main class is found
+    /// through the native list and blocks the Gradle check. The child is a
+    /// plain `sh` that sleeps; no Gradle and no home folder are involved.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_real_process_with_gradle_arguments_blocks_the_native_check() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "sleep 30; :",
+                "sh",
+                "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start a sleeping shell");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut found = false;
+        while !found && std::time::Instant::now() < deadline {
+            let processes = native_processes().expect("the process list reads");
+            found = matches!(
+                check(Platform::Linux, &labels(&["Gradle"]), &processes),
+                Check::Open(_)
+            );
+            if !found {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(found, "the Gradle daemon arguments should be seen");
+    }
+
     #[test]
     fn the_first_catalog_app_in_the_list_names_the_reason() {
         let processes = [ProcessInfo::new("devin")];
@@ -643,6 +1293,15 @@ mod tests {
             &["VS Code"],
             &[ProcessInfo::new("code.exe")]
         ));
+    }
+
+    #[test]
+    fn the_gradle_label_is_checked_and_the_windows_label_is_not() {
+        assert!(is_editor_app("Gradle"));
+        assert!(has_editor_check(&labels(&["Gradle"])));
+        assert_eq!(first_display(&labels(&["Gradle"])), Some("Gradle"));
+        // The Windows catalog keeps its lowercase `gradle` label pending.
+        assert!(!is_editor_app("gradle"));
     }
 
     #[test]

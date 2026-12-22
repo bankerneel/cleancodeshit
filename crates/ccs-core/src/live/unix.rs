@@ -2045,6 +2045,129 @@ mod tests {
     }
 
     #[test]
+    fn gradle_running_or_unchecked_blocks_at_scan_and_before_clean() {
+        use crate::live::running::{
+            GRADLE_RUNNING_REASON, GRADLE_UNCHECKED_REASON, ProcessGuard, ProcessInfo,
+        };
+
+        let daemon = || {
+            ProcessInfo::with_args(
+                "java",
+                &[
+                    "java",
+                    "-cp",
+                    "gradle-daemon-main-8.10.jar",
+                    "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+                    "8.10",
+                ],
+            )
+        };
+        let worker = || {
+            ProcessInfo::with_args(
+                "java",
+                &[
+                    "java",
+                    "worker.org.gradle.process.internal.worker.GradleWorkerMain",
+                    "'Gradle Worker Daemon 1'",
+                ],
+            )
+        };
+        let stage = |f: &Fixture| {
+            f.write(".gradle/caches/modules-2/lib.jar", &[6u8; 4096]);
+            f.write(".gradle/gradle.properties", b"keep");
+        };
+        let intact = |f: &Fixture| {
+            f.assert_intact(".gradle/caches/modules-2/lib.jar", &[6u8; 4096]);
+            f.assert_intact(".gradle/gradle.properties", b"keep");
+            f.assert_sentinel();
+        };
+        // `None` installs a process list that could not be read.
+        let cases: [(&str, Option<Vec<ProcessInfo>>, &str); 4] = [
+            ("daemon", Some(vec![daemon()]), GRADLE_RUNNING_REASON),
+            ("worker", Some(vec![worker()]), GRADLE_RUNNING_REASON),
+            ("failed list", None, GRADLE_UNCHECKED_REASON),
+            (
+                "unread arguments",
+                Some(vec![ProcessInfo::with_unread_args("java")]),
+                GRADLE_UNCHECKED_REASON,
+            ),
+        ];
+        for (name, processes, reason) in &cases {
+            let running = || match processes {
+                Some(list) => ProcessGuard::set(list.clone()),
+                None => ProcessGuard::fail(),
+            };
+            // Running at scan time: unavailable, nothing bound, nothing gone.
+            let f = Fixture::new();
+            stage(&f);
+            let snapshot = {
+                let _running = running();
+                f.scan(&["gradle"])
+            };
+            let item = &snapshot.items()[0];
+            assert_eq!(item.status, ItemStatus::Unavailable, "{name}");
+            assert_eq!(item.detail.as_deref(), Some(*reason), "{name}");
+            assert_eq!(item.totals.entries, 0, "{name}");
+            assert_eq!(
+                snapshot.live_blockers(),
+                [("gradle".to_owned(), Some((*reason).to_owned()))],
+                "{name}"
+            );
+            let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]));
+            let (outcome, freed, _) = item_event(&events, "gradle");
+            assert_eq!(outcome, CleanOutcome::Skipped, "{name}");
+            assert_eq!(freed, None, "{name}");
+            intact(&f);
+
+            // Started between the scan and the clean: skipped, nothing gone.
+            let f = Fixture::new();
+            stage(&f);
+            let snapshot = {
+                let _running = ProcessGuard::set(Vec::new());
+                f.scan(&["gradle"])
+            };
+            assert_eq!(
+                snapshot.live_blockers(),
+                [("gradle".to_owned(), None)],
+                "{name}"
+            );
+            let (_, events) = {
+                let _running = running();
+                f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]))
+            };
+            let (outcome, freed, detail) = item_event(&events, "gradle");
+            assert_eq!(outcome, CleanOutcome::Skipped, "{name}: {detail}");
+            assert_eq!(freed, None, "{name}");
+            assert_eq!(detail, *reason, "{name}");
+            intact(&f);
+        }
+
+        // Closed, with other JVMs running: the caches root goes, the rest
+        // of the Gradle home stays.
+        let f = Fixture::new();
+        stage(&f);
+        let others = || {
+            ProcessGuard::set(vec![
+                ProcessInfo::with_args("java", &["java", "-jar", "server.jar"]),
+                ProcessInfo::new("code"),
+            ])
+        };
+        let snapshot = {
+            let _running = others();
+            f.scan(&["gradle"])
+        };
+        let (_, events) = {
+            let _running = others();
+            f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]))
+        };
+        let (outcome, _, detail) = item_event(&events, "gradle");
+        assert_eq!(outcome, CleanOutcome::Cleaned, "{detail}");
+        f.assert_gone(".gradle/caches");
+        f.assert_intact(".gradle/gradle.properties", b"keep");
+        f.assert_sentinel();
+    }
+
+    #[test]
     fn pip_clean_removes_only_the_four_bash_folders_and_keeps_the_rest_of_the_cache() {
         let f = Fixture::new();
         let pip = if current_platform().unwrap() == Platform::Macos {

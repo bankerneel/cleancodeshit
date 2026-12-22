@@ -385,23 +385,26 @@ pub(crate) fn skip_reason(
     }
 }
 
-/// Why an editor item is blocked right now, or `None` when its application
-/// is closed (or the item names no editor application). Reads the process
-/// list afresh on every call and only when every label is recognised, so
-/// a scan, a blocker plan and the moment before a deletion can each ask.
-/// A failed process check blocks with its own reason, like the Bash
-/// cleaner's failed `ps`: never read as closed.
+/// Why an item with a checked must-close application is blocked right
+/// now, or `None` when its application is closed (or the item names no
+/// checked application). Reads the process list afresh on every call and
+/// only when every label is recognised, so a scan, a blocker plan and the
+/// moment before a deletion can each ask. A failed process check blocks
+/// with its own reason, like the Bash cleaner's failed `ps`: never read as
+/// closed. So does a Gradle check that could not read the arguments of a
+/// process it had to look at.
 pub(crate) fn open_reason(platform: Platform, must_close: &[String]) -> Option<String> {
     if !running::has_editor_check(must_close) {
         return None;
     }
-    let app = running::first_display(must_close)?;
+    let first = running::first_rule(must_close)?;
     match running::current_processes() {
-        Ok(processes) => running::matched_display(platform, must_close, &processes)
-            .map(|app| format!("{app} is open. Close it, then scan again.")),
-        Err(()) => Some(format!(
-            "Could not check whether {app} is open. Close it, then scan again."
-        )),
+        Ok(processes) => match running::check(platform, must_close, &processes) {
+            running::Check::Closed => None,
+            running::Check::Open(rule) => Some(rule.open_reason()),
+            running::Check::Unknown(rule) => Some(rule.failed_reason()),
+        },
+        Err(()) => Some(first.failed_reason()),
     }
 }
 
@@ -1231,6 +1234,70 @@ mod tests {
         );
         // An unrelated must-close label is not this check.
         assert_eq!(open_reason(Platform::Windows, &["gradle".to_owned()]), None);
+    }
+
+    #[test]
+    fn gradle_blocks_while_running_and_when_the_check_fails() {
+        let close = ["Gradle".to_owned()];
+        let daemon = running::ProcessInfo::with_args(
+            "java",
+            &[
+                "java",
+                "-cp",
+                "gradle-daemon-main-8.10.jar",
+                "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+                "8.10",
+            ],
+        );
+        for platform in [Platform::Linux, Platform::Macos] {
+            {
+                let _running = running::ProcessGuard::set(vec![daemon.clone()]);
+                assert_eq!(
+                    skip_reason(platform, "gradle", ActionId::RemoveEntries, &close),
+                    Some(running::GRADLE_RUNNING_REASON.to_owned()),
+                    "{platform}"
+                );
+            }
+            {
+                let _running = running::ProcessGuard::fail();
+                assert_eq!(
+                    skip_reason(platform, "gradle", ActionId::RemoveEntries, &close),
+                    Some(running::GRADLE_UNCHECKED_REASON.to_owned()),
+                    "{platform}: the process list could not be read"
+                );
+            }
+            {
+                let _running =
+                    running::ProcessGuard::set(vec![running::ProcessInfo::with_unread_args(
+                        "java",
+                    )]);
+                assert_eq!(
+                    skip_reason(platform, "gradle", ActionId::RemoveEntries, &close),
+                    Some(running::GRADLE_UNCHECKED_REASON.to_owned()),
+                    "{platform}: a Java process whose arguments could not be read"
+                );
+            }
+            let _running = running::ProcessGuard::set(vec![
+                running::ProcessInfo::with_args("java", &["java", "-jar", "server.jar"]),
+                running::ProcessInfo::new("code"),
+            ]);
+            assert_eq!(
+                skip_reason(platform, "gradle", ActionId::RemoveEntries, &close),
+                None,
+                "{platform}: other JVMs and editors are not Gradle"
+            );
+        }
+        // The Windows item keeps its unchecked lowercase label.
+        let _running = running::ProcessGuard::set(vec![daemon]);
+        assert_eq!(
+            skip_reason(
+                Platform::Windows,
+                "gradle",
+                ActionId::RemoveEntries,
+                &["gradle".to_owned()]
+            ),
+            Some("active application check pending".to_owned())
+        );
     }
 
     #[test]

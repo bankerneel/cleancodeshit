@@ -377,6 +377,7 @@ risk = "caution"
 label = "Gradle caches"
 action_id = "remove_entries"
 platforms = ["linux", "macos"]
+must_close = ["Gradle"]
 roots = [
   { root = "home", path = ".gradle/caches", overrides = ["GRADLE_USER_HOME"] },
 ]

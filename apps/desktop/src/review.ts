@@ -56,6 +56,10 @@ const hiddenReasons = new Set([
 // platform wording is built at call time.
 const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["active application check pending", () => "Close the app using this item, then scan again"],
+  // The Gradle check in the core (live/running.rs) blocks the Gradle item
+  // while a Gradle build or daemon runs, or when it could not check.
+  ["a gradle build or daemon is running. stop it, then scan again.", () => "A Gradle build or daemon is running. Stop it, then scan again."],
+  ["could not check whether gradle is running. stop any gradle build or daemon, then scan again.", () => "Could not check whether Gradle is running. Stop any Gradle build or daemon, then scan again."],
   ["npx cleanup is not supported yet", () => NOT_SUPPORTED_TEXT],
   ["npx cache location is not a directory", () => "The npx cache is not a folder"],
   ["entry filter pending; whole-root deletion is not verified for this item", () => NOT_SUPPORTED_TEXT],
