@@ -77,7 +77,7 @@ Show-State 'after control'
 Show-Tree 'real run log folder' (Join-Path $local 'cleancodeshit')
 Remove-Item -Recurse -Force (Join-Path $local 'cleancodeshit') -ErrorAction SilentlyContinue
 
-foreach ($variant in 'Default', 'Unvirtualized', 'Excluded') {
+foreach ($variant in 'Default', 'Unvirtualized', 'Excluded', 'Patched') {
     "--- packaged: $variant"
     try {
         Add-AppxPackage -Path (Join-Path $Stage "$variant.msix")
@@ -135,7 +135,7 @@ try {
 } catch { "  ERROR $_" }
 
 '--- uninstall'
-foreach ($variant in 'Default', 'Unvirtualized', 'Excluded') {
+foreach ($variant in 'Default', 'Unvirtualized', 'Excluded', 'Patched') {
     try {
         $pkg = Get-AppxPackage -Name "CcsStoreProbe.$variant"
         if ($pkg) {

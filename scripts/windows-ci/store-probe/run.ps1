@@ -46,12 +46,14 @@ $variants = @(
     @{ Name = 'Default'; Properties = ''; Capabilities = '' }
     @{ Name = 'Unvirtualized'; Properties = '    <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>'; Capabilities = $unvirtualized }
     @{ Name = 'Excluded'; Properties = '    <virtualization:FileSystemWriteVirtualization><virtualization:ExcludedDirectories><virtualization:ExcludedDirectory>$(KnownFolder:LocalAppData)\npm-cache</virtualization:ExcludedDirectory><virtualization:ExcludedDirectory>$(KnownFolder:LocalAppData)\ms-playwright</virtualization:ExcludedDirectory></virtualization:ExcludedDirectories></virtualization:FileSystemWriteVirtualization>'; Capabilities = $unvirtualized }
+    @{ Name = 'Patched'; Properties = ''; Capabilities = '' }
     @{ Name = 'Elevation'; Properties = ''; Capabilities = '    <rescap:Capability Name="allowElevation" />' }
 )
 foreach ($variant in $variants) {
     $root = Join-Path $stage "layout-$($variant.Name)"
     New-Item -ItemType Directory -Path (Join-Path $root 'Assets') -Force | Out-Null
     Copy-Item (Join-Path $Binaries 'cleancodeshit.exe'), (Join-Path $Binaries 'cleancodeshit-desktop.exe'), $helper $root
+    if ($variant.Name -eq 'Patched') { Copy-Item -Force (Join-Path $Binaries 'patched-cli.exe') (Join-Path $root 'cleancodeshit.exe') }
     Copy-Item (Join-Path $Icons '64x64.png') (Join-Path $root 'Assets\StoreLogo.png')
     Copy-Item (Join-Path $Icons '64x64.png') (Join-Path $root 'Assets\Square44x44Logo.png')
     Copy-Item (Join-Path $Icons '128x128.png') (Join-Path $root 'Assets\Square150x150Logo.png')
