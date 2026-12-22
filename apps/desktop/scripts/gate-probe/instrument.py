@@ -40,3 +40,4 @@ text = text.replace(head, "let probeText = \"\";\n" + head)
 text = text.replace('  await invoke("finish_linux_gate"', '  report.error = `PROBE ${probeText} ERROR ${report.error}`;\n  await invoke("finish_linux_gate"')
 text = 'import { formatDecimalSize } from "./totals.ts";\n' + text
 open(path, "w").write(text)
+# probe 3
