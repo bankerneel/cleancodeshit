@@ -603,6 +603,7 @@ export class Desktop {
   private readonly receive = (events: RunEvent[]): void => {
     if (!this.run) return;
     let lastCleanProgress: Extract<RunEvent, { type: "clean_progress" }> | undefined;
+    const drained: string[] = [];
     for (const event of events) {
       if (event.run_id !== this.run.id || this.run.terminal) continue;
       switch (event.type) {
@@ -658,7 +659,7 @@ export class Desktop {
             item.outcome = event.outcome;
             if (event.outcome === "cleaned") {
               if (this.catalog && !this.previewMode) this.diskFree = this.cleanBaseFree + this.freed;
-              this.scheduleDrain([item.info.id]);
+              drained.push(item.info.id);
             }
             if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatDecimalSize(measured(item.totals))}`), "mute");
             else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, event.freed_estimated ? `freed about ${formatDecimalSize(event.freed_bytes)} (estimate)` : `freed ${formatDecimalSize(event.freed_bytes)}`), "ok");
@@ -683,6 +684,8 @@ export class Desktop {
       }
     }
     this.endBatch();
+    // One drain per batch: each drain regroups and redraws every row when it ends.
+    this.scheduleDrain(drained);
     if (this.phase === "scan") {
       this.renderDisk();
       const announcement = scanProgressAnnouncement(this.scanned, this.items.size, this.scanAnnouncedDecile);
