@@ -274,7 +274,8 @@ function checkPostScanUi(desktop: Desktop): number {
 }
 
 async function checkFallback(desktop: Desktop, simpleRendering: boolean): Promise<void> {
-  byId<HTMLButtonElement>("scan-action").click();
+  // The done screen starts a new scan from its own button.
+  byId<HTMLButtonElement>(desktop.currentPhase === "result" ? "done-scan" : "scan-action").click();
   await waitFor(() => desktop.currentPhase === "review", "The fallback scan did not reach review.");
   assert(!byId("review-view").hidden && !desktop.reviewScreen.list.viewport.hidden, "The review screen did not open.");
   checked("simple", simpleRendering);
