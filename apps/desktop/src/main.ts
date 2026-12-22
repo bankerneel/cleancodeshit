@@ -8,7 +8,7 @@ import { gateCatalog, isPresetItem, replayClean, replayScan, sampleDiskFree, sam
 import type { SampleItem } from "./mock.ts";
 import { ReviewScreen } from "./review-screen.ts";
 import type { ReviewGroup } from "./space-map.ts";
-import { computeTotals, formatDecimalSize, formatDiskUsed } from "./totals.ts";
+import { computeTotals, formatByteSize, formatDiskUsed } from "./totals.ts";
 import type { ReviewTotals, TotalRow } from "./totals.ts";
 import {
   FlushCountdown, PressGuard, countdownBindingMatches, flushReady, previewForMode,
@@ -407,7 +407,7 @@ export class Desktop {
   private logItem(item: Item): void {
     const size = measured(item.totals);
     if (item.status === "complete") {
-      if (size > 0) this.line(this.format("+", item.info.label, formatDecimalSize(size)), "ok");
+      if (size > 0) this.line(this.format("+", item.info.label, formatByteSize(size)), "ok");
     } else if (item.status === "missing") {
       this.missing++;
     } else {
@@ -420,14 +420,14 @@ export class Desktop {
     if (event.operation === "scan") {
       this.terminal.write(`scan done: ${plural(this.foundCount, "item")} found, ${this.missing} not found`, "tot");
       this.terminal.setSummary([
-        ["tot", `Safe ${formatDecimalSize(this.currentTotals.safePreset)}`],
-        ["", `All ${formatDecimalSize(this.currentTotals.allPreset)}`],
+        ["tot", `Safe ${formatByteSize(this.currentTotals.safePreset)}`],
+        ["", `All ${formatByteSize(this.currentTotals.allPreset)}`],
       ]);
     } else {
-      this.terminal.write(`${this.previewMode ? "dry run" : "simulation"} done, freed ${formatDecimalSize(this.freed)}`, "tot");
+      this.terminal.write(`${this.previewMode ? "dry run" : "simulation"} done, freed ${formatByteSize(this.freed)}`, "tot");
       this.terminal.setSummary([
-        ["tot", `Freed ${formatDecimalSize(this.freed)}`],
-        ["", `Sample disk free ${formatDecimalSize(event.disk_free_before)} > ${formatDecimalSize(event.disk_free_after)}`],
+        ["tot", `Freed ${formatByteSize(this.freed)}`],
+        ["", `Sample disk free ${formatByteSize(event.disk_free_before)} > ${formatByteSize(event.disk_free_after)}`],
       ]);
     }
   }
@@ -511,12 +511,12 @@ export class Desktop {
         : usedText);
       byId("disk-bar").setAttribute("aria-label", scanning
         ? `Scanning ${this.scanned} of ${this.items.size}`
-        : `${usedText}. ${formatDecimalSize(reclaim)} can be freed.`);
+        : `${usedText}. ${formatByteSize(reclaim)} can be freed.`);
     }
     if (scanning && this.items.size > 0) {
       byId("scan-progress-fill").style.width = `${Math.round(this.scanned / this.items.size * 1000) / 10}%`;
     }
-    setText(byId("disk-reclaim"), !scanning && reclaim > 0 ? `${formatDecimalSize(reclaim)} can be freed` : "");
+    setText(byId("disk-reclaim"), !scanning && reclaim > 0 ? `${formatByteSize(reclaim)} can be freed` : "");
   }
 
   private async loadDisk(): Promise<void> {
@@ -645,7 +645,7 @@ export class Desktop {
           if (item) {
             item.held = event.bytes;
             item.heldExact = event.bytes_exact;
-            this.line(this.format("!", item.info.label, `needs admin, ${formatDecimalSize(event.bytes)} held`), "red");
+            this.line(this.format("!", item.info.label, `needs admin, ${formatByteSize(event.bytes)} held`), "red");
           }
           break;
         }
@@ -661,8 +661,8 @@ export class Desktop {
               if (this.catalog && !this.previewMode) this.diskFree = this.cleanBaseFree + this.freed;
               drained.push(item.info.id);
             }
-            if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatDecimalSize(measured(item.totals))}`), "mute");
-            else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, event.freed_estimated ? `freed about ${formatDecimalSize(event.freed_bytes)} (estimate)` : `freed ${formatDecimalSize(event.freed_bytes)}`), "ok");
+            if (event.outcome === "dry_run") this.line(this.format("~", item.info.label, `would free ${formatByteSize(measured(item.totals))}`), "mute");
+            else if (event.outcome === "cleaned") this.line(this.format("+", item.info.label, event.freed_estimated ? `freed about ${formatByteSize(event.freed_bytes)} (estimate)` : `freed ${formatByteSize(event.freed_bytes)}`), "ok");
           }
           break;
         }
@@ -869,7 +869,7 @@ export class Desktop {
     this.terminal.write(`$ plan ${preset}`, "p");
     if (preset !== "clear") {
       const plan = summarizePlan(this.selectedItems());
-      this.terminal.write(`  ${plural(plan.count, "item")}, ${formatDecimalSize(plan.bytes)} measured`, "ok");
+      this.terminal.write(`  ${plural(plan.count, "item")}, ${formatByteSize(plan.bytes)} measured`, "ok");
       this.terminal.write(this.catalog
         ? "  Simulation only. Danger items are never in a preset."
         : this.live?.active ? "  Danger items are never in a preset. Review, then flush."
@@ -891,7 +891,7 @@ export class Desktop {
       risk: item.info.risk, bytes: measured(item.totals),
     })));
     this.updatingSelection = false;
-    setText(byId("announcer"), `${plural(plan.count, "item")} selected, ${formatDecimalSize(plan.bytes)}`);
+    setText(byId("announcer"), `${plural(plan.count, "item")} selected, ${formatByteSize(plan.bytes)}`);
     this.recount();
     this.renderScreen();
   }
@@ -1198,7 +1198,7 @@ export class Desktop {
     const run = this.startRun("clean");
     const { control } = run;
     this.terminal.write(`$ clean ${dryRun ? "--dry-run" : "--simulate"}`, "p");
-    this.terminal.write(`  ${plural(items.length, "item")}, ${formatDecimalSize(summarizePlan(items).bytes)}`, "mute");
+    this.terminal.write(`  ${plural(items.length, "item")}, ${formatByteSize(summarizePlan(items).bytes)}`, "mute");
     await replayClean(run.id, items, dryRun, this.danger.value, this.receive, control.signal);
     const terminal = run.terminal;
     this.run = undefined;
@@ -1429,7 +1429,7 @@ export class Desktop {
         return line;
       }));
     }
-    setText(byId("ready-count"), `${plural(plan.rows.length, "item")}, ${formatDecimalSize(plan.totalBytes)}`);
+    setText(byId("ready-count"), `${plural(plan.rows.length, "item")}, ${formatByteSize(plan.totalBytes)}`);
     const button = byId<HTMLButtonElement>("ready-flush");
     if (this.countdown.active) {
       button.textContent = this.countdown.label;
@@ -1450,8 +1450,8 @@ export class Desktop {
     const hasBars = this.doneDiskBefore !== null && this.doneDiskAfter !== null && this.diskTotal !== null && this.diskTotal > 0;
     bars.hidden = !hasBars;
     if (hasBars && this.doneDiskBefore !== null && this.doneDiskAfter !== null && this.diskTotal) {
-      setText(byId("done-before-text"), formatDecimalSize(this.doneDiskBefore));
-      setText(byId("done-after-text"), formatDecimalSize(this.doneDiskAfter));
+      setText(byId("done-before-text"), formatByteSize(this.doneDiskBefore));
+      setText(byId("done-after-text"), formatByteSize(this.doneDiskAfter));
       byId("done-before-fill").style.width = `${Math.min(100, Math.max(0, this.doneDiskBefore / this.diskTotal * 100))}%`;
       byId("done-after-fill").style.width = `${Math.min(100, Math.max(0, this.doneDiskAfter / this.diskTotal * 100))}%`;
     }
@@ -1482,7 +1482,7 @@ export class Desktop {
       // Its rows are name and size only, with one next-step sentence.
       head.append(el("p", "done-attention__title", title));
       if (kind !== "admin") {
-        head.append(el("span", "num done-attention__size", `${formatDecimalSize(total)}${unit ? ` ${unit}` : ""}`));
+        head.append(el("span", "num done-attention__size", `${formatByteSize(total)}${unit ? ` ${unit}` : ""}`));
       }
       card.append(head);
       const list = el("div", "done-rows");
