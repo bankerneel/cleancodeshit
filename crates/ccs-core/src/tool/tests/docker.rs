@@ -190,7 +190,10 @@ fn an_unchanged_endpoint_is_cleaned_with_the_exact_commands() {
                 vec![measure(id)],
                 question(),
                 identify("one"),
-                vec![pinned("one", prune), measure(id)],
+                vec![pinned("one", prune)],
+                question(),
+                identify("one"),
+                vec![measure(id)],
             ]
             .concat(),
             "{id}: the endpoint is checked again right before the one prune"
@@ -322,7 +325,11 @@ fn remote_endpoints_and_other_engines_are_never_used() {
     }
 
     fake.set("context", &endpoint("one"));
-    fake.set("one.engine", "Podman Engine|Conmon|");
+    // What the real docker command prints for Podman: it adds the last one.
+    fake.set(
+        "one.engine",
+        "Podman Engine|Conmon|OCI Runtime (crun)|Engine|",
+    );
     let snapshot = fake.scan(&ITEMS, &env);
     for id in ITEMS {
         assert_eq!(
@@ -394,7 +401,7 @@ fn pinned_commands_see_none_of_the_users_docker_settings() {
             assert!(launch.contains("ENV:DOCKER_CONTEXT=chosen"), "{launch}");
         }
     }
-    assert_eq!(pinned, 10);
+    assert_eq!(pinned, 12);
     // The private configuration folders are gone again.
     let scratch = env.scratch_base().path();
     assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
@@ -416,27 +423,31 @@ fn failed_and_stopped_prunes_say_what_is_known() {
         )
     );
 
-    // The daemon does the work and the command never returns.
+    // The daemon does the work and the command never returns. How much went
+    // is unknown then, and nothing more is asked.
     fake.remove("prune-exit");
     fake.set("prune-hangs", "");
     let short = env
         .clone()
         .with_timeouts(Duration::from_secs(3), Duration::from_secs(5));
     let events = fake.clean(&snapshot, &short, &["dk_build"]);
-    let (result, freed, detail) = outcome(&events, "dk_build");
-    assert_eq!(result, CleanOutcome::Failed, "{detail}");
-    assert_eq!(freed, Some(4_000_000), "{detail}");
-    assert!(
-        detail.starts_with("docker timed out after 3s; Docker may still finish the cleanup"),
-        "{detail}"
+    assert_eq!(
+        outcome(&events, "dk_build"),
+        (
+            CleanOutcome::Failed,
+            None,
+            "docker timed out after 3s; Docker may still finish the cleanup".to_owned()
+        )
     );
+    let last = fake.commands().pop().unwrap();
+    assert_eq!(last, pinned("one", "builder\tprune\t-af"));
 
     let snapshot = fake.scan(&["dk_net"], &env);
-    let _ = fs::remove_file(fake.state.join("pruning"));
+    fake.remove("pruning");
     let cancel = CancellationToken::default();
     let (watcher, flag) = (cancel.clone(), fake.state.join("pruning"));
     let stop = std::thread::spawn(move || {
-        for _ in 0..500 {
+        for _ in 0..1000 {
             if flag.exists() {
                 break;
             }
@@ -446,12 +457,80 @@ fn failed_and_stopped_prunes_say_what_is_known() {
     });
     let events = fake.clean_until(&snapshot, &env, &["dk_net"], &cancel);
     stop.join().unwrap();
-    let (result, _, detail) = outcome(&events, "dk_net");
-    assert_eq!(result, CleanOutcome::Cancelled, "{detail}");
-    assert!(
-        detail.contains("Docker may still finish the cleanup; 2 unused networks removed"),
-        "{detail}"
+    assert_eq!(
+        outcome(&events, "dk_net"),
+        (
+            CleanOutcome::Cancelled,
+            None,
+            "cancelled while running docker; Docker may still finish the cleanup".to_owned()
+        )
     );
+}
+
+#[test]
+fn a_figure_after_the_prune_comes_only_from_the_same_daemon() {
+    for (file, text) in [
+        ("id-after-prune", "b".repeat(64)),
+        ("down-after-prune", String::new()),
+    ] {
+        let fake = Fake::new();
+        let env = fake.setup.env();
+        let snapshot = fake.scan(&["dk_build"], &env);
+        fake.set(file, &text);
+        let events = fake.clean(&snapshot, &env, &["dk_build"]);
+        assert_eq!(
+            outcome(&events, "dk_build"),
+            (
+                CleanOutcome::Cleaned,
+                None,
+                "docker exited 0; size change not verified".to_owned()
+            ),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_or_late_answer_stops_before_the_prune() {
+    let fake = Fake::new();
+    let env = fake.setup.env();
+    let snapshot = fake.scan(&["dk_build"], &env);
+    fake.set("one.df", "Build Cache|7|lots|4MB\n");
+    let events = fake.clean(&snapshot, &env, &["dk_build"]);
+    assert_eq!(
+        outcome(&events, "dk_build"),
+        (
+            CleanOutcome::Skipped,
+            None,
+            "Docker did not report what can be cleaned".to_owned()
+        )
+    );
+    fake.set("version-hangs", "");
+    let short = env.with_timeouts(Duration::from_secs(5), Duration::from_secs(2));
+    let events = fake.clean(&snapshot, &short, &["dk_build"]);
+    assert_eq!(
+        outcome(&events, "dk_build"),
+        (
+            CleanOutcome::Skipped,
+            None,
+            "Docker did not answer in time".to_owned()
+        )
+    );
+    assert_read_only(&fake.commands());
+}
+
+#[test]
+fn a_relative_docker_config_is_refused_without_starting_docker() {
+    let fake = Fake::new();
+    let env = fake.setup.env().with_var("DOCKER_CONFIG", "my-config");
+    let snapshot = fake.scan(&ITEMS, &env);
+    for id in ITEMS {
+        assert_eq!(
+            blocker(&snapshot, id).as_deref(),
+            Some("could not identify the Docker endpoint")
+        );
+    }
+    assert!(fake.commands().is_empty());
 }
 
 #[test]

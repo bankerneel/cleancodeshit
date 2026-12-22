@@ -269,6 +269,9 @@ $toolStandardTests = @(
     'tool::tests::docker::the_endpoint_follows_the_same_variables_as_the_bash_cleaner'
     'tool::tests::docker::pinned_commands_see_none_of_the_users_docker_settings'
     'tool::tests::docker::failed_and_stopped_prunes_say_what_is_known'
+    'tool::tests::docker::a_figure_after_the_prune_comes_only_from_the_same_daemon'
+    'tool::tests::docker::an_unreadable_or_late_answer_stops_before_the_prune'
+    'tool::tests::docker::a_relative_docker_config_is_refused_without_starting_docker'
     'tool::tests::docker::a_replaced_docker_command_is_refused'
     'tool::tests::docker::containers_images_and_volumes_are_never_touched'
 )

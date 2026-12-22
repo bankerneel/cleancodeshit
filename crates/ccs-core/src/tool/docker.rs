@@ -23,19 +23,24 @@
 //! reads the endpoint and that ID again, immediately before the prune, and
 //! refuses when either differs. An engine that does not call itself Docker
 //! Engine (Podman answers the same API) is refused too, because its prune
-//! commands need not mean the same thing.
+//! commands need not mean the same thing. This text is what the engine says
+//! of itself. It guards against a mix-up, not against a hostile daemon.
 //!
 //! # Which cache
 //!
 //! With the buildx plugin installed, `docker builder prune` is forwarded to
 //! the plugin, which prunes the builder the user last selected. That can be a
-//! remote or Kubernetes builder that the scan never measured. The commands
-//! here run with `DOCKER_BUILDKIT=0`, which keeps the docker command from
-//! starting a plugin and sends the prune to the pinned daemon, the one whose
-//! `docker system df` figure the user saw. `BUILDX_BUILDER=default` holds the
-//! same daemon should a later docker version forward the command anyway, and an
-//! empty private `DOCKER_CONFIG` keeps aliases, contexts, builder choices and
-//! plugins of the user's own configuration out of it.
+//! remote or Kubernetes builder that the scan never measured. Two settings
+//! together send the prune to the pinned daemon instead, the one whose `docker
+//! system df` figure the user saw:
+//!
+//! - `DOCKER_BUILDKIT=0` stops the forwarding. It does not when the user's
+//!   configuration has a `builder` alias.
+//! - `DOCKER_CONFIG` names a fresh, empty private folder, so no alias, context,
+//!   builder choice or plugin of the user's own configuration is seen.
+//!
+//! `BUILDX_BUILDER=default` still means the pinned daemon, should a later
+//! docker version forward the command anyway.
 //!
 //! # Residual window
 //!
@@ -46,6 +51,7 @@
 //! cancelled or timed-out item says that.
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::time::Duration;
 
 use super::{ResolvedBinary, SearchPath, ToolEnv, check_interpreter, estimate_text};
@@ -259,15 +265,16 @@ pub(crate) fn clean(
         env,
         cancel,
     };
+    let not_started = || {
+        ended(
+            CleanOutcome::Cancelled,
+            None,
+            "cancelled before running docker".to_owned(),
+        )
+    };
     let before = match docker.ready(binding) {
         Ok(held) => held,
-        Err(Stop::Cancelled) => {
-            return ended(
-                CleanOutcome::Cancelled,
-                None,
-                "cancelled before running docker".to_owned(),
-            );
-        }
+        Err(Stop::Cancelled) => return not_started(),
         Err(Stop::Refused(reason)) => return ItemReport::skipped(reason),
     };
     if before.is_empty(action) {
@@ -275,6 +282,9 @@ pub(crate) fn clean(
     }
 
     progress(0, None);
+    if cancel.is_cancelled() {
+        return not_started();
+    }
     let exit = match docker.pinned(
         &binding.endpoint.host,
         action.prune_args(),
@@ -287,30 +297,54 @@ pub(crate) fn clean(
         }
     };
 
-    // A fresh token: a cancel that arrives now must not hide what was removed.
+    // The daemon may still be working here, so any figure would be a guess,
+    // and a person who pressed Stop is not kept waiting for one.
+    let unfinished = match exit {
+        ProcessExit::Cancelled => Some((
+            CleanOutcome::Cancelled,
+            "cancelled while running docker".to_owned(),
+        )),
+        ProcessExit::TimedOut => Some((
+            CleanOutcome::Failed,
+            format!(
+                "docker timed out after {}",
+                describe_timeout(env.default_timeout)
+            ),
+        )),
+        ProcessExit::Exited { .. } => None,
+    };
+    if let Some((outcome, detail)) = unfinished {
+        return ended(
+            outcome,
+            None,
+            format!("{detail}; Docker may still finish the cleanup"),
+        );
+    }
+
+    // A fresh token: a cancel that arrives now must not hide what was
+    // removed. A daemon that was swapped meanwhile says nothing about it.
     let fresh = CancellationToken::default();
-    let after = Docker {
+    let docker = Docker {
         cancel: &fresh,
         ..docker
-    }
-    .measure(action, &binding.endpoint.host)
-    .ok();
+    };
+    let after = docker
+        .require(&binding.endpoint)
+        .and_then(|()| docker.measure(action, &binding.endpoint.host))
+        .ok();
     let (freed, removed) = match (action, after) {
-        (_, None) => (None, None),
+        (_, None) => (None, "size change not verified".to_owned()),
         (DockerAction::BuildCache, Some(after)) => {
             let bytes = before.size.saturating_sub(after.size);
-            (Some(bytes), Some(estimate_text(bytes)))
+            (Some(bytes), estimate_text(bytes))
         }
         // A network holds no disk space worth reporting.
-        (DockerAction::Networks, Some(after)) => (
-            Some(0),
-            Some(format!(
-                "{} removed",
-                unused_networks(before.count.saturating_sub(after.count))
-            )),
-        ),
+        (DockerAction::Networks, Some(after)) => {
+            let gone = before.count.saturating_sub(after.count);
+            (Some(0), format!("{} removed", unused_networks(gone)))
+        }
     };
-    let (outcome, mut detail) = match exit {
+    let (outcome, ending) = match exit {
         ProcessExit::Exited { code: Some(0), .. } => {
             (CleanOutcome::Cleaned, "docker exited 0".to_owned())
         }
@@ -324,25 +358,12 @@ pub(crate) fn clean(
             CleanOutcome::Failed,
             format!("docker was stopped by signal {signal}"),
         ),
-        ProcessExit::Exited { .. } => (
+        _ => (
             CleanOutcome::Failed,
             "docker failed (no exit code)".to_owned(),
         ),
-        ProcessExit::TimedOut => (
-            CleanOutcome::Failed,
-            format!(
-                "docker timed out after {}; Docker may still finish the cleanup",
-                describe_timeout(env.default_timeout)
-            ),
-        ),
-        ProcessExit::Cancelled => (
-            CleanOutcome::Cancelled,
-            "cancelled while running docker; Docker may still finish the cleanup".to_owned(),
-        ),
     };
-    detail.push_str("; ");
-    detail.push_str(removed.as_deref().unwrap_or("size change not verified"));
-    ended(outcome, freed, detail)
+    ended(outcome, freed, format!("{ending}; {removed}"))
 }
 
 fn ended(outcome: CleanOutcome, freed_bytes: Option<u64>, detail: String) -> ItemReport {
@@ -398,14 +419,23 @@ impl Docker<'_> {
     }
 
     /// The endpoint the user's own docker command would use now, when it is
-    /// local. `DOCKER_CONTEXT` comes before `DOCKER_HOST`, as in the Bash
-    /// cleaner; without either the docker command names its current context.
+    /// local. `DOCKER_HOST` alone is taken as it is, as in the Bash cleaner.
+    /// In every other case the docker command decides.
     fn host(&self) -> Result<String, Stop> {
         let host = match self.env.nonempty_var("DOCKER_HOST") {
             Some(host) if self.env.nonempty_var("DOCKER_CONTEXT").is_none() => {
                 host.into_string().map_err(|_| Stop::from(NOT_LOCAL))?
             }
             _ => {
+                // The command starts in a folder of its own, where a relative
+                // path would name another configuration than the user's.
+                if self
+                    .env
+                    .nonempty_var("DOCKER_CONFIG")
+                    .is_some_and(|dir| !Path::new(&dir).is_absolute())
+                {
+                    return Err(NOT_IDENTIFIED.into());
+                }
                 let args = [
                     "context",
                     "inspect",
@@ -443,7 +473,10 @@ impl Docker<'_> {
             self.env.discovery_timeout,
         );
         let engine = self.answer(engine, NOT_RUNNING)?;
-        if !engine.split('|').any(|name| name == "Engine") {
+        // A daemon names its engine first. When it names no "Engine", the
+        // docker command adds one of its own at the end of the list, so a
+        // match anywhere else in the list proves nothing.
+        if engine.split('|').next() != Some("Engine") {
             return Err(NOT_DOCKER.into());
         }
         let id = self.pinned(

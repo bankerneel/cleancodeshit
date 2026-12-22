@@ -282,6 +282,8 @@ fn docker(cfg: &HashMap<String, String>, args: &[String]) -> i32 {
             None => 1,
         };
     }
+    let config = env::var_os("DOCKER_CONFIG").expect("a pinned command has its own config");
+    assert_eq!(fs::read_dir(config).unwrap().count(), 0, "the config folder is empty");
     let name = args[1].rsplit('/').next().unwrap_or("").to_owned();
     let daemon = |file: &str| state.join(format!("{name}.{file}"));
     let Ok(engine) = fs::read_to_string(daemon("engine")) else {
@@ -298,6 +300,9 @@ fn docker(cfg: &HashMap<String, String>, args: &[String]) -> i32 {
     };
     match command[..] {
         ["version", ..] => {
+            while state.join("version-hangs").exists() {
+                thread::sleep(Duration::from_millis(100));
+            }
             println!("{}", engine.trim());
             0
         }
@@ -328,6 +333,12 @@ fn docker(cfg: &HashMap<String, String>, args: &[String]) -> i32 {
                 loop {
                     thread::sleep(Duration::from_secs(60));
                 }
+            }
+            if let Some(id) = read("id-after-prune") {
+                fs::write(daemon("id"), id).unwrap();
+            }
+            if state.join("down-after-prune").exists() {
+                fs::remove_file(daemon("engine")).unwrap();
             }
             println!("Total reclaimed space: 4MB");
             0
