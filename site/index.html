@@ -230,6 +230,30 @@ makepkg -si</pre>
       <p class="kicker">desktop app</p>
       <h2>Desktop app (preview).</h2>
       <p class="intro">Unsigned preview builds for Windows, macOS, and Linux. Live scan works on all three systems today. The desktop app cleans on all three: the direct items live per system, plus npm, pnpm, uv, and go through their own commands on all three, brew on macOS and Linux, and NuGet on Windows. On macOS and Linux, <code>npx</code> cleanup is not supported yet; on Windows it uses the default npm-cache <code>_npx</code> folder. Docker, editor caches (VS Code, Cursor, Windsurf), agent histories, stale folders, and model-weight items without a verified action stay disabled, with the reason shown in the app.</p>
+      <div class="desktop-shots">
+        <p class="desktop-shots__note">These pictures show the 2.0 app in development, filled with sample data. The sizes are made up, and no real disk was scanned.</p>
+        <figure>
+          <picture>
+            <source media="(max-width:640px)" srcset="assets/desktop/pick-phone.webp" width="1040" height="1096">
+            <img src="assets/desktop/pick-1280.webp" srcset="assets/desktop/pick-1280.webp 1280w, assets/desktop/pick-2560.webp 2560w" sizes="(max-width:1280px) calc(100vw - 56px), 1224px" width="1280" height="800" loading="lazy" decoding="async" alt="PICKALT">
+          </picture>
+          <figcaption><b>Pick what goes.</b> Bigger slices are bigger caches. Safe or All fills the flush bin, or click slices one at a time. <span class="desktop-shots__tag">Sample data</span></figcaption>
+        </figure>
+        <figure>
+          <picture>
+            <source media="(max-width:640px)" srcset="assets/desktop/ready-phone.webp" width="758" height="1096">
+            <img src="assets/desktop/ready-1800.webp" width="1800" height="1200" loading="lazy" decoding="async" alt="READYALT">
+          </picture>
+          <figcaption><b>Check the list.</b> Ready to flush shows every item before it goes. Flush counts down for three seconds, and pressing it again stops it. <span class="desktop-shots__tag">Sample data</span></figcaption>
+        </figure>
+        <figure>
+          <picture>
+            <source media="(max-width:640px)" srcset="assets/desktop/done-phone.webp" width="758" height="1096">
+            <img src="assets/desktop/done-1800.webp" width="1800" height="1200" loading="lazy" decoding="async" alt="DONEALT">
+          </picture>
+          <figcaption><b>See what you got back.</b> Done shows the space freed, and lists anything it could not remove with the reason. <span class="desktop-shots__tag">Sample data</span></figcaption>
+        </figure>
+      </div>
       <div class="cta desktop-downloads" role="group" aria-label="Download desktop preview">
         <a class="btn" href="https://github.com/bankerneel/cleancodeshit/releases?q=desktop-v&amp;expanded=true">Windows x64 (.exe)</a>
         <a class="btn ghost" href="https://github.com/bankerneel/cleancodeshit/releases?q=desktop-v&amp;expanded=true">macOS Apple Silicon (.dmg)</a>

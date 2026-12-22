@@ -27,8 +27,8 @@ const click = async (selector) => {
   for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
 };
 const phase = (name) => until(`document.body.dataset.phase === ${JSON.stringify(name)}`, name);
-const shot = async (name) => {
-  const { data } = await send('Page.captureScreenshot', { format: 'webp', quality: 90 }, 20000);
+const shot = async (name, clip) => {
+  const { data } = await send('Page.captureScreenshot', { format: 'webp', quality: 85, ...(clip && { clip }) }, 20000);
   emit(process.platform + '-' + name + '.webp', data);
 };
 const rest = async () => {
@@ -45,34 +45,38 @@ try {
   });
   await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
   await send('Emulation.setUserAgentOverride', { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)' });
-  for (const [width, height] of [[1280, 800], [900, 600]]) {
-    const size = width + 'x' + height;
-    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: false });
+  // One Safe run per size: pick, ready, done. The live window hides the sample-only preview box, so the picture does too.
+  const phone = { pick: { x: 0, y: 52, width: 520, height: 548 }, ready: { x: 521, y: 52, width: 379, height: 548 }, done: { x: 521, y: 52, width: 379, height: 548 } };
+  for (const [width, height, names] of [[1280, 800, ['pick']], [900, 600, ['pick', 'ready', 'done']]]) {
+    const metrics = (deviceScaleFactor) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile: false });
+    const take = async (name) => {
+      if (!names.includes(name)) return;
+      if (width === 1280) {
+        await shot('pick-2560');
+        await metrics(1); await sleep(400); await shot('pick-1280'); await metrics(2); await sleep(400);
+      } else {
+        if (name !== 'pick') await shot(name + '-1800');
+        await shot(name + '-phone', { ...phone[name], scale: 1 });
+        console.log('REPORT ' + name + ' ' + (await evaluate('document.body.innerText')).replace(/\s+/g, ' '));
+      }
+    };
+    await metrics(2);
     await send('Page.navigate', { url: origin + '/' });
     await until('document.querySelector("#scan-action") && !document.querySelector("#scan-action").disabled && document.fonts.status === "loaded"', 'ready');
     await click('#scan-action');
-    await sleep(900);
-    await shot('scan-' + size);
     await phase('review');
     await rest();
-    await shot('safe-' + size);
-    await click('#all');
-    await rest();
-    await shot('all-' + size);
-    console.log('LAYOUT ' + size + ' ' + JSON.stringify(await evaluate('["review-main","space-map","bin","review-items","chart-box"].map(id => { const r = document.getElementById(id).getBoundingClientRect(); return [id, r.x, r.y, r.width, r.height]; })')));
+    await take('pick');
     await click('#flush');
     await phase('ready');
-    await rest();
     await click('#dry-run');
+    await evaluate('document.getElementById("dry-run-label").hidden = true');
     await rest();
-    await shot('ready-' + size);
+    await take('ready');
     await click('#ready-flush');
-    await phase('clean');
-    await sleep(500);
-    await shot('clean-' + size);
     await phase('result');
     await rest();
-    await shot('done-' + size);
+    await take('done');
   }
   console.log('PROBLEMS ' + JSON.stringify(problems));
 } finally {
