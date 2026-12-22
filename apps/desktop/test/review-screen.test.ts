@@ -751,10 +751,12 @@ test("rows with unchanged ids take over new facts and keep scroll, focus and nod
       return item;
     }),
   }));
-  const selectedIds = new Set([...h.selected].filter(id => id !== "npm"));
   h.selected.delete("npm");
-  h.render({ groups: next, selectedIds });
+  h.render({ groups: next });
 
+  assert.equal(h.elements.listViewport.scrollTop, 34, "the list did not jump");
+  assert.equal(shimDocument.activeElement, cargoBox, "focus stays on the same checkbox");
+  assert.equal(h.rowByLabel("Cargo registry cache").querySelector("input"), cargoBox);
   assert.equal(h.rowByLabel("npm cache"), npmRow, "the mounted row is reused");
   assert.equal(npmRow.querySelector(".rv-check")!.hidden, true, "npm lost its checkbox");
   assert.equal(npmRow.querySelector(".rv-hatch")!.hidden, false);
@@ -772,12 +774,6 @@ test("rows with unchanged ids take over new facts and keep scroll, focus and nod
   assert.equal(gradleRow.querySelector(".rv-check")!.hidden, false, "gradle got its checkbox");
   assert.equal(gradleRow.querySelector(".rv-hatch")!.hidden, true);
   assert.equal(gradleRow.getAttribute("draggable"), "true");
-
-  assert.equal(h.elements.listViewport.scrollTop, 34, "the list did not jump");
-  cargoBox.focus();
-  h.render({ groups: next, selectedIds });
-  assert.equal(shimDocument.activeElement, cargoBox, "focus stays on the same checkbox");
-  assert.equal(h.rowByLabel("Cargo registry cache").querySelector("input"), cargoBox);
 
   gradleRow.querySelector("input")!.click();
   assert.equal(h.selected.has("gradle"), true, "an item that became cleanable can be selected");
