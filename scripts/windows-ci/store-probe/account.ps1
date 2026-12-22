@@ -28,9 +28,6 @@ public static class Pkg {
 $caches = [ordered]@{
     npx        = Join-Path $local 'npm-cache\_npx'
     playwright = Join-Path $local 'ms-playwright'
-    pip        = Join-Path $local 'pip\Cache\http-v2'
-    yarn       = Join-Path $local 'Yarn\Cache\v6'
-    npm        = Join-Path $local 'npm-cache\_cacache'
     bun        = Join-Path $userHome '.bun\install\cache'
 }
 function New-Fixture {
@@ -61,12 +58,20 @@ function Invoke-Clean([string] $Exe) {
         $code = $LASTEXITCODE
         $ErrorActionPreference = 'Stop'
         "  $item : exit $code"
-        $text -split "`r?`n" | Where-Object { $_ -match 'Freed|cleaned|skip|refus|fail|Log:|left|Error|unknown|npm' } | Select-Object -Last 8 | ForEach-Object { "      $_" }
+        $text -split "`r?`n" | Where-Object { $_ -match 'Freed:|cannot be cleaned by|Log:|--select' -and $_ -notmatch 'listed item' } | Select-Object -Last 3 | ForEach-Object { "      $_" }
     }
+}
+
+function Show-Scan([string] $Exe) {
+    $ErrorActionPreference = 'Continue'
+    $lines = & $Exe --json 2>&1 | Out-String
+    $ErrorActionPreference = 'Stop'
+    $lines -split "`r?`n" | Where-Object { $_ -match '"(npx|playwright|bun|cargo)"' -and $_ -match 'detail|status|finished|measured|result' } | Select-Object -Last 6 | ForEach-Object { "    scan: $_" }
 }
 
 '--- control: the same executable without a package'
 New-Fixture
+Show-Scan (Join-Path $Stage 'control-cli.exe')
 Invoke-Clean (Join-Path $Stage 'control-cli.exe')
 Show-State 'after control'
 Show-Tree 'real run log folder' (Join-Path $local 'cleancodeshit')
@@ -82,6 +87,7 @@ foreach ($variant in 'Default', 'Unvirtualized', 'Excluded') {
         foreach ($pass in 1, 2) {
             "  pass $pass"
             New-Fixture
+            if ($pass -eq 1) { Show-Scan $alias }
             Invoke-Clean $alias
             Show-State "outside view after pass $pass"
         }
@@ -89,6 +95,23 @@ foreach ($variant in 'Default', 'Unvirtualized', 'Excluded') {
         Show-Tree 'package private AppData' (Join-Path $local "Packages\$($pkg.PackageFamilyName)\LocalCache")
         Remove-Item -Recurse -Force (Join-Path $local 'cleancodeshit') -ErrorAction SilentlyContinue
     } catch { "  ERROR $_"; $_.ScriptStackTrace }
+}
+
+'--- plain Win32 file calls inside the package context, no cleaner code'
+$raw = Join-Path $Stage 'raw.ps1'
+foreach ($variant in 'Default', 'Unvirtualized', 'Excluded') {
+    try {
+        $pkg = Get-AppxPackage -Name "CcsStoreProbe.$variant"
+        New-Fixture
+        $result = Join-Path $Stage "out\raw-$variant.txt"
+        Invoke-CommandInDesktopPackage -PackageFamilyName $pkg.PackageFamilyName -AppId Cli -Command powershell.exe -PreventBreakaway -Args "-NoProfile -ExecutionPolicy Bypass -File `"$raw`" `"$local`" `"$userHome`" `"$result`""
+        for ($i = 0; $i -lt 30 -and -not (Test-Path "$result.done"); $i++) { Start-Sleep 1 }
+        "  $variant, inside the package"
+        if (Test-Path $result) { Get-Content $result | ForEach-Object { "    $_" } } else { '    no result' }
+        Show-State "outside, $variant"
+        "    [outside, $variant] file the package created is visible: $(Test-Path (Join-Path $local 'ccs-new-from-package\new.txt'))"
+        Remove-Item -Recurse -Force (Join-Path $local 'ccs-new-from-package') -ErrorAction SilentlyContinue
+    } catch { "  $variant ERROR $_" }
 }
 
 '--- desktop app window, demo mode only, sample data'

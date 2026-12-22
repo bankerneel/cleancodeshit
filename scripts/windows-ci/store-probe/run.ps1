@@ -64,7 +64,7 @@ foreach ($variant in $variants) {
     if ($LASTEXITCODE -ne 0) { throw "signtool failed for $($variant.Name)" }
 }
 Copy-Item (Join-Path $Binaries 'cleancodeshit.exe') (Join-Path $stage 'control-cli.exe')
-Copy-Item (Join-Path $PSScriptRoot 'account.ps1') $stage
+Copy-Item (Join-Path $PSScriptRoot 'account.ps1'), (Join-Path $PSScriptRoot 'raw.ps1') $stage
 
 $name = 'ccs-ci-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $password = ConvertTo-SecureString ('Cc1!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
