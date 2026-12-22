@@ -71,6 +71,9 @@ const explorerSizes: [number, string][] = [
   [274_877_906_944, "256 GB"],
   [512_110_190_592, "476 GB"],
   [2_000_398_934_016, "1.81 TB"],
+  // Just past 1.10 MB and 67.6 GB, but Windows cuts to whole KB and MB first.
+  [1_153_434, "1.09 MB"],
+  [72_585_156_232, "67.5 GB"],
   [1_340, "1.30 KB"],
   [23_506, "22.9 KB"],
   [2_400_016, "2.28 MB"],

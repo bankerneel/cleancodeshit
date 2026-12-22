@@ -22,7 +22,7 @@ jobs:
         if: always()
         working-directory: apps/desktop
         shell: bash
-        run: npm ci && npm test && npm run build
+        run: npm ci; npm run build; npm test
       - name: Window
         if: always()
         shell: bash

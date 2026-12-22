@@ -119,7 +119,8 @@ const EXPLORER_UNITS = ["KB", "MB", "GB", "TB", "PB"];
 
 // File Explorer size text, as StrFormatByteSizeW writes it: 1024 based units
 // with three digits, cut and never rounded up, and the next unit from 1000 on,
-// so 1000 KB is "0.97 MB". A test on Windows compares this with the system.
+// so 1000 KB is "0.97 MB". Windows first cuts to whole steps of the unit below,
+// which can lower the last digit. A test on Windows compares this with the system.
 function explorerSize(value: number): string {
   if (value < 1024) return `${Math.floor(value)} bytes`;
   let unit = 1024;
@@ -130,7 +131,8 @@ function explorerSize(value: number): string {
   }
   const decimals = value >= 100 * unit ? 0 : value >= 10 * unit ? 1 : 2;
   const scale = 10 ** decimals;
-  return `${(Math.floor(value * scale / unit) / scale).toFixed(decimals)} ${EXPLORER_UNITS[index]}`;
+  const steps = Math.floor(value * 1024 / unit);
+  return `${(Math.floor(steps * scale / 1024) / scale).toFixed(decimals)} ${EXPLORER_UNITS[index]}`;
 }
 
 // The disk meter wording: one shared unit when the used and total sizes
