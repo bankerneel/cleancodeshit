@@ -362,7 +362,9 @@ export class Desktop {
     if (!open && restoreFocus) byId("more-open").focus({ preventScroll: true });
   }
 
-  private setPhase(phase: Phase): void {
+  // Pass render as false only when the caller draws the new phase itself
+  // before it returns, so a huge chart is not built twice in a row.
+  private setPhase(phase: Phase, render = true): void {
     const previous = this.phase;
     this.phase = phase;
     byId("preview-view").dataset.phase = phase;
@@ -370,7 +372,7 @@ export class Desktop {
     if (phase !== previous && phase === "result") byId("done-cleaned-line").focus({ preventScroll: true });
     if (phase !== previous && phase === "ready") byId("ready-title").focus({ preventScroll: true });
     if (phase !== previous && phase === "error") byId("error-title").focus({ preventScroll: true });
-    this.renderScreen();
+    if (render) this.renderScreen();
   }
 
   private startRun(operation: "scan" | "clean"): Run {
@@ -840,7 +842,8 @@ export class Desktop {
       if (measuredItems === 0) {
         this.setPhase("empty");
       } else {
-        this.setPhase("review");
+        // Both branches end in updateSelection, which draws the screen.
+        this.setPhase("review", false);
         if (this.catalog) this.preset("safe");
         else this.updateSelection();
       }
