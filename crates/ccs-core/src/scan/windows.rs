@@ -7,6 +7,7 @@ use super::{Candidate, Probe};
 use crate::RootKey;
 use crate::live::windows::{Evidence, ItemEvidence, RootBinding, ToolBinding};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
+use crate::tool::docker::DockerAction;
 use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::windows_fs::{
@@ -77,6 +78,7 @@ impl Backend {
             self.home.root().identity(),
             bound.items,
             bound.tools,
+            bound.docker,
         ))
     }
 
@@ -89,6 +91,9 @@ impl Backend {
     ) -> Probe {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
+        }
+        if let Some(action) = DockerAction::from_action_id(candidate.action) {
+            return Probe::docker(action, &self.tool_env, cancel);
         }
         // `npx` keeps its reviewed Windows behaviour: the fixed default
         // `%LOCALAPPDATA%\npm-cache\_npx` root from `paths`, with no npm
@@ -180,6 +185,7 @@ impl Backend {
             detail,
             evidence,
             tool_evidence: None,
+            docker_evidence: None,
         }
     }
 
@@ -209,6 +215,7 @@ impl Backend {
                     detail: Some("cache folder not found".to_owned()),
                     evidence: None,
                     tool_evidence: None,
+                    docker_evidence: None,
                 };
             }
             Err(error) => return Probe::unavailable(error.to_string()),
@@ -240,6 +247,7 @@ impl Backend {
                 detail,
                 evidence: None,
                 tool_evidence: None,
+                docker_evidence: None,
             };
         }
         let cache_display = target
@@ -267,6 +275,7 @@ impl Backend {
                 arg_binding,
                 measured_binding,
             }),
+            docker_evidence: None,
         }
     }
 

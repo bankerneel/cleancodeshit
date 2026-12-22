@@ -10,6 +10,7 @@ use crate::live::unix::{
 };
 use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
+use crate::tool::docker::DockerAction;
 use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
 use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
@@ -94,6 +95,7 @@ impl Backend {
             bound.items,
         )
         .with_tools(bound.tools)
+        .with_docker(bound.docker)
         .with_elevation(UnixEvidence::from(found)))
     }
 
@@ -137,6 +139,9 @@ impl Backend {
     ) -> Probe {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
+        }
+        if let Some(action) = DockerAction::from_action_id(candidate.action) {
+            return Probe::docker(action, &self.tool_env, cancel);
         }
         // `npx` is not supported on Linux or macOS in this build: the scan
         // cannot guarantee a derived `_npx` root matches the cache a
@@ -204,6 +209,7 @@ impl Backend {
             detail,
             evidence,
             tool_evidence: None,
+            docker_evidence: None,
         }
     }
 
@@ -227,6 +233,7 @@ impl Backend {
                     detail: Some("cache folder not found".to_owned()),
                     evidence: None,
                     tool_evidence: None,
+                    docker_evidence: None,
                 };
             }
             Err(error) => return Probe::unavailable(error.to_string()),
@@ -247,6 +254,7 @@ impl Backend {
                 detail: walked.problem,
                 evidence: None,
                 tool_evidence: None,
+                docker_evidence: None,
             };
         }
         let cache_display = join_display(target.measured_rel.iter().map(OsString::as_os_str));
@@ -268,6 +276,7 @@ impl Backend {
                 arg_chain,
                 measured_chain,
             }),
+            docker_evidence: None,
         }
     }
 }
