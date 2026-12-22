@@ -449,6 +449,10 @@ export async function runGate(
       });
       await desktop.settled();
       assert(cleanInput, "The cleanup did not collect an input sample.");
+      // The fixture cleans in 24 batches 100 ms apart. A redraw for each item
+      // instead of each batch once stretched that to most of a minute.
+      const cleanSeconds = (performance.now() - cleanReadyAt) / 1000;
+      assert(cleanSeconds < 15, `Cleaning the fixture took ${Math.round(cleanSeconds)} seconds.`);
       report.clean_input_ms = cleanReadyAt - flushClickedAt;
       report.clean_handler_ms = report.clean_input_ms;
       assert(!byId("done-panel").hidden && !desktop.cleaning, "Cleaning did not finish at the done screen.");
