@@ -11,6 +11,10 @@ All notable changes to Clean Code Shit are recorded here. The format follows [Ke
 - An opt-in trust list for the Windows preview: `CLEANCODESHIT_TRUSTED_ACCOUNTS`, `--trust-account` and the installer's `-TrustAccount` name local accounts or groups that count like you in the folder and access checks. Broad groups, domain accounts, capability SIDs and well-known principals are refused, and every access refusal names the account and its SID and says how to trust it.
 - Tool-driven cleaning in the core (`crates/ccs-core`): npm, pnpm, uv, and go clean through their own commands on Windows, macOS, and Linux; brew does on macOS and Linux, and NuGet does on Windows. The desktop app cleans on all three systems for the direct items live per system plus those tool items. On macOS and Linux, `npx` cleanup is not supported yet; the scan cannot guarantee a derived `_npx` root matches the cache a terminal npm run would use. On Windows, `npx` keeps the default `%LOCALAPPDATA%\npm-cache\_npx` folder. Docker, editor caches, agent histories, stale folders, and model-weight items without a verified action stay disabled in the desktop app, with the reason shown there.
 
+### Fixed
+
+- The progress animation of the Bash cleaner no longer freezes while a step takes seconds. It keeps moving and names the step while it scans, asks Docker for its figures, measures the results, and removes files with admin rights.
+
 ## [1.4.1] - 2026-12-10
 
 ### Fixed

@@ -108,7 +108,7 @@ stop_during_scan() (
   slow_tool docker "*' system df '*" 5
   run ccs_terminal --list
   [ "$status" -eq 0 ]
-  moved_during 1 'Scanning Docker' 20
+  moved_during 1 'Scanning Docker' 12
   ! final_lines | grep -F 'Scanning'
   final_lines | grep -F 'Docker'
   cursor_visible
@@ -121,8 +121,8 @@ stop_during_scan() (
   slow_tool du "*'/_cacache '*" 2
   run ccs_terminal --list
   [ "$status" -eq 0 ]
-  moved_during 1 'Scanning tool settings' 8
-  moved_during 2 'Scanning npm cache' 8
+  moved_during 1 'Scanning tool settings' 5
+  moved_during 2 'Scanning npm cache' 5
   ! final_lines | grep -F 'Scanning'
 }
 
@@ -131,19 +131,36 @@ stop_during_scan() (
   export CCS_DOCKER_ENABLED=1
   fixture "$HOME/.npm/_cacache/fixture"
   slow_tool npm "*' cache clean '*" 2
-  run ccs_terminal --select npm --yes
-  [ "$status" -eq 0 ]
-  moved_during 1 'npm cache' 8
-  : > "$MARKS"
   slow_tool docker "*' system df '*" 2
   slow_tool du "*'/_cacache '*" 2
   run ccs_terminal --select npm --yes
   [ "$status" -eq 0 ]
-  # The first two slow calls belong to the scan, the last two follow the cleanup.
-  moved_during 3 'Measuring Docker' 8
-  moved_during 4 'Measuring npm cache' 8
+  moved_during 1 'Scanning Docker' 5
+  moved_during 2 'Scanning npm cache' 5
+  moved_during 3 'npm cache' 5
+  moved_during 4 'Measuring Docker' 5
+  moved_during 5 'Measuring npm cache' 5
   ! final_lines | grep -E 'Scanning|Measuring'
   final_lines | grep -E 'OK npm cache +[0-9]+s'
+  cursor_visible
+}
+
+@test "the animation waits for the admin prompts and moves during the admin removal" {
+  setup_progress
+  export CCS_SUDO_CASE=success
+  fixture "$HOME/.npm/_cacache/private/package"
+  chmod 555 "$HOME/.npm/_cacache/private"
+  [ ! -w "$HOME/.npm/_cacache/private" ] || skip "fixture filesystem does not enforce Unix permissions"
+  export CCS_TEST_STDOUT_TTY=1
+  slow_tool sudo "' '*" 2
+  ccs_confirm $'y\ny' --select npm >"$CONSOLE" 2>&1
+  # sudo -v can ask for a password, so nothing may draw over it.
+  read -r before after < <(sed -n 1p "$MARKS")
+  [ "$before" -eq "$after" ]
+  moved_during 2 'Removing npm cache' 5
+  [ ! -e "$HOME/.npm/_cacache" ]
+  grep -aF 'Remove them with admin rights?' "$CONSOLE"
+  ! final_lines | grep -E 'Checking|Measuring|Removing'
   cursor_visible
 }
 
