@@ -1536,6 +1536,7 @@ mod tests {
             FileIdentity::test_value(7),
             HashMap::new(),
             HashMap::new(),
+            HashMap::new(),
         );
         let snapshot = crate::run::ScanSnapshot::new("scan".to_owned(), Vec::new())
             .with_sealed(crate::live::Sealed::new(evidence));
