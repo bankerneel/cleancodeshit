@@ -1860,6 +1860,12 @@ mod tests {
             ],
         );
         stage_tree("torch_hub", &[".cache/torch/hub".to_owned()]);
+        stage_tree("gradle", &[".gradle/caches".to_owned()]);
+        stage_tree(
+            "pip",
+            &["http", "http-v2", "wheels", "selfcheck"]
+                .map(|name| format!("{cache_base}/pip/{name}")),
+        );
         if platform == Platform::Macos {
             stage_tree("xcode", &["Library/Developer/Xcode/DerivedData".to_owned()]);
             stage_tree("cocoapods", &["Library/Caches/CocoaPods".to_owned()]);
@@ -1871,6 +1877,7 @@ mod tests {
         f.write(".copilot/config.json", b"{}");
         f.write(".local/share/opencode/opencode.db", b"sqlite");
         f.write(".cache/puppeteer/other-keep.txt", b"keep");
+        f.write(&format!("{cache_base}/pip/other/keep.bin"), b"keep");
 
         // Editor items checked via `live_blockers` below. With the test
         // process list empty they read as closed, so they are selectable;
@@ -1887,15 +1894,14 @@ mod tests {
         };
         f.write(vscode_log, b"vscode");
         f.write(windsurf_log, b"windsurf");
-        f.write(&format!("{cache_base}/pip/http/p.bin"), b"pip");
-        f.write(".gradle/caches/modules.bin", b"gradle");
+        f.write(".gradle/gradle.properties", b"gradle");
         f.write(".npm/_cacache/index", b"npm");
         f.write(".npm/_npx/tool.js", b"npx");
 
         let mut clean_ids: Vec<&str> = expected_freed.keys().map(String::as_str).collect();
         clean_ids.sort_unstable();
         let mut scan_ids = clean_ids.clone();
-        scan_ids.extend(["vscode", "windsurf", "pip", "gradle", "npm", "npx"]);
+        scan_ids.extend(["vscode", "windsurf", "npm", "npx"]);
 
         let snapshot = f.scan(&scan_ids);
         let blockers: HashMap<String, Option<String>> =
@@ -1911,20 +1917,6 @@ mod tests {
         // as closed and carry no blocker.
         assert_eq!(blockers.get("vscode"), Some(&None));
         assert_eq!(blockers.get("windsurf"), Some(&None));
-        assert_eq!(
-            blockers.get("pip"),
-            Some(&Some(
-                "entry filter pending; whole-root deletion is not verified for this item"
-                    .to_owned()
-            ))
-        );
-        assert_eq!(
-            blockers.get("gradle"),
-            Some(&Some(
-                "entry filter pending; whole-root deletion is not verified for this item"
-                    .to_owned()
-            ))
-        );
         // npm is cleaned through its own command. The fixture has no `PATH`,
         // so it is blocked because npm is not installed, never deleted
         // directly.
@@ -1968,10 +1960,189 @@ mod tests {
         f.assert_intact(".cache/puppeteer/other-keep.txt", b"keep");
         f.assert_intact(vscode_log, b"vscode");
         f.assert_intact(windsurf_log, b"windsurf");
-        f.assert_intact(&format!("{cache_base}/pip/http/p.bin"), b"pip");
-        f.assert_intact(".gradle/caches/modules.bin", b"gradle");
+        f.assert_intact(&format!("{cache_base}/pip/other/keep.bin"), b"keep");
+        f.assert_intact(".gradle/gradle.properties", b"gradle");
         f.assert_intact(".npm/_cacache/index", b"npm");
         f.assert_intact(".npm/_npx/tool.js", b"npx");
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn gradle_clean_removes_only_the_caches_root_and_keeps_siblings_and_link_targets() {
+        let f = Fixture::new();
+        let removed = [
+            ".gradle/caches/modules-2/files-2.1/org.example/lib/1.0/hash/lib-1.0.jar",
+            ".gradle/caches/8.10/fileHashes/fileHashes.bin",
+            ".gradle/caches/build-cache-1/0123abcd",
+            ".gradle/caches/journal-1/file-access.bin",
+        ];
+        for path in removed {
+            f.write(path, &[6u8; 8192]);
+        }
+        // Everything else the Gradle user home, a project and the home hold.
+        let kept = [
+            ".gradle/gradle.properties",
+            ".gradle/init.d/company.gradle",
+            ".gradle/wrapper/dists/gradle-8.10-bin/hash/gradle-8.10-bin.zip",
+            ".gradle/daemon/8.10/daemon-1.out.log",
+            ".gradle/jdks/jdk-21/release",
+            ".gradle/caches-backup/keep.bin",
+            ".m2/repository/org/example/lib.jar",
+            "project/.gradle/caches/keep.bin",
+            "project/build/outputs/app.bin",
+        ];
+        for path in kept {
+            f.write(path, b"keep");
+        }
+        let outside_file = f.path(".gradle/caches/escape-file");
+        let outside_dir = f.path(".gradle/caches/modules-2/escape-dir");
+        let sibling_dir = f.path(".gradle/caches/link-to-wrapper");
+        symlink(f.outside.join("sentinel.txt"), &outside_file).unwrap();
+        symlink(&f.outside, &outside_dir).unwrap();
+        symlink(f.path(".gradle/wrapper"), &sibling_dir).unwrap();
+
+        let snapshot = f.scan(&["gradle"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        assert_eq!(
+            snapshot.items()[0].totals.logical_bytes,
+            removed.len() as u64 * 8192,
+            "only the regular files under the root are sized, never a link target"
+        );
+        assert_eq!(snapshot.live_blockers(), [("gradle".to_owned(), None)]);
+
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "gradle");
+        // The links stay in place, so the root is only partly emptied.
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("protected or skipped"), "{detail}");
+        assert_eq!(freed, snapshot.items()[0].totals.allocated_bytes);
+        for path in removed {
+            f.assert_gone(path);
+        }
+        for path in kept {
+            f.assert_intact(path, b"keep");
+        }
+        for link in [&outside_file, &outside_dir, &sibling_dir] {
+            assert!(
+                fs::symlink_metadata(link).unwrap().file_type().is_symlink(),
+                "{} should still be a link",
+                link.display()
+            );
+        }
+        f.assert_sentinel();
+
+        // A root that is itself a link out of the home is never followed.
+        let f = Fixture::new();
+        fs::create_dir(f.path(".gradle")).unwrap();
+        symlink(&f.outside, f.path(".gradle/caches")).unwrap();
+        let snapshot = f.scan(&["gradle"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Incomplete);
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "gradle");
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert_eq!(freed, None);
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn pip_clean_removes_only_the_four_bash_folders_and_keeps_the_rest_of_the_cache() {
+        let f = Fixture::new();
+        let pip = if current_platform().unwrap() == Platform::Macos {
+            "Library/Caches/pip"
+        } else {
+            ".cache/pip"
+        };
+        let removed = [
+            format!("{pip}/http/a/b/c/d/e/0123abcd"),
+            format!("{pip}/http-v2/a/b/c/d/e/4567ef01.body"),
+            format!("{pip}/wheels/ab/cd/ef/example-1.0-py3-none-any.whl"),
+            format!("{pip}/selfcheck/0123456789abcdef.json"),
+        ];
+        let mut allocated = 0;
+        for path in &removed {
+            allocated += allocated_of(&f.write(path, &[5u8; 8192]));
+        }
+        // A folder the Bash cleaner does not name, a file at the cache root,
+        // pip's own config and files elsewhere in the home stay.
+        let kept = [
+            format!("{pip}/other/keep.bin"),
+            format!("{pip}/cache-root-file.txt"),
+            ".config/pip/pip.conf".to_owned(),
+            ".local/lib/python3.12/site-packages/example/__init__.py".to_owned(),
+            "project/.venv/lib/keep.py".to_owned(),
+        ];
+        for path in &kept {
+            f.write(path, b"keep");
+        }
+        // A link at the cache root that points outside the home is not one of
+        // the four folders and is never touched.
+        let root_link = f.path(&format!("{pip}/link-out"));
+        symlink(&f.outside, &root_link).unwrap();
+
+        let snapshot = f.scan(&["pip"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        assert_eq!(
+            snapshot.items()[0].totals.logical_bytes,
+            removed.len() as u64 * 8192,
+            "only the four folders are sized"
+        );
+        assert_eq!(snapshot.live_blockers(), [("pip".to_owned(), None)]);
+
+        let (result, events) = f.clean(&snapshot, Selection::Ids(vec!["pip".to_owned()]));
+        assert_eq!(result.items.len(), 1);
+        let (outcome, freed, detail) = item_event(&events, "pip");
+        assert_eq!(outcome, CleanOutcome::Cleaned, "{detail}");
+        assert_eq!(freed, Some(allocated));
+        for name in ["http", "http-v2", "wheels", "selfcheck"] {
+            f.assert_gone(&format!("{pip}/{name}"));
+        }
+        for path in &kept {
+            f.assert_intact(path, b"keep");
+        }
+        assert!(
+            fs::symlink_metadata(&root_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        f.assert_sentinel();
+
+        // A link inside one of the four folders is left in place and its
+        // target outside the home is not followed.
+        let f = Fixture::new();
+        f.write(&format!("{pip}/wheels/keep-out/x.whl"), &[5u8; 4096]);
+        f.write(&format!("{pip}/other/keep.bin"), b"keep");
+        let inner_link = f.path(&format!("{pip}/http/escape"));
+        fs::create_dir_all(inner_link.parent().unwrap()).unwrap();
+        symlink(&f.outside, &inner_link).unwrap();
+        let snapshot = f.scan(&["pip"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["pip".to_owned()]));
+        let (outcome, _, detail) = item_event(&events, "pip");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("protected or skipped"), "{detail}");
+        f.assert_gone(&format!("{pip}/wheels"));
+        assert!(
+            fs::symlink_metadata(&inner_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        f.assert_intact(&format!("{pip}/other/keep.bin"), b"keep");
+        f.assert_sentinel();
+
+        // One of the four folders being itself a link out of the home makes
+        // the scan incomplete, so nothing is removed.
+        let f = Fixture::new();
+        f.write(&format!("{pip}/http/keep.bin"), b"keep");
+        symlink(&f.outside, f.path(&format!("{pip}/selfcheck"))).unwrap();
+        let snapshot = f.scan(&["pip"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Incomplete);
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["pip".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "pip");
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert_eq!(freed, None);
+        f.assert_intact(&format!("{pip}/http/keep.bin"), b"keep");
         f.assert_sentinel();
     }
 
