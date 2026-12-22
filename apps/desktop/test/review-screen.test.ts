@@ -372,7 +372,7 @@ function makeScreen(groupsOverride?: ReviewGroup[]) {
     onFlush: () => { flushes++; },
   });
 
-  function render(extra: Partial<ReviewRenderState> = {}): void {
+  function render(extra: Partial<ReviewRenderState> = {}, flush = true): void {
     const rows: TotalRow[] = allItems.map(({ group, item }) => ({
       id: item.id,
       category: group.categoryId,
@@ -396,7 +396,7 @@ function makeScreen(groupsOverride?: ReviewGroup[]) {
       liveNote: "",
       ...extra,
     });
-    flushFrames();
+    if (flush) flushFrames();
   }
 
   const rowByLabel = (label: string): AnyElement => {
@@ -726,4 +726,79 @@ test("slices act on the newest groups, not on the ones drawn before", () => {
     type: "drop", preventDefault() {}, dataTransfer: { getData: () => "pnpm" },
   } as any);
   assert.deepEqual(h.selected, before, "an item that left the scan cannot be dropped in the bin");
+});
+
+test("rows with unchanged ids take over new facts and keep scroll, focus and nodes", () => {
+  const h = makeScreen();
+  h.render();
+  const npmRow = h.rowByLabel("npm cache");
+  const npmBox = npmRow.querySelector("input")!;
+  assert.equal(npmBox.checked, true, "npm starts in the Safe preset");
+  const gradleRow = h.rowByLabel("Gradle caches");
+  const cargoBox = h.rowByLabel("Cargo registry cache").querySelector("input")!;
+  cargoBox.focus();
+  h.elements.listViewport.scrollTop = 34;
+
+  // The plan arrives after the scan: same items, same order, new facts.
+  const next = makeGroups().map(group => ({
+    ...group,
+    found: group.categoryId === "packages" ? 3300 * MB : group.found,
+    items: group.items.map(item => {
+      if (item.id === "npm") {
+        return { ...item, bytes: 900 * MB, cleanable: false, reasonText: "npm is not installed" };
+      }
+      if (item.id === "gradle") return { ...item, cleanable: true, reasonText: null };
+      return item;
+    }),
+  }));
+  const selectedIds = new Set([...h.selected].filter(id => id !== "npm"));
+  h.selected.delete("npm");
+  h.render({ groups: next, selectedIds });
+
+  assert.equal(h.rowByLabel("npm cache"), npmRow, "the mounted row is reused");
+  assert.equal(npmRow.querySelector(".rv-check")!.hidden, true, "npm lost its checkbox");
+  assert.equal(npmRow.querySelector(".rv-hatch")!.hidden, false);
+  assert.equal(npmRow.querySelector(".rv-blocked-name")!.hidden, false);
+  assert.equal(npmRow.querySelector(".rv-size")!.textContent, "900 MB");
+  assert.equal(npmRow.getAttribute("draggable"), "false");
+  assert.equal(h.rowByLabel("Package managers").querySelector(".rv-cat-size")!.textContent, "3.3 GB");
+  npmRow.dispatchEvent({ type: "mouseenter" });
+  assert.equal(h.elements.capDetail.textContent, "npm is not installed");
+  npmBox.click();
+  assert.equal(h.selected.has("npm"), false, "npm cannot be selected from the list");
+  assert.equal(npmBox.checked, false);
+
+  assert.equal(h.rowByLabel("Gradle caches"), gradleRow);
+  assert.equal(gradleRow.querySelector(".rv-check")!.hidden, false, "gradle got its checkbox");
+  assert.equal(gradleRow.querySelector(".rv-hatch")!.hidden, true);
+  assert.equal(gradleRow.getAttribute("draggable"), "true");
+
+  assert.equal(h.elements.listViewport.scrollTop, 34, "the list did not jump");
+  cargoBox.focus();
+  h.render({ groups: next, selectedIds });
+  assert.equal(shimDocument.activeElement, cargoBox, "focus stays on the same checkbox");
+  assert.equal(h.rowByLabel("Cargo registry cache").querySelector("input"), cargoBox);
+
+  gradleRow.querySelector("input")!.click();
+  assert.equal(h.selected.has("gradle"), true, "an item that became cleanable can be selected");
+});
+
+test("a tick in the frame before the rows redraw still follows the newest facts", () => {
+  const h = makeScreen();
+  h.render();
+  h.selected.delete("npm");
+  h.render();
+  const box = h.rowByLabel("npm cache").querySelector("input")!;
+  assert.equal(box.checked, false);
+  const next = makeGroups().map(group => ({
+    ...group,
+    items: group.items.map(item => item.id === "npm"
+      ? { ...item, cleanable: false, reasonText: "npm is not installed" } : item),
+  }));
+  // The list draws on the next frame, so the old checkbox is still there.
+  h.render({ groups: next }, false);
+  box.click();
+  assert.equal(h.selected.has("npm"), false);
+  assert.equal(box.checked, false, "the refused tick is taken back");
+  flushFrames();
 });

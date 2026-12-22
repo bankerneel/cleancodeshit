@@ -356,7 +356,7 @@ export class ReviewScreen {
       ? `c:${row.group.categoryId}`
       : row.item.id).join("\n");
     if (signature === this.rowSignature) {
-      this.list.invalidate(true);
+      this.list.updateRows(rows);
     } else {
       this.rowSignature = signature;
       this.list.replaceRows(rows, state.preserveScroll === true);
@@ -482,7 +482,8 @@ export class ReviewScreen {
       if (current?.kind === "category") this.callbacks.onZoom(current.group.categoryId);
     });
     box.addEventListener("change", () => {
-      if (current?.kind !== "item" || !current.item.cleanable
+      // The row redraws on the next frame, so ask the newest groups.
+      if (current?.kind !== "item" || !this.findItem(current.item.id)?.cleanable
         || this.state?.interactiveList === false
         || (current.item.id !== undefined && this.state?.rowStatus?.has(current.item.id))) {
         box.checked = current?.kind === "item" && !!this.state?.selectedIds.has(current.item.id);
