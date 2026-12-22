@@ -50,8 +50,8 @@ test("only a Windows window uses File Explorer sizes", () => {
   assert.equal(sizeStyleFor(undefined), "decimal");
 });
 
-// The text StrFormatByteSizeW gives for these byte counts. The last four are
-// the examples in its documentation, and the test after this one asks Windows.
+// The text StrFormatByteSizeW gives for these byte counts. The test after this
+// one asks Windows itself for these and many more.
 const explorerSizes: [number, string][] = [
   [0, "0 bytes"],
   [1, "1 bytes"],
@@ -109,7 +109,8 @@ test("Explorer sizes match what Windows itself writes", { skip: process.platform
     input: asked.join(","), encoding: "utf8", timeout: 60_000,
   });
   assert.equal(run.status, 0, run.stderr || String(run.error));
-  const system = run.stdout.trim().split(/\r?\n/);
+  // Windows follows the regional decimal mark. The app always writes a point.
+  const system = run.stdout.trim().split(/\r?\n/).map(text => text.replace(",", "."));
   assert.equal(system.length, asked.length);
   const different = asked.flatMap((bytes, index) => {
     const own = formatByteSize(bytes, "explorer");
