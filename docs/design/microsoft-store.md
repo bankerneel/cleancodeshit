@@ -32,7 +32,7 @@ The merged view breaks the identity checks the core relies on:
 - The core asks for one directory entry by name and expects one record. In the merged view Windows returned several records for `AppData`, `Local` and `.bun`. The core reports "Windows returned an invalid directory record".
 - Windows also reported a different file ID for `AppData` and `Local` than it did with redirection off.
 
-A trial build that accepted the extra records still refused every item. The `AppData` items then failed with "the opened entry no longer matches its recorded identity". Supporting the merged view would mean loosening the checks that stop the cleaner from deleting a folder that was swapped after the scan. That is a `safety-review` change and is not recommended just to reach the Store.
+A trial build that accepted the extra records still refused every item. The `AppData` items then failed with "the opened entry no longer matches its recorded identity". Supporting the merged view would likely mean loosening the checks that stop the cleaner from deleting a folder that was swapped after the scan. That is a `safety-review` change and is not recommended just to reach the Store.
 
 The failure is safe: the scan is incomplete, so nothing can be selected or deleted.
 
@@ -62,7 +62,7 @@ With this package the run log goes to the normal `%LOCALAPPDATA%\cleancodeshit\l
 
 ## What it means for the administrator retry
 
-The parked retry in [#46](https://github.com/bankerneel/cleancodeshit/pull/46) would not work from a Store package as written.
+The parked retry in [#46](https://github.com/bankerneel/cleancodeshit/pull/46) would not work from a Store package as written. This comes from reading its code against the folder permissions seen in the test. #46 itself was not run.
 
 - **Folder check:** #46 trusts its helper only when the install folder and every folder above it carry plain allow entries. Windows puts conditional allow entries on `C:\Program Files\WindowsApps`, and #46 refuses those. The folder is owned by TrustedInstaller and standard users cannot write to it, so the check could be taught to read them after a safety review.
 - **Permission to elevate:** Microsoft lists `allowElevation` as a restricted capability that the Store approves "under strict criteria". This would be a second exception to ask for.
