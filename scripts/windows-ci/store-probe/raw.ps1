@@ -13,26 +13,50 @@ public static class Raw {
   public static string Package() { int n = 512; var s = new StringBuilder(n); int r = GetCurrentPackageFullName(ref n, s); return r == 0 ? s.ToString() : "none " + r; }
   static SafeFileHandle Dir(string p) { return CreateFileW(p, 0x1 | 0x20 | 0x80 | 0x100000, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero); }
   public static string Final(string p) { using (var h = Dir(p)) { if (h.IsInvalid) return "open error " + Marshal.GetLastWin32Error(); var s = new StringBuilder(1024); GetFinalPathNameByHandleW(h, s, 1024, 0); return s.ToString(); } }
-  // The cleaner's own way in: each name opened relative to its parent handle, reparsing refused.
-  public static string Walk(string path) {
-    var parts = path.Split('\\'); var log = new StringBuilder();
-    var root = Dir(@"\\?\" + parts[0] + "\\"); IntPtr parent = root.DangerousGetHandle();
-    for (int i = 1; i < parts.Length; i++) {
-      var us = new US(); us.Buffer = Marshal.StringToHGlobalUni(parts[i]); us.Length = us.Max = (ushort)(parts[i].Length * 2);
-      IntPtr pus = Marshal.AllocHGlobal(Marshal.SizeOf(us)); Marshal.StructureToPtr(us, pus, false);
-      var oa = new OA(); oa.Length = Marshal.SizeOf(oa); oa.Root = parent; oa.Name = pus; oa.Attributes = 0x1000 | 0x40;
-      IntPtr h; int st = NtCreateFile(out h, 0x1 | 0x20 | 0x80 | 0x100000, ref oa, new IntPtr[2], IntPtr.Zero, 0, 3, 1, 0x00400000 | 0x00200000 | 0x20, IntPtr.Zero, 0);
-      log.Append(parts[i] + "=" + (st == 0 ? "ok" : "0x" + st.ToString("X8")) + " ");
-      if (st != 0) break; parent = h;
+  [DllImport("ntdll.dll")] static extern int NtClose(IntPtr h);
+  [DllImport("ntdll.dll")] static extern int NtQueryDirectoryFileEx(IntPtr h, IntPtr e, IntPtr r, IntPtr c, IntPtr[] iosb, IntPtr buf, uint len, uint cls, uint flags, IntPtr name);
+  static IntPtr Name(string n) {
+    var us = new US(); us.Buffer = Marshal.StringToHGlobalUni(n); us.Length = us.Max = (ushort)(n.Length * 2);
+    IntPtr p = Marshal.AllocHGlobal(Marshal.SizeOf(us)); Marshal.StructureToPtr(us, p, false); return p;
+  }
+  // One directory query, asked the way the cleaner asks it. Class 60 is FileIdExtdDirectoryInformation.
+  static string Query(IntPtr dir, uint flags, string name, int size) {
+    IntPtr buf = Marshal.AllocHGlobal(size); for (int i = 0; i < size; i++) Marshal.WriteByte(buf, i, 0);
+    var iosb = new IntPtr[2];
+    int st = NtQueryDirectoryFileEx(dir, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, iosb, buf, (uint)size, 60, flags, name == null ? IntPtr.Zero : Name(name));
+    var r = "status=0x" + st.ToString("X8") + " written=" + iosb[1];
+    if (st >= 0) { int len = Marshal.ReadInt32(buf, 60); r += " next=" + Marshal.ReadInt32(buf, 0) + " attributes=0x" + Marshal.ReadInt32(buf, 56).ToString("X") + " nameBytes=" + len + " name=" + (len > 0 && len < 510 ? Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + 88), len / 2) : "?") + " id=" + Marshal.ReadInt64(buf, 72).ToString("X") + ":" + Marshal.ReadInt64(buf, 80).ToString("X"); }
+    Marshal.FreeHGlobal(buf); return r;
+  }
+  // The cleaner's own way in: each name looked up and opened relative to its parent handle, reparsing refused.
+  public static string[] Walk(string path) {
+    var parts = path.Split('\\'); var log = new System.Collections.Generic.List<string>(); var open = new System.Collections.Generic.List<IntPtr>();
+    using (var root = Dir(@"\\?\" + parts[0] + "\\")) {
+      IntPtr parent = root.DangerousGetHandle();
+      for (int i = 1; i < parts.Length; i++) {
+        log.Add("lookup " + parts[i] + ": " + Query(parent, 0x18, parts[i], 1024));
+        var oa = new OA(); oa.Length = Marshal.SizeOf(oa); oa.Root = parent; oa.Name = Name(parts[i]); oa.Attributes = 0x1000 | 0x40;
+        IntPtr h; int st = NtCreateFile(out h, 0x1 | 0x20 | 0x80 | 0x100000, ref oa, new IntPtr[2], IntPtr.Zero, 0, 3, 1, 0x00400000 | 0x00200000 | 0x20, IntPtr.Zero, 0);
+        if (st != 0) { log.Add("open " + parts[i] + ": 0x" + st.ToString("X8")); break; }
+        open.Add(h); parent = h;
+      }
+      if (open.Count == parts.Length - 1) {
+        log.Add("list, on-disk entries only: " + Query(parent, 0x9, null, 32768));
+        log.Add("list, plain: " + Query(parent, 0x1, null, 32768));
+        log.Add("lookup in leaf, no on-disk flag: " + Query(parent, 0x10, "nested", 1024));
+        log.Add("lookup in leaf, no no-cursor flag: " + Query(parent, 0x9, "nested", 1024));
+        log.Add("lookup in leaf, restart only: " + Query(parent, 0x1, "nested", 1024));
+      }
     }
-    return log.ToString();
+    foreach (var h in open) NtClose(h);
+    return log.ToArray();
   }
 }
 '@
 $lines = @("package: $([Raw]::Package())")
-foreach ($p in (Join-Path $local 'ms-playwright\nested'), (Join-Path $userHome '.bun\install\cache')) {
+foreach ($p in (Join-Path $local 'ms-playwright'), (Join-Path $userHome '.bun\install\cache')) {
     $lines += "final path: $([Raw]::Final($p))"
-    $lines += "handle by handle: $([Raw]::Walk($p))"
+    $lines += [Raw]::Walk($p)
 }
 foreach ($p in (Join-Path $local 'npm-cache\_npx'), (Join-Path $local 'ms-playwright'), (Join-Path $userHome '.bun\install\cache')) {
     Remove-Item -LiteralPath $p -Recurse -Force -ErrorVariable problem 2>$null
