@@ -1,0 +1,102 @@
+name: Gate probe (throwaway)
+
+on:
+  push:
+    branches: [claude/ccs-83-large-scan-dgey2s]
+    paths: ['.github/workflows/gate-probe.yml', 'apps/desktop/scripts/gate-probe/**']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  TOOLCHAIN: '1.100.0'
+  CCS_TARGET: x86_64-unknown-linux-gnu
+
+concurrency:
+  group: gate-probe
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: gate-probe
+          workspaces: '.'
+          cache-on-failure: false
+          save-if: true
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install pinned Rust toolchain and target
+        shell: bash
+        run: |
+          set -eu
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup target add --toolchain "$TOOLCHAIN" "$CCS_TARGET"
+          rustup override set "$TOOLCHAIN"
+          cargo --version
+      - name: Configure apt for cached Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo tee /etc/apt/apt.conf.d/zz-ccs-ci.conf >/dev/null <<'EOF'
+          APT::Install-Recommends "false";
+          Acquire::Retries "3";
+          Acquire::http::Timeout "30";
+          Acquire::https::Timeout "30";
+          EOF
+      - name: Cache and install Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        with:
+          packages: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64
+          version: 1.0-libwebkit2gtk-4.1-dev-libayatana-appindicator3-dev-librsvg2-dev-patchelf-libfuse2t64
+      - name: Install display fixtures
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            xvfb xauth weston dbus-x11 libglib2.0-bin gsettings-desktop-schemas
+      - name: Build both variants
+        working-directory: apps/desktop
+        run: |
+          set -eu
+          npm ci
+          mkdir -p "$RUNNER_TEMP/bin"
+          build() {
+            python3 scripts/gate-probe/instrument.py src/linux-gate.ts
+            npm run tauri -- build --ci --no-bundle -- --locked
+            cp ../../target/release/cleancodeshit-desktop "$RUNNER_TEMP/bin/$1"
+          }
+          build after
+          git checkout origin/main -- src
+          git checkout HEAD -- src/linux-gate.ts
+          build before
+      - name: Measure before and after on this runner
+        run: |
+          set -u
+          round=0
+          for variant in before after after before before after; do
+            round=$((round + 1))
+            for session in x11 wayland; do
+              out="$RUNNER_TEMP/gate/$round-$variant"
+              dbus-run-session -- bash apps/desktop/scripts/linux-gate.sh "$session" "$RUNNER_TEMP/bin/$variant" "$out" >/dev/null 2>&1 || true
+              for scenario in performance reduced cpu-raster; do
+                grep -h '^CCS_DESKTOP_\(GATE\|PROCESS\) ' "$out/$session-$scenario.log" | sed "s/^/PROBE_LINE $round $variant $session $scenario /" || true
+              done
+            done
+          done
