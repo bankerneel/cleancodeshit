@@ -59,6 +59,10 @@ moved_during() {
 # Prints what stays on screen: the text after the last carriage return of each line.
 final_lines() { sed $'s/.*\r//; s/\033\\[[0-9;?]*[A-Za-z]//g' "$CONSOLE"; }
 
+# A bare "! command" does not fail a Bats test, so these return the result.
+nothing_left() { if final_lines | grep -E -- "$1"; then return 1; fi; }
+no_job_message() { if grep -aiE 'killed|terminated' "$CONSOLE"; then return 1; fi; }
+
 console_size() { wc -c <"$CONSOLE" | tr -d ' '; }
 
 # The last cursor change on the console must be the one that shows it again.
@@ -76,7 +80,9 @@ wait_for() {
   done
   return 1
 }
-group_gone() { ! kill -0 -- "-$1" 2>/dev/null; }
+# Ended processes that nobody has collected yet, state Z, do not count.
+group_members() { "$CCS_REAL_PS" -A -o pgid=,pid=,stat=,command= | awk -v group="$1" '$1 == group && $3 !~ /^Z/'; }
+group_gone() { [ -z "$(group_members "$1")" ]; }
 
 # Sends SIGNAL to the cleaner while a slow Docker call blocks its scan. SIGINT goes
 # to the whole foreground process group, the way a terminal delivers Ctrl+C.
@@ -96,7 +102,7 @@ stop_during_scan() (
   rc=0
   wait "$parent" 2>/dev/null || rc=$?
   printf 'exit %s\n' "$rc"
-  if [ "$signal" = INT ]; then wait_for group_gone "$parent" || return 1; else sleep 0.5; fi
+  if [ "$signal" = INT ]; then wait_for group_gone "$parent" || { group_members "$parent"; return 1; }; else sleep 0.5; fi
   size=$(console_size)
   sleep 0.5
   [ "$(console_size)" = "$size" ] || { printf 'the animation is still running\n'; return 1; }
@@ -109,7 +115,7 @@ stop_during_scan() (
   run ccs_terminal --list
   [ "$status" -eq 0 ]
   moved_during 1 'Scanning Docker' 12
-  ! final_lines | grep -F 'Scanning'
+  nothing_left 'Scanning'
   final_lines | grep -F 'Docker'
   cursor_visible
 }
@@ -123,7 +129,7 @@ stop_during_scan() (
   [ "$status" -eq 0 ]
   moved_during 1 'Scanning tool settings' 5
   moved_during 2 'Scanning npm cache' 5
-  ! final_lines | grep -F 'Scanning'
+  nothing_left 'Scanning'
 }
 
 @test "the animation moves while an item is cleaned and while the results are measured" {
@@ -140,8 +146,10 @@ stop_during_scan() (
   moved_during 3 'npm cache' 5
   moved_during 4 'Measuring Docker' 5
   moved_during 5 'Measuring npm cache' 5
-  ! final_lines | grep -E 'Scanning|Measuring'
+  nothing_left 'Scanning|Measuring'
   final_lines | grep -E 'OK npm cache +[0-9]+s'
+  # Stopping the animation must not leave a job message from the shell.
+  no_job_message
   cursor_visible
 }
 
@@ -160,7 +168,7 @@ stop_during_scan() (
   moved_during 2 'Removing npm cache' 5
   [ ! -e "$HOME/.npm/_cacache" ]
   grep -aF 'Remove them with admin rights?' "$CONSOLE"
-  ! final_lines | grep -E 'Checking|Measuring|Removing'
+  nothing_left 'Checking|Measuring|Removing'
   cursor_visible
 }
 
@@ -169,10 +177,12 @@ stop_during_scan() (
   export CCS_DOCKER_ENABLED=1
   slow_tool docker "*' system df '*" 30
   run stop_during_scan INT
+  printf '%s\n' "$output"
   [ "$status" -eq 0 ]
   has 'exit 130'
   final_lines | grep -F 'Interrupted.'
-  ! final_lines | grep -F 'Scanning'
+  no_job_message
+  nothing_left 'Scanning'
   cursor_visible
 }
 
@@ -181,6 +191,7 @@ stop_during_scan() (
   export CCS_DOCKER_ENABLED=1
   slow_tool docker "*' system df '*" 30
   run stop_during_scan KILL
+  printf '%s\n' "$output"
   [ "$status" -eq 0 ]
   has 'exit 137'
 }
