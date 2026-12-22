@@ -468,6 +468,37 @@ fn failed_and_stopped_prunes_say_what_is_known() {
 }
 
 #[test]
+fn a_stop_while_the_daemon_is_checked_says_that_nothing_ran() {
+    let fake = Fake::new();
+    let env = fake.setup.env();
+    let snapshot = fake.scan(&["dk_build"], &env);
+    let _ = fake.commands();
+    fake.set("version-hangs", "");
+    let cancel = CancellationToken::default();
+    let (watcher, log) = (cancel.clone(), fake.setup.log.clone());
+    let stop = std::thread::spawn(move || {
+        for _ in 0..1000 {
+            if fs::read_to_string(&log).is_ok_and(|text| text.contains("ARGS=--host")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        watcher.cancel();
+    });
+    let events = fake.clean_until(&snapshot, &env, &["dk_build"], &cancel);
+    stop.join().unwrap();
+    assert_eq!(
+        outcome(&events, "dk_build"),
+        (
+            CleanOutcome::Cancelled,
+            None,
+            "cancelled before running docker".to_owned()
+        )
+    );
+    assert_read_only(&fake.commands());
+}
+
+#[test]
 fn a_figure_after_the_prune_comes_only_from_the_same_daemon() {
     for (file, text) in [
         ("id-after-prune", "b".repeat(64)),

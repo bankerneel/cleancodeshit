@@ -46,7 +46,7 @@
 //!
 //! The daemon behind the socket can still be replaced between the last check
 //! and the prune. That needs the rights of this user or root, and is accepted
-//! under the threat model in [`super`]. A prune that was already sent keeps
+//! under the threat model in [`super`]. A prune that was already sent can keep
 //! running inside the daemon after the docker command is stopped, so a
 //! cancelled or timed-out item says that.
 
@@ -293,7 +293,11 @@ pub(crate) fn clean(
         Ok(exit) => exit,
         Err(LaunchError::NotStarted(reason)) => return ItemReport::skipped(reason),
         Err(LaunchError::Unsupervised(reason)) => {
-            return ended(CleanOutcome::Failed, None, reason);
+            return ended(
+                CleanOutcome::Failed,
+                None,
+                format!("{reason}; Docker may still finish the cleanup"),
+            );
         }
     };
 
@@ -475,7 +479,8 @@ impl Docker<'_> {
         let engine = self.answer(engine, NOT_RUNNING)?;
         // A daemon names its engine first. When it names no "Engine", the
         // docker command adds one of its own at the end of the list, so a
-        // match anywhere else in the list proves nothing.
+        // match anywhere else in the list proves nothing. An engine that
+        // names no components at all is taken for an old Docker.
         if engine.split('|').next() != Some("Engine") {
             return Err(NOT_DOCKER.into());
         }
