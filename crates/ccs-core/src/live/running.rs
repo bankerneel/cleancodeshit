@@ -604,7 +604,9 @@ fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
     }
     // SAFETY: geteuid takes no arguments and cannot fail.
     let euid = unsafe { libc::geteuid() };
-    let area_max = arg_max();
+    // One buffer of the kernel's argument size limit, reused for every
+    // process, so a listing does not allocate that much per process.
+    let mut area = arg_max().map(|max| vec![0u8; max]);
     let mut out = Vec::with_capacity(pids.len());
     for pid in pids {
         if pid <= 0 {
@@ -629,7 +631,7 @@ fn native_processes() -> Result<Vec<ProcessInfo>, ()> {
         let bsd = bsd_info(pid);
         let zombie = bsd.is_some_and(|(_, status)| status == libc::SZOMB);
         if !zombie {
-            match area_max.and_then(|max| proc_args(pid, max)) {
+            match area.as_mut().and_then(|buffer| proc_args(pid, buffer)) {
                 Some(args) => info.args = args,
                 None => {
                     // Ask again after the failure, so a process that
@@ -705,13 +707,14 @@ fn arg_max() -> Option<usize> {
 }
 
 /// The arguments of one process through the read-only `KERN_PROCARGS2`
-/// sysctl, or `None` when the kernel refuses (another user's process, an
-/// exited one) or the area cannot be parsed.
+/// sysctl, read into `buffer` (sized to `KERN_ARGMAX`), or `None` when the
+/// kernel refuses (another user's process, an exited one) or the area
+/// cannot be parsed. Only the bytes the kernel reports are parsed, so
+/// what an earlier process left in the buffer is never read.
 #[cfg(target_os = "macos")]
 #[cfg_attr(test, allow(dead_code))]
-fn proc_args(pid: libc::pid_t, arg_max: usize) -> Option<Vec<String>> {
+fn proc_args(pid: libc::pid_t, buffer: &mut [u8]) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut buffer = vec![0u8; arg_max];
     let mut size = buffer.len();
     // SAFETY: `mib` names the three-level KERN_PROCARGS2 sysctl for `pid`,
     // `buffer` is writable for `size` bytes, and the kernel writes at most
