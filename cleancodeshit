@@ -1566,14 +1566,16 @@ probe_item() {
 
 scan() {
   local i j k
+  progress "Scanning tool settings"
   resolve_paths
   resolve_agent_paths
+  progress_done
   load_docker_patterns
-  progress "Docker"
+  progress "Scanning Docker"
   load_docker
   i=0
   while [ "$i" -lt "$N" ]; do
-    progress "${LABEL[i]}"
+    progress "Scanning ${LABEL[i]}"
     if probe_item "$i"; then
       AVAIL_IDX[${#AVAIL_IDX[@]}]=$i
       BEFORE_PARTIAL[i]=$PROBE_PARTIAL
@@ -1593,13 +1595,52 @@ scan() {
   progress_done
 }
 
+# A step can block this shell for many seconds, for example a size measurement or a
+# Docker call, so a background ticker redraws the progress line until the step ends.
 SCAN_STEP=0
+TICKER_PID=""
+
+# Line wrap is off while a frame prints, so a narrow window never scrolls.
+draw_progress() {
+  printf '\r\033[K\033[?7l  %s%s%s %s%s%s\033[?7h' "$C_YELLOW" "${FRAMES[$((SCAN_STEP % ${#FRAMES[@]}))]}" "$C_RESET" "$C_DIM" "$1" "$C_RESET"
+}
+
+# Shows what is happening now, such as "Scanning npm cache". Color terminals only.
+# Call progress_done before printing anything else.
 progress() {
   SCAN_STEP=$((SCAN_STEP + 1))
   [ -n "$C_RESET" ] || return 0
-  printf '\r\033[K  %s%s%s Scanning %s%s%s' "$C_YELLOW" "${FRAMES[$((SCAN_STEP % ${#FRAMES[@]}))]}" "$C_RESET" "$C_DIM" "$1" "$C_RESET"
+  if [ -n "$TICKER_PID" ]; then stop_ticker; else tput civis 2>/dev/null; fi
+  draw_progress "$1"
+  INTERRUPT_PENDING=0
+  trap 'INTERRUPT_PENDING=1' INT TERM
+  (
+    # Ends by itself if this shell is killed and cannot stop it.
+    while sleep 0.1 && kill -0 "$$"; do
+      SCAN_STEP=$((SCAN_STEP + 1))
+      draw_progress "$1"
+    done
+  ) 2>/dev/null &
+  TICKER_PID=$!
+  trap on_interrupt INT TERM
+  [ "$INTERRUPT_PENDING" = 0 ] || on_interrupt
 }
-progress_done() { [ -n "$C_RESET" ] && printf '\r\033[K'; SCAN_STEP=0; return 0; }
+
+# Waits for the ticker to end, so no late frame can land on the next output.
+stop_ticker() {
+  [ -n "$TICKER_PID" ] || return 0
+  { kill -KILL "$TICKER_PID"; wait "$TICKER_PID"; } 2>/dev/null
+  TICKER_PID=""
+}
+
+progress_done() {
+  SCAN_STEP=0
+  [ -n "$C_RESET" ] || return 0
+  stop_ticker
+  printf '\r\033[K'
+  tput cnorm 2>/dev/null
+  return 0
+}
 
 # ----------------------------------------------------------------------------
 # Usage table
@@ -1776,6 +1817,7 @@ stop_attempt() {
 on_interrupt() {
   trap '' INT TERM
   [ -z "$CURRENT_PID" ] || stop_attempt
+  stop_ticker
   [ -n "$C_RESET" ] && { tput cnorm 2>/dev/null; printf '\r\033[K'; }
   echo
   warn "Interrupted. Items already cleaned stay cleaned."
@@ -1783,7 +1825,7 @@ on_interrupt() {
   exit 130
 }
 trap on_interrupt INT TERM
-trap '[ -n "$C_RESET" ] && tput cnorm 2>/dev/null' EXIT
+trap 'stop_ticker; [ -n "$C_RESET" ] && tput cnorm 2>/dev/null' EXIT
 
 start_log() {
   local old i limit logs=() LC_ALL=C
@@ -1986,9 +2028,11 @@ retry_admin() {
   for j in "${!ADMIN_TARGETS[@]}"; do
     [[ "${TARGET_PATHS[j]%/*}" == "$HOME_PHYSICAL/"* ]] || continue
     [ -n "${TARGET_PARENTS[j]:-}" ] || continue
+    progress "Checking ${LABEL[${TARGET_ITEMS[j]}]}"
     admin_action_allowed "$j" || continue
     offered[${#offered[@]}]="$j"
   done
+  progress_done
   [ "${#offered[@]}" -gt 0 ] || return 0
 
   echo
@@ -2010,6 +2054,7 @@ retry_admin() {
 
   for j in "${offered[@]}"; do
     i=${TARGET_ITEMS[j]}; path=${TARGET_PATHS[j]}; parent=${path%/*}
+    progress "Removing ${LABEL[i]}"
     if ! home_path "$path" || [ "$VALID_PATH" != "$path" ] ||
        [ "$(target_identity "$parent")" != "${TARGET_PARENTS[j]}" ] ||
        [ "$(target_identity "$path")" != "${TARGET_IDENTITIES[j]}" ] ||
@@ -2031,16 +2076,21 @@ retry_admin() {
         69) reason="unsupported operating system" ;;
         *) reason="" ;;
       esac
-      [ -z "$reason" ] || warn "Admin retry refused: $reason."
+      if [ -n "$reason" ]; then
+        progress_done
+        warn "Admin retry refused: $reason."
+      fi
     fi
     if [ "$rc" -ne 0 ] || [ -z "${ADMIN_RC[i]:-}" ]; then ADMIN_RC[i]=$rc; fi
   done
   for i in "${!ADMIN_RC[@]}"; do
+    progress "Measuring ${LABEL[i]}"
     measure_file_results "$i"
     if [ "${ADMIN_RC[i]}" -ne 0 ] || { [ "${BYTES[i]}" = 0 ] && [ "${AFTER_PARTIAL[i]}" = 0 ]; }; then
       RC[i]=${ADMIN_RC[i]}
     fi
   done
+  progress_done
 }
 
 target_is_missing() {
@@ -2209,6 +2259,7 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
+progress "Checking the selected items"
 for j in "${!TARGET_ITEMS[@]}"; do
   contains "${TARGET_ITEMS[j]}" "${SELECTED[@]}" || continue
   TARGET_IDENTITIES[j]=$(target_identity "${TARGET_PATHS[j]}") || TARGET_IDENTITIES[j]=""
@@ -2216,6 +2267,7 @@ for j in "${!TARGET_ITEMS[@]}"; do
     TARGET_PARENTS[j]=$(target_identity "${TARGET_PATHS[j]%/*}") || TARGET_PARENTS[j]=""
   fi
 done
+progress_done
 
 if [ "$ASSUME_YES" = 0 ]; then
   [ -t 0 ] || { fail "No terminal to confirm on. Add --yes to run without a prompt."; exit 2; }
@@ -2232,9 +2284,10 @@ for i in "${SELECTED[@]}"; do run_item "$i"; done
 set +m
 
 # Measure again: Docker figures come from a fresh `docker system df`.
-progress "results"
+progress "Measuring Docker"
 load_docker
 for i in "${SELECTED[@]}"; do
+  progress "Measuring ${LABEL[i]}"
   measure_file_results "$i" || probe_item "$i" >/dev/null 2>&1 || BYTES[i]=0
 done
 progress_done
