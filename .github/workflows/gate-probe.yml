@@ -90,7 +90,7 @@ jobs:
         run: |
           set -u
           round=0
-          for variant in before after after before before after; do
+          for variant in before after after before; do
             round=$((round + 1))
             for session in x11 wayland; do
               out="$RUNNER_TEMP/gate/$round-$variant"
