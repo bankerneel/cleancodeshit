@@ -288,8 +288,8 @@ function verifyStatic() {
   );
   const earlyBody = code.slice(earlyMacroIdx, code.indexOf("!macroend", earlyMacroIdx));
   need(
-    earlyBody.indexOf("ExitProcess(i 740)") >= 0
-      && earlyBody.indexOf("ExitProcess(i 740)") < earlyBody.indexOf("CCS_REQUIRE_WEBVIEW2_RUNTIME"),
+    earlyBody.indexOf("SetErrorLevel 740") >= 0
+      && earlyBody.indexOf("SetErrorLevel 740") < earlyBody.indexOf("CCS_REQUIRE_WEBVIEW2_RUNTIME"),
     "silent unelevated AllUsers installs must exit 740 before the WebView2 preflight",
   );
   need(
@@ -306,7 +306,7 @@ function verifyStatic() {
   );
   need(code.includes('ExecShell "runas"'), "AllUsers relaunch must restart elevated via runas");
   need(!code.includes("ExecShellWait") && !templateCode.includes("ExecShellWait"), "relaunches must not wait for the child exit code");
-  need(code.includes("ExitProcess(i 740)"), "silent AllUsers runs must exit 740 instead of relaunching");
+  need(code.includes("SetErrorLevel 740"), "silent AllUsers runs must exit 740 instead of relaunching");
   need(code.includes("/CCSReloaded"), "elevated relaunch must carry the single-relaunch marker");
   need(
     templateCode.includes("!define MULTIUSER_EXECUTIONLEVEL User"),
@@ -348,7 +348,7 @@ function verifyStatic() {
     "uninstaller elevation must validate every ancestor of the machine install directory",
   );
   need(
-    unMacro.includes("ExitProcess(i 740)"),
+    unMacro.includes("SetErrorLevel 740"),
     "silent machine uninstalls must exit 740 instead of relaunching",
   );
   need(
@@ -368,13 +368,29 @@ function verifyStatic() {
     "un.onInit must set the registry view before the elevation gate, which runs before MULTIUSER_UNINIT",
   );
   need(
-    templateCode.includes('Delete /REBOOTOK "$INSTDIR\\uninstall.exe"'),
-    "uninstall section must self-remove with Delete /REBOOTOK at the end",
+    !templateCode.includes('Delete /REBOOTOK "$INSTDIR\\uninstall.exe"'),
+    "a delete that waits for a restart must not name uninstall.exe, which a new install may own by then",
   );
+  const renameIdx = templateCode.indexOf('Rename "$INSTDIR\\uninstall.exe" "$R0"');
   need(
-    !templateCode.includes('Delete "$INSTDIR\\uninstall.exe"'),
-    "uninstall section must not delete the uninstaller mid-section",
+    renameIdx > templateCode.indexOf("!insertmacro NSIS_HOOK_POSTUNINSTALL")
+      && templateCode.indexOf('Delete /REBOOTOK "$R0"') > renameIdx,
+    "uninstall section must rename the running uninstaller last, then delete that name",
   );
+  need(!/RmDir\s+\/r\b/i.test(templateCode), "installer.nsi must never delete a folder tree");
+  // NSIS does not read \" as an escape, so such a string ends early without an error.
+  need(!/(^|\s)"\\"/m.test(code + templateCode), 'NSIS strings must escape quotes as $\\", not \\"');
+  const scopeIdx = templateCode.indexOf("Call un.MultiUser.InstallMode.AllUsers", unUninitIdx);
+  need(
+    scopeIdx > unUninitIdx && templateCode.lastIndexOf('$CCSIsMachineScope == "1"', scopeIdx) > unUninitIdx,
+    "the scope bound to the running image must be set after MULTIUSER_UNINIT",
+  );
+  for (const name of ["Function .onInit", "Function un.onInit"]) {
+    const start = templateCode.indexOf(name);
+    const temp = templateCode.indexOf('UnsafeStrCpy $TEMP "$WINDIR\\Temp"', start);
+    const firstMacro = templateCode.indexOf("!insertmacro", start);
+    need(temp > start && temp < firstMacro, `${name} must leave the user's TEMP before the first plug-in call`);
+  }
   const fixtureSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
   need(fixtureSource.includes("function runInstaller"), "fixture must run the installer through the wrapper helper");
   need(
@@ -418,6 +434,9 @@ function verifyStatic() {
 
   console.log("Uninstall safety source ok: fail-closed hooks, reworded checkbox, no RmDir, no process, no folder variables");
 }
+
+// What the uninstaller exits with when it refuses, apart from 740 and a crash.
+const REFUSED = 5;
 
 // Fixture helpers. Walks with lstat and never follows a link.
 const probe = (path) => lstatSync(path, { throwIfNoEntry: false });
@@ -991,6 +1010,15 @@ function verifyFixture(installer) {
       "per-machine: restore genuine UninstallString",
     );
 
+    // An install that was cut short leaves files that only inherit the
+    // protected entries of the install directory. That is safe to repair.
+    for (const file of [pmExe, pmElevateExe, pmUninstallExe]) {
+      run("icacls.exe", [file, "/reset"], "per-machine: leave only inherited entries on an installed file");
+    }
+    runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: repair after an interrupted install");
+    verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
+    console.log("ok interrupted-install-repaired (inherited entries)");
+
     runInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: trusted passive maintenance reinstall (/P)");
     verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
     verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS after passive maintenance");
@@ -1012,8 +1040,8 @@ function verifyFixture(installer) {
       windowsHide: true,
     });
     need(
-      outsideResult.status !== 0,
-      "per-machine: uninstaller copy outside Program Files unexpectedly ran its uninstall",
+      outsideResult.status === REFUSED,
+      `per-machine: uninstaller copy outside Program Files was not refused as such (${outsideResult.status})`,
     );
     need(existsSync(pmExe), "per-machine: uninstaller copy outside Program Files removed installed binaries");
     need(!existsSync(pmUninstallExe), "per-machine: uninstaller copy outside Program Files requested elevation or recreated the installed uninstaller");
@@ -1040,7 +1068,7 @@ function verifyFixture(installer) {
       windowsHide: true,
     });
     need(
-      elevatedUnbound.status !== 0,
+      elevatedUnbound.status === REFUSED,
       `coexist: elevated per-user uninstaller pointed at machine dir did not refuse (${elevatedUnbound.status})`,
     );
     need(
@@ -1062,12 +1090,32 @@ function verifyFixture(installer) {
       timeout: 180000,
       windowsHide: true,
     });
-    need(nestedResult.status !== 0, "nested: uninstaller under an untrusted ancestor unexpectedly proceeded");
+    need(
+      nestedResult.status === REFUSED,
+      `nested: uninstaller under an untrusted ancestor was not refused as such (${nestedResult.status})`,
+    );
     need(existsSync(pmExe) && existsSync(join(nestedDir, "uninstall.exe")), "nested: refused run removed installed files");
     run("reg.exe", ["add", HKLM_REG_KEY, "/ve", "/t", "REG_SZ", "/d", perMachineDir, "/f"], "nested: restore machine install dir registration");
     removeTree(join(perMachineDir, "sub"));
     console.log("ok nested-ancestor-refused (untrusted intermediate)");
 
+    // An elevated run must not act on a per-user install either.
+    const elevatedOwnScript = `$p = Start-Process -FilePath ${quotePs(join(installDir, "uninstall.exe"))} -ArgumentList ${quotePs(`/S _?=${installDir}`)} -Wait -PassThru; exit $p.ExitCode`;
+    const elevatedOwn = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", elevatedOwnScript], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    need(
+      elevatedOwn.status === REFUSED && existsSync(join(installDir, "cleancodeshit-desktop.exe")),
+      `coexist: elevated run of the per-user uninstaller did not refuse (${elevatedOwn.status})`,
+    );
+    console.log("ok elevated-peruser-uninstall-refused (own directory)");
+
+    // The account that uninstalls the machine copy can have a per-user
+    // registration of its own, and any of its programs can write one. It must
+    // not turn the machine uninstall into a per-user one.
+    const accountUninstallKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
+    run("reg.exe", ["add", accountUninstallKey, "/v", "CurrentUser", "/t", "REG_SZ", "/d", "1", "/f"], "scope: seed per-user registration");
     const pmOutside = seed("per-machine");
     const pmLinks = ["symlink-dir", "symlink-file"].filter((entry) => probe(join(owned, entry))?.isSymbolicLink());
     runUninstallerUnquoted(
@@ -1077,6 +1125,22 @@ function verifyFixture(installer) {
     );
     need(!existsSync(pmExe) && !existsSync(pmElevateExe), "per-machine: uninstaller left binaries behind");
     need(!regExists(HKLM_REG_KEY), `per-machine: expected ${HKLM_REG_KEY} to be removed`);
+    need(!regExists(registeredMachineKey), "scope: machine uninstall left its own registration behind");
+    need(regExists(accountUninstallKey), "scope: machine uninstall removed the per-user registration of the same account");
+    spawnSync("reg.exe", ["delete", accountUninstallKey, "/f"], { windowsHide: true });
+    console.log("ok machine-scope-ignores-user-registration (HKCU CurrentUser)");
+    // The running uninstaller waits for a restart under a name of its own.
+    need(!existsSync(pmUninstallExe), "restart: machine uninstall left uninstall.exe under its own name");
+    const pendingDeletes = spawnSync(
+      "reg.exe",
+      ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager", "/v", "PendingFileRenameOperations"],
+      { encoding: "utf8", windowsHide: true },
+    ).stdout ?? "";
+    need(
+      !pendingDeletes.toLowerCase().includes("clean code shit\\uninstall.exe"),
+      "restart: a pending delete names uninstall.exe and would hit a newer install",
+    );
+    console.log("ok pending-delete-has-its-own-name (/REBOOTOK)");
     need(
       existsSync(join(installDir, "cleancodeshit-desktop.exe")),
       "coexist: machine uninstall removed the per-user install",

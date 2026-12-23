@@ -556,6 +556,7 @@ fn deadline_expiry_is_asked_before_disposition_and_delete_pending_is_refused() {
             super::DisposeGuards {
                 stop: &never,
                 expired: &expired,
+                elevated: true,
             },
         ),
         "an expired elevated disposition",
@@ -608,6 +609,7 @@ fn applied_disposition_with_name_still_listed_is_pending_not_removed() {
             super::DisposeGuards {
                 stop: &never,
                 expired: &never,
+                elevated: true,
             },
         )
         .expect("the applied disposition is reported, not refused");
@@ -618,4 +620,16 @@ fn applied_disposition_with_name_still_listed_is_pending_not_removed() {
 
     drop(reader);
     assert!(!held_path.exists(), "the name goes once the reader closes");
+}
+
+#[test]
+fn an_error_after_the_disposition_never_reads_as_an_entry_that_stayed() {
+    let settled = super::settle(Err(FsError::Changed), 7, true).expect("reported as pending");
+    assert!(settled.pending);
+    assert_eq!(settled.freed_bytes, None);
+    // The standard clean keeps its own contract and reports the error.
+    assert!(matches!(
+        super::settle(Err(FsError::Changed), 7, false),
+        Err(FsError::Changed)
+    ));
 }

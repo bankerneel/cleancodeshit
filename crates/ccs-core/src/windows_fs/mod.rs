@@ -781,7 +781,11 @@ impl Directory {
             Some(kind),
             true,
             true,
-            DisposeGuards { stop, expired },
+            DisposeGuards {
+                stop,
+                expired,
+                elevated: true,
+            },
         )
     }
 
@@ -945,6 +949,7 @@ impl Directory {
             DisposeGuards {
                 stop,
                 expired: &|| false,
+                elevated: false,
             },
         )?;
         // The standard clean path keeps its established contract: a disposed
@@ -1010,31 +1015,17 @@ impl Directory {
             return Err(FsError::Cancelled);
         }
         sys::disposition(&handle)?;
-        if !sys::standard_info(&handle)?.delete_pending {
-            return Err(FsError::CannotDelete);
+        match sys::standard_info(&handle) {
+            Ok(after) if after.delete_pending => {}
+            Ok(_) => return Err(FsError::CannotDelete),
+            Err(error) => return settle(Err(error), logical_bytes, guards.elevated),
         }
         // Close the handle that carried the disposition, then confirm that the
         // name is gone before any byte is called freed.
         drop(handle);
         if confirm {
-            match confirm_gone(&self.pinned, name, exact, freed) {
-                Ok(confirmed) => Ok(ElevatedRemoved {
-                    logical_bytes,
-                    freed_bytes: confirmed.freed_bytes,
-                    pending: false,
-                }),
-                // The disposition above was applied by this call, but the name
-                // is still listed because another handle keeps it open. The
-                // entry is disposed yet not confirmed gone: report pending
-                // and free nothing. A pre-existing delete-pending entry never
-                // reaches this point; it is refused earlier instead.
-                Err(FsError::DeletePending) => Ok(ElevatedRemoved {
-                    logical_bytes,
-                    freed_bytes: None,
-                    pending: true,
-                }),
-                Err(error) => Err(error),
-            }
+            let confirmed = confirm_gone(&self.pinned, name, exact, freed);
+            settle(confirmed, logical_bytes, guards.elevated)
         } else {
             Ok(ElevatedRemoved {
                 logical_bytes,
@@ -1140,6 +1131,29 @@ fn confirm_gone(
         Ok(_) | Err(FsError::UnsafeEntry) => Err(FsError::DeletePending),
         Err(error) => Err(error),
     }
+}
+
+/// What to report once the disposition was applied. A name that is still listed,
+/// because another handle keeps it open, is pending: disposed but not confirmed
+/// gone, with nothing freed. An entry that was already delete-pending never gets
+/// here; it is refused earlier. For the elevated helper any other error is pending
+/// too, because the entry may be gone.
+fn settle(
+    confirmed: Result<Removed>,
+    logical_bytes: u64,
+    elevated: bool,
+) -> Result<ElevatedRemoved> {
+    let (freed_bytes, pending) = match confirmed {
+        Ok(removed) => (removed.freed_bytes, false),
+        Err(FsError::DeletePending) => (None, true),
+        Err(_) if elevated => (None, true),
+        Err(error) => return Err(error),
+    };
+    Ok(ElevatedRemoved {
+        logical_bytes,
+        freed_bytes,
+        pending,
+    })
 }
 
 /// Windows answers a missing delete right with access denied, and a handle
@@ -1326,6 +1340,9 @@ fn is_dos_device(name: &[u16]) -> bool {
 struct DisposeGuards<'a> {
     stop: &'a dyn Fn() -> bool,
     expired: &'a dyn Fn() -> bool,
+    /// The elevated helper reports each entry by itself, so an error after the
+    /// disposition was applied must not read as "it stayed".
+    elevated: bool,
 }
 
 #[cfg(test)]

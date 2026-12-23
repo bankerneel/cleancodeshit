@@ -374,6 +374,16 @@ LangString choowHowToInstall 0 ""
 {{/each}}
 
 Function .onInit
+  ; A run that was restarted with administrator rights loads its plug-ins from
+  ; Windows\Temp. NSIS puts them in a folder under TEMP, and the user's own TEMP
+  ; is writable by every program of that user, who could swap that folder. This
+  ; must come before the first plug-in call.
+  ClearErrors
+  ${GetOptions} $CMDLINE "/CCSReloaded" $0
+  ${IfNot} ${Errors}
+    UnsafeStrCpy $TEMP "$WINDIR\Temp"
+  ${EndIf}
+
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -544,10 +554,15 @@ Section Install
   WriteRegStr SHCTX "${UNINSTKEY}" "Publisher" "${MANUFACTURER}"
   WriteRegStr SHCTX "${UNINSTKEY}" "InstallLocation" "$\"$INSTDIR$\""
   WriteRegStr SHCTX "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
-  ; Quiet path carries _?= so NSIS does not copy the uninstaller to TEMP
-  ; and return before un.onInit: the silent exit code (740 when an
-  ; unelevated caller targets a machine uninstall) stays reliable.
-  WriteRegStr SHCTX "${UNINSTKEY}" "QuietUninstallString" "$\"$INSTDIR\uninstall.exe$\" /S _?=$INSTDIR"
+  ; The quiet command of an all-users install carries _?= so NSIS does not copy
+  ; the uninstaller to TEMP and return before un.onInit: the exit code (740
+  ; when an unelevated caller targets a machine uninstall) stays reliable. A
+  ; current-user one has no such code to keep and must be able to remove itself.
+  ${If} $MultiUser.InstallMode == "AllUsers"
+    WriteRegStr SHCTX "${UNINSTKEY}" "QuietUninstallString" "$\"$INSTDIR\uninstall.exe$\" /S _?=$INSTDIR"
+  ${Else}
+    WriteRegStr SHCTX "${UNINSTKEY}" "QuietUninstallString" "$\"$INSTDIR\uninstall.exe$\" /S"
+  ${EndIf}
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoModify" "1"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
 
@@ -602,6 +617,16 @@ Function .onInstSuccess
 FunctionEnd
 
 Function un.onInit
+  ; A run that was restarted with administrator rights loads its plug-ins from
+  ; Windows\Temp. NSIS puts them in a folder under TEMP, and the user's own TEMP
+  ; is writable by every program of that user, who could swap that folder. This
+  ; must come before the first plug-in call.
+  ClearErrors
+  ${GetOptions} $CMDLINE "/CCSReloaded" $0
+  ${IfNot} ${Errors}
+    UnsafeStrCpy $TEMP "$WINDIR\Temp"
+  ${EndIf}
+
   !insertmacro SetContext
 
   ; Scope/elevation gate runs after SetContext so the registration lookup
@@ -612,15 +637,21 @@ Function un.onInit
 
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_UNINIT
+    ; The gate above bound the scope to the running image. MULTIUSER_UNINIT
+    ; falls back to registry values that any program of the user can write,
+    ; so the bound scope is set again and has the last word.
+    ${If} $CCSIsMachineScope == "1"
+      Call un.MultiUser.InstallMode.AllUsers
+    ${Else}
+      Call un.MultiUser.InstallMode.CurrentUser
+    ${EndIf}
   !endif
 
   !insertmacro MUI_UNGETLANGUAGE
 
   ; Scratch output vars: NSIS_HOOK_UNONINIT_ELEVATION already recorded the
-  ; original flags in $PassiveMode/$UpdateMode/$DeleteAppDataCheckboxState,
-  ; and MULTIUSER_UNINIT may rewrite $CMDLINE. Writing the GetOptions result
-  ; over those vars would clear a preset passive/update flag when the flag
-  ; is no longer in $CMDLINE, leaving the confirm page waiting for input.
+  ; original flags in $PassiveMode/$UpdateMode/$DeleteAppDataCheckboxState.
+  ; Writing the GetOptions result over those vars would clear them.
   ClearErrors
   ${GetOptions} $CMDLINE "/P" $0
   ${IfNot} ${Errors}
@@ -732,35 +763,29 @@ Section Uninstall
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
   ${EndIf}
 
-  ; Delete app data if the checkbox is selected
-  ; and if not updating
-  ${If} $DeleteAppDataCheckboxState = 1
-  ${AndIf} $UpdateMode <> 1
-    ; Clear the install location $INSTDIR from registry
-    DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
-    DeleteRegKey /ifempty SHCTX "${MANUKEY}"
-
-    ; Clear the install language from registry
-    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
-    DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
-    DeleteRegKey /ifempty HKCU "${MANUKEY}"
-
-    SetShellVarContext current
-    RmDir /r "$APPDATA\${BUNDLEID}"
-    RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
-  ${EndIf}
+  ; No application data is deleted here, whatever the checkbox or the flags say.
+  ; NSIS_HOOK_POSTUNINSTALL removes the installer's own registry keys on request.
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL
     !insertmacro NSIS_HOOK_POSTUNINSTALL
   !endif
 
-  ; Self-removal last, after everything else: an elevated in-place run
-  ; (_?=) deletes its own executable and the install directory here with
-  ; REBOOTOK, never by copying itself to TEMP.
+  ; Self-removal last, after everything else. An elevated in-place run (_?=)
+  ; cannot delete its own running executable. It first gives that file a name
+  ; of its own, so the delete that waits for a restart can never hit the
+  ; uninstaller of an install made before that restart.
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}
-  Delete /REBOOTOK "$INSTDIR\uninstall.exe"
+  ClearErrors
+  Delete "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+  ${AndIf} $MultiUser.InstallMode == "AllUsers"
+    GetTempFileName $R0 "$INSTDIR"
+    Delete "$R0"
+    Rename "$INSTDIR\uninstall.exe" "$R0"
+    Delete /REBOOTOK "$R0"
+  ${EndIf}
   RMDir /REBOOTOK "$INSTDIR"
 
   ; Auto close if passive mode or updating

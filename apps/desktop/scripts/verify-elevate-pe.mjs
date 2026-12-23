@@ -105,6 +105,10 @@ function verifyPe(filePath, { forbidCiAutoConfirm = false } = {}) {
     throw new Error(`Missing PE import directory in ${abs}`);
   }
 
+  if (buf.readUInt32LE(dataDirStart + 13 * 8) !== 0) {
+    throw new Error(`Unexpected delay-loaded imports in elevated helper: ${abs}`);
+  }
+
   const imports = [];
   let descOffset = rvaToOffset(importRva);
   while (true) {

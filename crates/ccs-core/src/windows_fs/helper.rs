@@ -24,7 +24,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::OwnedHandle;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,8 @@ const MANIFEST_RESERVE: usize = 64 * 1024;
 /// How long the helper's own list waits for an answer. The launcher waits a
 /// little longer, so the helper always has the last word on an open list.
 const LIST_TIME_LIMIT: Duration = Duration::from_secs(280);
+/// How often the helper says that it is still checking a long list.
+const CHECKING_INTERVAL: Duration = Duration::from_secs(1);
 const NOTHING_DENIED: HelperError =
     HelperError::Refused("nothing in this cleanup needs administrator rights");
 
@@ -303,6 +305,9 @@ pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
     let (_, _expected_sid) = transport::parse_endpoint(path)?;
     transport::verify_running_helper()?;
     transport::serve(path, Some(digest), |principal, bytes, channel| {
+        if !channel.send(&Message::Checking) {
+            return Err(HelperError::Cancelled);
+        }
         let allow_cross_account = cfg!(all(feature = "ci-autoconfirm", debug_assertions));
         let accepted = match admit(
             principal,
@@ -326,7 +331,11 @@ pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
             channel,
             accepted.deadline,
             &Instant::now,
-            dialog::default_confirmer,
+            |summary| {
+                dialog::default_confirmer(summary, &|| {
+                    !matches!(channel.poll_stop(), PollStop::Continue)
+                })
+            },
         )
     })
 }
@@ -456,8 +465,16 @@ where
     let mut validated_count = 0usize;
     let mut validated_total_bytes = 0u64;
     let mut all_paths = Vec::new();
+    let mut last_sign = Instant::now();
 
     for (index, target) in manifest.targets.iter().enumerate() {
+        // A long list takes a while. Tell the launcher that this one is alive.
+        if last_sign.elapsed() >= CHECKING_INTERVAL {
+            last_sign = Instant::now();
+            if !channel.send(&Message::Checking) {
+                return Err(HelperError::Cancelled);
+            }
+        }
         match channel.poll_stop() {
             PollStop::Continue => {}
             // Nothing has been deleted yet, but say so in protocol terms
@@ -482,9 +499,14 @@ where
                 validated_count += 1;
                 validated_total_bytes = validated_total_bytes.saturating_add(estimated_reclaimed);
                 all_paths.push(format!(
-                    "{}\\{}",
+                    "{}\\{}{}",
                     home.profile().display(),
-                    display_path(&target.components)
+                    display_path(&target.components),
+                    if target.entry.kind == EntryKind::Directory {
+                        "\\"
+                    } else {
+                        ""
+                    }
                 ));
             }
             Err(error) => {

@@ -42,14 +42,12 @@ Var CCSInstallerElevated
 ; the $R registers freely).
 Var CCSMachineDir
 Var CCSMachineDirLower
-Var CCSExeDirLower
 Var CCSPfProduct
 Var CCSIsMachineScope
 Var CCSMachineUninstallPath
 Var CCSOrigInstDir
 Var CCSFlagUpdate
 Var CCSFlagDeleteAppData
-Var CCSFlagHasUnderscoreEquals
 Var CCSFlagReloaded
 Var CCSIsBoundMachine
 Var CCSFinalInstalled
@@ -62,7 +60,6 @@ Var CCSChainPath
 Var CCSChainPrefix
 Var CCSChainChar
 Var CCSChainRest
-Var CCSUnderscoreRest
 Var CCSCheckOwner
 Var CCSCheckProtected
 Var CCSCheckRootAppend
@@ -138,8 +135,10 @@ Var CCSCheckFailMode
   !insertmacro CCS_CLOSE_HANDLE $R1
   !if "${FAIL_MODE}" == "page"
     DetailPrint "${MSG}"
-    ${If} $PassiveMode <> 1
-    ${AndIfNot} ${Silent}
+    ${If} ${Silent}
+    ${OrIf} $PassiveMode = 1
+      !insertmacro WriteErrorToConsole "${MSG}$\n"
+    ${Else}
       MessageBox MB_ICONSTOP "${MSG}"
     ${EndIf}
     SetErrorLevel 5
@@ -147,6 +146,19 @@ Var CCSCheckFailMode
   !else
     Abort "${MSG}"
   !endif
+!macroend
+
+; Stops the uninstaller before it changes anything, says why, and exits 5
+; (ERROR_ACCESS_DENIED) so a refusal differs from 740 and from a crash.
+!macro CCS_UNINSTALL_REFUSE MSG
+  ${If} ${Silent}
+  ${OrIf} $PassiveMode = 1
+    !insertmacro WriteErrorToConsole "${MSG}$\n"
+  ${Else}
+    MessageBox MB_ICONSTOP "${MSG}"
+  ${EndIf}
+  SetErrorLevel 5
+  Quit
 !macroend
 
 ; Opens `TARGET_PATH` with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`,
@@ -269,7 +281,7 @@ CCS_SecOwnerOk:
   Push $R8
   System::Call "kernel32::lstrlenW(p R5) i .R7"
   IntOp $R7 $R7 + 1
-  IntCmp $R7 1024 +2
+  IntCmp $R7 1024 +2 +2
   StrCpy $R7 1024
   System::Alloc 4096
   Pop $R8
@@ -351,7 +363,7 @@ CCS_SecAceSidDecoded:
   Push $R8
   System::Call "kernel32::lstrlenW(p r3) i .R7"
   IntOp $R7 $R7 + 1
-  IntCmp $R7 1024 +2
+  IntCmp $R7 1024 +2 +2
   StrCpy $R7 1024
   System::Alloc 4096
   Pop $R8
@@ -382,7 +394,7 @@ CCS_SecStrictDecoded:
   Push $R8
   System::Call "kernel32::lstrlenW(p r3) i .R7"
   IntOp $R7 $R7 + 1
-  IntCmp $R7 1024 +2
+  IntCmp $R7 1024 +2 +2
   StrCpy $R7 1024
   System::Alloc 4096
   Pop $R8
@@ -535,7 +547,7 @@ un.CCS_SecOwnerOk:
   Push $R8
   System::Call "kernel32::lstrlenW(p R5) i .R7"
   IntOp $R7 $R7 + 1
-  IntCmp $R7 1024 +2
+  IntCmp $R7 1024 +2 +2
   StrCpy $R7 1024
   System::Alloc 4096
   Pop $R8
@@ -617,7 +629,7 @@ un.CCS_SecAceSidDecoded:
   Push $R8
   System::Call "kernel32::lstrlenW(p r3) i .R7"
   IntOp $R7 $R7 + 1
-  IntCmp $R7 1024 +2
+  IntCmp $R7 1024 +2 +2
   StrCpy $R7 1024
   System::Alloc 4096
   Pop $R8
@@ -648,7 +660,7 @@ un.CCS_SecStrictDecoded:
   Push $R8
   System::Call "kernel32::lstrlenW(p r3) i .R7"
   IntOp $R7 $R7 + 1
-  IntCmp $R7 1024 +2
+  IntCmp $R7 1024 +2 +2
   StrCpy $R7 1024
   System::Alloc 4096
   Pop $R8
@@ -828,6 +840,9 @@ FunctionEnd
   !insertmacro CCS_CLOSE_HANDLE $R1
 !macroend
 
+; The install directory itself must have a protected DACL. What lies inside may
+; still carry inherited entries, as an install that was cut short leaves it:
+; they come from that directory, and every entry is checked here either way.
 !macro CCS_VALIDATE_PREEXISTING_SUBTREE ROOT_DIR RECURSE_LICENSES FAIL_MODE
   ClearErrors
   FindFirst $R7 $R8 "${ROOT_DIR}\*.*"
@@ -853,14 +868,14 @@ FunctionEnd
               !insertmacro CCS_FAIL "${FAIL_MODE}" "Unexpected non-directory licenses entry in AllUsers target."
             ${EndIf}
             !insertmacro CCS_OPEN_HANDLE_AT "${ROOT_DIR}\$R8" 0x00020080 1 "${FAIL_MODE}"
-            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}" Ace3)
+            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 1 "${FAIL_MODE}" Ace3)
             !insertmacro CCS_CLOSE_HANDLE $R1
           ${ElseIf} $1 <> 0
             FindClose $R7
             !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing untrusted subdirectory in AllUsers target."
           ${Else}
             !insertmacro CCS_OPEN_HANDLE_AT "${ROOT_DIR}\$R8" 0x00020080 0 "${FAIL_MODE}"
-            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}" Ace4)
+            !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 1 "${FAIL_MODE}" Ace4)
             !insertmacro CCS_CLOSE_HANDLE $R1
           ${EndIf}
         !else
@@ -869,7 +884,7 @@ FunctionEnd
             !insertmacro CCS_FAIL "${FAIL_MODE}" "Refusing unexpected subdirectory in AllUsers licenses."
           ${EndIf}
           !insertmacro CCS_OPEN_HANDLE_AT "${ROOT_DIR}\$R8" 0x00020080 0 "${FAIL_MODE}"
-          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}" Ace5)
+          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 1 "${FAIL_MODE}" Ace5)
           !insertmacro CCS_CLOSE_HANDLE $R1
         !endif
       ${EndIf}
@@ -1096,8 +1111,8 @@ FunctionEnd
   !insertmacro SetContext
   !insertmacro CCS_DETECT_ELEVATION
   ; Silent gate first: an unelevated silent run headed for AllUsers exits
-  ; 740 before the WebView2 preflight and before any TEMP write, having
-  ; written nothing. The decision below only reads the command line and,
+  ; 740 before the WebView2 preflight, having changed nothing outside its own
+  ; temporary plug-in folder. The decision below only reads the command line and,
   ; for automated runs, the registry install-mode values.
   StrCpy $R9 "0"
   ${If} $CCSInstallerElevated != "1"
@@ -1151,7 +1166,8 @@ FunctionEnd
     ${If} $R9 == "1"
     ${AndIf} ${Silent}
       !insertmacro WriteErrorToConsole "Silent all-users installs need an elevated caller. Run the installer from an elevated prompt, or use an interactive install.$\n"
-      System::Call "kernel32::ExitProcess(i 740)"
+      SetErrorLevel 740
+      Quit
     ${EndIf}
   ${EndIf}
   !insertmacro CCS_REQUIRE_WEBVIEW2_RUNTIME
@@ -1263,20 +1279,6 @@ FunctionEnd
   ${If} $CCSFlagDeleteAppData == "1"
     StrCpy $DeleteAppDataCheckboxState 1
   ${EndIf}
-  StrCpy $CCSFlagHasUnderscoreEquals "0"
-  StrLen $R0 $CMDLINE
-  StrCpy $CCSUnderscoreRest $CMDLINE
-  StrCpy $1 "0"
-  .CCSUnderscoreScan:
-    IntCmp $1 $R0 .CCSUnderscoreDone
-    StrCpy $R2 $CCSUnderscoreRest 3
-    StrCmp $R2 "_?=" .CCSUnderscoreFound
-    StrCpy $CCSUnderscoreRest $CCSUnderscoreRest "" 1
-    IntOp $1 $1 + 1
-    Goto .CCSUnderscoreScan
-  .CCSUnderscoreFound:
-    StrCpy $CCSFlagHasUnderscoreEquals "1"
-  .CCSUnderscoreDone:
 
   ; Scope determination by image binding first, directory equality
   ; second. Machine scope requires the running image to BE the
@@ -1343,16 +1345,7 @@ FunctionEnd
     ${AndIf} $CCSFinalOrigDir == $CCSFinalRegDir
     ${AndIf} $CCSIsBoundMachine == "0"
       !insertmacro CCS_LOG_STAGE "stage unoninit: running image is not the installed machine uninstaller, refusing"
-      ${If} ${Silent}
-        !insertmacro WriteErrorToConsole "Run the uninstaller from Settings, Apps.$\n"
-        System::Call "kernel32::ExitProcess(i 740)"
-      ${EndIf}
-      ${If} $PassiveMode = 1
-        !insertmacro WriteErrorToConsole "Run the uninstaller from Settings, Apps.$\n"
-      ${Else}
-        MessageBox MB_ICONSTOP "Run the uninstaller from Settings, Apps."
-      ${EndIf}
-      Abort
+      !insertmacro CCS_UNINSTALL_REFUSE "Run the uninstaller from Settings, Apps."
     ${EndIf}
     ${If} $CCSIsBoundMachine == "1"
     ${AndIf} $CCSFinalOrigDir == $CCSFinalRegDir
@@ -1401,16 +1394,14 @@ FunctionEnd
       StrCpy $R8 "$R8 /DELETEAPPDATA"
     ${EndIf}
     StrCpy $R8 "$R8 /AllUsers"
-    ${If} $CCSFlagHasUnderscoreEquals == "1"
-      StrCpy $R8 "$R8 _?=$CCSMachineDir"
-    ${EndIf}
-    StrCpy $CMDLINE "\"$EXEPATH\"$R8"
+    StrCpy $CMDLINE '"$EXEPATH"$R8'
 
     ${If} $CCSInstallerElevated != "1"
       ; Silent machine uninstalls never relaunch: exit 740, no writes.
       ${If} ${Silent}
         !insertmacro WriteErrorToConsole "Silent all-users uninstalls need an elevated caller. Run the uninstaller from Settings, Apps.$\n"
-        System::Call "kernel32::ExitProcess(i 740)"
+        SetErrorLevel 740
+        Quit
       ${EndIf}
       ${If} $CCSFlagReloaded == "1"
         !insertmacro CCS_LOG_STAGE "stage unoninit: relaunched uninstaller is still not elevated, refusing AllUsers uninstall"
@@ -1447,11 +1438,12 @@ FunctionEnd
         Abort
       ${EndIf}
       StrCpy $INSTDIR $CCSMachineDir
-      !insertmacro CCS_VALIDATE_ANCESTOR_CHAIN "$CCSMachineDir" "section"
-      !insertmacro CCS_OPEN_HANDLE_AT "$CCSMachineUninstallPath" 0x00020080 0 "section"
-      !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "section" Ace10)
+      ; No window exists yet, so a refusal needs the message box of "page".
+      !insertmacro CCS_VALIDATE_ANCESTOR_CHAIN "$CCSMachineDir" "page"
+      !insertmacro CCS_OPEN_HANDLE_AT "$CCSMachineUninstallPath" 0x00020080 0 "page"
+      !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 1 "page" Ace10)
       !insertmacro CCS_CLOSE_HANDLE $R1
-      !insertmacro CCS_VALIDATE_EXISTING_TREE "section"
+      !insertmacro CCS_VALIDATE_EXISTING_TREE "page"
       ; Rebuild parameters: _?= stays last and points at the machine dir.
       StrCpy $R8 "/AllUsers"
       ${If} $PassiveMode = 1
@@ -1481,6 +1473,12 @@ FunctionEnd
       Abort
     ${EndIf}
   ${Else}
+    ; An elevated run never acts on a per-user install, as in the installer:
+    ; its folder and registry values belong to an unelevated account.
+    ${If} $CCSInstallerElevated == "1"
+      !insertmacro CCS_LOG_STAGE "stage unoninit: refusing elevated per-user uninstall"
+      !insertmacro CCS_UNINSTALL_REFUSE "Run this uninstaller without administrator rights. To remove the app for all users, use Settings, Apps."
+    ${EndIf}
     ; Per-user scope: this executable is not the registered machine
     ; uninstaller, so it can never touch the machine copy or its
     ; registration. Force the CurrentUser form for MULTIUSER_UNINIT
@@ -1499,10 +1497,7 @@ FunctionEnd
       StrCpy $R8 "$R8 /DELETEAPPDATA"
     ${EndIf}
     StrCpy $R8 "$R8 /CurrentUser"
-    ${If} $CCSFlagHasUnderscoreEquals == "1"
-      StrCpy $R8 "$R8 _?=$CCSOrigInstDir"
-    ${EndIf}
-    StrCpy $CMDLINE "\"$EXEPATH\"$R8"
+    StrCpy $CMDLINE '"$EXEPATH"$R8'
     StrCpy $MultiUser.InstallMode "CurrentUser"
   ${EndIf}
 !macroend
@@ -1612,7 +1607,7 @@ FunctionEnd
         !insertmacro CCS_GET_FILE_ATTRS "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe"
         ${If} $0 <> -1
           !insertmacro CCS_OPEN_HANDLE_AT "$PROGRAMFILES64\${PRODUCTNAME}\uninstall.exe" 0x00020080 0 "${FAIL_MODE}"
-          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 1 0 1 "${FAIL_MODE}" Ace14)
+          !insertmacro CCS_ASSERT_HANDLE_SECURITY 1 0 0 1 "${FAIL_MODE}" Ace14)
           !insertmacro CCS_CLOSE_HANDLE $R1
         ${ElseIf} $1 <> 2
         ${AndIf} $1 <> 3
@@ -1674,9 +1669,9 @@ FunctionEnd
     !insertmacro CCS_LOG_STAGE "stage oninit: refusing elevated CurrentUser install"
     ${If} ${Silent}
     ${OrIf} $PassiveMode = 1
-      !insertmacro WriteErrorToConsole "Refusing a per-user install from an elevated installer. Run the installer without administrator rights to install for the current user, or choose All users.$\n"
+      !insertmacro WriteErrorToConsole "Refusing a per-user install from an elevated installer. Run the installer without administrator rights to install for the current user, or add /AllUsers to install for all users.$\n"
     ${Else}
-      MessageBox MB_ICONSTOP "Refusing a per-user install from an elevated installer.$\r$\nRun the installer without administrator rights to install for the current user, or choose All users."
+      MessageBox MB_ICONSTOP "Refusing a per-user install from an elevated installer.$\r$\nRun the installer without administrator rights to install for the current user, or add /AllUsers to install for all users."
     ${EndIf}
     Abort
   ${EndIf}
@@ -1684,7 +1679,7 @@ FunctionEnd
     ${If} ${Silent}
     ${OrIf} $PassiveMode = 1
     ${OrIf} $UpdateMode = 1
-      !insertmacro CCS_VALIDATE_EXISTING_INSTALL "section"
+      !insertmacro CCS_VALIDATE_EXISTING_INSTALL "page"
     ${EndIf}
   ${EndIf}
 !macroend

@@ -33,9 +33,11 @@ pub(crate) fn hides_in_a_list(character: char) -> bool {
     character.is_control()
         || matches!(
             character,
-            '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
                 | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffb}'
                 | '\u{e0000}'..='\u{e0fff}'
         )
 }
@@ -55,7 +57,7 @@ pub enum HelperError {
     /// Deletion may have started. Rescan before retrying.
     OutcomeUnknown,
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    /// The helper exited unsuccessfully. Earlier entries may have been deleted.
+    /// The helper exited before it took the request. Nothing was removed.
     HelperExited(u32),
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Catalog(CatalogError),
@@ -126,7 +128,7 @@ impl fmt::Display for HelperError {
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::HelperExited(code) => write!(
                 formatter,
-                "the elevated helper exited with code {code}; rescan before retrying"
+                "the elevated helper exited with code {code} before it took the request"
             ),
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Catalog(error) => error.fmt(formatter),

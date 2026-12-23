@@ -190,6 +190,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & ./scripts/windows-ci/verify-elevate-pe.ps1 -ExecutablePath $env:ELEVATE_EXE
+          # This build does carry the test switch, so the check that keeps it out
+          # of a release has to reject it.
+          $rejected = $false
+          try {
+            & ./scripts/windows-ci/verify-elevate-pe.ps1 -ExecutablePath $env:ELEVATE_EXE -ForbidCiAutoConfirm
+          } catch {
+            if ($_.Exception.Message -notmatch 'auto-confirm') { throw }
+            $rejected = $true
+          }
+          if (-not $rejected) {
+            throw 'The release check did not notice the CI auto-confirm build.'
+          }
       - name: Build and locate the CLI end-to-end test and the CLI
         if: runner.os == 'Windows'
         id: cli-exe

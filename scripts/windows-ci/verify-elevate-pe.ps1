@@ -116,6 +116,10 @@ foreach ($dll in @(
     [void]$allowedExactDlls.Add($dll)
 }
 
+if ([BitConverter]::ToUInt32($bytes, $dataDirStart + (13 * 8)) -ne 0) {
+    throw "Unexpected delay-loaded imports in elevated helper: $ExecutablePath"
+}
+
 $imports = [System.Collections.Generic.List[string]]::new()
 $descOffset = Convert-RvaToOffset -Rva $importRva
 while ($true) {

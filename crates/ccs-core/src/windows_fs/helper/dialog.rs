@@ -15,9 +15,10 @@ use std::cell::Cell;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, DS_CENTER, DS_MODALFRAME, DS_SETFONT, DialogBoxIndirectParamW,
     ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, EndDialog, GWLP_USERDATA,
@@ -33,6 +34,11 @@ pub(super) const ID_HEADER: i32 = 100;
 pub(super) const ID_PATHS: i32 = 101;
 pub(super) const ID_FOOTER: i32 = 102;
 const TIMER_DEADLINE: usize = 1;
+const TIMER_WATCH: usize = 2;
+const WATCH_INTERVAL_MS: u32 = 200;
+/// Delete stays disabled this long, so a click meant for the window that was
+/// there before cannot land on it.
+pub(super) const DELETE_DELAY: Duration = Duration::from_secs(1);
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const SS_LEFT_STYLE: u32 = 0x0000_0000;
 
@@ -242,7 +248,11 @@ impl DialogTemplateBuilder {
     }
 }
 
-pub(super) struct DialogState {
+pub(super) struct DialogState<'a> {
+    /// Whether the app asked to stop or went away.
+    stop: &'a dyn Fn() -> bool,
+    shown_at: Cell<Option<Instant>>,
+    armed: Cell<bool>,
     header: Vec<u16>,
     paths: Vec<u16>,
     footer: Vec<u16>,
@@ -262,6 +272,7 @@ pub(super) trait DialogOps {
     fn start_deadline_timer(&self, deadline_ms: u32) -> bool;
     fn kill_deadline_timer(&self);
     fn end_dialog(&self, result: isize);
+    fn allow_delete(&self, allowed: bool);
     fn monotonic_now(&self) -> Instant;
 }
 
@@ -300,13 +311,17 @@ impl DialogOps for Win32DialogOps {
 
     fn start_deadline_timer(&self, deadline_ms: u32) -> bool {
         // SAFETY: `self.hwnd` is a live dialog handle.
-        unsafe { SetTimer(self.hwnd, TIMER_DEADLINE, deadline_ms.max(1), None) != 0 }
+        unsafe {
+            SetTimer(self.hwnd, TIMER_DEADLINE, deadline_ms.max(1), None) != 0
+                && SetTimer(self.hwnd, TIMER_WATCH, WATCH_INTERVAL_MS, None) != 0
+        }
     }
 
     fn kill_deadline_timer(&self) {
         // SAFETY: `self.hwnd` is a live dialog handle.
         unsafe {
             KillTimer(self.hwnd, TIMER_DEADLINE);
+            KillTimer(self.hwnd, TIMER_WATCH);
         }
     }
 
@@ -317,13 +332,27 @@ impl DialogOps for Win32DialogOps {
         }
     }
 
+    fn allow_delete(&self, allowed: bool) {
+        // SAFETY: `self.hwnd` is a live dialog handle; a null control is skipped.
+        unsafe {
+            let button = GetDlgItem(self.hwnd, IDOK);
+            if !button.is_null() {
+                EnableWindow(button, i32::from(allowed));
+            }
+        }
+    }
+
     fn monotonic_now(&self) -> Instant {
         Instant::now()
     }
 }
 
-impl DialogState {
-    pub(super) fn from_summary_at(summary: &ConfirmationSummary, now: Instant) -> Self {
+impl<'a> DialogState<'a> {
+    pub(super) fn from_summary_at(
+        summary: &ConfirmationSummary,
+        now: Instant,
+        stop: &'a dyn Fn() -> bool,
+    ) -> Self {
         let paths = wide_nul(&format_confirmation_paths(summary));
         let expected_paths_len = paths.len().saturating_sub(1);
         let remaining = summary.deadline.saturating_duration_since(now);
@@ -333,6 +362,9 @@ impl DialogState {
             remaining.as_millis().clamp(1, i32::MAX as u128) as u32
         };
         Self {
+            stop,
+            shown_at: Cell::new(None),
+            armed: Cell::new(false),
             header: wide_nul(&format_confirmation_header(summary)),
             paths,
             footer: wide_nul(&format_confirmation_footer(summary)),
@@ -368,6 +400,8 @@ impl DialogState {
             self.fail_init(ops);
             return false;
         }
+        ops.allow_delete(false);
+        self.shown_at.set(Some(ops.monotonic_now()));
         self.initialized.set(true);
         self.init_failed.set(false);
         true
@@ -386,8 +420,27 @@ impl DialogState {
         ops.end_dialog(IDCANCEL as isize);
     }
 
+    /// Runs a few times per second while the list is open.
+    pub(super) fn handle_watch(&self, ops: &impl DialogOps) {
+        if (self.stop)() {
+            ops.kill_deadline_timer();
+            ops.end_dialog(IDCANCEL as isize);
+            return;
+        }
+        let ready = self.shown_at.get().is_some_and(|shown| {
+            ops.monotonic_now().saturating_duration_since(shown) >= DELETE_DELAY
+        });
+        if ready && !self.armed.get() {
+            self.armed.set(true);
+            ops.allow_delete(true);
+        }
+    }
+
     pub(super) fn handle_command(&self, control_id: i32, ops: &impl DialogOps) -> bool {
         if control_id == IDOK {
+            if self.can_confirm() && !self.armed.get() && ops.monotonic_now() <= self.deadline {
+                return true;
+            }
             ops.kill_deadline_timer();
             if ops.monotonic_now() > self.deadline {
                 self.expired.set(true);
@@ -470,6 +523,16 @@ unsafe extern "system" fn confirm_dialog_proc(
             }
             1
         }
+        WM_TIMER if wparam == TIMER_WATCH => {
+            // SAFETY: GWLP_USERDATA holds our live DialogState pointer if initialized.
+            let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+            if raw != 0 {
+                // SAFETY: DialogState outlives the modal dialog loop.
+                let state = unsafe { &*(raw as *const DialogState) };
+                state.handle_watch(&ops);
+            }
+            1
+        }
         WM_COMMAND => {
             let control_id = (wparam & 0xFFFF) as i32;
             // SAFETY: GWLP_USERDATA holds our live DialogState pointer if initialized.
@@ -495,7 +558,11 @@ unsafe extern "system" fn confirm_dialog_proc(
     }
 }
 
-pub(super) fn native_confirm_dialog(summary: &ConfirmationSummary) -> HelperResult<bool> {
+/// Show the list and wait for an answer. `stop` closes it as if Cancel was pressed.
+pub(super) fn native_confirm_dialog(
+    summary: &ConfirmationSummary,
+    stop: &dyn Fn() -> bool,
+) -> HelperResult<bool> {
     let now = Instant::now();
     if summary.remaining_secs == 0 || now > summary.deadline {
         return Err(HelperError::Consent(
@@ -503,7 +570,7 @@ pub(super) fn native_confirm_dialog(summary: &ConfirmationSummary) -> HelperResu
         ));
     }
     let template = DialogTemplateBuilder::build_confirmation_template();
-    let state = DialogState::from_summary_at(summary, now);
+    let state = DialogState::from_summary_at(summary, now, stop);
     // SAFETY: `template` is DWORD-aligned DLGTEMPLATE storage, `hwndParent` is
     // null (unowned), and `state` outlives the synchronous modal loop.
     let choice = unsafe {
@@ -525,7 +592,10 @@ pub(super) fn native_confirm_dialog(summary: &ConfirmationSummary) -> HelperResu
 }
 
 #[cfg(all(feature = "ci-autoconfirm", debug_assertions))]
-pub(super) fn default_confirmer(summary: &ConfirmationSummary) -> HelperResult<bool> {
+pub(super) fn default_confirmer(
+    summary: &ConfirmationSummary,
+    _stop: &dyn Fn() -> bool,
+) -> HelperResult<bool> {
     if summary.remaining_secs == 0 || Instant::now() > summary.deadline {
         return Err(HelperError::Consent(
             "the consent record has expired; scan again",
@@ -537,14 +607,16 @@ pub(super) fn default_confirmer(summary: &ConfirmationSummary) -> HelperResult<b
 }
 
 #[cfg(not(all(feature = "ci-autoconfirm", debug_assertions)))]
-pub(super) fn default_confirmer(summary: &ConfirmationSummary) -> HelperResult<bool> {
-    native_confirm_dialog(summary)
+pub(super) fn default_confirmer(
+    summary: &ConfirmationSummary,
+    stop: &dyn Fn() -> bool,
+) -> HelperResult<bool> {
+    native_confirm_dialog(summary, stop)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetDlgItemTextW, IsWindowVisible, PostMessageW,
     };
@@ -571,7 +643,7 @@ mod tests {
         let summary = summary(count, Duration::from_secs(60));
         let expected = format_confirmation_paths(&summary);
         std::thread::scope(|scope| {
-            let dialog = scope.spawn(|| native_confirm_dialog(&summary));
+            let dialog = scope.spawn(|| native_confirm_dialog(&summary, &|| false));
             let title = wide_nul(TITLE);
             let patience = Instant::now() + Duration::from_secs(20);
             let window = loop {
@@ -590,6 +662,18 @@ mod tests {
             let length =
                 unsafe { GetDlgItemTextW(window, ID_PATHS, text.as_mut_ptr(), text.len() as i32) };
             assert_eq!(String::from_utf16_lossy(&text[..length as usize]), expected);
+            if button == IDOK {
+                // Too early: Delete is still disabled, so this does nothing.
+                // SAFETY: a button press for a window of this process.
+                let posted = unsafe { PostMessageW(window, WM_COMMAND, IDOK as usize, 0) };
+                assert_ne!(posted, 0);
+                // SAFETY: the window stays open until its button is accepted.
+                while unsafe { IsWindowEnabled(GetDlgItem(window, IDOK)) } == 0 {
+                    assert!(Instant::now() < patience, "Delete never became available");
+                    assert!(!dialog.is_finished(), "an early press was taken");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
             // SAFETY: a button press for a window of this process.
             let posted = unsafe { PostMessageW(window, WM_COMMAND, button as usize, 0) };
             assert_ne!(posted, 0);
@@ -607,8 +691,10 @@ mod tests {
         // holds by default.
         assert!(!press(4096, IDCANCEL).unwrap());
         assert!(matches!(
-            native_confirm_dialog(&summary(1, Duration::from_secs(1))),
+            native_confirm_dialog(&summary(1, Duration::from_secs(1)), &|| false),
             Err(HelperError::Consent(_))
         ));
+        // Stop in the app, or an app that went away, closes an open list.
+        assert!(!native_confirm_dialog(&summary(1, Duration::from_secs(60)), &|| true).unwrap());
     }
 }

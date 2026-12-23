@@ -1,7 +1,8 @@
 //! What the Windows elevated helper tells the launcher, entry by entry.
 //!
 //! The helper sends one length-prefixed JSON message at a time over the local
-//! pipe: `Accepted` or `Refused` once admission finishes, then one `Entry` per
+//! pipe: `Checking` while it checks the request, `Confirming` while its list is
+//! open, `Accepted` or `Refused` once that is settled, then one `Entry` per
 //! entry as it is handled, then `Finished`. The launcher turns them into an
 //! [`ElevatedReport`]. Any entry never reported becomes `NotAttempted` if the
 //! helper finished, or `Unknown` if the connection broke first.
@@ -100,6 +101,8 @@ pub enum EntryStatus {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub(super) enum Message {
+    /// The helper is still checking the request. Nothing was removed.
+    Checking,
     /// Admission passed and the helper is asking the administrator to confirm.
     Confirming,
     /// Confirmation passed. Removal starts now.

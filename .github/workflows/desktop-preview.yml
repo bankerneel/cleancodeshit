@@ -19,6 +19,8 @@ on:
       - 'assets/brand/**'
       - 'site/assets/fonts/**'
       - 'scripts/windows-ci/**'
+      - 'crates/ccs-elevate/**'
+      - 'crates/ccs-core/src/windows_fs/**'
       - '.github/workflows/desktop-preview.yml'
   workflow_dispatch:
 

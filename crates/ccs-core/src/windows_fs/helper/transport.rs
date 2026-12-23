@@ -585,22 +585,7 @@ pub(super) fn client_session(
     }
     write_request_with_uncertainty(&connection, request_bytes, deadline)?;
     let mut reader = FrameReader::default();
-    let initial = match reader.read_frame(&connection, MAX_FRAME_BYTES, deadline) {
-        Ok(Some(bytes)) => {
-            serde_json::from_slice::<Message>(&bytes).map_err(HelperError::Manifest)?
-        }
-        Ok(None) | Err(_) => return Err(HelperError::OutcomeUnknown),
-    };
-    match initial {
-        Message::Accepted => {}
-        Message::Confirming => {
-            wait_for_dialog_acceptance(&connection, child_process, &mut reader, cancel)?;
-        }
-        Message::Refused { reason } => return Err(refusal_error(reason)),
-        Message::Entry { .. } | Message::Finished { .. } => {
-            return Err(HelperError::OutcomeUnknown);
-        }
-    }
+    wait_for_acceptance(&connection, child_process, &mut reader, deadline, cancel)?;
     Ok(collect_statuses(
         &connection,
         &mut reader,
@@ -609,74 +594,51 @@ pub(super) fn client_session(
     ))
 }
 
-fn wait_for_dialog_acceptance(
+/// Wait until the helper starts to remove entries. Only the helper itself can say
+/// that it stopped before that. A connection that ends or goes quiet without an
+/// answer is an unknown outcome, because the answer may have been lost.
+fn wait_for_acceptance(
     connection: &impl AsRawHandle,
     child_process: Option<&OwnedHandle>,
     reader: &mut FrameReader,
+    handshake: Instant,
     cancel: &CancellationToken,
 ) -> HelperResult<()> {
-    let confirm_deadline = Instant::now() + DIALOG_CONFIRMATION_TIMEOUT;
+    let mut quiet_until = handshake;
     let mut stop_requested = false;
+    let mut exited = false;
     loop {
         if cancel.is_cancelled() && !stop_requested {
             stop_requested = true;
             let _ = try_write_cancel_signal(connection);
         }
-        if Instant::now() >= confirm_deadline {
-            return Err(HelperError::ConsentTimedOut);
-        }
-        let step_deadline = (Instant::now() + POLL_INTERVAL).min(confirm_deadline);
+        let last_try = exited || Instant::now() >= quiet_until;
+        let step_deadline = (Instant::now() + POLL_INTERVAL).min(quiet_until);
         match reader.read_frame(connection, MAX_FRAME_BYTES, step_deadline) {
-            Ok(Some(bytes)) => {
-                let message = serde_json::from_slice::<Message>(&bytes).map_err(|_| {
-                    HelperError::Refused("invalid message from elevated helper confirmation")
-                })?;
-                match message {
-                    Message::Accepted => return Ok(()),
-                    Message::Refused { reason } => return Err(refusal_error(reason)),
-                    Message::Confirming => {}
-                    Message::Entry { .. } | Message::Finished { .. } => {
-                        return Err(HelperError::Refused(
-                            "unexpected protocol sequence during elevated confirmation",
-                        ));
-                    }
+            Ok(Some(bytes)) => match serde_json::from_slice::<Message>(&bytes) {
+                Ok(Message::Accepted) => return Ok(()),
+                Ok(Message::Refused { reason }) => return Err(refusal_error(reason)),
+                Ok(Message::Checking) => quiet_until = Instant::now() + COMPLETION_TIMEOUT,
+                Ok(Message::Confirming) => {
+                    quiet_until = Instant::now() + DIALOG_CONFIRMATION_TIMEOUT;
                 }
-            }
-            Ok(None) => {
-                // Before Message::Accepted arrives, no entries have been deleted.
-                if let Some(process) = child_process {
-                    let mut code = 0u32;
-                    // SAFETY: process is a live child process handle.
-                    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 1000) };
-                    if waited == WAIT_OBJECT_0 {
-                        // SAFETY: process has exited and code is writable u32 storage.
-                        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0
-                            && code != 0
-                        {
-                            return Err(HelperError::HelperExited(code));
-                        }
-                    }
+                Ok(Message::Entry { .. } | Message::Finished { .. }) | Err(_) => {
+                    return Err(HelperError::OutcomeUnknown);
                 }
-                return Err(HelperError::ConsentCancelled);
+            },
+            // A helper can answer and exit between two reads, so what it wrote is
+            // read once more after its exit was seen.
+            Err(HelperError::HandshakeTimedOut) if !last_try => {
+                exited = child_process.is_some_and(has_exited);
             }
-            Err(HelperError::HandshakeTimedOut) => {
-                if let Some(process) = child_process {
-                    // SAFETY: timeout 0 polls whether child exited without blocking.
-                    if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
-                        let mut code = 0u32;
-                        // SAFETY: process is live and code is writable u32 storage.
-                        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0
-                            && code != 0
-                        {
-                            return Err(HelperError::HelperExited(code));
-                        }
-                        return Err(HelperError::ConsentCancelled);
-                    }
-                }
-            }
-            Err(error) => return Err(error),
+            Ok(None) | Err(_) => return Err(HelperError::OutcomeUnknown),
         }
     }
+}
+
+fn has_exited(process: &OwnedHandle) -> bool {
+    // SAFETY: process is a live process handle; timeout 0 polls without blocking.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
 }
 
 fn collect_statuses(
@@ -719,7 +681,10 @@ fn collect_statuses(
                     Message::Finished { outcome } => {
                         return (statuses, true, Some(outcome));
                     }
-                    Message::Confirming | Message::Accepted | Message::Refused { .. } => {
+                    Message::Checking
+                    | Message::Confirming
+                    | Message::Accepted
+                    | Message::Refused { .. } => {
                         return (statuses, false, None);
                     }
                 }
@@ -812,10 +777,9 @@ fn write_frame_tracking(
         };
         if ok == 0 {
             let err = io::Error::last_os_error();
-            if matches!(
-                err.raw_os_error().map(|code| code as u32),
-                Some(ERROR_NO_DATA | ERROR_PIPE_LISTENING)
-            ) {
+            // A full pipe reports zero bytes written. ERROR_NO_DATA here means that
+            // the other end is closing.
+            if err.raw_os_error().map(|code| code as u32) == Some(ERROR_PIPE_LISTENING) {
                 retry(deadline)?;
                 continue;
             }
@@ -847,7 +811,8 @@ impl FrameReader {
             if let Some(frame) = self.take_frame(max_len)? {
                 return Ok(Some(frame));
             }
-            check_deadline(deadline)?;
+            // Read before looking at the clock, so a frame that is already there
+            // is never reported as missing.
             let mut chunk = [0u8; 8192];
             let mut read = 0u32;
             // SAFETY: pipe is nonblocking and chunk is writable for chunk.len() bytes.
@@ -1333,6 +1298,89 @@ mod tests {
             assert_eq!(terminal, Some(TerminalOutcome::Completed));
             assert!(matches!(statuses.as_slice(), [EntryStatus::Removed { .. }]));
         });
+    }
+
+    /// Run one session against a server that opens its list, then sends `last` and
+    /// ends at once together with the helper process.
+    fn session_with_a_quick_exit(
+        last: &[Message],
+    ) -> HelperResult<(Vec<EntryStatus>, bool, Option<TerminalOutcome>)> {
+        use std::os::windows::io::AsHandle;
+
+        let sid = user_sid(&process_token().unwrap()).unwrap();
+        let (endpoint, pipe) = open_test_channel(&sid);
+        let ping = sys::system32_directory().unwrap();
+        let mut child = std::process::Command::new(Path::new(&ping).join("ping.exe"))
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let process = child.as_handle().try_clone_to_owned().unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+                accept_pipe_client(&pipe, deadline).unwrap();
+                let mut reader = FrameReader::default();
+                let _ = reader
+                    .read_frame(&pipe, MAX_MANIFEST_BYTES, deadline)
+                    .unwrap();
+                let channel = PipeChannel { pipe };
+                assert!(channel.send(&Message::Checking));
+                assert!(channel.send(&Message::Confirming));
+                thread::sleep(Duration::from_millis(70));
+                for message in last {
+                    assert!(channel.send(message));
+                }
+                drop(channel);
+                child.kill().unwrap();
+                child.wait().unwrap();
+            });
+            let result = client_session(
+                &endpoint,
+                Some(&process),
+                std::process::id(),
+                b"{}",
+                1,
+                HANDSHAKE_TIMEOUT,
+                &CancellationToken::default(),
+            );
+            server.join().unwrap();
+            result
+        })
+    }
+
+    #[test]
+    fn a_helper_that_answers_and_exits_at_once_is_still_heard() {
+        let removed = [
+            Message::Accepted,
+            Message::Entry {
+                index: 0,
+                outcome: EntryStatus::Removed {
+                    logical_bytes: 1,
+                    estimated_reclaimed_bytes: Some(1),
+                },
+            },
+            Message::Finished {
+                outcome: TerminalOutcome::Completed,
+            },
+        ];
+        let refused = [Message::Refused {
+            reason: Refusal::Cancelled,
+        }];
+        for _ in 0..10 {
+            let (statuses, finished, terminal) = session_with_a_quick_exit(&removed).unwrap();
+            assert!(finished);
+            assert_eq!(terminal, Some(TerminalOutcome::Completed));
+            assert!(matches!(statuses.as_slice(), [EntryStatus::Removed { .. }]));
+            let error = session_with_a_quick_exit(&refused).unwrap_err();
+            assert!(matches!(error, HelperError::ConsentCancelled), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_helper_that_exits_without_an_answer_never_reads_as_cancelled() {
+        let error = session_with_a_quick_exit(&[]).unwrap_err();
+        assert!(matches!(error, HelperError::OutcomeUnknown), "{error:?}");
     }
 
     #[test]

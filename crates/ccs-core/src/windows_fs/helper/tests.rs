@@ -909,6 +909,8 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
             self.timer_killed.set(true);
         }
 
+        fn allow_delete(&self, _allowed: bool) {}
+
         fn end_dialog(&self, result: isize) {
             self.ended_with.borrow_mut().push(result);
         }
@@ -972,7 +974,7 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
     ];
 
     for ops in &failure_cases {
-        let state = super::dialog::DialogState::from_summary_at(&summary, base_now);
+        let state = super::dialog::DialogState::from_summary_at(&summary, base_now, &|| false);
         assert!(!state.handle_init(ops));
         assert!(state.init_failed.get());
         assert!(!state.initialized.get());
@@ -1011,7 +1013,7 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
         ended_with: RefCell::new(Vec::new()),
         timer_killed: Cell::new(false),
     };
-    let expired_state = super::dialog::DialogState::from_summary_at(&summary, base_now);
+    let expired_state = super::dialog::DialogState::from_summary_at(&summary, base_now, &|| false);
     assert!(expired_state.handle_init(&ok_ops));
     expired_state.handle_timer(&ok_ops);
     assert!(expired_state.handle_command(IDOK, &ok_ops));
@@ -1039,7 +1041,7 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
         ended_with: RefCell::new(Vec::new()),
         timer_killed: Cell::new(false),
     };
-    let mono_state = super::dialog::DialogState::from_summary_at(&summary, base_now);
+    let mono_state = super::dialog::DialogState::from_summary_at(&summary, base_now, &|| false);
     assert!(mono_state.handle_init(&mono_expired_ops));
     mono_expired_ops
         .now
@@ -1071,8 +1073,14 @@ fn dialog_fails_closed_when_controls_or_timer_fail_and_blocks_idok() {
         ended_with: RefCell::new(Vec::new()),
         timer_killed: Cell::new(false),
     };
-    let ready = super::dialog::DialogState::from_summary_at(&summary, base_now);
+    let ready = super::dialog::DialogState::from_summary_at(&summary, base_now, &|| false);
     assert!(ready.handle_init(&happy_ops));
+    // Delete does nothing in the first second.
+    ready.handle_watch(&happy_ops);
+    assert!(ready.handle_command(IDOK, &happy_ops));
+    assert!(happy_ops.ended_with.borrow().is_empty());
+    happy_ops.now.set(base_now + super::dialog::DELETE_DELAY);
+    ready.handle_watch(&happy_ops);
     assert!(ready.handle_command(IDOK, &happy_ops));
     assert_eq!(happy_ops.ended_with.borrow().as_slice(), &[IDOK as isize]);
     assert!(
