@@ -134,7 +134,7 @@ fn check_surroundings(env: &ToolEnv) -> Result<(), TargetError> {
 
 /// The npm setting a variable sets, spelled the way npm compares it: any case
 /// of the `npm_config_` prefix and of the name, with `_` and `-` the same.
-fn npm_setting(name: &OsStr) -> Option<String> {
+pub(super) fn npm_setting(name: &OsStr) -> Option<String> {
     name.to_string_lossy()
         .to_ascii_lowercase()
         .strip_prefix("npm_config_")
@@ -287,7 +287,7 @@ fn ask_npm(
 /// npm's answer when it is exactly one absolute path in npm's own normal form
 /// and nothing else. A notice, a second line, a cut-off answer, text that is
 /// not UTF-8 and a `${NAME}` that npm could not fill in are all refused.
-fn one_path(answer: &CapturedOutput) -> Option<PathBuf> {
+pub(super) fn one_path(answer: &CapturedOutput) -> Option<PathBuf> {
     if answer.truncated {
         return None;
     }
