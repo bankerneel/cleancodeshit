@@ -109,7 +109,8 @@ struct Native {
 #[cfg(target_os = "macos")]
 mod native {
     use ccs_core::elevated_delete::{
-        EntryStatus, HelperError, HelperImage, PreviewEntry, launch_desktop, preview_desktop,
+        EntryStatus, HelperError, HelperImage, PreviewEntry, Refusal, launch_desktop,
+        preview_desktop,
     };
     use ccs_core::run::{CancellationToken, Confirmation};
 
@@ -135,6 +136,23 @@ mod native {
                 HelperError::LauncherUnavailable(_) => Self::Unavailable,
                 HelperError::OutcomeUnknown => Self::Unknown,
                 _ => Self::Failed,
+            }
+        }
+    }
+
+    /// Why an entry stayed, for the person who looks at the card.
+    fn words(reason: Refusal) -> &'static str {
+        match reason {
+            Refusal::Changed => "It changed since the scan.",
+            Refusal::OwnedByAnotherAccount => "It belongs to another account.",
+            Refusal::NotElevatedWork => "Your account can remove it without help.",
+            Refusal::ParentNotRootControlled | Refusal::SharedWritable => {
+                "Another account can change its folder."
+            }
+            Refusal::MountBoundary => "It is on another disk.",
+            Refusal::Unsafe => "It is a link or a special file.",
+            Refusal::Busy | Refusal::Consent | Refusal::Replayed | Refusal::Request => {
+                "It did not pass the last check."
             }
         }
     }
@@ -187,9 +205,9 @@ mod native {
                         } => EntryResult::Removed {
                             freed: estimated_reclaimed_bytes.unwrap_or(0),
                         },
-                        EntryStatus::Refused { reason } => EntryResult::Left(reason.describe()),
+                        EntryStatus::Refused { reason } => EntryResult::Left(words(reason)),
                         EntryStatus::Failed { .. } => {
-                            EntryResult::Left("macOS refused to remove it")
+                            EntryResult::Left("macOS refused to remove it.")
                         }
                         EntryStatus::NotAttempted => EntryResult::NotReached,
                         EntryStatus::Unknown => EntryResult::Unknown,
