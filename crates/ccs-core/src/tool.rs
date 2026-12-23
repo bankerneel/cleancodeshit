@@ -65,7 +65,7 @@
 //!
 //! # Discovery is read only
 //!
-//! A scan must not change anything. Only two discovery commands exist:
+//! A scan must not change anything. Only three discovery commands exist:
 //!
 //! - `npm config get cache` runs only when `npm_config_cache` is not set. npm
 //!   prunes old log files in its logs directory on every start, even with
@@ -77,6 +77,9 @@
 //!   explicit store root. It runs in the empty private directory, so pnpm does
 //!   not find a `package.json` and cannot switch itself to the version pinned
 //!   by `packageManager`.
+//! - `npm config get cache` again for the `npx` item on macOS and Linux, with
+//!   the user's real environment. See [`npx`] for why it differs and what it
+//!   refuses.
 //!
 //! `uv`, `go`, `brew` and `dotnet` are never launched during a scan. Their
 //! cache folders come from environment variables and fixed defaults, and only
@@ -106,8 +109,13 @@ use crate::process::{
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 use crate::{ActionId, Platform};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod npx;
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use npx::npx_cache_rel;
 
 #[cfg(windows)]
 pub(crate) type ToolFileIdentity = crate::windows_fs::FileIdentity;
@@ -320,6 +328,20 @@ impl ToolEnv {
 
     pub(crate) fn nonempty_var(&self, key: &str) -> Option<OsString> {
         self.var(key).filter(|value| !value.is_empty())
+    }
+
+    /// Every variable this program was started with. Only the question in
+    /// [`npx`] passes these on, every other launch gets an allowlist.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn all_vars(&self) -> Vec<(OsString, OsString)> {
+        match &self.source {
+            EnvSource::Process => std::env::vars_os().collect(),
+            #[cfg(test)]
+            EnvSource::Map(map) => map
+                .iter()
+                .map(|(name, value)| (OsString::from(name), value.clone()))
+                .collect(),
+        }
     }
 
     fn uv_lock_timeout(&self) -> Result<Duration, &'static str> {

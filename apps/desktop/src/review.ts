@@ -56,7 +56,6 @@ const hiddenReasons = new Set([
 // platform wording is built at call time.
 const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["active application check pending", () => "Close the app using this item, then scan again"],
-  ["npx cleanup is not supported yet", () => NOT_SUPPORTED_TEXT],
   ["npx cache location is not a directory", () => "The npx cache is not a folder"],
   ["entry filter pending; whole-root deletion is not verified for this item", () => NOT_SUPPORTED_TEXT],
   ["homebrew is unavailable on windows", opts => platformGenericText(opts.platform)],
@@ -98,6 +97,9 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
   const exact = exactReasons.get(lower);
   if (exact) return { text: exact(opts), hidden: false, known: true };
   if (lower.startsWith("the scan was incomplete")) return { text: INCOMPLETE_TEXT, hidden: false, known: true };
+  if (lower.startsWith("npx cache location is unknown")) {
+    return { text: "npm did not clearly say where its cache is", hidden: false, known: true };
+  }
   if (lower.startsWith("scanned item is not in the catalog")) return { text: generic, hidden: false, known: true };
   if (lower.startsWith("scanned risk does not match")) return { text: SCAN_AGAIN_TEXT, hidden: false, known: true };
   if (lower.startsWith("this scan carries no verified target evidence")) return { text: SCAN_AGAIN_TEXT, hidden: false, known: true };

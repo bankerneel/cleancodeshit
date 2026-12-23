@@ -902,6 +902,76 @@ impl Directory {
         self.entries_with_policy(true, true)
     }
 
+    /// The symbolic links directly in this folder, each with the identity of
+    /// the link itself. No target is looked at.
+    pub(crate) fn links(&self, stop: &dyn Fn() -> bool) -> Result<Vec<(OsString, FileIdentity)>> {
+        ensure_standard_user()?;
+        self.pinned.verify_chain(true)?;
+        let mut links = Vec::new();
+        for entry in sys::entries(&self.pinned.fd, false)? {
+            if stop() {
+                return Err(FsError::Cancelled);
+            }
+            let entry = entry?;
+            if !matches!(entry.file_type(), FileType::Symlink | FileType::Unknown)
+                || is_git_bytes(entry.file_name().to_bytes())
+            {
+                continue;
+            }
+            match fs::statat(
+                &self.pinned.fd,
+                entry.file_name(),
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(stat) => {
+                    if let Some(identity) = link_identity(&stat) {
+                        links.push((
+                            OsStr::from_bytes(entry.file_name().to_bytes()).to_os_string(),
+                            identity,
+                        ));
+                    }
+                }
+                Err(Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(links)
+    }
+
+    /// Remove one symbolic link itself. `unlinkat` never follows it, so its
+    /// target stays as it is. The chain and the link are checked right before.
+    pub(crate) fn remove_link(
+        &self,
+        name: &OsStr,
+        expected: FileIdentity,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Removed> {
+        let bytes = name.as_bytes();
+        if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&b'/') || is_git_bytes(bytes) {
+            return Err(FsError::InvalidName);
+        }
+        let name = CString::new(bytes).map_err(|_| FsError::InvalidName)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(true)?;
+        let stat = fs::statat(&self.pinned.fd, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if link_identity(&stat) != Some(expected) {
+            return Err(FsError::Changed);
+        }
+        if expected.device != self.pinned.identity.device {
+            return Err(FsError::MountBoundary);
+        }
+        #[cfg(target_os = "macos")]
+        sys::check_protected_stat(&stat)?;
+        if stop() {
+            return Err(FsError::Cancelled);
+        }
+        fs::unlinkat(&self.pinned.fd, &name, AtFlags::empty())?;
+        Ok(Removed {
+            freed_bytes: Some(0),
+            logical_bytes: 0,
+        })
+    }
+
     fn entries_with_policy(
         &self,
         skip_exclusions: bool,
@@ -1104,6 +1174,14 @@ fn metadata(stat: &fs::Stat, birth: Option<BirthTime>) -> Result<EntryMetadata> 
         logical_bytes,
         allocated_bytes,
         birth,
+    })
+}
+
+/// The identity of a symbolic link itself, or `None` for anything else.
+fn link_identity(stat: &fs::Stat) -> Option<FileIdentity> {
+    (FileType::from_raw_mode(stat.st_mode) == FileType::Symlink).then(|| FileIdentity {
+        device: metadata_device(stat),
+        inode: stat.st_ino,
     })
 }
 

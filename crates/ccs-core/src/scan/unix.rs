@@ -10,7 +10,9 @@ use crate::live::unix::{
 };
 use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
-use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
+use crate::tool::{
+    TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, npx_cache_rel, resolve_tool_target,
+};
 use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
@@ -138,16 +140,19 @@ impl Backend {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
         }
-        // `npx` is not supported on Linux or macOS in this build: the scan
-        // cannot guarantee a derived `_npx` root matches the cache a
-        // terminal npm run would use, so the item is statically unavailable
-        // and no npm process is launched for it.
-        if candidate.info.id == "npx" {
-            return Probe::unavailable(crate::live::NPX_UNSUPPORTED_REASON);
-        }
-        let paths = match paths(candidate, self.platform, configured) {
-            Ok(paths) => paths,
-            Err(reason) => return Probe::unavailable(reason),
+        let paths = if candidate.info.id == "npx" {
+            // Only npm knows where its cache is. The folder it names is bound
+            // below like any other root, and cleanup never asks again.
+            match npx_cache_rel(&self.tool_env, cancel) {
+                Ok(rel) => vec![rel.iter().collect()],
+                Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
+                Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
+            }
+        } else {
+            match paths(candidate, self.platform, configured) {
+                Ok(paths) => paths,
+                Err(reason) => return Probe::unavailable(reason),
+            }
         };
         let allow_file = !direct || crate::live::allows_file_root(&candidate.info.id);
         let mut report = Report::default();
@@ -195,7 +200,13 @@ impl Backend {
             .flatten();
         let detail = report.problem.or_else(|| {
             (status == ItemStatus::Complete)
-                .then(|| skipped_note(report.skipped))
+                .then(|| {
+                    if crate::live::removes_links(&candidate.info.id) {
+                        links_note(report.skipped)
+                    } else {
+                        skipped_note(report.skipped)
+                    }
+                })
                 .flatten()
         });
         Probe {
@@ -303,6 +314,16 @@ fn skipped_note(count: u64) -> Option<String> {
     }
 }
 
+/// The note for an item whose links are removed too. The walk counts links and
+/// protected entries together, so the note covers both.
+fn links_note(count: u64) -> Option<String> {
+    (count > 0).then(|| {
+        "links and protected entries are not counted; links are removed but never followed, \
+         and protected entries stay in place"
+            .to_owned()
+    })
+}
+
 fn paths(
     candidate: &Candidate<'_>,
     platform: Platform,
@@ -311,9 +332,6 @@ fn paths(
     let id = candidate.info.id.as_str();
     if matches!(id, "claude_history" | "codex_history" | "gemini_history") {
         return Err("transcript filename filters pending");
-    }
-    if id == "npx" {
-        return Err(crate::live::NPX_UNSUPPORTED_REASON);
     }
     if matches!(
         id,

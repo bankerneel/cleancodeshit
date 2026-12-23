@@ -20,7 +20,8 @@
 //! closed if unknown) are refused and never modified. Symlinks, special files,
 //! mount points, `.git` (in any ASCII case or HFS+ alias) and disk images are
 //! skipped and counted in the left-in-place tally without being entered or
-//! deleted. Entries the user cannot remove due to directory permissions report
+//! deleted. The one exception is `npx`, whose links are removed themselves and
+//! never followed (see `removes_links`). Entries the user cannot remove due to directory permissions report
 //! `NeedsElevation` ("needs admin") with measured bytes held.
 
 use std::collections::HashMap;
@@ -566,9 +567,13 @@ impl Unix {
             }
         };
 
-        let total =
-            before.map(|totals| totals.entries + u64::from(root.kind == EntryKind::Directory));
+        let links = crate::live::removes_links(item_id);
+        // The measure leaves links out, so with links there is no exact total.
+        let total = before
+            .filter(|_| !links)
+            .map(|totals| totals.entries + u64::from(root.kind == EntryKind::Directory));
         let mut ctx = Ctx::new(control, root.display(), total);
+        ctx.links = links;
         let expected = EntryMetadata {
             identity,
             kind: root.kind,
@@ -794,6 +799,8 @@ fn held_bytes(entry: &DirectoryEntry) -> u64 {
 
 struct Ctx<'a, 'c> {
     control: &'a mut Control<'c>,
+    /// Remove symbolic links themselves instead of leaving them in place.
+    links: bool,
     base: String,
     stack: Vec<OsString>,
     total: Option<u64>,
@@ -814,6 +821,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
     fn new(control: &'a mut Control<'c>, base: String, total: Option<u64>) -> Self {
         Self {
             control,
+            links: false,
             base,
             stack: Vec::new(),
             total,
@@ -920,6 +928,28 @@ impl<'a, 'c> Ctx<'a, 'c> {
             .is_gone()
     }
 
+    /// Remove the links directly in one folder. Returns how many stayed.
+    fn remove_links(&mut self, dir: &Directory) -> u64 {
+        let links = match dir.links(&|| self.control.cancelled()) {
+            Ok(links) => links,
+            Err(error) => {
+                self.refused(&error, None, None);
+                return 1;
+            }
+        };
+        let mut left = 0;
+        for (name, identity) in links {
+            let result = dir.remove_link(&name, identity, &|| self.control.cancelled());
+            if !self.settle(result, Some(&name), Some(0)).is_gone() {
+                left += 1;
+            }
+            if self.halted() {
+                break;
+            }
+        }
+        left
+    }
+
     fn dispose_dir(&mut self, dir: Directory, name: Option<&OsStr>) -> Disposal {
         let result = dir.remove_self(&|| self.control.cancelled());
         self.settle(result, name, Some(0))
@@ -987,6 +1017,9 @@ fn clear_dir(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> bool {
             let swept = sweep(dir, depth, ctx);
             skipped = swept.skipped;
             if !swept.finished || swept.left > 0 {
+                break 'passes false;
+            }
+            if ctx.links && ctx.remove_links(dir) > 0 {
                 break 'passes false;
             }
             if ctx.removed == before {
@@ -1693,11 +1726,11 @@ mod tests {
             blockers.get("npm"),
             Some(&Some("npm is not installed".to_owned()))
         );
-        // `npx` is statically unsupported on this platform: unavailable with
-        // that reason, and nothing is bound for it.
+        // Only npm can say where the `npx` folder is, so without npm nothing
+        // is bound, not even the default folder.
         assert_eq!(
             blockers.get("npx"),
-            Some(&Some("npx cleanup is not supported yet".to_owned()))
+            Some(&Some("npm is not installed".to_owned()))
         );
         let npx_item = snapshot
             .items()
@@ -1705,10 +1738,7 @@ mod tests {
             .find(|item| item.info.id == "npx")
             .unwrap();
         assert_eq!(npx_item.status, ItemStatus::Unavailable);
-        assert_eq!(
-            npx_item.detail.as_deref(),
-            Some("npx cleanup is not supported yet")
-        );
+        assert_eq!(npx_item.detail.as_deref(), Some("npm is not installed"));
 
         let selection = Selection::Ids(clean_ids.iter().map(|id| (*id).to_owned()).collect());
         let (result, events) = f.clean(&snapshot, selection);

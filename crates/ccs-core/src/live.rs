@@ -95,11 +95,6 @@ const WHOLE_ROOT_WINDOWS: &[&str] = &[
     "playwright",
 ];
 
-/// Why `npx` stays disabled on Linux and macOS: the scan cannot guarantee
-/// its derived root matches the cache a terminal npm run would use, so the
-/// item is unavailable there. Windows keeps its reviewed fixed default.
-pub(crate) const NPX_UNSUPPORTED_REASON: &str = "npx cleanup is not supported yet";
-
 /// Linux direct-deletion items whose catalog root is removed whole-root.
 const WHOLE_ROOT_LINUX: &[&str] = &[
     "bun",
@@ -108,6 +103,7 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
     "copilot_logs",
     "electron",
     "nodegyp",
+    "npx",
     "opencode_logs",
     "playwright",
     "puppeteer",
@@ -124,6 +120,7 @@ const WHOLE_ROOT_MACOS: &[&str] = &[
     "copilot_logs",
     "electron",
     "nodegyp",
+    "npx",
     "opencode_logs",
     "playwright",
     "puppeteer",
@@ -315,9 +312,6 @@ pub(crate) fn skip_reason(
             if !must_close.is_empty() {
                 return Some("active application check pending");
             }
-            if id == "npx" && platform != Platform::Windows {
-                return Some(NPX_UNSUPPORTED_REASON);
-            }
             if !whole_root_items(platform).contains(&id) {
                 return Some(
                     "entry filter pending; whole-root deletion is not verified for this item",
@@ -367,6 +361,15 @@ pub(crate) fn skip_reason(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn allows_file_root(_id: &str) -> bool {
     false
+}
+
+/// Whether cleanup removes the symbolic links below an item's root. The links
+/// themselves go, and what they point at is never opened or changed. Every tool
+/// that `npx` installs has links in `node_modules/.bin`, so without this its
+/// folders could never be emptied. For other items links stay in place.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn removes_links(id: &str) -> bool {
+    id == "npx"
 }
 
 #[derive(Clone, Copy)]
@@ -1054,16 +1057,11 @@ mod tests {
         );
         assert!(skip_reason(Platform::Linux, "xcode", ActionId::RemoveEntries, none).is_some());
         assert!(skip_reason(Platform::Linux, "cocoapods", ActionId::RemoveEntries, none).is_some());
-        // `npx` is whole-root on Windows only. On Linux and macOS it stays
-        // blocked with the static reason, whatever a scan might resolve.
-        assert_eq!(
-            skip_reason(Platform::Windows, "npx", ActionId::RemoveEntries, none),
-            None
-        );
-        for platform in [Platform::Linux, Platform::Macos] {
+        // The scan decides which `_npx` folder is bound, if any.
+        for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
             assert_eq!(
                 skip_reason(platform, "npx", ActionId::RemoveEntries, none),
-                Some(NPX_UNSUPPORTED_REASON),
+                None,
                 "{platform}: npx"
             );
         }

@@ -150,6 +150,9 @@ fn log_invocation(cfg: &HashMap<String, String>) {
             "PATH",
             "PATHEXT",
             "NODE_PATH",
+            "NODE_OPTIONS",
+            "LD_LIBRARY_PATH",
+            "npm_config_onload_script",
             "CCS_SAFE_KEEP",
             "CCS_BLOCKED_SECRET",
             "CARGO_HOME",
@@ -352,7 +355,13 @@ fn main() {
         }
         let discovery = args.iter().any(|a| a == "config") && args.iter().any(|a| a == "get");
         if discovery {
+            // A fixed answer, or the override from the environment, or the
+            // default.
             if let Some(cache) = cfg.get("npm_config_cache") {
+                println!("{cache}");
+            } else if let Ok(cache) = env::var("npm_config_cache") {
+                println!("{cache}");
+            } else if let Some(cache) = cfg.get("npm_default_cache") {
                 println!("{cache}");
             }
             return;
