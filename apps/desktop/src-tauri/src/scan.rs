@@ -24,14 +24,14 @@ struct ActiveRun {
     receipt: Option<(u32, SyncSender<()>)>,
 }
 
-struct RunLease {
+pub(crate) struct RunLease {
     runs: ScanRuns,
     id: String,
     cancel: CancellationToken,
 }
 
 impl ScanRuns {
-    fn begin(&self, id: String) -> Result<RunLease, ScanError> {
+    pub(crate) fn begin(&self, id: String) -> Result<RunLease, ScanError> {
         if id.is_empty()
             || id.len() > 96
             || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -129,8 +129,12 @@ pub(crate) struct ScanBatch {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ScanError {
+    /// A project search named something that is not a folder below the home.
+    InvalidFolder,
     InvalidRunId,
     LiveScanDisabled,
+    /// The scan a project search adds to is gone, too old or being cleaned.
+    NoScan,
     ReceiverClosed,
     ScanBusy,
     WorkerFailed,
@@ -189,7 +193,7 @@ pub(crate) fn ack_scan_batch(runs: State<'_, ScanRuns>, run_id: String, sequence
     runs.acknowledge(&run_id, sequence);
 }
 
-fn stream_scan(
+pub(crate) fn stream_scan(
     lease: &RunLease,
     scan: impl FnOnce(&mut EventSink<'_>, &CancellationToken) + Send,
     mut send: impl FnMut(ScanBatch) -> Result<(), ScanError>,

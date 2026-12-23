@@ -2610,6 +2610,58 @@ mod tests {
             vec![".bun/install/cache/root-owned/file".to_owned()]
         );
     }
+
+    /// The recheck of a project folder reads it right before this step. A file
+    /// written in between is newer than the limit and stays.
+    #[test]
+    fn a_project_folder_keeps_newer_files_and_loses_its_links() {
+        let fixture = Fixture::new();
+        let old = fixture.write("code/app/node_modules/a/old.js", b"old");
+        fixture.write("code/app/node_modules/b/new.js", b"new");
+        symlink(&fixture.outside, fixture.path("code/app/node_modules/out")).unwrap();
+        symlink("missing", fixture.path("code/app/node_modules/a/broken")).unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        fs::File::open(&old).unwrap().set_modified(past).unwrap();
+        let cutoff = fs::metadata(&old).unwrap().mtime() + 60;
+
+        let home = UnixHome::open(&fixture.home).unwrap();
+        let bind = || {
+            crate::scan::bind_directory(home.root(), Path::new("code/app/node_modules"))
+                .unwrap()
+                .unwrap()
+        };
+        let evidence = Evidence::new(
+            home.uid(),
+            home.path().to_path_buf(),
+            home.root().identity(),
+            HashMap::new(),
+        );
+        let backend = Unix::fixture(&fixture.home, &evidence).unwrap();
+        let clean = |limit: i64| {
+            let cancel = CancellationToken::default();
+            let mut emit = |_: u64, _: Option<u64>| {};
+            let mut state = ItemState::default();
+            backend.clean_root(
+                PROJECTS_ITEM,
+                &bind(),
+                Some(limit),
+                &mut Control::new(&cancel, &mut emit),
+                &mut state,
+            );
+            state.report()
+        };
+
+        let report = clean(cutoff);
+        assert_eq!(report.outcome, CleanOutcome::Failed);
+        assert!(report.detail.unwrap().contains("1 changed during cleanup"));
+        fixture.assert_gone("code/app/node_modules/a");
+        fixture.assert_intact("code/app/node_modules/b/new.js", b"new");
+
+        let report = clean(cutoff + 2 * 86_400);
+        assert_eq!(report.outcome, CleanOutcome::Cleaned);
+        fixture.assert_gone("code/app/node_modules");
+        fixture.assert_sentinel();
+    }
 }
 
 #[cfg(test)]
@@ -2741,57 +2793,5 @@ mod tool_tests {
         .unwrap();
         assert_eq!(res2.items[0].outcome, CleanOutcome::Skipped);
         assert_eq!(fs::read_to_string(&log).unwrap(), "");
-    }
-
-    /// The recheck of a project folder reads it right before this step. A file
-    /// written in between is newer than the limit and stays.
-    #[test]
-    fn a_project_folder_keeps_newer_files_and_loses_its_links() {
-        let fixture = Fixture::new();
-        let old = fixture.write("code/app/node_modules/a/old.js", b"old");
-        fixture.write("code/app/node_modules/b/new.js", b"new");
-        symlink(&fixture.outside, fixture.path("code/app/node_modules/out")).unwrap();
-        symlink("missing", fixture.path("code/app/node_modules/a/broken")).unwrap();
-        let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
-        fs::File::open(&old).unwrap().set_modified(past).unwrap();
-        let cutoff = fs::metadata(&old).unwrap().mtime() + 60;
-
-        let home = UnixHome::open(&fixture.home).unwrap();
-        let bind = || {
-            crate::scan::bind_directory(home.root(), Path::new("code/app/node_modules"))
-                .unwrap()
-                .unwrap()
-        };
-        let evidence = Evidence::new(
-            home.uid(),
-            home.path().to_path_buf(),
-            home.root().identity(),
-            HashMap::new(),
-        );
-        let backend = Unix::fixture(&fixture.home, &evidence).unwrap();
-        let clean = |limit: i64| {
-            let cancel = CancellationToken::default();
-            let mut emit = |_: u64, _: Option<u64>| {};
-            let mut state = ItemState::default();
-            backend.clean_root(
-                PROJECTS_ITEM,
-                &bind(),
-                Some(limit),
-                &mut Control::new(&cancel, &mut emit),
-                &mut state,
-            );
-            state.report()
-        };
-
-        let report = clean(cutoff);
-        assert_eq!(report.outcome, CleanOutcome::Failed);
-        assert!(report.detail.unwrap().contains("1 changed during cleanup"));
-        fixture.assert_gone("code/app/node_modules/a");
-        fixture.assert_intact("code/app/node_modules/b/new.js", b"new");
-
-        let report = clean(cutoff + 2 * 86_400);
-        assert_eq!(report.outcome, CleanOutcome::Cleaned);
-        fixture.assert_gone("code/app/node_modules");
-        fixture.assert_sentinel();
     }
 }

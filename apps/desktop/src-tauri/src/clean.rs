@@ -2,7 +2,7 @@
 //!
 //! The scan that the user reviewed stays sealed in this process. The window
 //! only ever names catalog item IDs and the consent the user gave, never a
-//! path. The core decides whether a run may touch anything: it checks the
+//! path to remove. The core decides whether a run may touch anything: it checks the
 //! typed word, the age of the scan, the per-home lock and every ID before the
 //! first mutation, and this module reports what it did.
 
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ccs_core::Risk;
 use ccs_core::run::{
     CancellationToken, CleanOutcome, CleanRequest as CoreRequest, Confirmation, Event, EventSink,
-    RunError, ScanSnapshot, Selection, clean as core_clean,
+    PROJECTS_SUPPORTED, ProjectScan, RunError, ScanSnapshot, Selection, clean as core_clean,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use tauri::{State, ipc::Channel};
@@ -50,6 +50,8 @@ pub(crate) trait Scanned: Send + Sync + 'static {
     fn run_id(&self) -> &str;
     fn items(&self) -> Vec<ItemSummary>;
     fn blockers(&self) -> Vec<(String, Option<String>)>;
+    /// The old project folders a search added to this scan.
+    fn projects(&self) -> Option<&ProjectScan>;
     fn clean(
         &self,
         run_id: &str,
@@ -83,6 +85,10 @@ impl Scanned for ScanSnapshot {
 
     fn blockers(&self) -> Vec<(String, Option<String>)> {
         self.live_blockers()
+    }
+
+    fn projects(&self) -> Option<&ProjectScan> {
+        ScanSnapshot::projects(self)
     }
 
     fn clean(
@@ -136,7 +142,8 @@ impl<S: Scanned> Scans<S> {
         self.store_at(snapshot, Instant::now());
     }
 
-    fn store_at(&self, snapshot: S, stored: Instant) {
+    /// Store a scan that is as old as `stored` says.
+    pub(crate) fn store_at(&self, snapshot: S, stored: Instant) {
         if let Ok(mut held) = self.0.lock() {
             *held = Some(Held {
                 snapshot: Arc::new(snapshot),
@@ -149,6 +156,25 @@ impl<S: Scanned> Scans<S> {
     pub(crate) fn clear(&self) {
         if let Ok(mut held) = self.0.lock() {
             *held = None;
+        }
+    }
+
+    /// Take the scan out, so nothing can be cleaned from it while a search adds
+    /// to it. `None` when it is gone, is too old, or a cleanup still uses it.
+    pub(crate) fn take(&self, scan_id: &str, now: Instant) -> Option<(S, Instant)> {
+        let mut slot = self.0.lock().ok()?;
+        let held = slot.take_if(|held| {
+            held.snapshot.run_id() == scan_id && remaining(held.stored, now).is_some()
+        })?;
+        match Arc::try_unwrap(held.snapshot) {
+            Ok(snapshot) => Some((snapshot, held.stored)),
+            Err(snapshot) => {
+                *slot = Some(Held {
+                    snapshot,
+                    stored: held.stored,
+                });
+                None
+            }
         }
     }
 
@@ -404,6 +430,10 @@ pub(crate) struct CleanPlan {
     /// Seconds until this build stops offering cleanup from the scan.
     expires_in_secs: Option<u64>,
     items: Vec<PlanItem>,
+    /// Whether this system can search project folders.
+    projects_supported: bool,
+    /// Every old project folder that a clean of `stale` would remove.
+    projects: Option<ProjectScan>,
 }
 
 /// Where this process stands on live cleanup, from the mode and the OS.
@@ -446,6 +476,8 @@ fn plan<S: Scanned>(
                 reason: Some(CleanError::Unsupported.message()),
                 expires_in_secs: None,
                 items: Vec::new(),
+                projects_supported: false,
+                projects: None,
             });
         }
         Err(error) => return Err(error),
@@ -466,6 +498,8 @@ fn plan<S: Scanned>(
         reason: None,
         expires_in_secs: Some(remaining.as_secs()),
         items,
+        projects_supported: PROJECTS_SUPPORTED,
+        projects: snapshot.projects().cloned(),
     })
 }
 
