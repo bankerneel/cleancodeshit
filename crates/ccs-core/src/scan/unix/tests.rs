@@ -205,3 +205,157 @@ fn cancellation_during_fake_home_scan_emits_one_terminal_event() {
         ]
     ));
 }
+
+#[test]
+fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
+    let catalog = Catalog::builtin().unwrap();
+    for (platform, yarn) in [
+        (Platform::Linux, ".cache/yarn"),
+        (Platform::Macos, "Library/Caches/Yarn"),
+    ] {
+        let candidates = candidates(&catalog, platform);
+        let root = |id: &str, configured: &dyn Fn(&str) -> bool| {
+            let item = candidates.iter().find(|item| item.info.id == id).unwrap();
+            assert!(Filter::for_id(id).is_some(), "{platform}: {id}");
+            assert!(item.direct_deletion(platform), "{platform}: {id}");
+            paths(item, platform, configured)
+        };
+        for (id, expected) in [
+            ("yarn", yarn),
+            ("hf_hub", ".cache/huggingface/hub"),
+            ("precommit", ".cache/pre-commit"),
+            ("lm_studio", ".lmstudio/models"),
+            ("claude_debug", ".claude/debug"),
+        ] {
+            assert_eq!(
+                root(id, &|_| false),
+                Ok(vec![PathBuf::from(expected)]),
+                "{platform}: {id}"
+            );
+        }
+        // A configured location is not verified, so nothing is bound.
+        for (id, name) in [
+            ("yarn", "YARN_CACHE_FOLDER"),
+            ("hf_hub", "HF_HOME"),
+            ("hf_hub", "HF_HUB_CACHE"),
+            ("precommit", "PRE_COMMIT_HOME"),
+            ("precommit", "XDG_CACHE_HOME"),
+            ("claude_debug", "CLAUDE_CONFIG_DIR"),
+            ("claude_debug", "CLAUDE_CODE_DEBUG_LOGS_DIR"),
+        ] {
+            assert!(
+                root(id, &|configured| configured == name).is_err(),
+                "{platform}: {id} with {name}"
+            );
+        }
+    }
+    for id in ["pip", "bun", "claude_history", "ollama"] {
+        assert!(Filter::for_id(id).is_none(), "{id}");
+    }
+    // The one filtered-items list and the filter mapping cannot drift: every
+    // listed id maps to the filter that names it, and `allows_file_root`
+    // matches the list's file-root marks.
+    for (id, file_root) in crate::live::UNIX_FILTERED_ITEMS {
+        assert_eq!(Filter::for_id(id).map(Filter::id), Some(*id), "{id}");
+        assert_eq!(crate::live::allows_file_root(id), *file_root, "{id}");
+        assert!(crate::live::is_unix_filtered_item(id), "{id}");
+    }
+}
+
+#[test]
+fn filtered_id_with_its_filter_removed_binds_nothing_in_the_normal_probe() {
+    let (_space, home, backend) = fixture();
+    // Entries the normal probe would bind whole if it ever reached them.
+    let root = home.join(".lmstudio/models");
+    fs::create_dir_all(root.join("pub/model")).unwrap();
+    fs::write(root.join("pub/model/a.gguf"), [1; 7]).unwrap();
+
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Linux);
+    for (id, _) in crate::live::UNIX_FILTERED_ITEMS {
+        let item = candidates.iter().find(|item| item.info.id == *id).unwrap();
+        // Simulate a dropped filter mapping by resolving no filter.
+        let probe = backend.probe_with_filter(
+            item,
+            true,
+            &CancellationToken::default(),
+            &mut |_| {},
+            |_| false,
+            None,
+        );
+        assert_eq!(probe.status, ItemStatus::Unavailable, "{id}");
+        assert_eq!(
+            probe.detail.as_deref(),
+            Some("entry filter missing for this item"),
+            "{id}"
+        );
+        assert!(probe.evidence.is_none(), "{id}");
+        assert_eq!(probe.totals.logical_bytes, 0, "{id}");
+        assert_eq!(probe.totals.entries, 0, "{id}");
+    }
+
+    // With its filter present the same lm_studio probe still binds only the
+    // selected file, proving the seam above removed only the mapping.
+    let item = candidates
+        .iter()
+        .find(|item| item.info.id == "lm_studio")
+        .unwrap();
+    let probe = backend.probe_with_filter(
+        item,
+        true,
+        &CancellationToken::default(),
+        &mut |_| {},
+        |_| false,
+        Filter::for_id("lm_studio"),
+    );
+    assert_eq!(probe.status, ItemStatus::Complete);
+    assert_eq!(probe.totals.logical_bytes, 7);
+    assert!(probe.evidence.is_some());
+}
+
+#[test]
+fn filtered_items_bind_each_selected_entry_and_never_the_catalog_root() {
+    let (space, home, backend) = fixture();
+    let root = home.join(".lmstudio/models");
+    fs::create_dir_all(root.join("pub/model")).unwrap();
+    fs::write(root.join("pub/model/a.gguf"), [1; 7]).unwrap();
+    fs::write(root.join("pub/model/b.gguf"), [2; 9]).unwrap();
+    fs::write(root.join("pub/model/notes.md"), b"keep").unwrap();
+    let outside = space.path().join("outside.gguf");
+    fs::write(&outside, [3; 31]).unwrap();
+    symlink(&outside, root.join("pub/model/c.gguf")).unwrap();
+
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Linux);
+    let item = candidates
+        .iter()
+        .find(|item| item.info.id == "lm_studio")
+        .unwrap();
+    let probe = backend.probe_with(
+        item,
+        true,
+        &CancellationToken::default(),
+        &mut |_| {},
+        |_| false,
+    );
+    assert_eq!(probe.status, ItemStatus::Complete);
+    assert_eq!(probe.totals.logical_bytes, 16);
+    assert_eq!(probe.totals.entries, 2);
+    let evidence = format!("{:?}", probe.evidence.unwrap());
+    assert_eq!(evidence.matches("RootBinding").count(), 2, "{evidence}");
+    assert!(!evidence.contains("c.gguf") && !evidence.contains("notes.md"));
+
+    // Without any match the item is missing and binds nothing.
+    fs::remove_file(root.join("pub/model/a.gguf")).unwrap();
+    fs::remove_file(root.join("pub/model/b.gguf")).unwrap();
+    let probe = backend.probe_with(
+        item,
+        true,
+        &CancellationToken::default(),
+        &mut |_| {},
+        |_| false,
+    );
+    assert_eq!(probe.status, ItemStatus::Missing);
+    assert!(probe.evidence.is_none());
+    assert_eq!(fs::read(&outside).unwrap(), [3; 31]);
+}

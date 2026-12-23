@@ -100,8 +100,33 @@ const WHOLE_ROOT_WINDOWS: &[&str] = &[
 /// item is unavailable there. Windows keeps its reviewed fixed default.
 pub(crate) const NPX_UNSUPPORTED_REASON: &str = "npx cleanup is not supported yet";
 
-/// Linux direct-deletion items whose catalog root is removed whole-root.
-const WHOLE_ROOT_LINUX: &[&str] = &[
+/// The Unix items the scan cleans by entry filter: the scan binds only the
+/// entries below the catalog root that the item's filter selects, one root
+/// per entry, and never the catalog root itself. The bool marks the items
+/// whose selected entries can be regular files. This is the one list of
+/// these ids: the Linux and macOS whole-root lists below append it, the
+/// Unix `allows_file_root` derives from it, and the Unix scan refuses these
+/// ids in its normal (unfiltered) probe, so no consumer can drift from the
+/// mapping in `scan::unix::Filter::for_id` and bind a catalog root whole.
+pub(crate) const UNIX_FILTERED_ITEMS: &[(&str, bool)] = &[
+    ("claude_debug", true),
+    ("hf_hub", false),
+    ("lm_studio", true),
+    ("precommit", true),
+    ("yarn", false),
+];
+
+/// Whether `id` is one of the Unix entry-filtered items in
+/// [`UNIX_FILTERED_ITEMS`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn is_unix_filtered_item(id: &str) -> bool {
+    UNIX_FILTERED_ITEMS
+        .iter()
+        .any(|(item_id, _)| *item_id == id)
+}
+
+/// Linux whole-root items before the entry-filtered ids are appended.
+const WHOLE_ROOT_LINUX_BASE: &[&str] = &[
     "bun",
     "cargo",
     "codex_logs",
@@ -115,8 +140,26 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
     "typescript",
 ];
 
-/// macOS direct-deletion items whose catalog root is removed whole-root.
-const WHOLE_ROOT_MACOS: &[&str] = &[
+/// Linux direct-deletion items whose bound roots are removed whole-root,
+/// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
+/// the filtered items the scan binds only the selected entries below the
+/// catalog root, never the root itself.
+const WHOLE_ROOT_LINUX: [&str; 16] = {
+    let mut items = [""; 16];
+    let mut index = 0;
+    while index < WHOLE_ROOT_LINUX_BASE.len() {
+        items[index] = WHOLE_ROOT_LINUX_BASE[index];
+        index += 1;
+    }
+    while index < items.len() {
+        items[index] = UNIX_FILTERED_ITEMS[index - WHOLE_ROOT_LINUX_BASE.len()].0;
+        index += 1;
+    }
+    items
+};
+
+/// macOS whole-root items before the entry-filtered ids are appended.
+const WHOLE_ROOT_MACOS_BASE: &[&str] = &[
     "bun",
     "cargo",
     "cocoapods",
@@ -132,11 +175,29 @@ const WHOLE_ROOT_MACOS: &[&str] = &[
     "xcode",
 ];
 
+/// macOS direct-deletion items whose bound roots are removed whole-root,
+/// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
+/// the filtered items the scan binds only the selected entries below the
+/// catalog root, never the root itself.
+const WHOLE_ROOT_MACOS: [&str; 18] = {
+    let mut items = [""; 18];
+    let mut index = 0;
+    while index < WHOLE_ROOT_MACOS_BASE.len() {
+        items[index] = WHOLE_ROOT_MACOS_BASE[index];
+        index += 1;
+    }
+    while index < items.len() {
+        items[index] = UNIX_FILTERED_ITEMS[index - WHOLE_ROOT_MACOS_BASE.len()].0;
+        index += 1;
+    }
+    items
+};
+
 fn whole_root_items(platform: Platform) -> &'static [&'static str] {
     match platform {
         Platform::Windows => WHOLE_ROOT_WINDOWS,
-        Platform::Linux => WHOLE_ROOT_LINUX,
-        Platform::Macos => WHOLE_ROOT_MACOS,
+        Platform::Linux => &WHOLE_ROOT_LINUX[..],
+        Platform::Macos => &WHOLE_ROOT_MACOS[..],
     }
 }
 
@@ -363,10 +424,15 @@ pub(crate) fn skip_reason(
 }
 
 /// Only catalog rules that explicitly authorize a regular-file root allow a
-/// file at the bound leaf (none on Unix today).
+/// file at the bound leaf. On Unix those are the filtered items whose 1.x
+/// Bash cleaner removes single files: Claude Code debug logs, LM Studio GGUF
+/// files and the pre-commit `db.db` index. Derived from
+/// [`UNIX_FILTERED_ITEMS`], whose bool marks exactly those items.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn allows_file_root(_id: &str) -> bool {
-    false
+pub(crate) fn allows_file_root(id: &str) -> bool {
+    UNIX_FILTERED_ITEMS
+        .iter()
+        .any(|(item_id, file_root)| *item_id == id && *file_root)
 }
 
 #[derive(Clone, Copy)]
@@ -1020,19 +1086,20 @@ mod tests {
                 skip_reason(platform, "bun", ActionId::RemoveEntries, &close),
                 Some("active application check pending")
             );
-            for id in [
-                "yarn",
-                "pip",
-                "hf_hub",
-                "claude_debug",
-                "claude_history",
-                "vscode",
-                "gradle",
-                "ollama",
-            ] {
+            for id in ["pip", "claude_history", "vscode", "gradle", "ollama"] {
                 assert!(
                     skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
                     "{platform}: {id} needs an entry filter before whole-root deletion"
+                );
+            }
+            // The Unix scan binds only the entries these items' filters
+            // select, so they are cleanable on Linux and macOS and stay
+            // blocked on Windows.
+            for (id, _) in UNIX_FILTERED_ITEMS {
+                assert_eq!(
+                    skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
+                    windows,
+                    "{platform}: {id}"
                 );
             }
             for id in whole_root_items(platform) {
@@ -1065,6 +1132,24 @@ mod tests {
                 skip_reason(platform, "npx", ActionId::RemoveEntries, none),
                 Some(NPX_UNSUPPORTED_REASON),
                 "{platform}: npx"
+            );
+        }
+    }
+
+    #[test]
+    fn unix_filtered_items_are_the_whole_root_unix_ids_and_no_windows_ids() {
+        for (id, _) in UNIX_FILTERED_ITEMS {
+            assert!(
+                whole_root_items(Platform::Linux).contains(id),
+                "Linux: {id}"
+            );
+            assert!(
+                whole_root_items(Platform::Macos).contains(id),
+                "macOS: {id}"
+            );
+            assert!(
+                !whole_root_items(Platform::Windows).contains(id),
+                "Windows: {id}"
             );
         }
     }
