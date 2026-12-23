@@ -14,6 +14,11 @@
 //! `PATH` and every scan-bound directory component, and are re-measured by the
 //! read-only walker to report freed bytes and any `NeedsElevation`.
 //!
+//! The `stale` item is bound by a separate project search (see
+//! [`crate::projects`]). Every rule of that search is applied again right
+//! before each folder. Inside such a folder symbolic links are removed
+//! themselves, never followed, and files newer than the search's limit stay.
+//!
 //! Entries with immutable/append/restricted flags (`UF_IMMUTABLE`,
 //! `SF_IMMUTABLE`, `UF_APPEND`, `SF_APPEND`, `SF_RESTRICTED` on macOS;
 //! `FS_IMMUTABLE_FL`, `FS_APPEND_FL` via `FS_IOC_GETFLAGS` on Linux, failing
@@ -30,6 +35,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use super::{Control, Elevation, ItemReport, LiveBackend};
+use crate::projects::{self, ProjectEvidence};
 use crate::protected::is_git_bytes;
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
 use crate::tool::{CacheMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
@@ -51,6 +57,8 @@ const MAX_VERIFY_PASSES: u8 = 3;
 const MAX_DISPLAY_PATHS: usize = 8;
 const MAX_DISPLAY_CHARS: usize = 240;
 const MAX_MEASURE_WORKERS: usize = 4;
+/// The catalog ID of old generated folders in project folders.
+pub(crate) const PROJECTS_ITEM: &str = "stale";
 
 /// The user ID, home path, home identity and bound roots a scan sealed.
 pub(crate) struct Evidence {
@@ -60,6 +68,8 @@ pub(crate) struct Evidence {
     items: HashMap<String, ItemEvidence>,
     /// Sealed bindings of tool-driven items, keyed by catalog id.
     tools: HashMap<String, UnixToolBinding>,
+    /// Old generated folders that a project search bound, if one ran.
+    projects: Option<ProjectEvidence>,
     /// The entries that only root can remove, which elevation derives its
     /// target list from. The direct path never reads them.
     elevation: UnixEvidence,
@@ -89,6 +99,7 @@ impl Evidence {
             home_id,
             items,
             tools: HashMap::new(),
+            projects: None,
             elevation: UnixEvidence::default(),
         }
     }
@@ -97,6 +108,18 @@ impl Evidence {
     pub(crate) fn with_tools(mut self, tools: HashMap<String, UnixToolBinding>) -> Self {
         self.tools = tools;
         self
+    }
+
+    /// Whether this scan was of the same account and home.
+    pub(crate) fn is_for(&self, home: &UnixHome) -> bool {
+        self.uid == home.uid()
+            && self.home_path == home.path()
+            && self.home_id == home.root().identity()
+    }
+
+    /// Seal the folders of a finished project search in place of earlier ones.
+    pub(crate) fn set_projects(&mut self, projects: ProjectEvidence) {
+        self.projects = Some(projects);
     }
 
     /// Seal the entries that only root can remove along with the rest.
@@ -201,7 +224,7 @@ impl RootBinding {
             .map_or(OsStr::new(""), OsString::as_os_str)
     }
 
-    fn leaf_identity(&self) -> Option<FileIdentity> {
+    pub(crate) fn leaf_identity(&self) -> Option<FileIdentity> {
         self.identities.last().copied()
     }
 
@@ -307,7 +330,15 @@ impl LiveBackend for Unix {
                 Err(reason) => Some(reason.clone()),
             };
         }
-        if evidence.items.contains_key(item_id) {
+        let bound = if item_id == PROJECTS_ITEM {
+            evidence
+                .projects
+                .as_ref()
+                .is_some_and(|projects| !projects.folders.is_empty())
+        } else {
+            evidence.items.contains_key(item_id)
+        };
+        if bound {
             None
         } else {
             Some("the scan did not bind verified target identities".to_owned())
@@ -331,6 +362,12 @@ impl LiveBackend for Unix {
                 |walk_cancel| self.measure_post_run(binding, walk_cancel),
             );
         }
+        if item_id == PROJECTS_ITEM {
+            return match &evidence.projects {
+                Some(projects) => self.clean_projects(projects, control),
+                None => ItemReport::skipped("the scan did not bind verified target identities"),
+            };
+        }
         let Some(item) = evidence.items.get(item_id) else {
             return ItemReport::skipped("the scan did not bind verified target identities");
         };
@@ -342,7 +379,7 @@ impl LiveBackend for Unix {
             if state.cancelled {
                 break;
             }
-            self.clean_root(item_id, root, control, &mut state);
+            self.clean_root(item_id, root, None, control, &mut state);
         }
         state.report()
     }
@@ -513,10 +550,49 @@ impl Unix {
         }
     }
 
+    /// Remove the folders of a project search one by one. Each is checked
+    /// against every rule again first, and skipped when one no longer holds.
+    fn clean_projects(&self, projects: &ProjectEvidence, control: &mut Control<'_>) -> ItemReport {
+        let mut state = ItemState::default();
+        for folder in &projects.folders {
+            if control.cancelled() {
+                state.cancelled = true;
+                break;
+            }
+            match projects::recheck(
+                &self.home,
+                &self.tool_env,
+                projects,
+                folder,
+                control.cancel(),
+            ) {
+                Ok(()) => self.clean_root(
+                    PROJECTS_ITEM,
+                    &folder.root,
+                    Some(projects.cutoff),
+                    control,
+                    &mut state,
+                ),
+                Err(projects::Refused::Gone) => state.gone += 1,
+                Err(projects::Refused::Cancelled) => state.cancelled = true,
+                Err(projects::Refused::Reason(reason)) => {
+                    state.skip(format!("{}: {reason}", folder.root.display()));
+                }
+            }
+            if state.cancelled {
+                break;
+            }
+        }
+        state.report()
+    }
+
+    /// `newer_stays` is set for a folder of a project search. Then a file that
+    /// changed after that moment stays, and links are removed themselves.
     fn clean_root(
         &self,
         item_id: &str,
         root: &RootBinding,
+        newer_stays: Option<i64>,
         control: &mut Control<'_>,
         state: &mut ItemState,
     ) {
@@ -566,9 +642,12 @@ impl Unix {
             }
         };
 
-        let total =
-            before.map(|totals| totals.entries + u64::from(root.kind == EntryKind::Directory));
+        // The measure leaves links out, so with links there is no exact total.
+        let total = before
+            .filter(|_| newer_stays.is_none())
+            .map(|totals| totals.entries + u64::from(root.kind == EntryKind::Directory));
         let mut ctx = Ctx::new(control, root.display(), total);
+        ctx.newer_stays = newer_stays;
         let expected = EntryMetadata {
             identity,
             kind: root.kind,
@@ -794,6 +873,8 @@ fn held_bytes(entry: &DirectoryEntry) -> u64 {
 
 struct Ctx<'a, 'c> {
     control: &'a mut Control<'c>,
+    /// See [`Unix::clean_root`].
+    newer_stays: Option<i64>,
     base: String,
     stack: Vec<OsString>,
     total: Option<u64>,
@@ -814,6 +895,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
     fn new(control: &'a mut Control<'c>, base: String, total: Option<u64>) -> Self {
         Self {
             control,
+            newer_stays: None,
             base,
             stack: Vec::new(),
             total,
@@ -920,6 +1002,29 @@ impl<'a, 'c> Ctx<'a, 'c> {
             .is_gone()
     }
 
+    /// Remove the links directly in one folder of a project search. Returns
+    /// how many stayed.
+    fn remove_links(&mut self, dir: &Directory) -> u64 {
+        let links = match dir.links(&|| self.control.cancelled()) {
+            Ok(links) => links,
+            Err(error) => {
+                self.refused(&error, None, None);
+                return 1;
+            }
+        };
+        let mut left = 0;
+        for (name, identity) in links {
+            let result = dir.remove_link(&name, identity, &|| self.control.cancelled());
+            if !self.settle(result, Some(&name), Some(0)).is_gone() {
+                left += 1;
+            }
+            if self.halted() {
+                break;
+            }
+        }
+        left
+    }
+
     fn dispose_dir(&mut self, dir: Directory, name: Option<&OsStr>) -> Disposal {
         let result = dir.remove_self(&|| self.control.cancelled());
         self.settle(result, name, Some(0))
@@ -989,6 +1094,9 @@ fn clear_dir(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> bool {
             if !swept.finished || swept.left > 0 {
                 break 'passes false;
             }
+            if ctx.newer_stays.is_some() && ctx.remove_links(dir) > 0 {
+                break 'passes false;
+            }
             if ctx.removed == before {
                 break 'passes true;
             }
@@ -1039,6 +1147,10 @@ fn sweep(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> Sweep {
             }
         };
         let gone = match entry.metadata.kind {
+            EntryKind::File if ctx.newer_stays.is_some_and(|limit| entry.modified > limit) => {
+                ctx.tally.changed += 1;
+                false
+            }
             EntryKind::File => ctx.remove_file(&entries, &entry),
             EntryKind::Directory => match entries.open_removable_dir(&entry) {
                 Ok(Opened {
@@ -2629,5 +2741,57 @@ mod tool_tests {
         .unwrap();
         assert_eq!(res2.items[0].outcome, CleanOutcome::Skipped);
         assert_eq!(fs::read_to_string(&log).unwrap(), "");
+    }
+
+    /// The recheck of a project folder reads it right before this step. A file
+    /// written in between is newer than the limit and stays.
+    #[test]
+    fn a_project_folder_keeps_newer_files_and_loses_its_links() {
+        let fixture = Fixture::new();
+        let old = fixture.write("code/app/node_modules/a/old.js", b"old");
+        fixture.write("code/app/node_modules/b/new.js", b"new");
+        symlink(&fixture.outside, fixture.path("code/app/node_modules/out")).unwrap();
+        symlink("missing", fixture.path("code/app/node_modules/a/broken")).unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        fs::File::open(&old).unwrap().set_modified(past).unwrap();
+        let cutoff = fs::metadata(&old).unwrap().mtime() + 60;
+
+        let home = UnixHome::open(&fixture.home).unwrap();
+        let bind = || {
+            crate::scan::bind_directory(home.root(), Path::new("code/app/node_modules"))
+                .unwrap()
+                .unwrap()
+        };
+        let evidence = Evidence::new(
+            home.uid(),
+            home.path().to_path_buf(),
+            home.root().identity(),
+            HashMap::new(),
+        );
+        let backend = Unix::fixture(&fixture.home, &evidence).unwrap();
+        let clean = |limit: i64| {
+            let cancel = CancellationToken::default();
+            let mut emit = |_: u64, _: Option<u64>| {};
+            let mut state = ItemState::default();
+            backend.clean_root(
+                PROJECTS_ITEM,
+                &bind(),
+                Some(limit),
+                &mut Control::new(&cancel, &mut emit),
+                &mut state,
+            );
+            state.report()
+        };
+
+        let report = clean(cutoff);
+        assert_eq!(report.outcome, CleanOutcome::Failed);
+        assert!(report.detail.unwrap().contains("1 changed during cleanup"));
+        fixture.assert_gone("code/app/node_modules/a");
+        fixture.assert_intact("code/app/node_modules/b/new.js", b"new");
+
+        let report = clean(cutoff + 2 * 86_400);
+        assert_eq!(report.outcome, CleanOutcome::Cleaned);
+        fixture.assert_gone("code/app/node_modules");
+        fixture.assert_sentinel();
     }
 }

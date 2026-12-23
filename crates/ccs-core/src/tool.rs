@@ -78,6 +78,9 @@
 //!   not find a `package.json` and cannot switch itself to the version pinned
 //!   by `packageManager`.
 //!
+//! `git` answers two read-only questions during a scan of project folders. See
+//! [`git`].
+//!
 //! `uv`, `go`, `brew` and `dotnet` are never launched during a scan. Their
 //! cache folders come from environment variables and fixed defaults, and only
 //! the executable file is looked up (metadata and permission reads).
@@ -106,6 +109,8 @@ use crate::process::{
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 use crate::{ActionId, Platform};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod git;
 #[cfg(test)]
 mod tests;
 

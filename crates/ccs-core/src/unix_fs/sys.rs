@@ -283,7 +283,7 @@ pub(super) fn check_protected_entry(
 
 #[cfg(target_os = "macos")]
 #[allow(clippy::unnecessary_cast)]
-fn check_protected_stat(stat: &fs::Stat) -> Result<()> {
+pub(super) fn check_protected_stat(stat: &fs::Stat) -> Result<()> {
     // SF_RESTRICTED (0x0008_0000) is defined in Darwin <sys/stat.h>.
     const SF_RESTRICTED: u32 = 0x0008_0000;
     let protected = (libc::UF_IMMUTABLE as u32)

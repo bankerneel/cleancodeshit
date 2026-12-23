@@ -13,8 +13,10 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::{bind_directory, project_folders, scan_projects};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), test))]
-pub(crate) use unix::{scan_in_fixture, scan_unix_fixture};
+pub(crate) use unix::{scan_in_fixture, scan_projects_with, scan_unix_fixture};
 #[cfg(all(windows, test))]
 pub(crate) use windows::{assert_native_fixture, scan_in_fixture, scan_in_fixture_with_env};
 
@@ -99,6 +101,26 @@ pub(crate) fn scan(
 ) -> Result<ScanSnapshot, RunError> {
     let result = scan_items(&request, events, cancel);
     complete_run(request.run_id, Operation::Scan, events, result)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const PROJECTS_UNSUPPORTED: &str = "project folder cleanup is not supported on this system yet";
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn scan_projects(
+    _snapshot: &mut ScanSnapshot,
+    _request: crate::run::ProjectRequest,
+    _events: &mut EventSink<'_>,
+    _cancel: &CancellationToken,
+) -> Result<(), RunError> {
+    Err(RunError::Refused(PROJECTS_UNSUPPORTED.to_owned()))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn project_folders(
+    _folder: &std::path::Path,
+) -> Result<crate::run::ProjectFolderList, RunError> {
+    Err(RunError::Refused(PROJECTS_UNSUPPORTED.to_owned()))
 }
 
 fn scan_items(
