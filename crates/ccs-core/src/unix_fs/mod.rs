@@ -181,6 +181,8 @@ pub(crate) enum Seen<'a> {
         name: &'a OsStr,
         /// Another account may add or remove names in it, by its mode bits.
         shared: bool,
+        /// When a name was last added to it or removed from it.
+        modified: i64,
     },
     File {
         name: &'a OsStr,
@@ -982,6 +984,7 @@ impl Directory {
                 FileType::Directory => Seen::Folder {
                     name,
                     shared: stat.st_mode & 0o022 != 0,
+                    modified: modified_seconds(&stat),
                 },
                 FileType::RegularFile if image => Seen::DiskImage {
                     modified: modified_seconds(&stat),

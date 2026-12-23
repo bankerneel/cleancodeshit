@@ -136,8 +136,29 @@ impl Fixture {
         )
     }
 
-    /// Scan, then search `code`.
+    /// Date every folder in a generated folder like its files. A folder that
+    /// was just made has today's date.
+    fn settle(&self) {
+        fn visit(folder: &Path, inside: bool) {
+            let Ok(entries) = fs::read_dir(folder) else {
+                return;
+            };
+            for entry in entries.map(Result::unwrap) {
+                if entry.file_type().unwrap().is_dir() {
+                    let inside = inside || rules::is_generated_name(&entry.file_name());
+                    visit(&entry.path(), inside);
+                    if inside {
+                        age(&entry.path(), 90);
+                    }
+                }
+            }
+        }
+        visit(&self.home, false);
+    }
+
+    /// Settle, scan, then search `code`.
     fn search(&self) -> ScanSnapshot {
+        self.settle();
         let mut snapshot = self.scan();
         self.add(&mut snapshot, "projects-1", "code", DAYS).unwrap();
         snapshot
@@ -411,12 +432,15 @@ type Change = fn(&Fixture);
 #[test]
 fn every_rule_is_checked_again_right_before_removal() {
     const FOLDER: &str = "code/app/node_modules";
-    let changes: [(&str, &str, Change); 10] = [
+    let changes: [(&str, &str, Change); 11] = [
         ("a source file was edited", "was used since", |fixture| {
             fixture.file("code/app/src/app.js", 0);
         }),
         ("a file was added inside", "was used since", |fixture| {
             fixture.file("code/app/node_modules/a/new.js", 0);
+        }),
+        ("old files were unpacked", "was used since", |fixture| {
+            fixture.file("code/app/node_modules/b/old.js", OLD);
         }),
         ("Git tracks it now", "tracks a file", |fixture| {
             fixture.git("code/app", &["add", "-f", "node_modules"]);
@@ -450,6 +474,7 @@ fn every_rule_is_checked_again_right_before_removal() {
         ),
         ("a repository appeared inside", "repository", |fixture| {
             fixture.folder("code/app/node_modules/a/.git");
+            fixture.settle();
         }),
         (
             "the folder above became shared",
@@ -560,6 +585,7 @@ fn a_repository_can_be_chosen_as_a_whole() {
     fixture.npm("code/repo/sub");
     fixture.git("code/repo", &["init", "-q"]);
     fixture.git("code/repo", &["add", "sub/package.json"]);
+    fixture.settle();
     let mut snapshot = fixture.scan();
     fixture
         .add(&mut snapshot, "projects-1", "code/repo", DAYS)
@@ -651,5 +677,38 @@ fn the_folder_chooser_lists_only_folders_that_can_be_chosen() {
     assert!(repository.repository && repository.folders.is_empty());
     for folder in ["code/link", "..", "code/.cache", "code/repo/src", "/"] {
         assert!(list(folder).is_err(), "{folder}");
+    }
+}
+
+/// Some package managers unpack files with a fixed old date.
+#[test]
+fn an_install_of_today_counts_although_its_files_are_old() {
+    let fixture = Fixture::new();
+    fixture.npm("code/app");
+    fixture.file("code/app/.next/build.js", OLD);
+    fixture.settle();
+    fixture.file("code/app/node_modules/b/index.js", OLD);
+    let mut snapshot = fixture.scan();
+    fixture
+        .add(&mut snapshot, "projects-1", "code", DAYS)
+        .unwrap();
+    assert_eq!(offered(&snapshot), Vec::<&str>::new());
+    assert_eq!(left_out(&snapshot), [(LeftOutReason::Recent, 2)]);
+}
+
+/// The disk and the index of Git can write an accented name differently.
+#[test]
+fn a_name_that_git_could_write_differently_is_left_out_on_macos() {
+    let fixture = Fixture::new();
+    fixture.npm("code/repository/caf\u{e9}");
+    fixture.npm("code/plain/caf\u{e9}");
+    fixture.git("code/repository", &["init", "-q"]);
+    fixture.git("code/repository", &["add", "caf\u{e9}/package.json"]);
+    let snapshot = fixture.search();
+    if cfg!(target_os = "macos") {
+        assert_eq!(offered(&snapshot), ["plain/caf\u{e9}/node_modules"]);
+        assert_eq!(left_out(&snapshot), [(LeftOutReason::GitUnavailable, 1)]);
+    } else {
+        assert_eq!(offered(&snapshot).len(), 2);
     }
 }

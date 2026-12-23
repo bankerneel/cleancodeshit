@@ -23,13 +23,16 @@
 //! Each difference only offers less.
 //!
 //! - Rule 3 counts every file below the project: nested projects and the
-//!   generated folders themselves too. Bash looks at sources only, so it can
-//!   offer the `node_modules` of a workspace whose packages were edited today,
-//!   or a build folder that was written today.
+//!   generated folders themselves too, with the folders in them, because an
+//!   install can unpack files with old dates. Bash looks at sources only, so it
+//!   can offer the `node_modules` of a workspace whose packages were edited
+//!   today, or a build folder that was written today.
 //! - The limit is at least one day.
 //! - Rule 4 asks every repository between the folder and the chosen one, not
 //!   only the nearest. `.git` must be a plain folder of this account that
-//!   shares nothing with another repository.
+//!   shares nothing with another repository. On macOS a path in a repository
+//!   with letters outside ASCII is left out: the disk and the index may write
+//!   the same name in different ways.
 //! - A folder that cleanup could not remove whole is left out: one with a disk
 //!   image, a socket or another volume in it, or with a folder that other
 //!   accounts may write to.
@@ -311,6 +314,9 @@ impl<'a> Judge<'a> {
             };
             let repository = join(self.home.path(), &folder.path[..length]);
             let relative: PathBuf = folder.path[length..].iter().collect();
+            if !crate::tool::git::names_are_certain(&relative) {
+                return Ok(Err(LeftOutReason::GitUnavailable));
+            }
             let answer = git
                 .tracks(&repository, &relative, self.cancel)
                 .and_then(|tracked| {

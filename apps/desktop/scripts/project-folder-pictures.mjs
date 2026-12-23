@@ -94,7 +94,12 @@ function standIn(mode, longName) {
         done(run_id),
       ]);
     },
-    cancel_scan: () => stop(),
+    // Once: the window repeats a cancel with every batch it gets afterwards.
+    cancel_scan() {
+      const once = stop;
+      stop = () => {};
+      once();
+    },
     clean: () => new Promise(() => {}),
   };
   const callbacks = new Map();
@@ -229,6 +234,9 @@ async function picture(state) {
     }
   }
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  // The words of the pane in the log, for a reader without the pictures.
+  const words = await evaluate("document.querySelector('.review-side').innerText");
+  console.log(`${state}: ${words.split("\n").map(line => line.trim()).filter(Boolean).join(" | ")}`);
 }
 
 let script;

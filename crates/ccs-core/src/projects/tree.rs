@@ -12,10 +12,10 @@ use crate::unix_fs::{Directory, FileIdentity, FsError, Seen};
 /// folder. The live clean goes as deep and not deeper.
 const MAX_DEPTH: usize = 48;
 
-/// The newest file at or below a folder.
+/// The newest change at or below a folder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Activity {
-    /// `None` when there is no file.
+    /// `None` when nothing in it has a date that counts.
     pub newest: Option<i64>,
     /// False when a part could not be read, so a newer file may exist.
     pub complete: bool,
@@ -80,7 +80,8 @@ pub(super) struct Tree {
 /// One folder, listed.
 struct Listing {
     names: Names,
-    folders: Vec<OsString>,
+    /// Each with the time a name was last added to it or removed from it.
+    folders: Vec<(OsString, i64)>,
     activity: Activity,
     totals: Totals,
     obstacle: Option<Obstacle>,
@@ -123,7 +124,7 @@ impl Reader<'_> {
             tree.projects.len() - 1
         });
         let project = own.or(above);
-        for name in listing.folders {
+        for (name, modified) in listing.folders {
             let child = match directory.open_dir(&name) {
                 Ok(child) if depth + 1 < MAX_DEPTH => child,
                 _ => {
@@ -134,6 +135,10 @@ impl Reader<'_> {
             let generated = is_generated_name(&name);
             path.push(name);
             let below = if generated {
+                // An install can unpack files with old dates, so the folders
+                // that hold them count too. Those of the sources do not:
+                // removing one generated folder changes the one it was in.
+                activity.see(modified);
                 let found = self.contents(&child, 0)?;
                 tree.generated.push(Generated {
                     path: path.clone(),
@@ -159,8 +164,9 @@ impl Reader<'_> {
     /// Everything inside one generated folder.
     fn contents(&mut self, directory: &Directory, depth: usize) -> Result<Listing, FsError> {
         let mut listing = self.list(directory)?;
-        for name in std::mem::take(&mut listing.folders) {
+        for (name, modified) in std::mem::take(&mut listing.folders) {
             listing.totals.entries += 1;
+            listing.activity.see(modified);
             let child = match directory.open_dir(&name) {
                 Ok(child) if depth + 1 < MAX_DEPTH => child,
                 _ => {
@@ -200,9 +206,13 @@ impl Reader<'_> {
         let read = directory.survey(&|| cancel.is_cancelled(), &mut |seen| {
             entries += 1;
             match seen {
-                Seen::Folder { name, shared } => {
+                Seen::Folder {
+                    name,
+                    shared,
+                    modified,
+                } => {
                     listing.names.folder(name);
-                    listing.folders.push(name.to_os_string());
+                    listing.folders.push((name.to_os_string(), modified));
                     if shared {
                         listing.obstacle = listing.obstacle.or(Some(Obstacle::Shared));
                     }

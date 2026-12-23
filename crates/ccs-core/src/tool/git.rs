@@ -189,6 +189,13 @@ impl<'a> Git<'a> {
     }
 }
 
+/// Whether the bytes of this path must be the bytes in an index. macOS treats
+/// two spellings of an accented letter, and its two cases, as one name. Git
+/// compares bytes and folds the case of ASCII letters only.
+pub(crate) fn names_are_certain(relative: &Path) -> bool {
+    !cfg!(target_os = "macos") || relative.as_os_str().as_encoded_bytes().is_ascii()
+}
+
 /// The options before the question: which repository, and no other program.
 fn repository_args(repository: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
