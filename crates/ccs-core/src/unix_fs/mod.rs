@@ -972,7 +972,7 @@ impl Directory {
                 .map_err(|error| changed_if_missing(error.into()))?;
             let name = OsStr::from_bytes(bytes);
             let image = is_unix_disk_image(bytes);
-            visit(match FileType::from_raw_mode(stat.st_mode.into()) {
+            visit(match FileType::from_raw_mode(stat.st_mode) {
                 FileType::Symlink => Seen::Link,
                 FileType::Directory
                     if image || metadata_device(&stat) != self.pinned.identity.device =>
@@ -1018,7 +1018,7 @@ impl Directory {
         let Some(stat) = present(&self.pinned.fd, c".git")? else {
             return Ok(GitMarker::Absent);
         };
-        if FileType::from_raw_mode(stat.st_mode.into()) != FileType::Directory
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
             || stat.st_uid != getuid().as_raw()
             || metadata_device(&stat) != self.pinned.identity.device
         {
@@ -1033,9 +1033,7 @@ impl Directory {
         }
         Ok(match present(&git, c"index")? {
             None => GitMarker::Repository { index: false },
-            Some(index)
-                if FileType::from_raw_mode(index.st_mode.into()) == FileType::RegularFile =>
-            {
+            Some(index) if FileType::from_raw_mode(index.st_mode) == FileType::RegularFile => {
                 GitMarker::Repository { index: true }
             }
             Some(_) => GitMarker::Unsupported,
@@ -1327,7 +1325,7 @@ fn metadata(stat: &fs::Stat, birth: Option<BirthTime>) -> Result<EntryMetadata> 
 
 /// The identity of a symbolic link itself, or `None` for anything else.
 fn link_identity(stat: &fs::Stat) -> Option<FileIdentity> {
-    (FileType::from_raw_mode(stat.st_mode.into()) == FileType::Symlink).then(|| FileIdentity {
+    (FileType::from_raw_mode(stat.st_mode) == FileType::Symlink).then(|| FileIdentity {
         device: metadata_device(stat),
         inode: stat.st_ino,
     })

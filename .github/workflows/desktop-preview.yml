@@ -122,6 +122,23 @@ jobs:
           set -eu
           npm ci
           npm test
+      - name: Check and picture the project folder panel with a stand-in backend
+        if: runner.os == 'Linux'
+        id: project-folders
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -eu
+          (cd apps/desktop && npm run build)
+          node apps/desktop/scripts/project-folder-pictures.mjs "$RUNNER_TEMP/ccs-project-folders"
+      - name: Upload the project folder pictures
+        if: always() && steps.project-folders.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-preview-project-folders
+          path: ${{ runner.temp }}/ccs-project-folders/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Verify brand asset sizes and packaging config
         shell: bash
         run: node apps/desktop/scripts/verify-package-icons.mjs assets

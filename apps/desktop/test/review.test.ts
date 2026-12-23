@@ -20,7 +20,8 @@ test("backend reasons map to the plain words the owner was promised", () => {
   assert.equal(mapReason("npx cleanup is not supported yet").text, NOT_SUPPORTED_TEXT);
   assert.equal(mapReason("npx cache location is not a directory").text, "The npx cache is not a folder");
   assert.equal(mapReason("Docker cleanup requires endpoint discovery and pinning").text, DOCKER_TEXT);
-  assert.equal(mapReason("stale artifact cleanup needs project verification first").text, STALE_TEXT);
+  assert.equal(mapReason("explicit project scan pending").text, STALE_TEXT);
+  assert.equal(mapReason("project folder cleanup is not supported on Windows yet").text, NOT_SUPPORTED_TEXT);
   assert.equal(mapReason("npm is not installed").text, "npm is not installed");
   assert.equal(mapReason("pnpm is not installed").text, "pnpm is not installed");
   assert.equal(mapReason("go is not installed").text, "go is not installed");
