@@ -224,14 +224,17 @@ pub struct ElevatedPreview {
 }
 
 /// A path from the home as text to look at. A character that would hide,
-/// reorder or break the name shows as `?`, so a name cannot read as another one.
+/// reorder or break the name shows as `?`. Only the digest decides what the list
+/// is.
 pub fn display_path(components: &[String]) -> String {
     let hides = |character: char| {
         character.is_control()
             || matches!(
                 character,
-                '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0000}'..='\u{e0fff}'
             )
     };
     components.join("/").replace(hides, "?")
@@ -465,7 +468,10 @@ pub(super) fn exit_error(child: &mut Child, code: Option<i32>) -> HelperError {
         let _ = stderr.take(16 * 1024).read_to_end(&mut text);
     }
     // The words can be in any encoding. The number at the end is plain.
-    match error_number(&String::from_utf8_lossy(&text)) {
+    let text = String::from_utf8_lossy(&text);
+    #[cfg(test)]
+    eprintln!("the prompt ended with {code:?}: {text}");
+    match error_number(&text) {
         // userCanceledErr and errAuthorizationCanceled.
         Some(-128 | -60006) => HelperError::ConsentCancelled,
         // errAuthorizationDenied and errAuthorizationInteractionNotAllowed.

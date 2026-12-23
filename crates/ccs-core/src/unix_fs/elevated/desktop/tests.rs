@@ -104,8 +104,22 @@ fn a_name_cannot_hide_or_reorder_what_the_list_shows() {
     assert_eq!(shown("plain name.tgz"), ".bun/plain name.tgz");
     assert_eq!(shown("caf\u{e9}-\u{65e5}"), ".bun/caf\u{e9}-\u{65e5}");
     for odd in [
-        '\n', '\u{1b}', '\u{7f}', '\u{85}', '\u{ad}', '\u{61c}', '\u{200b}', '\u{200e}',
-        '\u{2028}', '\u{202e}', '\u{2060}', '\u{2066}', '\u{2069}', '\u{feff}',
+        '\n',
+        '\u{1b}',
+        '\u{7f}',
+        '\u{85}',
+        '\u{ad}',
+        '\u{61c}',
+        '\u{200b}',
+        '\u{200e}',
+        '\u{2028}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{3164}',
+        '\u{feff}',
+        '\u{e0041}',
     ] {
         assert_eq!(shown(&format!("a{odd}b")), ".bun/a?b", "{odd:?}");
     }

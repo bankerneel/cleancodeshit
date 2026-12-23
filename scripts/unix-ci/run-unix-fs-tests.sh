@@ -22,6 +22,7 @@ admin_password=''
 sudoers_rule=''
 mount_active=''
 unstaged=''
+root_stage=''
 mounted_darwin=0
 os_name=$(uname -s)
 
@@ -64,6 +65,10 @@ cleanup() {
     fi
     if [[ -n $unstaged && -d $unstaged ]]; then
         rm -rf "$unstaged" >/dev/null 2>&1 || true
+    fi
+    if [[ -n $root_stage ]]; then
+        sudo -n rm -f "$root_stage/cleancodeshit" >/dev/null 2>&1 || true
+        sudo -n rmdir "$root_stage" >/dev/null 2>&1 || true
     fi
 }
 trap cleanup EXIT
@@ -770,6 +775,18 @@ os.execvp(sys.argv[2], sys.argv[2:])
     fx_select "$disposable_home" "$disposable_uid" "$disposable_gid"
     scenario_prefix=(sudo -n "$(command -v python3)" -c "$login_session" "$disposable_uid")
 
+    # What the prompt hands to its script: the user IDs, the audit session and
+    # the parent. The staged helper depends on them.
+    echo '== identity before the prompt'
+    "${scenario_prefix[@]}" sudo -n -u "$disposable_user" /bin/sh -c 'id -ru; id -u; sudo -n id -A || true'
+    echo '== identity behind the prompt'
+    "${scenario_prefix[@]}" sudo -n -u "$disposable_user" env -i PATH=/usr/bin:/bin /usr/bin/osascript \
+        -e 'on run argv' \
+        -e 'do shell script (item 1 of argv) user name (item 2 of argv) password (item 3 of argv) with administrator privileges' \
+        -e 'end run' \
+        'exec 2>&1; id -ru; id -u; id -A; env | cut -d= -f1; ps -o pid,ppid,ruid,uid,comm -p $$,$PPID' \
+        "$admin_user" "$admin_password" | tr '\r' '\n' || fail 'the prompt did not run its script'
+
     # The confirmed list goes and nothing else does.
     fx_app
     fx_user_file .bun/keep.txt
@@ -812,6 +829,7 @@ os.execvp(sys.argv[2], sys.argv[2:])
     scenario_socket=''
     sudo -n rm -f "$root_stage/cleancodeshit"
     sudo -n rmdir "$root_stage"
+    root_stage=''
     assert_payload "$cache/top.bin"
     assert_payload "$cache/pkg/data.tgz"
 
