@@ -207,6 +207,16 @@ fn only_a_staged_helper_may_take_the_user_from_the_prompt() {
     }
     assert_eq!(expected_user(None, None, Some(501), staged).unwrap(), 501);
     assert!(expected_user(None, None, Some(0), staged).is_err());
+    // What the script's own check lets through is refused here.
+    for user in ["000", "4294967296", "99999999999"] {
+        let named = super::super::parse_launcher_uid(user.as_ref());
+        assert!(
+            named
+                .and_then(|uid| expected_user(None, None, Some(uid), staged))
+                .is_err(),
+            "{user}"
+        );
+    }
     assert!(expected_user(None, None, None, staged).is_err());
     // A launcher variable still decides when there is one.
     assert_eq!(
@@ -540,9 +550,8 @@ fn swapped_helper(hosted: &Hosted) {
     assert_eq!(top(hosted), PAYLOAD);
 }
 
-/// A manifest that names another user or home is refused by the staged helper,
-/// which
-/// takes the user from the kernel and the home from the account database.
+/// A manifest that names another user or home is refused by the staged helper.
+/// It takes the user from the kernel and the home from the account database.
 fn forged_manifest(hosted: &Hosted) {
     let helper = HelperImage::pin(&bundled(hosted)).unwrap();
     let home = UnixHome::open_current().unwrap();

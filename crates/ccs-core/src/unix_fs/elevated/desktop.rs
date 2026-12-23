@@ -10,7 +10,8 @@
 //! Every value is an argument of the script. None is spliced into script text.
 //!
 //! macOS hands the script to a system service, so the helper is no child of the
-//! app and inherits nothing that names the user. The approved command names
+//! app. That service passes on the environment of the caller, which [`command`]
+//! empties, so nothing there names the user either. The approved command names
 //! that user beside the digest of the request, as `sudo` does with `SUDO_UID`.
 //! It only narrows who may connect: the kernel says who does.
 
@@ -32,7 +33,7 @@ use super::{
 };
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::run::{CancellationToken, Confirmation, ItemStatus, ScanSnapshot};
-use crate::unix_fs::{EntryKind, FsError, UnixHome, ensure_standard_user};
+use crate::unix_fs::{EntryKind, FsError, UnixHome, ensure_standard_user, sys};
 
 /// The helper's file name beside the app's own program. The staged copy takes
 /// the name that the helper itself insists on.
@@ -436,7 +437,8 @@ pub(super) fn arguments(
     Ok(arguments)
 }
 
-/// The prompt's command, with an empty environment but for a fixed `PATH`.
+/// The prompt's command, with an empty environment but for a fixed `PATH`. macOS
+/// hands this environment on to the root script.
 fn command(arguments: &[String]) -> Command {
     let mut command = Command::new(PROMPT_TOOL);
     command
