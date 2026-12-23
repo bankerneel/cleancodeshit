@@ -2277,6 +2277,12 @@ pub(crate) fn build_clean_args(
     }
 }
 
+/// npm and pnpm turn on Node's compile cache, which by default is a folder in
+/// the shared temp folder. Node runs what it finds there without looking at the
+/// owner, so another account could make that folder first and plant code. This
+/// variable turns the cache off. Programs other than Node ignore it.
+const NO_COMPILE_CACHE: (&str, &str) = ("NODE_DISABLE_COMPILE_CACHE", "1");
+
 /// The `PATH` a child gets: the trusted entries of the user's `PATH` in their
 /// original order, with the folder of a Windows shim's own interpreter first.
 fn minimal_child_env(
@@ -2300,6 +2306,8 @@ fn minimal_child_env(
     // child's search path. Recognised Windows shims are run as a direct
     // `node` invocation (see `LaunchPlan`), so nothing a shim template
     // would set reaches the child either.
+
+    push(NO_COMPILE_CACHE.0, OsString::from(NO_COMPILE_CACHE.1));
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

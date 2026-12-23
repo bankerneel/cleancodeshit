@@ -236,7 +236,7 @@ pub(super) fn inspect(
     ))
 }
 
-fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
+pub(super) fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
     // HFS+ case folding can ignore non-ASCII characters. Ask the filesystem
     // for the protected identity instead of duplicating its comparison rules.
     match fs::statat(parent, c".git", fs::AtFlags::SYMLINK_NOFOLLOW) {

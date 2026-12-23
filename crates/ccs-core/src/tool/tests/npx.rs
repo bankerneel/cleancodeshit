@@ -5,19 +5,32 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::*;
 use crate::run::{Confirmation, ItemStatus, ScanSnapshot, Selection};
-use crate::tool::npx::{npm_setting, one_path};
+use crate::tool::npx::{is_withheld, npm_setting, one_path};
 
 /// Installs npm the way Node does: `bin/npm` is a link to npm's own script,
-/// and `node` beside it runs that script. `node` is a second name of the fake
-/// program, not a copy, so no test starts a file that was just written.
+/// and `node` beside it runs that script. Both files are second names of files
+/// that all tests share, not fresh copies: Linux refuses to start a file while
+/// another test's new child still holds it open for writing.
 fn install_npm(setup: &FakeToolSetup, cfg_lines: &[(&str, &str)]) {
     let script = setup
         .bin
         .with_file_name("lib")
         .join("node_modules/npm/bin/npm-cli.js");
-    write_script(&script, "#!/usr/bin/env node\n");
+    link_npm_script(&script);
     symlink(&script, setup.bin.join("npm")).unwrap();
     install_node(setup, &setup.bin, cfg_lines);
+}
+
+fn link_npm_script(path: &Path) {
+    static SHARED: std::sync::OnceLock<(TempDir, PathBuf)> = std::sync::OnceLock::new();
+    let (_dir, shared) = SHARED.get_or_init(|| {
+        let dir = temp_dir();
+        let file = dir.path().join("npm-cli.js");
+        write_script(&file, "#!/usr/bin/env node\n");
+        (dir, file)
+    });
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::hard_link(shared, path).unwrap();
 }
 
 fn install_node(setup: &FakeToolSetup, dir: &Path, cfg_lines: &[(&str, &str)]) {
@@ -155,6 +168,8 @@ fn npm_is_asked_with_the_real_environment_in_an_empty_private_folder() {
         .with_var("HOME", setup.home.as_os_str())
         .with_var("NODE_PATH", "/elsewhere")
         .with_var("NODE_OPTIONS", "--require=/elsewhere/hook.js")
+        .with_var("NODE_COMPILE_CACHE", "/elsewhere")
+        .with_var("NODE_DISABLE_COMPILE_CACHE", "")
         .with_var("LD_LIBRARY_PATH", "/elsewhere")
         .with_var("npm_config_onload_script", "/elsewhere/hook.js");
 
@@ -169,6 +184,7 @@ fn npm_is_asked_with_the_real_environment_in_an_empty_private_folder() {
         "{log}"
     );
     assert!(!log.contains("/elsewhere"), "{log}");
+    assert!(log.contains("ENV:NODE_DISABLE_COMPILE_CACHE=1"), "{log}");
     assert!(log.contains("CWD_ENTRIES=0"), "{log}");
     let base = env.scratch_base().path();
     let cwd = log
@@ -257,8 +273,17 @@ fn npx_is_refused_whenever_npm_may_mean_another_folder() {
         1,
     );
 
-    // Surroundings. npm is never started.
+    // A good answer from an npm that failed or never finished does not count.
     let good = answers(&answer);
+    let failed = good.clone().with_var("CCS_TEST_CONFIG_EXIT", "1");
+    refused("exit 1", &failed, "npm did not answer", 1);
+    let stuck = good
+        .clone()
+        .with_var("CCS_TEST_CONFIG_HANG", "1")
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(3));
+    refused("timeout", &stuck, "did not answer in time", 1);
+
+    // Surroundings. npm is never started.
     let elsewhere = good.clone().with_var("HOME", root.as_os_str());
     refused("other home", &elsewhere, "HOME names another folder", 0);
     let twice = good
@@ -294,6 +319,13 @@ fn npx_is_refused_whenever_npm_may_mean_another_folder() {
         fs::remove_file(&file).unwrap();
     }
 
+    // A native stand-in for node, as some version managers install it.
+    install_node(&setup, &shims, &[]);
+    let env = good
+        .clone()
+        .with_var("PATH", path_of(&[&shims, &setup.bin]));
+    refused("native node shim", &env, "wrapper", 0);
+
     // The same setup is accepted once nothing is in doubt.
     assert_eq!(
         scan_npx(&setup, &good).items()[0].status,
@@ -307,7 +339,7 @@ fn an_npm_inside_the_reported_cache_is_refused() {
     let cache = setup.home.join(".npm");
     let bin = cache.join("_npx/0a1b2c/bin");
     let script = cache.join("_npx/0a1b2c/lib/node_modules/npm/bin/npm-cli.js");
-    write_script(&script, "#!/usr/bin/env node\n");
+    link_npm_script(&script);
     install_node(
         &setup,
         &bin,
@@ -392,13 +424,64 @@ fn protected_entries_in_the_npx_folder_stay() {
     fs::create_dir(&project).unwrap();
     stage_npx(&cache, &project);
     let git = populate_cache_file(&cache.join("_npx/0a1b2c/node_modules/tool/.git"), "HEAD", 8);
+    let git_link = cache.join("_npx/0a1b2c/.git");
+    symlink(&project, &git_link).unwrap();
     install_npm(&setup, &[("npm_config_cache", &cache.to_string_lossy())]);
     let env = setup.env();
     let (outcome, detail) = clean_npx(&setup, &scan_npx(&setup, &env), &env);
     assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
     assert!(detail.contains("protected or skipped"), "{detail}");
     assert!(git.is_file());
+    assert!(git_link.is_symlink());
+    // The links go even where a protected entry keeps their folder.
     assert!(!cache.join("_npx/0a1b2c/node_modules/.bin").exists());
+    assert!(!cache.join("_npx/0a1b2c/node_modules/project").is_symlink());
+}
+
+#[test]
+fn links_the_user_may_not_remove_are_reported_not_claimed() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".npm");
+    let locked = cache.join("_npx/0a1b2c/locked");
+    fs::create_dir_all(&locked).unwrap();
+    symlink("../gone", locked.join("link")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    install_npm(&setup, &[("npm_config_cache", &cache.to_string_lossy())]);
+    let env = setup.env();
+    let (outcome, detail) = clean_npx(&setup, &scan_npx(&setup, &env), &env);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(outcome, CleanOutcome::NeedsElevation, "{detail}");
+    assert!(locked.join("link").is_symlink());
+}
+
+#[test]
+fn variables_that_load_code_or_write_files_are_withheld() {
+    for name in [
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "OPENSSL_CONF",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_COMPILE_CACHE",
+        "NODE_DISABLE_COMPILE_CACHE",
+        "NODE_V8_COVERAGE",
+        "NODE_REDIRECT_WARNINGS",
+        "NODE_PRESERVE_SYMLINKS_MAIN",
+        "NPM_CONFIG_ONLOAD_SCRIPT",
+    ] {
+        assert!(is_withheld(OsStr::new(name)), "{name}");
+    }
+    for name in [
+        "npm_config_cache",
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_prefix",
+        "PREFIX",
+        "DESTDIR",
+        "XDG_CACHE_HOME",
+        "WORK",
+    ] {
+        assert!(!is_withheld(OsStr::new(name)), "{name}");
+    }
 }
 
 #[test]

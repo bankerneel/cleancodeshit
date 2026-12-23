@@ -1016,10 +1016,14 @@ fn clear_dir(dir: &mut Directory, depth: u8, ctx: &mut Ctx<'_, '_>) -> bool {
             let before = ctx.removed;
             let swept = sweep(dir, depth, ctx);
             skipped = swept.skipped;
-            if !swept.finished || swept.left > 0 {
-                break 'passes false;
+            let mut links_left = 0;
+            if swept.finished && ctx.links {
+                // The listing counted the links as skipped. These are gone now.
+                let files = ctx.removed;
+                links_left = ctx.remove_links(dir);
+                skipped = skipped.saturating_sub(ctx.removed - files);
             }
-            if ctx.links && ctx.remove_links(dir) > 0 {
+            if !swept.finished || swept.left > 0 || links_left > 0 {
                 break 'passes false;
             }
             if ctx.removed == before {

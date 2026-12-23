@@ -426,3 +426,54 @@ fn linux_getflags_unknown_and_protected_flags_fail_closed() {
     ));
     assert!(super::sys::reject_linux_protected_flags(0).is_ok());
 }
+
+#[test]
+fn remove_link_takes_only_the_link_that_was_listed() {
+    let (space, path, home) = fixture();
+    let outside = space.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), b"outside").unwrap();
+    fs::write(path.join("file"), b"data").unwrap();
+    symlink(&outside, path.join("link")).unwrap();
+    symlink(&outside, path.join(".git")).unwrap();
+    let root = home.root();
+    let go = || false;
+
+    let links = root.links(&go).unwrap();
+    let [(name, identity)] = links.as_slice() else {
+        panic!("expected only the ordinary link, got {links:?}")
+    };
+    assert_eq!(name, "link");
+
+    // Something else took its name since the listing.
+    fs::rename(path.join("link"), path.join("aside")).unwrap();
+    symlink(&outside, path.join("link")).unwrap();
+    assert!(matches!(
+        root.remove_link(name, *identity, &go),
+        Err(FsError::Changed)
+    ));
+    fs::remove_file(path.join("link")).unwrap();
+    fs::write(path.join("link"), b"now a file").unwrap();
+    assert!(matches!(
+        root.remove_link(name, *identity, &go),
+        Err(FsError::Changed)
+    ));
+    assert_eq!(fs::read(path.join("link")).unwrap(), b"now a file");
+    for name in ["", ".", "..", "a/b", ".git", ".GIT"] {
+        assert!(matches!(
+            root.remove_link(name.as_ref(), *identity, &go),
+            Err(FsError::InvalidName)
+        ));
+    }
+
+    // A stop right before the removal leaves the link, and then it goes alone.
+    assert!(matches!(
+        root.remove_link("aside".as_ref(), *identity, &|| true),
+        Err(FsError::Cancelled)
+    ));
+    assert!(path.join("aside").is_symlink());
+    root.remove_link("aside".as_ref(), *identity, &go).unwrap();
+    assert!(!path.join("aside").is_symlink());
+    assert!(path.join(".git").is_symlink());
+    assert_eq!(fs::read(outside.join("keep")).unwrap(), b"outside");
+}

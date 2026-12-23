@@ -151,6 +151,8 @@ fn log_invocation(cfg: &HashMap<String, String>) {
             "PATHEXT",
             "NODE_PATH",
             "NODE_OPTIONS",
+            "NODE_COMPILE_CACHE",
+            "NODE_DISABLE_COMPILE_CACHE",
             "LD_LIBRARY_PATH",
             "npm_config_onload_script",
             "CCS_SAFE_KEEP",
@@ -363,6 +365,13 @@ fn main() {
                 println!("{cache}");
             } else if let Some(cache) = cfg.get("npm_default_cache") {
                 println!("{cache}");
+            }
+            if cfg.contains_key("config_hang") {
+                io::stdout().flush().unwrap();
+                thread::sleep(Duration::from_secs(60));
+            }
+            if let Some(code) = cfg.get("config_exit") {
+                std::process::exit(code.parse().unwrap_or(1));
             }
             return;
         }

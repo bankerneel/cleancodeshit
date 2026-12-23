@@ -24,16 +24,18 @@
 //! Every doubt ends in a reason and no folder. There is no fallback to
 //! `~/.npm`: a guess here would choose what gets deleted.
 //!
-//! npm makes its cache folder when that is missing, as every npm command does,
-//! the Bash cleaner's included. Nothing else is written: logs go to a private
-//! folder that is removed again.
+//! npm makes the cache folder it names when that is missing, as every npm
+//! command does. Nothing else is written: logs go to a private folder that is
+//! removed again, and Node's compile cache is off.
 //!
 //! # Accepted residue
 //!
 //! The environment is the one this program was started with. An app started
-//! from a desktop does not see what a shell profile exports, so it can ask
-//! about npm's folder without those settings. The answer is still a folder
-//! npm uses, and only `_npx` inside it is ever offered.
+//! from a desktop does not see what a shell profile exports. Often it finds no
+//! npm on its short `PATH`, and otherwise it can ask without those settings. A
+//! relative cache setting that climbs out of the private folder with `..` names
+//! a folder in the home that no other working folder would give. In both cases
+//! the answer is a folder npm would use, and only `_npx` inside it is offered.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -42,9 +44,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use super::{
-    ResolvedBinary, SearchPath, Shebang, TargetError, ToolAction, ToolEnv, can_execute,
-    check_interpreter, is_inside_any, join_components, npm_logs_dir_arg, parse_shebang,
-    path_starts_with, read_program_head, validate_in_home_override,
+    NO_COMPILE_CACHE, ResolvedBinary, SearchPath, Shebang, TargetError, ToolAction, ToolEnv,
+    can_execute, check_interpreter, is_inside_any, join_components, npm_logs_dir_arg,
+    parse_shebang, path_starts_with, read_program_head, validate_in_home_override,
 };
 use crate::process::{
     self, CapturedOutput, MAX_OUTPUT_BYTES, PrivateDir, ProcessExit, ProcessSpec,
@@ -144,8 +146,10 @@ pub(super) fn npm_setting(name: &OsStr) -> Option<String> {
 /// Variables the child does not get. npm does not build its cache folder from
 /// any of them. They make the dynamic loader, OpenSSL or Node load code from a
 /// path this launch never checked, or make Node write files, and a scan must
-/// do neither. `onload-script` is a setting of npm 6 that runs a file.
-fn is_withheld(name: &OsStr) -> bool {
+/// do neither. The two `NODE_PRESERVE_SYMLINKS` variables make Node start npm
+/// from beside its link instead of from the script that was checked.
+/// `onload-script` is a setting of npm 6 that runs a file.
+pub(super) fn is_withheld(name: &OsStr) -> bool {
     let text = name.to_string_lossy();
     ["LD_", "DYLD_", "OPENSSL_"]
         .iter()
@@ -155,6 +159,9 @@ fn is_withheld(name: &OsStr) -> bool {
             "NODE_OPTIONS"
                 | "NODE_PATH"
                 | "NODE_COMPILE_CACHE"
+                | "NODE_DISABLE_COMPILE_CACHE"
+                | "NODE_PRESERVE_SYMLINKS"
+                | "NODE_PRESERVE_SYMLINKS_MAIN"
                 | "NODE_V8_COVERAGE"
                 | "NODE_REDIRECT_WARNINGS"
         )
@@ -172,6 +179,10 @@ fn child_env(env: &ToolEnv, search: &SearchPath) -> Vec<(OsString, OsString)> {
     if let Some(path) = search.path_var() {
         vars.push((OsString::from("PATH"), path));
     }
+    vars.push((
+        OsString::from(NO_COMPILE_CACHE.0),
+        OsString::from(NO_COMPILE_CACHE.1),
+    ));
     vars.push((
         OsString::from("HOME"),
         env.home().as_os_str().to_os_string(),
@@ -232,10 +243,12 @@ fn npm_node(
         fs::canonicalize(interpreter).map_err(|_| wrapper())?
     };
     // `node`, or a name such as `nodejs` and `node-22` that systems use for
-    // the same program. A version manager's native shim has its own name.
+    // the same program. A version manager's native shim has its own name, or
+    // sits in a folder named for shims.
     let named_node = node
         .file_name()
-        .is_some_and(|name| name.as_bytes().starts_with(b"node"));
+        .is_some_and(|name| name.as_bytes().starts_with(b"node"))
+        && !node.iter().any(|part| part == "shims");
     let native = read_program_head(&node)
         .is_ok_and(|head| matches!(parse_shebang(&head), Ok(Shebang::Native)));
     if named_node && native {
