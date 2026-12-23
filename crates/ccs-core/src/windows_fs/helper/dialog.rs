@@ -662,13 +662,14 @@ mod tests {
             let length =
                 unsafe { GetDlgItemTextW(window, ID_PATHS, text.as_mut_ptr(), text.len() as i32) };
             assert_eq!(String::from_utf16_lossy(&text[..length as usize]), expected);
-            if button == IDOK {
+            // SAFETY: the window stays open until its button is accepted.
+            let disabled = || unsafe { IsWindowEnabled(GetDlgItem(window, IDOK)) } == 0;
+            if button == IDOK && disabled() {
                 // Too early: Delete is still disabled, so this does nothing.
                 // SAFETY: a button press for a window of this process.
                 let posted = unsafe { PostMessageW(window, WM_COMMAND, IDOK as usize, 0) };
                 assert_ne!(posted, 0);
-                // SAFETY: the window stays open until its button is accepted.
-                while unsafe { IsWindowEnabled(GetDlgItem(window, IDOK)) } == 0 {
+                while disabled() {
                     assert!(Instant::now() < patience, "Delete never became available");
                     assert!(!dialog.is_finished(), "an early press was taken");
                     std::thread::sleep(Duration::from_millis(50));

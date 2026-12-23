@@ -19,6 +19,7 @@ mod transport;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -164,7 +165,7 @@ fn preview_in(
         if found.is_empty()
             || kept.contains(&id)
             || validate_targets(&found, local_app_data).is_err()
-            || preflight_targets(home, &found, false).is_err()
+            || preflight_targets(home, &found, false, &|| Ok(())).is_err()
         {
             continue;
         }
@@ -308,6 +309,20 @@ pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
         if !channel.send(&Message::Checking) {
             return Err(HelperError::Cancelled);
         }
+        // A long list takes a while to check. Say so, and notice Stop.
+        let last_sign = Cell::new(Instant::now());
+        let alive = || {
+            if last_sign.get().elapsed() < CHECKING_INTERVAL {
+                return Ok(());
+            }
+            last_sign.set(Instant::now());
+            if matches!(channel.poll_stop(), PollStop::Continue) && channel.send(&Message::Checking)
+            {
+                Ok(())
+            } else {
+                Err(HelperError::Cancelled)
+            }
+        };
         let allow_cross_account = cfg!(all(feature = "ci-autoconfirm", debug_assertions));
         let accepted = match admit(
             principal,
@@ -315,6 +330,7 @@ pub(crate) fn run(path: &Path, digest: &str) -> HelperResult<()> {
             consent::unix_now()?,
             true,
             allow_cross_account,
+            &alive,
         ) {
             Ok(accepted) => accepted,
             Err(error) => {
@@ -346,6 +362,7 @@ fn admit(
     now: u64,
     claim_nonce: bool,
     allow_cross_account: bool,
+    alive: &dyn Fn() -> HelperResult<()>,
 ) -> HelperResult<Accepted> {
     let approver_sid = transport::current_process_user_sid()?;
     check_approver_matches_requester(&approver_sid, &principal.sid, allow_cross_account)?;
@@ -374,7 +391,7 @@ fn admit(
     if claim_nonce {
         nonce::claim(&manifest.consent.nonce, &principal.sid)?;
     }
-    preflight(&home, &manifest, true)?;
+    preflight_targets(&home, &manifest.targets, true, alive)?;
     Ok(Accepted {
         home,
         manifest,
@@ -738,18 +755,20 @@ fn delete_one(
 }
 
 fn preflight(home: &WindowsHome, manifest: &Manifest, strict_open: bool) -> HelperResult<()> {
-    preflight_targets(home, &manifest.targets, strict_open)
+    preflight_targets(home, &manifest.targets, strict_open, &|| Ok(()))
 }
 
 fn preflight_targets(
     home: &WindowsHome,
     targets: &[SelectedEntry],
     strict_open: bool,
+    alive: &dyn Fn() -> HelperResult<()>,
 ) -> HelperResult<()> {
     if !(1..=MAX_TARGETS).contains(&targets.len()) {
         return Err(HelperError::Refused("unsupported target entry count"));
     }
     for target in targets {
+        alive()?;
         let (parent, name) = match verified_parent(home, target, strict_open) {
             Ok(pair) => pair,
             Err(FsError::DeletePending) => {
@@ -980,6 +999,7 @@ fn verified_parent(
 fn classify_admission_refusal(error: &HelperError) -> Refusal {
     match error {
         HelperError::Busy => Refusal::Busy,
+        HelperError::Cancelled => Refusal::Cancelled,
         HelperError::Consent(msg) if *msg == consent::REPLAYED => Refusal::Replayed,
         HelperError::Consent(_) => Refusal::Consent,
         HelperError::Refused(msg) if *msg == Refusal::CrossAccount.describe() => {

@@ -367,16 +367,22 @@ function verifyStatic() {
     unSetContextIdx > unOnInitIdx && unHookIdx > unSetContextIdx && unUninitIdx > unHookIdx,
     "un.onInit must set the registry view before the elevation gate, which runs before MULTIUSER_UNINIT",
   );
+  const markIdx = templateCode.indexOf("!insertmacro CCS_MARK_RESTART_PENDING");
+  const laterDeleteIdx = templateCode.indexOf('Delete /REBOOTOK "$INSTDIR\\uninstall.exe"');
   need(
-    !templateCode.includes('Delete /REBOOTOK "$INSTDIR\\uninstall.exe"'),
-    "a delete that waits for a restart must not name uninstall.exe, which a new install may own by then",
+    markIdx > templateCode.indexOf("!insertmacro NSIS_HOOK_POSTUNINSTALL") && laterDeleteIdx > markIdx,
+    "a delete that waits for a restart must be marked first, after everything else in the section",
   );
-  const renameIdx = templateCode.indexOf('Rename "$INSTDIR\\uninstall.exe" "$R0"');
   need(
-    renameIdx > templateCode.indexOf("!insertmacro NSIS_HOOK_POSTUNINSTALL")
-      && templateCode.indexOf('Delete /REBOOTOK "$R0"') > renameIdx,
-    "uninstall section must rename the running uninstaller last, then delete that name",
+    validateExistingBody.includes("CCS_REFUSE_PENDING_RESTART") && preInstallBody.includes("CCS_REFUSE_PENDING_RESTART"),
+    "an all-users install must wait for the restart that deletes the earlier uninstaller",
   );
+  for (const call of ["Call PageReinstall\n", "Call PageLeaveReinstall\n"]) {
+    need(
+      templateCode.includes(`!insertmacro CCS_PREPARE_CHILD_UNINSTALLER\n  ${call}`),
+      "the maintenance page must prepare the environment before it can run the previous uninstaller",
+    );
+  }
   need(!/RmDir\s+\/r\b/i.test(templateCode), "installer.nsi must never delete a folder tree");
   // NSIS does not read \" as an escape, so such a string ends early without an error.
   need(!/(^|\s)"\\"/m.test(code + templateCode), 'NSIS strings must escape quotes as $\\", not \\"');
@@ -871,6 +877,7 @@ function verifyFixture(installer) {
     // or Program Files. The sentinel-string comparison in the elevation
     // gate is what decides this; numeric comparison would treat the
     // sentinel as 0 and relaunch.
+    const restartKey = "HKLM\\Software\\cleancodeshit-restart-pending";
     const registeredMachineKey = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit";
     run(
       "reg.exe",
@@ -1021,6 +1028,7 @@ function verifyFixture(installer) {
 
     runInstaller(installer, ["/P", "/NS", "/AllUsers"], "per-machine: trusted passive maintenance reinstall (/P)");
     verifyPerMachineInstallAcls(perMachineDir, pmExe, pmElevateExe, pmUninstallExe);
+    need(!regExists(restartKey), "per-machine: maintenance left a delete for the restart that would hit the new uninstaller");
     verifyCheckAdminRetry(pmExe, true, "per-machine /ALLUSERS after passive maintenance");
 
     runInstaller(installer, ["/S", "/NS", "/AllUsers"], "per-machine: trusted silent upgrade (/S)");
@@ -1129,18 +1137,25 @@ function verifyFixture(installer) {
     need(regExists(accountUninstallKey), "scope: machine uninstall removed the per-user registration of the same account");
     spawnSync("reg.exe", ["delete", accountUninstallKey, "/f"], { windowsHide: true });
     console.log("ok machine-scope-ignores-user-registration (HKCU CurrentUser)");
-    // The running uninstaller waits for a restart under a name of its own.
-    need(!existsSync(pmUninstallExe), "restart: machine uninstall left uninstall.exe under its own name");
+    // The running uninstaller stays until the next restart, so an install
+    // before that restart must stop instead of losing its new uninstaller.
+    need(regExists(restartKey), "restart: machine uninstall did not mark its pending delete");
     const pendingDeletes = spawnSync(
       "reg.exe",
       ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager", "/v", "PendingFileRenameOperations"],
       { encoding: "utf8", windowsHide: true },
     ).stdout ?? "";
     need(
-      !pendingDeletes.toLowerCase().includes("clean code shit\\uninstall.exe"),
-      "restart: a pending delete names uninstall.exe and would hit a newer install",
+      pendingDeletes.toLowerCase().includes("clean code shit\\uninstall.exe"),
+      "restart: machine uninstall did not schedule the delete of uninstall.exe",
     );
-    console.log("ok pending-delete-has-its-own-name (/REBOOTOK)");
+    const { result: beforeRestart } = execInstaller(installer, ["/S", "/NS", "/AllUsers"], "restart: install before the restart");
+    need(
+      beforeRestart.status === REFUSED && !existsSync(pmExe) && !regExists(registeredMachineKey),
+      `restart: an install before the restart was not refused as such (${beforeRestart.status})`,
+    );
+    spawnSync("reg.exe", ["delete", restartKey, "/f"], { windowsHide: true });
+    console.log("ok install-waits-for-restart (/REBOOTOK)");
     need(
       existsSync(join(installDir, "cleancodeshit-desktop.exe")),
       "coexist: machine uninstall removed the per-user install",
@@ -1160,6 +1175,26 @@ function verifyFixture(installer) {
       "coexist: per-user uninstaller did not run to its end",
     );
     need(!regExistsPerUser(), "coexist: per-user uninstall left its registration behind");
+    // The registered quiet command of a per-user install runs without _?=, so
+    // its own copy in TEMP can remove the executable and the folder.
+    runAsPerUser(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], "quiet: per-user install");
+    const perUserQuiet = withPerUserHiveLoaded(() =>
+      spawnSync(
+        "reg.exe",
+        ["query", `HKU\\${perUserSid}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit`, "/v", "QuietUninstallString"],
+        { encoding: "utf8", windowsHide: true },
+      ).stdout ?? "",
+    ) ?? "";
+    need(
+      perUserQuiet.includes('uninstall.exe" /S') && !perUserQuiet.includes("_?="),
+      `quiet: unexpected per-user quiet uninstall command: ${perUserQuiet}`,
+    );
+    runAsPerUser(join(installDir, "uninstall.exe"), ["/S"], "quiet: per-user uninstall");
+    for (let attempt = 0; attempt < 120 && existsSync(installDir); attempt++) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    }
+    need(!existsSync(installDir), "quiet: per-user uninstall left its own files behind");
+    console.log("ok quiet-peruser-uninstall-removes-itself (registered command)");
     removeTree(installDir);
     console.log("ok coexist-uninstalls (/CurrentUser + /AllUsers)");
     for (const path of [owned, ...created]) removeTree(path);
@@ -1169,6 +1204,7 @@ function verifyFixture(installer) {
     console.log(`Uninstall safety fixture ok${skipped.length ? `; skipped ${[...new Set(skipped)].join(", ")}` : ""}`);
   } finally {
     spawnSync("reg.exe", ["delete", REG_KEY, "/f"], { windowsHide: true });
+    spawnSync("reg.exe", ["delete", "HKLM\\Software\\cleancodeshit-restart-pending", "/f"], { windowsHide: true });
     spawnSync("reg.exe", ["delete", HKLM_REG_KEY, "/f"], { windowsHide: true });
     spawnSync("reg.exe", ["delete", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit", "/f"], { windowsHide: true });
     if (perUserSid) {

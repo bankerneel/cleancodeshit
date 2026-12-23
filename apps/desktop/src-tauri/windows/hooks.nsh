@@ -335,9 +335,9 @@ CCS_SecAceOk:
   System::Call "*$R5(&i1 .r1, &i1 .r2, &i2 .r3, i .r4)"
   IntOp $3 $3 & 0xFFFF
   IntOp $5 $2 & 0x08
-  IntCmp $5 0 CCS_SecNotInherited
+  IntCmp $5 0 CCS_SecAppliesHere
   Goto CCS_SecAceNext
-CCS_SecNotInherited:
+CCS_SecAppliesHere:
   IntCmp $1 1 CCS_SecAceNext
   IntCmp $1 0 CCS_SecAceCheck
   Goto CCS_SecFailAceType
@@ -601,9 +601,9 @@ un.CCS_SecAceOk:
   System::Call "*$R5(&i1 .r1, &i1 .r2, &i2 .r3, i .r4)"
   IntOp $3 $3 & 0xFFFF
   IntOp $5 $2 & 0x08
-  IntCmp $5 0 un.CCS_SecNotInherited
+  IntCmp $5 0 un.CCS_SecAppliesHere
   Goto un.CCS_SecAceNext
-un.CCS_SecNotInherited:
+un.CCS_SecAppliesHere:
   IntCmp $1 1 un.CCS_SecAceNext
   IntCmp $1 0 un.CCS_SecAceCheck
   Goto un.CCS_SecFailAceType
@@ -891,6 +891,43 @@ FunctionEnd
       FindNext $R7 $R8
     ${Loop}
     FindClose $R7
+  ${EndIf}
+!macroend
+
+; Present from an all-users uninstall until the next restart, because its keys
+; are volatile. Until then Windows still has to delete uninstall.exe by that
+; name, so a new install would lose its uninstaller at the restart.
+!define CCS_RESTART_KEY "Software\cleancodeshit-restart-pending"
+
+; Leaves $0 at 0 when the volatile marker is in place. 0x80000002 is HKLM, the
+; third number asks for a volatile key and 0x20106 is KEY_WRITE in the 64-bit view.
+!macro CCS_MARK_RESTART_PENDING
+  System::Call "advapi32::RegCreateKeyExW(p 0x80000002, w '${CCS_RESTART_KEY}', i 0, p 0, i 1, i 0x20106, p 0, *p .r1, *i .r2) i .r0"
+  ${If} $0 = 0
+    System::Call "advapi32::RegCloseKey(p r1)"
+    ClearErrors
+    WriteRegStr HKLM "${CCS_RESTART_KEY}" "UninstallPending" "1"
+    ${If} ${Errors}
+      StrCpy $0 1
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro CCS_REFUSE_PENDING_RESTART FAIL_MODE
+  ReadRegStr $R0 HKLM "${CCS_RESTART_KEY}" "UninstallPending"
+  ${If} $R0 == "1"
+    !insertmacro CCS_FAIL "${FAIL_MODE}" "Restart Windows to finish removing the earlier install, then run this installer again."
+  ${EndIf}
+!macroend
+
+; The stock maintenance page can run the previous uninstaller, which inherits
+; this environment. Its plug-ins must not go to the user's own TEMP while it is
+; elevated, and it must leave uninstall.exe for the install that follows.
+!macro CCS_PREPARE_CHILD_UNINSTALLER
+  ${If} $CCSInstallerElevated == "1"
+    System::Call "kernel32::SetEnvironmentVariableW(w 'TEMP', w '$WINDIR\Temp')"
+    System::Call "kernel32::SetEnvironmentVariableW(w 'TMP', w '$WINDIR\Temp')"
+    System::Call "kernel32::SetEnvironmentVariableW(w 'CCS_INSTALL_FOLLOWS', w '1')"
   ${EndIf}
 !macroend
 
@@ -1565,6 +1602,7 @@ FunctionEnd
 !macro CCS_VALIDATE_EXISTING_INSTALL FAIL_MODE
   ${If} $MultiUser.InstallMode == "AllUsers"
     !insertmacro CCS_LOG_STAGE "stage validate-existing: start"
+    !insertmacro CCS_REFUSE_PENDING_RESTART "${FAIL_MODE}"
     ; FindWixInstall must run first: the stock reinstall page only calls it
     ; inside PageReinstall, after this hook on first entry, so checking
     ; $WixSearchResult without searching would never see a WiX install.
@@ -1696,6 +1734,7 @@ FunctionEnd
   ${EndIf}
   ${If} $MultiUser.InstallMode == "AllUsers"
     !insertmacro CCS_LOG_STAGE "stage preinstall: start"
+    !insertmacro CCS_REFUSE_PENDING_RESTART "section"
     ${If} $INSTDIR == "$PROGRAMFILES64\${PRODUCTNAME}"
       ReadRegStr $R0 SHCTX "${UNINSTKEY}" "MainBinaryName"
       ${If} $R0 != ""
@@ -1786,8 +1825,9 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-; Runs in `Section Uninstall` before Tauri's bundled delete-app-data block.
-; Reading and zeroing `$DeleteAppDataCheckboxState` ensures `RmDir /r` never runs
+; Runs in `Section Uninstall`. The template used here has no block that deletes
+; app data; zeroing `$DeleteAppDataCheckboxState` keeps the stock one off as well,
+; so `RmDir /r` never runs
 ; on either LocalAppData or Roaming AppData.
 !macro NSIS_HOOK_PREUNINSTALL
   !if "${BUNDLEID}" != "${CCS_DATA_DIR}"

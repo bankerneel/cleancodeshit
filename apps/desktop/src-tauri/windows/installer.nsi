@@ -251,6 +251,7 @@ Function CCS_PageReinstall
   !ifmacrodef NSIS_HOOK_PREMAINTENANCE
     !insertmacro NSIS_HOOK_PREMAINTENANCE
   !endif
+  !insertmacro CCS_PREPARE_CHILD_UNINSTALLER
   Call PageReinstall
 FunctionEnd
 
@@ -258,6 +259,7 @@ Function CCS_PageLeaveReinstall
   !ifmacrodef NSIS_HOOK_PREMAINTENANCE
     !insertmacro NSIS_HOOK_PREMAINTENANCE
   !endif
+  !insertmacro CCS_PREPARE_CHILD_UNINSTALLER
   Call PageLeaveReinstall
 FunctionEnd
 
@@ -770,23 +772,29 @@ Section Uninstall
     !insertmacro NSIS_HOOK_POSTUNINSTALL
   !endif
 
-  ; Self-removal last, after everything else. An elevated in-place run (_?=)
-  ; cannot delete its own running executable. It first gives that file a name
-  ; of its own, so the delete that waits for a restart can never hit the
-  ; uninstaller of an install made before that restart.
+  ; Self-removal last, after everything else. An in-place run (_?=) cannot delete
+  ; or rename its own running executable. An all-users one leaves that to the next
+  ; restart and marks it, so no install can put a new uninstaller there before.
+  ; When the installer runs this uninstaller, the install that follows replaces
+  ; the file and nothing is left for the restart.
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}
   ClearErrors
   Delete "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
-  ${AndIf} $MultiUser.InstallMode == "AllUsers"
-    GetTempFileName $R0 "$INSTDIR"
-    Delete "$R0"
-    Rename "$INSTDIR\uninstall.exe" "$R0"
-    Delete /REBOOTOK "$R0"
+    ReadEnvStr $R0 "CCS_INSTALL_FOLLOWS"
+    ${If} $MultiUser.InstallMode == "AllUsers"
+    ${AndIf} $R0 != "1"
+      !insertmacro CCS_MARK_RESTART_PENDING
+      ${If} $0 = 0
+        Delete /REBOOTOK "$INSTDIR\uninstall.exe"
+        RMDir /REBOOTOK "$INSTDIR"
+      ${EndIf}
+    ${EndIf}
+  ${Else}
+    RMDir "$INSTDIR"
   ${EndIf}
-  RMDir /REBOOTOK "$INSTDIR"
 
   ; Auto close if passive mode or updating
   ${If} $PassiveMode = 1

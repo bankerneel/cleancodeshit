@@ -1491,6 +1491,7 @@ fn hosted_server() {
             consent::unix_now()?,
             claim_nonce,
             allow_cross_account,
+            &|| Ok(()),
         ) {
             Ok(accepted) => accepted,
             Err(error) => {

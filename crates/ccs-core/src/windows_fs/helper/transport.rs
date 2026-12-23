@@ -509,6 +509,13 @@ where
         token,
     };
     let channel = PipeChannel { pipe };
+    // Only Stop can follow the manifest. It may have arrived in the same read.
+    if !reader.buffer.is_empty() {
+        let _ = channel.send(&Message::Refused {
+            reason: Refusal::Cancelled,
+        });
+        return Err(HelperError::Cancelled);
+    }
     admit_and_run(&principal, &request, &channel)
 }
 
@@ -609,8 +616,7 @@ fn wait_for_acceptance(
     let mut exited = false;
     loop {
         if cancel.is_cancelled() && !stop_requested {
-            stop_requested = true;
-            let _ = try_write_cancel_signal(connection);
+            stop_requested = try_write_cancel_signal(connection);
         }
         let last_try = exited || Instant::now() >= quiet_until;
         let step_deadline = (Instant::now() + POLL_INTERVAL).min(quiet_until);
@@ -652,8 +658,7 @@ fn collect_statuses(
     let mut stop_requested = false;
     loop {
         if cancel.is_cancelled() && !stop_requested {
-            stop_requested = true;
-            let _ = try_write_cancel_signal(connection);
+            stop_requested = try_write_cancel_signal(connection);
         }
         let step_deadline = Instant::now() + POLL_INTERVAL;
         match reader.read_frame(connection, MAX_FRAME_BYTES, step_deadline) {
@@ -700,7 +705,8 @@ fn collect_statuses(
     }
 }
 
-fn try_write_cancel_signal(pipe: &impl AsRawHandle) -> io::Result<()> {
+/// Whether the signal is on its way. A busy pipe takes it on a later try.
+fn try_write_cancel_signal(pipe: &impl AsRawHandle) -> bool {
     let mut written = 0u32;
     let signal = [CANCEL_SIGNAL];
     // SAFETY: pipe is live duplex pipe and signal is a 1-byte buffer.
@@ -713,11 +719,7 @@ fn try_write_cancel_signal(pipe: &impl AsRawHandle) -> io::Result<()> {
             null_mut(),
         )
     };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    ok != 0 && written == 1
 }
 
 fn write_request_with_uncertainty(
