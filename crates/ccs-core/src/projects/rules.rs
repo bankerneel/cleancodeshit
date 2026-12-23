@@ -68,7 +68,7 @@ pub(super) fn is_generated_name(name: &OsStr) -> bool {
 pub(super) struct Names {
     /// Any manifest file.
     manifest: bool,
-    /// A manifest in other letter case, such as `makefile`, on macOS.
+    /// A manifest in other letter case, such as `MAKEFILE`, on macOS.
     other_case: bool,
     /// Any `.git` entry.
     pub git: bool,
@@ -113,7 +113,7 @@ impl Names {
         self.manifest || self.git || self.other_case
     }
 
-    /// `[ -f Makefile ]` in the Bash cleaner finds `makefile` on a Mac volume
+    /// `[ -f Cargo.toml ]` in the Bash cleaner finds `cargo.toml` on a Mac volume
     /// that ignores case, and not on one that does not. When only such a name
     /// makes a folder a project, nothing in it is offered.
     pub(super) fn is_certain(&self) -> bool {
@@ -187,12 +187,12 @@ mod tests {
             assert!(names(&[manifest], &[]).is_project(), "{manifest}");
         }
         // Bash finds these on some Mac volumes only, so they are not certain.
-        for name in ["makefile", "Package.json"] {
+        for name in ["MAKEFILE", "cargo.toml"] {
             let odd = names(&[name], &[]);
             assert_eq!(odd.is_project(), cfg!(target_os = "macos"), "{name}");
             assert!(!odd.is_certain(), "{name}");
         }
-        assert!(names(&["makefile", "package.json"], &[]).is_certain());
+        assert!(names(&["MAKEFILE", "package.json"], &[]).is_certain());
         let git = Names {
             git: true,
             ..Names::default()

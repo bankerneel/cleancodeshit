@@ -1012,7 +1012,7 @@ impl Directory {
     }
 
     /// Look at `.git` in this folder. Only its type, its owner, who may change
-    /// it and three names inside it are read, never its contents.
+    /// it and the same of the settings and the index are read, never contents.
     pub(crate) fn git_marker(&self) -> Result<GitMarker> {
         ensure_standard_user()?;
         self.pinned.verify_chain(false)?;
@@ -1025,7 +1025,8 @@ impl Directory {
             Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(FsError::from(error)),
         };
-        // What Git reads must be the user's alone: its settings can name programs.
+        // The settings can name programs and the index says what is tracked, so
+        // no other account may change either.
         let private = |stat: &fs::Stat, kind: FileType| {
             FileType::from_raw_mode(stat.st_mode) == kind
                 && stat.st_uid == getuid().as_raw()
@@ -1046,18 +1047,36 @@ impl Directory {
         if present(&git, c"commondir")?.is_some() || sys::has_allow_acl(&git)? {
             return Ok(GitMarker::Unsupported);
         }
-        let index = present(&git, c"index")?;
-        let files = [&present(&git, c"config")?, &index];
-        if files
-            .into_iter()
-            .flatten()
-            .any(|file| !private(file, FileType::RegularFile))
-        {
-            return Ok(GitMarker::Unsupported);
+        let mut index = false;
+        for entry in sys::entries(&git, false)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let is_index = name.to_bytes() == b"index";
+            if !is_index
+                && !matches!(name.to_bytes(), b"config" | b"config.worktree")
+                && !name.to_bytes().starts_with(b"sharedindex.")
+            {
+                continue;
+            }
+            let stat = fs::statat(&git, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if !private(&stat, FileType::RegularFile) {
+                return Ok(GitMarker::Unsupported);
+            }
+            let file = fs::openat(
+                &git,
+                name,
+                fs::OFlags::RDONLY
+                    | fs::OFlags::NOFOLLOW
+                    | fs::OFlags::CLOEXEC
+                    | fs::OFlags::NONBLOCK,
+                fs::Mode::empty(),
+            )?;
+            if sys::has_allow_acl(&file)? {
+                return Ok(GitMarker::Unsupported);
+            }
+            index |= is_index;
         }
-        Ok(GitMarker::Repository {
-            index: index.is_some(),
-        })
+        Ok(GitMarker::Repository { index })
     }
 
     /// Whether removal would be allowed in this folder: every folder of the

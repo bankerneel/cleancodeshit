@@ -95,6 +95,13 @@ impl Fixture {
             "git {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // As a umask of 022 would leave them, whatever it is here.
+        for (part, mode) in [("", 0o755), ("config", 0o644), ("index", 0o644)] {
+            let part = self.at(repository).join(".git").join(part);
+            if part.exists() {
+                fs::set_permissions(part, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
@@ -433,7 +440,7 @@ type Change = fn(&Fixture);
 #[test]
 fn every_rule_is_checked_again_right_before_removal() {
     const FOLDER: &str = "code/app/node_modules";
-    let changes: [(&str, &str, Change); 12] = [
+    let changes: [(&str, &str, Change); 13] = [
         ("a source file was edited", "was used since", |fixture| {
             fixture.file("code/app/src/app.js", 0);
         }),
@@ -483,6 +490,13 @@ fn every_rule_is_checked_again_right_before_removal() {
             |fixture| {
                 let mode = fs::Permissions::from_mode(0o777);
                 fs::set_permissions(fixture.at("code/app"), mode).unwrap();
+            },
+        ),
+        (
+            "a repository appeared around it",
+            "changed since",
+            |fixture| {
+                fixture.git("code", &["init", "-q"]);
             },
         ),
         ("the repository became shared", "not supported", |fixture| {
@@ -858,4 +872,51 @@ fn a_search_needs_an_id_of_its_own() {
     let result = fixture.add(&mut snapshot, "scan-1", "code", DAYS);
     assert!(matches!(result, Err(RunError::Refused(_))));
     assert!(snapshot.projects().is_none());
+    // Nor one that it had before.
+    fixture
+        .add(&mut snapshot, "projects-1", "code", DAYS)
+        .unwrap();
+    for used in ["scan-1", "projects-1"] {
+        let result = fixture.add(&mut snapshot, used, "code", DAYS);
+        assert!(matches!(result, Err(RunError::Refused(_))), "{used}");
+    }
+    assert_eq!(snapshot.run_id(), "projects-1");
+}
+
+/// The project that uses a generated folder is above it. A search that starts
+/// inside would not see that the project was edited today.
+#[test]
+fn a_generated_folder_cannot_be_chosen() {
+    let fixture = Fixture::new();
+    fixture.npm("code/app");
+    fixture.npm("code/app/node_modules/b");
+    fixture.file("code/app/src/today.js", 0);
+    fixture.settle();
+    let mut snapshot = fixture.scan();
+    for folder in ["code/app/node_modules", "code/app/node_modules/b"] {
+        let result = fixture.add(&mut snapshot, "projects-1", folder, DAYS);
+        assert_eq!(result, Err(RunError::Refused(IN_GENERATED.to_owned())));
+    }
+    let home = UnixHome::open(&fixture.home).unwrap();
+    let list = list_folders(&home, Path::new("code/app")).unwrap();
+    assert_eq!((list.folders, list.omitted), (vec!["src".to_owned()], 0));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_access_list_on_the_settings_or_the_index_counts() {
+    let fixture = Fixture::new();
+    for part in ["config", "index"] {
+        let project = format!("code/{part}");
+        fixture.npm(&project);
+        fixture.git(&project, &["init", "-q"]);
+        fixture.git(&project, &["add", "package.json"]);
+        let status = Command::new("/bin/chmod")
+            .args(["+a", "everyone allow write"])
+            .arg(fixture.at(&project).join(".git").join(part))
+            .status();
+        assert!(status.unwrap().success());
+    }
+    let snapshot = fixture.search();
+    assert_eq!(left_out(&snapshot), [(LeftOutReason::Repository, 2)]);
 }

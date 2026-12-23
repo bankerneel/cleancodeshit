@@ -36,11 +36,12 @@
 //!   change. On macOS a path in a repository
 //!   with letters outside ASCII is left out: the disk and the index may write
 //!   the same name in different ways. So is a project whose only manifest is
-//!   written in other letter case, such as `makefile`.
+//!   written in other letter case, such as `cargo.toml`.
 //! - A folder that cleanup could not remove whole is left out: one with a disk
 //!   image, a socket or another volume in it, or with a folder that another
 //!   account owns or may write to.
-//! - The chosen folder is not hidden and not in `Library` or `Applications` on
+//! - The chosen folder is not in a generated folder, not hidden and not in
+//!   `Library` or `Applications` on
 //!   macOS, where apps keep their own copies of these folders.
 //!
 //! # From scan to removal
@@ -87,6 +88,8 @@ const MAX_LISTED: usize = 500;
 
 const IN_REPOSITORY: &str =
     "the folder is inside a Git repository; choose the repository folder or one above it";
+
+const IN_GENERATED: &str = "the folder is a generated folder or inside one; choose its project";
 
 /// What a project scan binds.
 #[derive(Debug)]
@@ -171,6 +174,11 @@ fn open_chosen(home: &UnixHome, names: &[OsString]) -> Result<Directory, RunErro
         if is_off_limits(name, index == 0) {
             return Err(refused("hidden and system folders are not project folders"));
         }
+        // `find` in the Bash cleaner stops at the root in this case. The
+        // project that uses these files is above it and would not be read.
+        if rules::is_generated_name(name) {
+            return Err(refused(IN_GENERATED));
+        }
         let above = current.as_ref().unwrap_or(home.root());
         if above.git_marker().map_err(text)? != GitMarker::Absent {
             return Err(refused(IN_REPOSITORY));
@@ -181,12 +189,16 @@ fn open_chosen(home: &UnixHome, names: &[OsString]) -> Result<Directory, RunErro
     current.ok_or_else(|| refused("choose a folder inside your home"))
 }
 
-/// Open a folder below an open one by its names.
-fn open_below(start: &Directory, names: &[OsString]) -> Result<Option<Directory>, FsError> {
-    let mut current: Option<Directory> = None;
+/// Open a folder below the chosen one. The scan saw no repository above it, so
+/// one that is there now changes which files count, and nothing is opened.
+fn open_below(chosen: Directory, names: &[OsString]) -> Result<Directory, FsError> {
+    let mut current = chosen;
     for name in names {
-        let next = current.as_ref().unwrap_or(start).open_dir(name)?;
-        current = Some(next);
+        if current.git_marker()? != GitMarker::Absent {
+            return Err(FsError::Changed);
+        }
+        let next = current.open_dir(name)?;
+        current = next;
     }
     Ok(current)
 }
@@ -203,7 +215,7 @@ fn misleads(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            '\u{ad}' | '\u{2800}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
                 | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
                 | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'
@@ -524,11 +536,10 @@ pub(crate) fn recheck(
         _ => return Err(Refused::Reason("the chosen folder changed since the scan")),
     };
     let start = open_below(
-        &chosen,
+        chosen,
         &folder.path[evidence.chosen.len()..folder.start_len],
     )
-    .map_err(changed)?
-    .unwrap_or(chosen);
+    .map_err(changed)?;
     let tree = Reader {
         cancel,
         progress: &mut |_| {},
@@ -558,8 +569,8 @@ pub(crate) fn recheck(
     }
 }
 
-/// The folders to choose from below `folder`. Hidden folders, links and other
-/// volumes are left out, and names that are not plain text are only counted. A repository lists
+/// The folders to choose from below `folder`. Hidden and generated folders,
+/// links and other volumes are left out, and names that are not plain text are only counted. A repository lists
 /// none, because it can only be chosen as a whole.
 pub(crate) fn list_folders(home: &UnixHome, folder: &Path) -> Result<ProjectFolderList, RunError> {
     let names = names_of(folder)?;
@@ -585,6 +596,7 @@ pub(crate) fn list_folders(home: &UnixHome, folder: &Path) -> Result<ProjectFold
         .survey(&|| false, &mut |seen| {
             if let crate::unix_fs::Seen::Folder { name, .. } = seen
                 && !is_off_limits(name, names.is_empty())
+                && !rules::is_generated_name(name)
             {
                 match name.to_str() {
                     Some(name) if !name.contains(misleads) => folders.push(name.to_owned()),

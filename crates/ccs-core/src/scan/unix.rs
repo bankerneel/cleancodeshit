@@ -503,7 +503,7 @@ pub(crate) fn scan_projects_with(
         ));
     }
     // An earlier plan names the earlier ID and must stop working.
-    if request.run_id == snapshot.run_id() {
+    if snapshot.has_used_id(&request.run_id) {
         return Err(RunError::Refused(
             "a project search needs a new run ID".to_owned(),
         ));

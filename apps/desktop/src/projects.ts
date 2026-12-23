@@ -101,6 +101,7 @@ const IN_REPOSITORY = "This folder is inside a Git repository. Choose the reposi
 export function searchErrorText(raw: string): string {
   const text = raw.toLowerCase();
   if (text.includes("git repository")) return IN_REPOSITORY;
+  if (text.includes("generated folder")) return "Tools made this folder. Choose the project folder above it.";
   if (text.includes("more than 1000")) return "More than 1,000 old folders were found. Choose a smaller folder.";
   if (text.includes("too old") || text.includes("scan again") || text === "no_scan") {
     return "This scan is too old to add to. Scan again first.";

@@ -273,6 +273,8 @@ pub struct ScanSnapshot {
     items: Vec<ScannedItem>,
     live: Option<crate::live::NativeSealed>,
     projects: Option<ProjectScan>,
+    /// The IDs this snapshot had before a project search gave it a new one.
+    earlier_ids: Vec<String>,
 }
 
 impl ScanSnapshot {
@@ -282,6 +284,7 @@ impl ScanSnapshot {
             items,
             live: None,
             projects: None,
+            earlier_ids: Vec::new(),
         }
     }
 
@@ -310,9 +313,16 @@ impl ScanSnapshot {
             .iter_mut()
             .find(|known| known.info.id == item.info.id)?;
         *slot = item;
-        self.run_id = run_id;
+        let earlier = std::mem::replace(&mut self.run_id, run_id);
+        self.earlier_ids.push(earlier);
         self.projects = Some(projects);
         Some(sealed)
+    }
+
+    /// Whether this snapshot has or had this ID.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn has_used_id(&self, run_id: &str) -> bool {
+        self.run_id == run_id || self.earlier_ids.iter().any(|id| id == run_id)
     }
 
     /// The project search that this snapshot holds, if one was added.

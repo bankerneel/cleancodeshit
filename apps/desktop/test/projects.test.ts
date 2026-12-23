@@ -49,6 +49,7 @@ test("core refusals become sentences, and unknown text never shows", async () =>
   const source = await core("projects.rs");
   for (const [raw, expected] of [
     ["the folder is inside a Git repository; choose the repository folder or one above it", /Git repository/],
+    ["the folder is a generated folder or inside one; choose its project", /project folder above it/],
     ["more than 1000 old folders were found; choose a smaller folder", /smaller folder/],
   ] as const) {
     assert(source.includes(raw), raw);

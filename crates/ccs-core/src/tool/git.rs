@@ -35,6 +35,19 @@ use super::{ResolvedBinary, SearchPath, ToolEnv, check_script_chain, describe_ti
 use crate::process::{self, CapturedOutput, MAX_OUTPUT_BYTES, ProcessExit, ProcessSpec};
 use crate::run::CancellationToken;
 
+/// What the child gets beside `PATH` and `TMPDIR`.
+const CHILD_ENV: [(&str, &str); 9] = [
+    ("HOME", "/dev/null"),
+    ("LC_ALL", "C"),
+    ("GIT_ALLOW_PROTOCOL", ""),
+    ("GIT_ATTR_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
+
 /// A `git` that passed every check, with the search path it was found on.
 pub(crate) struct Git<'a> {
     binary: ResolvedBinary,
@@ -148,20 +161,10 @@ impl<'a> Git<'a> {
     /// and there is no home, so no configuration outside the repository is
     /// read, also by a Git too old to know `GIT_CONFIG_GLOBAL`.
     fn child_env(&self) -> Vec<(OsString, OsString)> {
-        let mut vars: Vec<(OsString, OsString)> = [
-            ("HOME", "/dev/null"),
-            ("LC_ALL", "C"),
-            ("GIT_ALLOW_PROTOCOL", ""),
-            ("GIT_ATTR_NOSYSTEM", "1"),
-            ("GIT_CONFIG_GLOBAL", "/dev/null"),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("GIT_NO_LAZY_FETCH", "1"),
-            ("GIT_OPTIONAL_LOCKS", "0"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.into(), value.into()))
-        .collect();
+        let mut vars: Vec<(OsString, OsString)> = CHILD_ENV
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
         if let Some(path) = self.search.path_var() {
             vars.push(("PATH".into(), path));
         }
@@ -288,5 +291,10 @@ mod tests {
             ignored_question(Path::new(":x/dist")),
             ["check-ignore", "-q", "--", "./:x/dist"]
         );
+        // Each alone keeps a partial clone from starting a transport. A Git
+        // that knows the second one would hide that the first is missing.
+        for value in [("GIT_ALLOW_PROTOCOL", ""), ("GIT_NO_LAZY_FETCH", "1")] {
+            assert!(CHILD_ENV.contains(&value), "{value:?}");
+        }
     }
 }
