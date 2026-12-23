@@ -431,7 +431,7 @@ pub(super) fn exit_error(child: &mut Child, code: Option<i32>) -> HelperError {
         // userCanceledErr and errAuthorizationCanceled.
         Some(-128 | -60006) => HelperError::ConsentCancelled,
         // errAuthorizationDenied and errAuthorizationInteractionNotAllowed.
-        Some(-60005 | -60007) => HelperError::Refused("macOS did not grant administrator rights"),
+        Some(-60005 | -60007) => HelperError::ConsentDenied,
         Some(number) if STAGE_FAILURES.contains(&number) => {
             HelperError::Refused("the bundled helper did not pass its check")
         }

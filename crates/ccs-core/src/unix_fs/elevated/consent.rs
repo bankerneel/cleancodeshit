@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SelectedEntry, sha256, transport};
 use crate::elevated_delete::{HelperError, HelperResult};
-use crate::live::{MAX_SNAPSHOT_AGE, Sealed};
+use crate::live::{MAX_SNAPSHOT_AGE, NativeSealed};
 use crate::run::{Confirmation, ItemStatus, ScanSnapshot};
 
 const MAX_SCAN_ID_BYTES: usize = 128;
@@ -103,7 +103,7 @@ pub(super) fn targets_digest(targets: &[SelectedEntry]) -> HelperResult<String> 
 
 /// The evidence that `snapshot`'s scan sealed and its age, while the scan can
 /// still authorize a cleanup.
-pub(super) fn current_evidence(snapshot: &ScanSnapshot) -> HelperResult<(&Sealed, Duration)> {
+pub(super) fn current_evidence(snapshot: &ScanSnapshot) -> HelperResult<(&NativeSealed, Duration)> {
     let sealed = snapshot
         .sealed()
         .ok_or(refused("the scan carries no sealed evidence; scan again"))?;

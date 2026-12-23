@@ -952,7 +952,7 @@ fn session(
     // The report is complete once the helper has said so. Give the launch tool
     // a moment to exit, but never wait on it for the result.
     let exit_deadline = Instant::now() + COMPLETION_TIMEOUT;
-    while child.try_wait()?.is_none() && Instant::now() < exit_deadline {
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < exit_deadline {
         std::thread::sleep(POLL_INTERVAL);
     }
     Ok(assemble(&request.entries, statuses, finished))

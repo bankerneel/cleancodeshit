@@ -345,7 +345,7 @@ fn a_dismissed_or_failed_prompt_has_its_own_answer() {
     ));
     assert!(matches!(
         session_with("The administrator user name or password was incorrect. (-60005)"),
-        HelperError::Refused("macOS did not grant administrator rights")
+        HelperError::ConsentDenied
     ));
     assert!(matches!(
         session_with("The command exited with a non-zero status. (73)"),
@@ -432,7 +432,7 @@ fn wrong_password(hosted: &Hosted) {
     assert!(
         matches!(
             error,
-            HelperError::ConsentCancelled | HelperError::Refused(_)
+            HelperError::ConsentCancelled | HelperError::ConsentDenied
         ),
         "{error:?}"
     );

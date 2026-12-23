@@ -62,6 +62,9 @@ pub enum HelperError {
     Cancelled,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ConsentTimedOut,
+    /// The system did not grant administrator rights. Nothing was started.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ConsentDenied,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     NotElevated,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -124,6 +127,8 @@ impl fmt::Display for HelperError {
             Self::ConsentTimedOut => {
                 formatter.write_str("the elevation confirmation timed out")
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::ConsentDenied => formatter.write_str("administrator rights were not granted"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::NotElevated => {
                 formatter.write_str("the elevated helper requires root privileges")
