@@ -45,7 +45,9 @@ impl Filter {
         })
     }
 
-    /// The catalog id this filter selects entries for.
+    /// The catalog id this filter selects entries for. Tests use it to prove
+    /// every filtered id maps to its own filter.
+    #[cfg(test)]
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::ClaudeDebug => "claude_debug",

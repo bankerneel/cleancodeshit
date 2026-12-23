@@ -19,6 +19,14 @@ use filter::{Filter, SelectError};
 
 mod filter;
 
+/// What a probe measured and bound across all of an item's roots.
+struct Gathered {
+    report: Report,
+    /// At least one root (or selected entry) was found.
+    found: bool,
+    bindings: Vec<Option<RootBinding>>,
+}
+
 pub(crate) struct Backend {
     home: UnixHome,
     platform: Platform,
@@ -223,9 +231,11 @@ impl Backend {
         }
         self.finish(
             &candidate.info.id,
-            report,
-            found,
-            bindings,
+            Gathered {
+                report,
+                found,
+                bindings,
+            },
             direct,
             cancel,
             crate::live::unix::MAX_ROOTS_PER_ITEM,
@@ -235,13 +245,16 @@ impl Backend {
     fn finish(
         &self,
         id: &str,
-        report: Report,
-        found: bool,
-        bindings: Vec<Option<RootBinding>>,
+        gathered: Gathered,
         direct: bool,
         cancel: &CancellationToken,
         max_roots: usize,
     ) -> Probe {
+        let Gathered {
+            report,
+            found,
+            bindings,
+        } = gathered;
         let status = if report.problem.is_some() {
             ItemStatus::Incomplete
         } else if found {
@@ -348,9 +361,11 @@ impl Backend {
         }
         self.finish(
             id,
-            report,
-            found,
-            bindings,
+            Gathered {
+                report,
+                found,
+                bindings,
+            },
             direct,
             cancel,
             crate::live::unix::MAX_FILTERED_ROOTS,
