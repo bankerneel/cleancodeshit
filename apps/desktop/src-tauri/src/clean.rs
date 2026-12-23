@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use ccs_core::Risk;
 use ccs_core::run::{
-    CancellationToken, CleanOutcome, CleanRequest as CoreRequest, Confirmation, Event, EventSink,
-    RunError, ScanSnapshot, Selection, clean as core_clean,
+    CancellationToken, CleanOutcome, CleanRequest as CoreRequest, CleanResult, Confirmation, Event,
+    EventSink, RunError, ScanSnapshot, Selection, clean as core_clean,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use tauri::{State, ipc::Channel};
 
 use crate::PreviewMode;
+use crate::elevated::LeftBehind;
 
 /// The core refuses a scan older than 30 minutes. This build refuses a little
 /// earlier, because it starts counting after the scan returns, so a scan the
@@ -58,6 +59,20 @@ pub(crate) trait Scanned: Send + Sync + 'static {
         events: &mut EventSink<'_>,
         cancel: &CancellationToken,
     ) -> Result<(), RunError>;
+
+    /// The same clean, with the core's sealed result where there is one. The
+    /// administrator retry on Windows takes its list from it.
+    fn clean_sealed(
+        &self,
+        run_id: &str,
+        item_ids: Vec<String>,
+        confirmation: Confirmation,
+        events: &mut EventSink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<CleanResult>, RunError> {
+        self.clean(run_id, item_ids, confirmation, events, cancel)
+            .map(|()| None)
+    }
 }
 
 impl Scanned for ScanSnapshot {
@@ -93,6 +108,18 @@ impl Scanned for ScanSnapshot {
         events: &mut EventSink<'_>,
         cancel: &CancellationToken,
     ) -> Result<(), RunError> {
+        self.clean_sealed(run_id, item_ids, confirmation, events, cancel)
+            .map(drop)
+    }
+
+    fn clean_sealed(
+        &self,
+        run_id: &str,
+        item_ids: Vec<String>,
+        confirmation: Confirmation,
+        events: &mut EventSink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<CleanResult>, RunError> {
         core_clean(
             CoreRequest {
                 run_id: run_id.to_owned(),
@@ -104,7 +131,7 @@ impl Scanned for ScanSnapshot {
             events,
             cancel,
         )
-        .map(|_| ())
+        .map(Some)
     }
 }
 
@@ -721,12 +748,23 @@ fn prepare<S: Scanned>(
 
 /// Run the core's clean on the calling thread and stream its events. Cancel
 /// flips the lease's token. A window that stops listening cancels the run.
+#[cfg(test)]
 fn execute<S: Scanned>(
     snapshot: &S,
     lease: &CleanLease,
     request: CleanRequest,
-    mut send: impl FnMut(CleanBatch) -> Result<(), CleanError>,
+    send: impl FnMut(CleanBatch) -> Result<(), CleanError>,
 ) -> Result<CleanReport, CleanError> {
+    execute_sealed(snapshot, lease, request, send).map(|(report, _)| report)
+}
+
+/// The same, with the core's sealed result of a clean that ran to its end.
+fn execute_sealed<S: Scanned>(
+    snapshot: &S,
+    lease: &CleanLease,
+    request: CleanRequest,
+    mut send: impl FnMut(CleanBatch) -> Result<(), CleanError>,
+) -> Result<(CleanReport, Option<CleanResult>), CleanError> {
     let CleanRequest {
         run_id,
         item_ids,
@@ -751,7 +789,7 @@ fn execute<S: Scanned>(
     // One message up front proves the channel works and lets the window retry
     // a cancel that arrived before this run registered.
     deliver(Vec::new());
-    let result = snapshot.clean(
+    let result = snapshot.clean_sealed(
         &run_id,
         item_ids.clone(),
         confirmation,
@@ -764,14 +802,14 @@ fn execute<S: Scanned>(
     if closed {
         return Err(CleanError::ReceiverClosed);
     }
-    let status = match result {
-        Ok(()) => ReportStatus::Complete,
+    let (status, sealed) = match result {
+        Ok(sealed) => (ReportStatus::Complete, sealed),
         Err(error) => match CleanError::from_core(error) {
-            None => ReportStatus::Cancelled,
+            None => (ReportStatus::Cancelled, None),
             Some(error) => return Err(error),
         },
     };
-    Ok(collector.report(&item_ids, status))
+    Ok((collector.report(&item_ids, status), sealed))
 }
 
 #[tauri::command]
@@ -793,6 +831,7 @@ pub(crate) async fn clean(
     mode: State<'_, PreviewMode>,
     scans: State<'_, SealedScans>,
     runs: State<'_, CleanRuns>,
+    left: State<'_, LeftBehind>,
     request: CleanRequest,
     events: Channel<CleanBatch>,
 ) -> Result<CleanReport, CleanError> {
@@ -803,10 +842,17 @@ pub(crate) async fn clean(
         &request,
         Instant::now(),
     )?;
+    let left = left.inner().clone();
+    left.clear();
     tauri::async_runtime::spawn_blocking(move || {
-        execute(&*snapshot, &lease, request, |batch| {
+        let scan_id = request.scan_id.clone();
+        let (report, sealed) = execute_sealed(&*snapshot, &lease, request, |batch| {
             events.send(batch).map_err(|_| CleanError::ReceiverClosed)
-        })
+        })?;
+        if let Some(sealed) = sealed {
+            left.keep(scan_id, sealed);
+        }
+        Ok(report)
     })
     .await
     .map_err(|_| CleanError::WorkerFailed)?

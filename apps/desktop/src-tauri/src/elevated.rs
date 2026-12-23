@@ -1,15 +1,16 @@
-//! "Remove with administrator rights" on the Done screen, on macOS only.
+//! "Remove with administrator rights" on the Done screen, on macOS and Windows.
 //!
 //! The window names item IDs and hands back the digest of the list that the
-//! person confirmed, never a path. The core derives the list from the sealed
-//! scan, refuses any other list, and runs its reviewed helper behind the macOS
-//! administrator prompt. This module only passes the request on and turns what
+//! person confirmed, never a path. The core derives the list from sealed
+//! evidence, which is the scan on macOS and what the clean was denied on
+//! Windows. It refuses any other list, and runs its reviewed helper behind the
+//! administrator prompt of the system. This module only passes the request on and turns what
 //! happened into plain words.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use ccs_core::run::{CancellationToken, ScanSnapshot};
+use ccs_core::run::{CancellationToken, CleanResult, ScanSnapshot};
 use serde::{Deserialize, Serialize, Serializer};
 use tauri::State;
 
@@ -19,6 +20,10 @@ use crate::clean::{
     remaining,
 };
 
+#[cfg(not(windows))]
+const SYSTEM: &str = "macOS";
+#[cfg(windows)]
+const SYSTEM: &str = "Windows";
 const DIGEST_LENGTH: usize = 64;
 /// Lines about entries that stayed. The counts always cover all of them.
 const MAX_LEFT: usize = 50;
@@ -35,7 +40,7 @@ pub(crate) struct ListedEntry {
 
 /// The exact list that the core would remove.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only macOS makes one.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(crate) struct Listing {
     item_ids: Vec<String>,
     entries: Vec<ListedEntry>,
@@ -44,7 +49,7 @@ pub(crate) struct Listing {
 
 /// What became of one entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only macOS makes one.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(crate) enum EntryResult {
     Removed { freed: u64 },
     Left(&'static str),
@@ -54,15 +59,17 @@ pub(crate) enum EntryResult {
 
 /// Why a run ended without a report. Only `Unknown` may have removed anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Only macOS makes most.
+#[allow(dead_code)] // Each system makes its own part of these.
 pub(crate) enum Stopped {
     /// This system or this copy of the app cannot offer it.
     Unavailable,
-    /// The person closed the macOS prompt.
+    /// The person closed the prompt, or on Windows the helper's own list.
     Declined,
     /// macOS did not accept the administrator's name or password.
     Denied,
-    /// Nobody answered the macOS prompt.
+    /// Another administrator account than the person's own approved. Windows only.
+    OtherAccount,
+    /// Nobody answered.
     TimedOut,
     /// Stop was pressed before the helper started.
     Cancelled,
@@ -88,24 +95,87 @@ pub(crate) trait Elevates {
     ) -> Result<Vec<(ListedEntry, EntryResult)>, Stopped>;
 }
 
-/// The bundled helper, pinned when the app starts so that a copy that replaces
-/// it later is refused. `None` keeps the button away.
+/// The bundled helper, looked at when the app starts. macOS pins its content, so
+/// that a copy that replaces it later is refused. Windows needs an installation
+/// that only administrators can change, and checks it again at every run.
 #[derive(Clone, Default)]
-pub(crate) struct AppHelper(Option<Arc<native::Helper>>);
+pub(crate) struct AppHelper {
+    /// `None` keeps the button away.
+    helper: Option<Arc<native::Helper>>,
+    /// What the person can do to get the button, or nothing.
+    hint: &'static str,
+}
 
 impl AppHelper {
     pub(crate) fn at_start(mode: PreviewMode) -> Self {
         if mode != PreviewMode::Live {
             return Self::default();
         }
-        Self(native::Helper::bundled().map(Arc::new))
+        let helper = native::Helper::bundled().map(Arc::new);
+        let hint = if helper.is_none() { native::hint() } else { "" };
+        Self { helper, hint }
     }
 }
 
-/// A sealed scan together with the helper that may act on it.
+/// What the last clean left behind, sealed by the core, for the scan that it
+/// cleaned. Only the Windows route reads it.
+#[derive(Clone, Default)]
+pub(crate) struct LeftBehind(Arc<Mutex<Option<SealedClean>>>);
+
+struct SealedClean {
+    scan_id: String,
+    result: Arc<CleanResult>,
+}
+
+impl LeftBehind {
+    pub(crate) fn clear(&self) {
+        if let Ok(mut held) = self.0.lock() {
+            *held = None;
+        }
+    }
+
+    pub(crate) fn keep(&self, scan_id: String, result: CleanResult) {
+        if let Ok(mut held) = self.0.lock() {
+            *held = Some(SealedClean {
+                scan_id,
+                result: Arc::new(result),
+            });
+        }
+    }
+
+    fn get(&self, scan_id: &str) -> Option<Arc<CleanResult>> {
+        let held = self.0.lock().ok()?;
+        let held = held.as_ref()?;
+        (held.scan_id == scan_id).then(|| Arc::clone(&held.result))
+    }
+}
+
+/// The sealed evidence together with the helper that may act on it.
 struct Native {
     snapshot: Arc<ScanSnapshot>,
+    left: Option<Arc<CleanResult>>,
     helper: Arc<native::Helper>,
+}
+
+/// Whether the installed copy is one that Windows may elevate. The installer
+/// asks at its end, through `--check-admin-retry`.
+#[derive(Serialize)]
+pub(crate) struct AdminRetryStatus {
+    pub retry_enabled: bool,
+    pub reason: Option<String>,
+}
+
+pub(crate) fn admin_retry_trust() -> AdminRetryStatus {
+    #[cfg(windows)]
+    let reason = ccs_core::elevated_delete::windows_helper_trust()
+        .err()
+        .map(|error| error.to_string());
+    #[cfg(not(windows))]
+    let reason = Some("Only the Windows installer asks this.".to_owned());
+    AdminRetryStatus {
+        retry_enabled: reason.is_none(),
+        reason,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -119,6 +189,10 @@ mod native {
     use super::{Elevates, EntryResult, ListedEntry, Listing, Native, Stopped};
 
     pub(super) struct Helper(HelperImage);
+
+    pub(super) fn hint() -> &'static str {
+        ""
+    }
 
     impl Helper {
         pub(super) fn bundled() -> Option<Self> {
@@ -177,6 +251,7 @@ mod native {
 
     impl Elevates for Native {
         fn list(&self, item_ids: &[&str]) -> Result<Listing, Stopped> {
+            let _ = &self.left; // The scan holds the evidence on macOS.
             let preview = preview_desktop(&self.snapshot, item_ids)?;
             Ok(Listing {
                 item_ids: preview.item_ids,
@@ -230,7 +305,153 @@ mod native {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod native {
+    use ccs_core::elevated_delete::{
+        EntryStatus, HelperError, PreviewEntry, Refusal, display_path, launch_desktop,
+        preview_desktop, windows_account_can_approve, windows_helper_trust,
+    };
+    use ccs_core::run::{CancellationToken, CleanResult, Confirmation};
+
+    use super::{Elevates, EntryResult, ListedEntry, Listing, Native, Stopped};
+
+    /// Proof that this copy is installed where only administrators can change
+    /// it, and that this account can approve its helper. The core checks the
+    /// installation again before every prompt.
+    pub(super) struct Helper(());
+
+    impl Helper {
+        pub(super) fn bundled() -> Option<Self> {
+            (windows_account_can_approve() && windows_helper_trust().is_ok()).then_some(Self(()))
+        }
+    }
+
+    /// Only an administrator's own copy gains anything from another install.
+    pub(super) fn hint() -> &'static str {
+        if windows_account_can_approve() {
+            "Install Clean Code Shit for all users to remove these files from here."
+        } else {
+            ""
+        }
+    }
+
+    impl From<HelperError> for Stopped {
+        fn from(error: HelperError) -> Self {
+            if error.needs_new_scan() {
+                return Self::Changed;
+            }
+            match error {
+                HelperError::ConsentCancelled => Self::Declined,
+                HelperError::ConsentTimedOut => Self::TimedOut,
+                HelperError::Cancelled => Self::Cancelled,
+                HelperError::Busy => Self::Busy,
+                HelperError::OutcomeUnknown => Self::Unknown,
+                HelperError::Refused(reason) if reason == Refusal::CrossAccount.describe() => {
+                    Self::OtherAccount
+                }
+                _ => Self::Failed,
+            }
+        }
+    }
+
+    /// Why an entry stayed, for the person who looks at the card.
+    fn words(reason: Refusal) -> &'static str {
+        match reason {
+            Refusal::Changed => "It changed since the scan.",
+            Refusal::NotElevatedWork => "Your account can remove it without help.",
+            Refusal::Protected => "It is read-only, a system file or in use.",
+            Refusal::MountBoundary => "It is on another disk.",
+            Refusal::Unsafe => "It is a link or a special file.",
+            Refusal::DeletePending => "Another program is already deleting it.",
+            Refusal::Busy
+            | Refusal::Consent
+            | Refusal::Replayed
+            | Refusal::Cancelled
+            | Refusal::TimedOut
+            | Refusal::CrossAccount
+            | Refusal::Request => "It did not pass the last check.",
+        }
+    }
+
+    fn listed(entry: PreviewEntry) -> ListedEntry {
+        ListedEntry {
+            item_id: entry.item_id,
+            path: entry.path,
+            directory: entry.directory,
+            bytes: if entry.directory {
+                0
+            } else {
+                entry.allocated_bytes.unwrap_or(entry.logical_bytes)
+            },
+        }
+    }
+
+    impl Native {
+        /// What the last clean of this scan was denied. The window's own scan
+        /// was checked before.
+        fn denied(&self) -> Result<&CleanResult, Stopped> {
+            let _ = (&self.snapshot, &self.helper);
+            self.left.as_deref().ok_or(Stopped::Changed)
+        }
+    }
+
+    impl Elevates for Native {
+        fn list(&self, item_ids: &[&str]) -> Result<Listing, Stopped> {
+            let preview = preview_desktop(self.denied()?, item_ids)?;
+            Ok(Listing {
+                item_ids: preview.item_ids,
+                entries: preview.entries.into_iter().map(listed).collect(),
+                digest: preview.digest,
+            })
+        }
+
+        fn remove(
+            &self,
+            item_ids: &[&str],
+            list_id: &str,
+            cancel: &CancellationToken,
+        ) -> Result<Vec<(ListedEntry, EntryResult)>, Stopped> {
+            let report = launch_desktop(
+                self.denied()?,
+                &Confirmation::Confirmed,
+                item_ids,
+                list_id,
+                cancel,
+            )?;
+            Ok(report
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    let result = match entry.status {
+                        EntryStatus::Removed {
+                            estimated_reclaimed_bytes,
+                            ..
+                        } => EntryResult::Removed {
+                            freed: estimated_reclaimed_bytes.unwrap_or(0),
+                        },
+                        EntryStatus::Refused { reason } => EntryResult::Left(words(reason)),
+                        EntryStatus::Failed { .. } => {
+                            EntryResult::Left("Windows refused to remove it.")
+                        }
+                        EntryStatus::NotAttempted => EntryResult::NotReached,
+                        // A program still holds a deleted entry open, so nobody
+                        // can say yet that it is gone.
+                        EntryStatus::Pending | EntryStatus::Unknown => EntryResult::Unknown,
+                    };
+                    let listed = ListedEntry {
+                        item_id: entry.item_id,
+                        path: display_path(&entry.components),
+                        directory: false,
+                        bytes: 0,
+                    };
+                    (listed, result)
+                })
+                .collect())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod native {
     use ccs_core::run::CancellationToken;
 
@@ -238,6 +459,10 @@ mod native {
 
     /// Other systems have no helper to offer, so no value of this type exists.
     pub(super) enum Helper {}
+
+    pub(super) fn hint() -> &'static str {
+        ""
+    }
 
     impl Helper {
         pub(super) fn bundled() -> Option<Self> {
@@ -247,7 +472,7 @@ mod native {
 
     impl Elevates for Native {
         fn list(&self, _: &[&str]) -> Result<Listing, Stopped> {
-            let _ = &self.snapshot;
+            let _ = (&self.snapshot, &self.left);
             match *self.helper {}
         }
 
@@ -278,6 +503,8 @@ pub(crate) struct ElevatedPlan {
     items: Vec<ListedItem>,
     entries: Vec<ListedEntry>,
     bytes: u64,
+    /// Without an offer, what the person can do to get one.
+    hint: &'static str,
 }
 
 /// The person's confirmation of one exact list. An unknown field, such as a
@@ -335,6 +562,7 @@ impl ElevatedError {
                 Stopped::Unavailable => "unavailable",
                 Stopped::Declined => "declined",
                 Stopped::Denied => "denied",
+                Stopped::OtherAccount => "other_account",
                 Stopped::TimedOut => "timed_out",
                 Stopped::Cancelled => "cancelled",
                 Stopped::Busy => "busy",
@@ -349,18 +577,22 @@ impl ElevatedError {
     /// Every message but the one for an unknown result says that nothing was
     /// removed, because every other refusal comes before the first removal.
     fn message(&self) -> String {
-        match self {
+        let text = match self {
             Self::Gate(error) => return error.message(),
             Self::NotConfirmed => "Confirm the list first. Nothing was removed.",
             Self::Stopped(stopped) => match stopped {
                 Stopped::Unavailable => {
                     "This copy of the app cannot ask for administrator rights. Nothing was removed."
                 }
+                Stopped::Declined if cfg!(windows) => "You cancelled. Nothing was removed.",
                 Stopped::Declined => "You closed the macOS prompt. Nothing was removed.",
                 Stopped::Denied => {
-                    "macOS did not accept the administrator name or password. Nothing was removed."
+                    "{system} did not accept the administrator name or password. Nothing was removed."
                 }
-                Stopped::TimedOut => "The macOS prompt was not answered. Nothing was removed.",
+                Stopped::OtherAccount => {
+                    "Another administrator account approved. Only your own account can approve this. Nothing was removed."
+                }
+                Stopped::TimedOut => "The {system} prompt was not answered. Nothing was removed.",
                 Stopped::Cancelled => "Stopped. Nothing was removed.",
                 Stopped::Busy => {
                     "Another cleanup is running for your account. Wait for it to finish, then try again. Nothing was removed."
@@ -371,15 +603,13 @@ impl ElevatedError {
                 Stopped::AppReplaced => {
                     "The app on disk changed while it was open. Quit the app, open it again and scan. Nothing was removed."
                 }
-                Stopped::Failed => {
-                    "The administrator step could not start. Nothing was removed."
-                }
+                Stopped::Failed => "The administrator step could not start. Nothing was removed.",
                 Stopped::Unknown => {
                     "The administrator step stopped answering. Some of these files may be gone. Scan again to see what is left."
                 }
             },
-        }
-        .to_owned()
+        };
+        text.replace("{system}", SYSTEM)
     }
 
     /// Whether only a new scan helps.
@@ -439,6 +669,7 @@ fn plan(route: &dyn Elevates, summaries: &[ItemSummary], item_ids: &[String]) ->
         items,
         bytes: sum(listing.entries.iter().map(|entry| entry.bytes)),
         entries: listing.entries,
+        hint: "",
     }
 }
 
@@ -518,33 +749,44 @@ pub(crate) async fn elevated_plan(
     mode: State<'_, PreviewMode>,
     scans: State<'_, SealedScans>,
     helper: State<'_, AppHelper>,
+    left: State<'_, LeftBehind>,
     scan_id: String,
     item_ids: Vec<String>,
 ) -> Result<ElevatedPlan, ElevatedError> {
-    let Some(helper) = helper.0.clone() else {
-        return Ok(ElevatedPlan::default());
+    let Some(helper) = helper.helper.clone() else {
+        return Ok(ElevatedPlan {
+            hint: helper.hint,
+            ..ElevatedPlan::default()
+        });
     };
     check_ids(&item_ids)?;
     let snapshot = current_scan(*mode.inner(), scans.inner(), &scan_id, Instant::now())?;
+    let left = left.get(&scan_id);
     tauri::async_runtime::spawn_blocking(move || {
         let summaries = Scanned::items(&*snapshot);
-        plan(&Native { snapshot, helper }, &summaries, &item_ids)
+        let route = Native {
+            snapshot,
+            left,
+            helper,
+        };
+        plan(&route, &summaries, &item_ids)
     })
     .await
     .map_err(|_| CleanError::WorkerFailed.into())
 }
 
-/// Remove the confirmed list behind the macOS administrator prompt.
+/// Remove the confirmed list behind the administrator prompt of the system.
 #[tauri::command]
 pub(crate) async fn remove_elevated(
     mode: State<'_, PreviewMode>,
     scans: State<'_, SealedScans>,
     runs: State<'_, CleanRuns>,
     helper: State<'_, AppHelper>,
+    left: State<'_, LeftBehind>,
     request: ElevatedRequest,
 ) -> Result<ElevatedReport, ElevatedError> {
     let helper = helper
-        .0
+        .helper
         .clone()
         .ok_or(ElevatedError::Stopped(Stopped::Unavailable))?;
     check_request(&request)?;
@@ -555,12 +797,15 @@ pub(crate) async fn remove_elevated(
         Instant::now(),
     )?;
     let lease = runs.begin(&request.run_id)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        execute(&Native { snapshot, helper }, &lease, &request)
-    })
-    .await
-    // The worker died, so nobody knows how far it came.
-    .map_err(|_| ElevatedError::Stopped(Stopped::Unknown))?
+    let route = Native {
+        snapshot,
+        left: left.get(&request.scan_id),
+        helper,
+    };
+    tauri::async_runtime::spawn_blocking(move || execute(&route, &lease, &request))
+        .await
+        // The worker died, so nobody knows how far it came.
+        .map_err(|_| ElevatedError::Stopped(Stopped::Unknown))?
 }
 
 #[cfg(test)]

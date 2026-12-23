@@ -1,0 +1,18 @@
+[package]
+name = "ccs-elevate"
+description = "Scoped UAC elevation helper for Clean Code Shit on Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+ci-autoconfirm = ["ccs-core/ci-autoconfirm"]
+
+[dependencies]
+ccs-core = { path = "../ccs-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader"] }

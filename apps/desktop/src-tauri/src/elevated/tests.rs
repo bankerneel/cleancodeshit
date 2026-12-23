@@ -203,6 +203,7 @@ fn a_closed_prompt_and_every_other_stop_say_whether_anything_was_removed() {
         (Stopped::Unavailable, "unavailable", false),
         (Stopped::Declined, "declined", false),
         (Stopped::Denied, "denied", false),
+        (Stopped::OtherAccount, "other_account", false),
         (Stopped::TimedOut, "timed_out", false),
         (Stopped::Cancelled, "cancelled", false),
         (Stopped::Busy, "busy", false),
@@ -222,6 +223,7 @@ fn a_closed_prompt_and_every_other_stop_say_whether_anything_was_removed() {
             "{message}"
         );
         assert!(message.is_ascii());
+        assert!(!message.contains(['{', '}']), "{message}");
     }
 }
 
@@ -333,8 +335,23 @@ fn only_the_live_window_with_its_current_scan_gets_in() {
         Err(CleanError::StaleScan)
     );
     // Demo and gate modes never pin a helper, so they never show the button.
-    assert!(AppHelper::at_start(PreviewMode::Demo).0.is_none());
+    let demo = AppHelper::at_start(PreviewMode::Demo);
+    assert!(demo.helper.is_none() && demo.hint.is_empty());
+    // A test program is never an installed app that only administrators can
+    // change.
     if cfg!(not(target_os = "macos")) {
-        assert!(AppHelper::at_start(PreviewMode::Live).0.is_none());
+        assert!(AppHelper::at_start(PreviewMode::Live).helper.is_none());
+        assert!(!admin_retry_trust().retry_enabled);
     }
+}
+
+#[test]
+fn what_a_clean_left_belongs_to_its_own_scan_until_the_next_clean() {
+    let left = LeftBehind::default();
+    assert!(left.get("scan-1").is_none());
+    left.keep("scan-1".to_owned(), CleanResult::default());
+    assert!(left.get("scan-1").is_some());
+    assert!(left.get("scan-2").is_none());
+    left.clear();
+    assert!(left.get("scan-1").is_none());
 }

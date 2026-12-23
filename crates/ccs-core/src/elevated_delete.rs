@@ -18,10 +18,27 @@ pub use crate::unix_fs::elevated::{
 #[cfg(windows)]
 use crate::windows_fs::FsError;
 #[cfg(windows)]
-pub use crate::windows_fs::helper::{SelectedEntry, launch_windows};
+pub use crate::windows_fs::helper::{
+    ElevatedPreview, ElevatedReport, EntryReport, EntryStatus, PreviewEntry, Refusal,
+    TerminalOutcome, display_path, launch_desktop, preview_desktop,
+};
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) type HelperResult<T> = Result<T, HelperError>;
+
+/// Whether a character would hide, reorder or break a name in the list that a
+/// person confirms. Every list shows such a character as `?`.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn hides_in_a_list(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
 
 /// Failure to authorize, launch, or complete a scoped deletion request.
 #[derive(Debug)]
@@ -58,9 +75,9 @@ pub enum HelperError {
         operation: &'static str,
         status: i32,
     },
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Cancelled,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     ConsentTimedOut,
     /// The system did not grant administrator rights. Nothing was started.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -69,20 +86,20 @@ pub enum HelperError {
     /// after an update while the app was open. Nothing was started.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     HelperReplaced,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     NotElevated,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LauncherUnavailable(&'static str),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LauncherExited(i32),
     /// Another cleanup, standard or elevated, holds this home. Nothing was touched.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Busy,
     /// The consent record is missing, expired or does not cover the request.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Consent(&'static str),
     /// The helper handled the request and at least one entry was not removed.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     Incomplete,
 }
 
@@ -125,11 +142,15 @@ impl fmt::Display for HelperError {
             Self::Crypto { operation, status } => {
                 write!(formatter, "{operation} (NTSTATUS 0x{status:08x})")
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Cancelled => formatter.write_str("elevated deletion was cancelled"),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::ConsentTimedOut => {
                 formatter.write_str("the elevation confirmation timed out")
+            }
+            #[cfg(windows)]
+            Self::NotElevated => {
+                formatter.write_str("the elevated helper requires administrator privileges")
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::ConsentDenied => formatter.write_str("administrator rights were not granted"),
@@ -147,25 +168,34 @@ impl fmt::Display for HelperError {
             Self::LauncherExited(code) => {
                 write!(formatter, "the elevation launcher exited with code {code}")
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Busy => formatter
                 .write_str("another cleanup is already running for this home; nothing was cleaned"),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Consent(reason) => formatter.write_str(reason),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             Self::Incomplete => formatter
                 .write_str("some entries were not removed; the report lists each outcome"),
         }
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl HelperError {
     /// Whether the request was refused because the scan, the consent or an entry
     /// no longer passes its checks, so that only a new scan can help. Nothing
     /// was removed.
     pub fn needs_new_scan(&self) -> bool {
         match self {
+            // These say something about this process, not about the files.
+            #[cfg(windows)]
+            Self::Filesystem(
+                FsError::Elevated
+                | FsError::Impersonating
+                | FsError::InvalidProfile
+                | FsError::Busy
+                | FsError::Cancelled,
+            ) => false,
             Self::Consent(_) | Self::Filesystem(_) => true,
             Self::Refused(reason) => Refusal::ENTRY_CHECKS
                 .iter()
@@ -221,6 +251,23 @@ pub fn run_helper(manifest: &Path, digest: &str) -> Result<(), HelperError> {
         let _ = (manifest, digest);
         Err(HelperError::UnsupportedPlatform)
     }
+}
+
+/// Verify whether the running process sits inside a per-machine install whose
+/// helper executable, install directory, and every ancestor up to the volume
+/// root are owned by TrustedInstaller, SYSTEM, or Administrators with zero
+/// non-administrator write/delete/control permissions.
+#[cfg(windows)]
+pub fn windows_helper_trust() -> Result<(), HelperError> {
+    crate::windows_fs::helper::verify_launcher_trust()
+}
+
+/// Whether the current account is an administrator whose rights UAC holds back.
+/// Only the account that owns the files may approve their removal, so another
+/// account could never use the prompt.
+#[cfg(windows)]
+pub fn windows_account_can_approve() -> bool {
+    crate::windows_fs::helper::account_can_approve()
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
