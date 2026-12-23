@@ -9,6 +9,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::path::Path;
 
 use crate::live::unix::MAX_FILTERED_ROOTS;
 use crate::run::CancellationToken;
@@ -19,6 +20,9 @@ use crate::unix_fs::{Directory, DirectoryEntry, EntryKind, FsError};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Filter {
     ClaudeDebug,
+    ClaudeHistory,
+    CodexHistory,
+    GeminiHistory,
     HfHub,
     LmStudio,
     PreCommit,
@@ -37,6 +41,9 @@ impl Filter {
         }
         Some(match id {
             "claude_debug" => Self::ClaudeDebug,
+            "claude_history" => Self::ClaudeHistory,
+            "codex_history" => Self::CodexHistory,
+            "gemini_history" => Self::GeminiHistory,
             "hf_hub" => Self::HfHub,
             "lm_studio" => Self::LmStudio,
             "precommit" => Self::PreCommit,
@@ -51,12 +58,25 @@ impl Filter {
     pub(super) fn id(self) -> &'static str {
         match self {
             Self::ClaudeDebug => "claude_debug",
+            Self::ClaudeHistory => "claude_history",
+            Self::CodexHistory => "codex_history",
+            Self::GeminiHistory => "gemini_history",
             Self::HfHub => "hf_hub",
             Self::LmStudio => "lm_studio",
             Self::PreCommit => "precommit",
             Self::Yarn => "yarn",
         }
     }
+}
+
+/// The name of the one Codex catalog root that is itself a file.
+const CODEX_HISTORY_FILE: &str = "history.jsonl";
+
+/// Whether this catalog root of a filtered item is bound whole as a single
+/// regular file instead of being listed. Only Codex's `history.jsonl` is:
+/// `probe_target file "$CODEX_ROOT/history.jsonl"` in `probe_codex_history`.
+pub(super) fn is_file_root(filter: Filter, root: &Path) -> bool {
+    filter == Filter::CodexHistory && root.file_name() == Some(OsStr::new(CODEX_HISTORY_FILE))
 }
 
 /// One selected entry: its names below the catalog root and its type.
@@ -82,9 +102,101 @@ impl From<FsError> for SelectError {
 type Selection = Result<Vec<Selected>, SelectError>;
 
 /// The entries below `root` that `filter` selects, in a stable order.
-pub(super) fn select(filter: Filter, root: &Directory, cancel: &CancellationToken) -> Selection {
+/// `leaf` is the last name of the catalog root, which tells Codex's two
+/// listed roots apart.
+pub(super) fn select(
+    filter: Filter,
+    leaf: &OsStr,
+    root: &Directory,
+    cancel: &CancellationToken,
+) -> Selection {
     let mut found = Vec::new();
     match filter {
+        Filter::ClaudeHistory => each(root, cancel, |project| {
+            // `find "$CLAUDE_HOME/projects" -mindepth 2 -maxdepth 2 -name .git
+            // -prune -o -type f -name '*.jsonl'`: files one folder down. The
+            // project folder may have any name; `.git` is never listed.
+            if project.metadata.kind != EntryKind::Directory || utf8(&project.name).is_none() {
+                return Ok(());
+            }
+            let project_dir = open(root, &project)?;
+            each(&project_dir, cancel, |file| {
+                if file.metadata.kind == EntryKind::File
+                    && utf8(&file.name).is_some_and(names::is_jsonl_file)
+                {
+                    let path = vec![project.name.clone(), file.name];
+                    push(&mut found, path, EntryKind::File)?;
+                }
+                Ok(())
+            })
+        })?,
+        Filter::CodexHistory if leaf == "sessions" => each(root, cancel, |year| {
+            // `"$VALID_PATH"/[0-9][0-9][0-9][0-9]`, then `/[0-9][0-9]` twice:
+            // the recorder's `YYYY/MM/DD` layout, real folders only.
+            let Some(year_dir) = dated_dir(root, &year, 4)? else {
+                return Ok(());
+            };
+            each(&year_dir, cancel, |month| {
+                let Some(month_dir) = dated_dir(&year_dir, &month, 2)? else {
+                    return Ok(());
+                };
+                each(&month_dir, cancel, |day| {
+                    let Some(day_dir) = dated_dir(&month_dir, &day, 2)? else {
+                        return Ok(());
+                    };
+                    each(&day_dir, cancel, |file| {
+                        if file.metadata.kind == EntryKind::File
+                            && utf8(&file.name).is_some_and(names::is_codex_rollout)
+                        {
+                            let path = vec![
+                                year.name.clone(),
+                                month.name.clone(),
+                                day.name.clone(),
+                                file.name,
+                            ];
+                            push(&mut found, path, EntryKind::File)?;
+                        }
+                        Ok(())
+                    })
+                })
+            })
+        })?,
+        Filter::CodexHistory if leaf == "archived_sessions" => each(root, cancel, |file| {
+            // `probe_agent_files "$CODEX_ROOT/archived_sessions" 1
+            // 'rollout-*.jsonl'`: files directly inside.
+            if file.metadata.kind == EntryKind::File
+                && utf8(&file.name).is_some_and(names::is_codex_rollout)
+            {
+                push(&mut found, vec![file.name], EntryKind::File)?;
+            }
+            Ok(())
+        })?,
+        // Any other Codex root is never listed. `history.jsonl` is bound
+        // whole as a file by the caller (see `is_file_root`).
+        Filter::CodexHistory => {}
+        Filter::GeminiHistory => each(root, cancel, |project| {
+            // `for project in "$VALID_PATH"/*`: real folders whose name does
+            // not start with a dot, then files directly in `chats` named
+            // `session-*.json` or `session-*.jsonl`.
+            if project.metadata.kind != EntryKind::Directory
+                || !utf8(&project.name).is_some_and(names::is_gemini_project)
+            {
+                return Ok(());
+            }
+            let project_dir = open(root, &project)?;
+            let Some(chats) = child_dir(&project_dir, OsStr::new("chats"))? else {
+                return Ok(());
+            };
+            each(&chats, cancel, |file| {
+                if file.metadata.kind == EntryKind::File
+                    && utf8(&file.name).is_some_and(names::is_gemini_session)
+                {
+                    let path = vec![project.name.clone(), OsString::from("chats"), file.name];
+                    push(&mut found, path, EntryKind::File)?;
+                }
+                Ok(())
+            })
+        })?,
         Filter::Yarn => each(root, cancel, |entry| {
             if entry.metadata.kind == EntryKind::Directory
                 && utf8(&entry.name).is_some_and(names::is_yarn_cache_dir)
@@ -197,6 +309,41 @@ fn open(parent: &Directory, entry: &DirectoryEntry) -> Result<Directory, FsError
     }
 }
 
+/// A real folder of exactly `digits` ASCII digits, opened, or `None` for any
+/// other entry: Codex's `[0-9][0-9][0-9][0-9]` and `[0-9][0-9]` globs.
+fn dated_dir(
+    parent: &Directory,
+    entry: &DirectoryEntry,
+    digits: usize,
+) -> Result<Option<Directory>, FsError> {
+    if entry.metadata.kind != EntryKind::Directory
+        || !utf8(&entry.name).is_some_and(|name| names::is_ascii_digits(name, digits))
+    {
+        return Ok(None);
+    }
+    open(parent, entry).map(Some)
+}
+
+/// `home_path "$dir/name" && [ -d "$VALID_PATH" ]`: the named child when it
+/// is a real folder, opened, or `None` when it is missing, a link, a special
+/// file, a regular file or on another mount.
+fn child_dir(parent: &Directory, name: &OsStr) -> Result<Option<Directory>, FsError> {
+    let entry = match parent.describe(name) {
+        Ok(entry) => entry,
+        Err(error) if absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if entry.kind != EntryKind::Directory {
+        return Ok(None);
+    }
+    let dir = parent.open_dir(name)?;
+    if dir.identity() == entry.identity {
+        Ok(Some(dir))
+    } else {
+        Err(FsError::Changed)
+    }
+}
+
 /// `home_path "$repo/snapshots" && [ -d "$VALID_PATH" ]`: a real folder, not
 /// a link to one.
 fn has_snapshots(repo: &Directory) -> Result<bool, FsError> {
@@ -229,7 +376,7 @@ fn is_precommit_store(root: &Directory) -> bool {
 
 /// The entry is missing, a link, a special file or on another mount: Bash's
 /// `home_path` and `-d` checks reject all of them.
-fn absent(error: &FsError) -> bool {
+pub(super) fn absent(error: &FsError) -> bool {
     match error {
         FsError::Io(io) => matches!(
             io.kind(),

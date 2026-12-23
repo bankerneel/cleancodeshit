@@ -82,10 +82,11 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
         probe("pip", |name| name == "XDG_CACHE_HOME").status,
         ItemStatus::Unavailable
     );
-    assert_eq!(
-        probe("codex_history", |_| false).status,
-        ItemStatus::Unavailable
-    );
+    // `.codex` is a link, so no Codex transcript root can be bound.
+    let codex_history = probe("codex_history", |_| false);
+    assert_eq!(codex_history.status, ItemStatus::Incomplete);
+    assert!(codex_history.evidence.is_none());
+    assert_eq!(codex_history.totals.entries, 0);
     assert_eq!(fs::read(outside.join("sentinel")).unwrap(), [0; 31]);
 }
 
@@ -226,6 +227,8 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
             ("precommit", ".cache/pre-commit"),
             ("lm_studio", ".lmstudio/models"),
             ("claude_debug", ".claude/debug"),
+            ("claude_history", ".claude/projects"),
+            ("gemini_history", ".gemini/tmp"),
         ] {
             assert_eq!(
                 root(id, &|_| false),
@@ -233,6 +236,17 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
                 "{platform}: {id}"
             );
         }
+        // Codex has the dated sessions tree, the archive and the prompt
+        // history file, as `probe_codex_history` does.
+        assert_eq!(
+            root("codex_history", &|_| false),
+            Ok(vec![
+                PathBuf::from(".codex/sessions"),
+                PathBuf::from(".codex/archived_sessions"),
+                PathBuf::from(".codex/history.jsonl"),
+            ]),
+            "{platform}: codex_history"
+        );
         // A configured location is not verified, so nothing is bound.
         for (id, name) in [
             ("yarn", "YARN_CACHE_FOLDER"),
@@ -242,6 +256,9 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
             ("precommit", "XDG_CACHE_HOME"),
             ("claude_debug", "CLAUDE_CONFIG_DIR"),
             ("claude_debug", "CLAUDE_CODE_DEBUG_LOGS_DIR"),
+            ("claude_history", "CLAUDE_CONFIG_DIR"),
+            ("codex_history", "CODEX_HOME"),
+            ("gemini_history", "GEMINI_CLI_HOME"),
         ] {
             assert!(
                 root(id, &|configured| configured == name).is_err(),
@@ -249,7 +266,7 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
             );
         }
     }
-    for id in ["pip", "bun", "claude_history", "ollama"] {
+    for id in ["pip", "bun", "codex_logs", "ollama"] {
         assert!(Filter::for_id(id).is_none(), "{id}");
     }
     // The one filtered-items list and the filter mapping cannot drift: every

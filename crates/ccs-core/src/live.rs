@@ -110,6 +110,9 @@ pub(crate) const NPX_UNSUPPORTED_REASON: &str = "npx cleanup is not supported ye
 /// mapping in `scan::unix::Filter::for_id` and bind a catalog root whole.
 pub(crate) const UNIX_FILTERED_ITEMS: &[(&str, bool)] = &[
     ("claude_debug", true),
+    ("claude_history", true),
+    ("codex_history", true),
+    ("gemini_history", true),
     ("hf_hub", false),
     ("lm_studio", true),
     ("precommit", true),
@@ -144,8 +147,8 @@ const WHOLE_ROOT_LINUX_BASE: &[&str] = &[
 /// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
 /// the filtered items the scan binds only the selected entries below the
 /// catalog root, never the root itself.
-const WHOLE_ROOT_LINUX: [&str; 16] = {
-    let mut items = [""; 16];
+const WHOLE_ROOT_LINUX: [&str; 19] = {
+    let mut items = [""; 19];
     let mut index = 0;
     while index < WHOLE_ROOT_LINUX_BASE.len() {
         items[index] = WHOLE_ROOT_LINUX_BASE[index];
@@ -179,8 +182,8 @@ const WHOLE_ROOT_MACOS_BASE: &[&str] = &[
 /// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
 /// the filtered items the scan binds only the selected entries below the
 /// catalog root, never the root itself.
-const WHOLE_ROOT_MACOS: [&str; 18] = {
-    let mut items = [""; 18];
+const WHOLE_ROOT_MACOS: [&str; 21] = {
+    let mut items = [""; 21];
     let mut index = 0;
     while index < WHOLE_ROOT_MACOS_BASE.len() {
         items[index] = WHOLE_ROOT_MACOS_BASE[index];
@@ -425,8 +428,9 @@ pub(crate) fn skip_reason(
 
 /// Only catalog rules that explicitly authorize a regular-file root allow a
 /// file at the bound leaf. On Unix those are the filtered items whose 1.x
-/// Bash cleaner removes single files: Claude Code debug logs, LM Studio GGUF
-/// files and the pre-commit `db.db` index. Derived from
+/// Bash cleaner removes single files: Claude Code debug logs, the Claude
+/// Code, Codex and Gemini CLI session transcripts, LM Studio GGUF files and
+/// the pre-commit `db.db` index. Derived from
 /// [`UNIX_FILTERED_ITEMS`], whose bool marks exactly those items.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn allows_file_root(id: &str) -> bool {
@@ -1086,7 +1090,7 @@ mod tests {
                 skip_reason(platform, "bun", ActionId::RemoveEntries, &close),
                 Some("active application check pending")
             );
-            for id in ["pip", "claude_history", "vscode", "gradle", "ollama"] {
+            for id in ["pip", "vscode", "gradle", "ollama"] {
                 assert!(
                     skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
                     "{platform}: {id} needs an entry filter before whole-root deletion"
@@ -1201,14 +1205,27 @@ mod tests {
             Confirmation::Typed("yes".to_owned()),
         );
         assert!(outcome.result.is_ok());
-        assert_eq!(outcome.calls, ["bun"]);
-        assert_eq!(
-            cleaned_events(&outcome),
-            [
-                ("bun", CleanOutcome::Cleaned),
-                ("claude_history", CleanOutcome::Skipped)
-            ]
-        );
+        // Linux and macOS clean the transcripts the scan's entry filter
+        // bound once `yes` is typed. Windows keeps them blocked.
+        if crate::scan::current_platform().unwrap() == Platform::Windows {
+            assert_eq!(outcome.calls, ["bun"]);
+            assert_eq!(
+                cleaned_events(&outcome),
+                [
+                    ("bun", CleanOutcome::Cleaned),
+                    ("claude_history", CleanOutcome::Skipped)
+                ]
+            );
+        } else {
+            assert_eq!(outcome.calls, ["bun", "claude_history"]);
+            assert_eq!(
+                cleaned_events(&outcome),
+                [
+                    ("bun", CleanOutcome::Cleaned),
+                    ("claude_history", CleanOutcome::Cleaned)
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1296,7 +1313,11 @@ mod tests {
                 .contains("nothing was found")
         );
         assert!(blockers["stale"].is_some());
-        assert!(blockers["claude_history"].is_some());
+        assert_eq!(
+            blockers["claude_history"].is_some(),
+            crate::scan::current_platform().unwrap() == Platform::Windows,
+            "transcripts are cleanable on Linux and macOS only"
+        );
         // Every blocker agrees with what a confirmed live run does.
         let all: Vec<String> = blockers.keys().cloned().collect();
         let outcome = run_simple(Selection::Ids(all), Confirmation::Typed("yes".to_owned()));

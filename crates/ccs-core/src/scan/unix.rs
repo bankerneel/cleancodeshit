@@ -6,7 +6,8 @@ use std::sync::Mutex;
 
 use super::{Candidate, Probe};
 use crate::live::unix::{
-    ChainBinding, Evidence, ItemEvidence, RootBinding, UnixToolBinding, join_display,
+    ChainBinding, Evidence, ItemEvidence, MAX_FILTERED_ROOTS, RootBinding, UnixToolBinding,
+    join_display,
 };
 use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
@@ -302,6 +303,26 @@ impl Backend {
             if cancel.is_cancelled() {
                 break;
             }
+            if filter::is_file_root(filter, &path) {
+                // `probe_target file`: a regular file reached without links
+                // is bound whole. Anything else there is passed over, as
+                // Bash's `home_path` and `-f` checks pass it over.
+                match resolve(self.home.root(), &path, true) {
+                    Ok((Target::File(_), _)) if bindings.len() >= MAX_FILTERED_ROOTS => {
+                        note_too_many(&mut report);
+                    }
+                    Ok((Target::File(totals), binding)) => {
+                        found = true;
+                        bindings.push(binding);
+                        report.add(totals);
+                    }
+                    Ok((Target::Directory(_), _)) => {}
+                    Err(error) if filter::absent(&error) => {}
+                    Err(error) => report.note(error),
+                }
+                progress(report.totals);
+                continue;
+            }
             let root = match resolve(self.home.root(), &path, false) {
                 Ok((Target::Directory(root), _)) => root,
                 Ok((Target::File(_), _)) => {
@@ -314,13 +335,17 @@ impl Backend {
                     continue;
                 }
             };
-            let selected = match filter::select(filter, &root, cancel) {
+            let leaf = path.file_name().unwrap_or_default();
+            let selected = match filter::select(filter, leaf, &root, cancel) {
+                Ok(selected) if bindings.len() + selected.len() > MAX_FILTERED_ROOTS => {
+                    // An item with several roots may bind no more in total
+                    // than one root may.
+                    note_too_many(&mut report);
+                    continue;
+                }
                 Ok(selected) => selected,
                 Err(SelectError::TooMany) => {
-                    report.note(format_args!(
-                        "more than {} entries match; none are bound",
-                        crate::live::unix::MAX_FILTERED_ROOTS
-                    ));
+                    note_too_many(&mut report);
                     continue;
                 }
                 Err(SelectError::Fs(error)) => {
@@ -368,7 +393,7 @@ impl Backend {
             },
             direct,
             cancel,
-            crate::live::unix::MAX_FILTERED_ROOTS,
+            MAX_FILTERED_ROOTS,
         )
     }
 
@@ -458,6 +483,13 @@ fn resolve_chain(
     ))
 }
 
+/// More entries matched than one item may bind, so none are bound.
+fn note_too_many(report: &mut Report) {
+    report.note(format_args!(
+        "more than {MAX_FILTERED_ROOTS} entries match; none are bound"
+    ));
+}
+
 fn skipped_note(count: u64) -> Option<String> {
     match count {
         0 => None,
@@ -474,9 +506,6 @@ fn paths(
     configured: impl Fn(&str) -> bool,
 ) -> Result<Vec<PathBuf>, &'static str> {
     let id = candidate.info.id.as_str();
-    if matches!(id, "claude_history" | "codex_history" | "gemini_history") {
-        return Err("transcript filename filters pending");
-    }
     if id == "npx" {
         return Err(crate::live::NPX_UNSUPPORTED_REASON);
     }

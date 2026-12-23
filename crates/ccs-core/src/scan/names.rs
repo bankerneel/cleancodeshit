@@ -69,6 +69,39 @@ pub(crate) fn is_precommit_readme(head: &[u8]) -> bool {
     head.strip_suffix(b"\n") == Some(PRECOMMIT_MARKER.as_bytes())
 }
 
+/// `find ... -name '*.jsonl'` in `probe_claude_history`. As with `*.gguf`,
+/// `find` matches a leading dot too, so `.jsonl` alone is accepted.
+pub(crate) fn is_jsonl_file(name: &str) -> bool {
+    name.ends_with(".jsonl")
+}
+
+/// Exactly `count` ASCII digits: Codex's `[0-9][0-9][0-9][0-9]` year and
+/// `[0-9][0-9]` month and day globs in `probe_codex_history`.
+pub(crate) fn is_ascii_digits(name: &str, count: usize) -> bool {
+    name.len() == count && name.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// `find ... -name 'rollout-*.jsonl'` in `probe_codex_history`: the prefix,
+/// anything (or nothing), then the suffix, without the two overlapping.
+pub(crate) fn is_codex_rollout(name: &str) -> bool {
+    name.strip_prefix("rollout-")
+        .is_some_and(|rest| rest.ends_with(".jsonl"))
+}
+
+/// `"$VALID_PATH"/*` in `probe_gemini_history`. Bash runs without
+/// `dotglob`, so `*` never matches a name that starts with a dot.
+pub(crate) fn is_gemini_project(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.')
+}
+
+/// `find ... -name 'session-*.json'` and `-name 'session-*.jsonl'` in
+/// `probe_gemini_history`: the prefix, anything (or nothing), then either
+/// suffix, without the two overlapping.
+pub(crate) fn is_gemini_session(name: &str) -> bool {
+    name.strip_prefix("session-")
+        .is_some_and(|rest| rest.ends_with(".json") || rest.ends_with(".jsonl"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +173,99 @@ mod tests {
             ".txt",
         ] {
             assert!(!is_claude_debug_log(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn claude_history_matches_jsonl_names() {
+        for name in [
+            "0123abcd-4567-89ef-abcd-0123456789ab.jsonl",
+            "a.jsonl",
+            ".jsonl",
+            ".hidden.jsonl",
+        ] {
+            assert!(is_jsonl_file(name), "{name}");
+        }
+        for name in [
+            "a.json",
+            "a.JSONL",
+            "a.jsonl.bak",
+            "jsonl",
+            "a.jsonl ",
+            "memory.md",
+            "",
+        ] {
+            assert!(!is_jsonl_file(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn codex_history_matches_the_dated_layout_and_rollout_names() {
+        assert!(is_ascii_digits("2026", 4));
+        assert!(is_ascii_digits("0000", 4));
+        assert!(is_ascii_digits("07", 2));
+        for (name, count) in [
+            ("202", 4),
+            ("20260", 4),
+            ("2O26", 4),
+            ("7", 2),
+            ("007", 2),
+            ("0x", 2),
+            ("\u{0663}\u{0663}", 2),
+            ("\u{ff10}7", 2),
+            ("", 2),
+        ] {
+            assert!(!is_ascii_digits(name, count), "{name}");
+        }
+        for name in [
+            "rollout-2026-01-02T03-04-05-0123abcd-4567-89ef-abcd-0123456789ab.jsonl",
+            "rollout-x.jsonl",
+            "rollout-.jsonl",
+        ] {
+            assert!(is_codex_rollout(name), "{name}");
+        }
+        for name in [
+            "rollout.jsonl",
+            "rollout-jsonl",
+            "rollout-x.json",
+            "rollout-x.jsonl.tmp",
+            "Rollout-x.jsonl",
+            ".rollout-x.jsonl",
+            "history.jsonl",
+            "x-rollout-y.jsonl",
+        ] {
+            assert!(!is_codex_rollout(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn gemini_history_matches_visible_projects_and_session_names() {
+        for name in ["0123abcdef", "project", "a.b"] {
+            assert!(is_gemini_project(name), "{name}");
+        }
+        for name in ["", ".hidden", ".", ".."] {
+            assert!(!is_gemini_project(name), "{name}");
+        }
+        for name in [
+            "session-2026-01-02T03-04-abcd.json",
+            "session-x.jsonl",
+            "session-.json",
+            "session-.jsonl",
+        ] {
+            assert!(is_gemini_session(name), "{name}");
+        }
+        for name in [
+            "session.json",
+            "session-json",
+            "session-x.JSON",
+            "session-x.json.bak",
+            "session-x.jsonl.tmp",
+            "Session-x.json",
+            ".session-x.json",
+            "logs.json",
+            "checkpoint-x.json",
+        ] {
+            assert!(!is_gemini_session(name), "{name}");
         }
     }
 
