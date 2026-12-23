@@ -570,7 +570,8 @@ pub(crate) fn recheck(
 }
 
 /// The folders to choose from below `folder`. Hidden and generated folders,
-/// links and other volumes are left out, and names that are not plain text are only counted. A repository lists
+/// links and other volumes are left out, and names that are not plain text are
+/// only counted. A repository lists
 /// none, because it can only be chosen as a whole.
 pub(crate) fn list_folders(home: &UnixHome, folder: &Path) -> Result<ProjectFolderList, RunError> {
     let names = names_of(folder)?;

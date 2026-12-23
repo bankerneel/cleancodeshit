@@ -1051,10 +1051,12 @@ impl Directory {
         for entry in sys::entries(&git, false)? {
             let entry = entry?;
             let name = entry.file_name();
-            let is_index = name.to_bytes() == b"index";
+            // On a volume that ignores case Git opens these under any spelling.
+            let plain = name.to_bytes().to_ascii_lowercase();
+            let is_index = plain == b"index";
             if !is_index
-                && !matches!(name.to_bytes(), b"config" | b"config.worktree")
-                && !name.to_bytes().starts_with(b"sharedindex.")
+                && !matches!(plain.as_slice(), b"config" | b"config.worktree")
+                && !plain.starts_with(b"sharedindex.")
             {
                 continue;
             }
