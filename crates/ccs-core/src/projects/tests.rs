@@ -787,6 +787,26 @@ fn a_repository_that_others_may_change_is_not_asked() {
     assert_eq!(left_out(&snapshot), [(LeftOutReason::Repository, 3)]);
 }
 
+/// Git and the Bash cleaner see no index here, so an ignored `dist` proves
+/// nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_index_in_other_letter_case_is_no_index() {
+    let fixture = Fixture::new();
+    fixture.npm("code/app");
+    fixture.file("code/app/dist/app.js", OLD);
+    let rules = fixture.file("code/app/.gitignore", OLD);
+    fs::write(&rules, "dist/\n").unwrap();
+    age(&rules, OLD);
+    fixture.git("code/app", &["init", "-q"]);
+    fixture.git("code/app", &["add", "package.json", ".gitignore"]);
+    let index = fixture.at("code/app/.git/index");
+    fs::rename(&index, fixture.at("code/app/.git/INDEX")).unwrap();
+    let snapshot = fixture.search();
+    assert_eq!(offered(&snapshot), ["app/node_modules"]);
+    assert_eq!(left_out(&snapshot), [(LeftOutReason::Unclear, 1)]);
+}
+
 #[test]
 fn one_active_part_keeps_a_whole_repository() {
     let fixture = Fixture::new();

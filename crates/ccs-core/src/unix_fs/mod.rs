@@ -1047,15 +1047,12 @@ impl Directory {
         if present(&git, c"commondir")?.is_some() || sys::has_allow_acl(&git)? {
             return Ok(GitMarker::Unsupported);
         }
-        let mut index = false;
         for entry in sys::entries(&git, false)? {
             let entry = entry?;
             let name = entry.file_name();
             // On a volume that ignores case Git opens these under any spelling.
             let plain = name.to_bytes().to_ascii_lowercase();
-            let is_index = plain == b"index";
-            if !is_index
-                && !matches!(plain.as_slice(), b"config" | b"config.worktree")
+            if !matches!(plain.as_slice(), b"config" | b"config.worktree" | b"index")
                 && !plain.starts_with(b"sharedindex.")
             {
                 continue;
@@ -1076,9 +1073,19 @@ impl Directory {
             if sys::has_allow_acl(&file)? {
                 return Ok(GitMarker::Unsupported);
             }
-            index |= is_index;
         }
-        Ok(GitMarker::Repository { index })
+        // Asked by name, as Git and the Bash cleaner do, so the volume decides
+        // which spelling counts.
+        let index = present(&git, c"index")?;
+        if index
+            .as_ref()
+            .is_some_and(|stat| !private(stat, FileType::RegularFile))
+        {
+            return Ok(GitMarker::Unsupported);
+        }
+        Ok(GitMarker::Repository {
+            index: index.is_some(),
+        })
     }
 
     /// Whether removal would be allowed in this folder: every folder of the
