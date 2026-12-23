@@ -57,10 +57,16 @@ export class VirtualList<T> {
     this.invalidate();
   }
 
-  // A forced invalidate bumps the generation, so the next render re-updates every
-  // mounted row. Callers force it when data behind unchanged row objects changed.
-  invalidate(force = false): void {
-    if (force) this.generation++;
+  // Take new facts for the same rows in the same order. The mounted rows stay
+  // in place, so scroll position and focus survive, and the next render
+  // updates every one of them from the new row objects.
+  updateRows(rows: readonly T[]): void {
+    this.rows = rows;
+    this.generation++;
+    this.invalidate();
+  }
+
+  invalidate(): void {
     if (!this.frame) this.frame = requestAnimationFrame(this.renderFrame);
   }
 
