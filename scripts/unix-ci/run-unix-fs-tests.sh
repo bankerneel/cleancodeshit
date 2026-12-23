@@ -17,6 +17,8 @@ printf data > "$CCS_UNIX_FIXTURE_HOME/immutable"
 stage=''
 disposable_user=''
 other_user=''
+admin_user=''
+admin_password=''
 sudoers_rule=''
 mount_active=''
 unstaged=''
@@ -53,6 +55,7 @@ cleanup() {
     fi
     remove_user "$disposable_user"
     remove_user "$other_user"
+    remove_user "$admin_user"
     if [[ $mounted_darwin -eq 1 ]]; then
         hdiutil detach "$CCS_UNIX_FIXTURE_HOME/mounted" >/dev/null 2>&1 || true
     fi
@@ -325,7 +328,8 @@ fx_reset() {
     unmount_fixture
     sudo -n rm -rf "${fx_home:?}/.bun" "${fx_home:?}/.npm" "${fx_home:?}/keep" \
         "${fx_home:?}/victim" "${fx_home:?}/victim.txt" \
-        "${fx_home:?}/outside-sentinel.txt" "${fx_home:?}/bin" "${fx_home:?}/reloc"
+        "${fx_home:?}/outside-sentinel.txt" "${fx_home:?}/bin" "${fx_home:?}/reloc" \
+        "${fx_home:?}/Sample.app"
     fx_user_file outside-sentinel.txt
 }
 
@@ -410,12 +414,14 @@ assert_present() {
 }
 
 scenario_socket=''
+# A command that starts the scenario, such as one that sets its login session.
+scenario_prefix=()
 
 run_scenario() {
     local scenario=$1 user=$2 uid=$3 home=$4
     local log="$space/scenario-$scenario.log" status=0
     echo "== scenario $scenario as $user"
-    sudo -n -u "$user" env -i \
+    ${scenario_prefix[@]+"${scenario_prefix[@]}"} sudo -n -u "$user" env -i \
         PATH=/nonexistent:/usr/bin:/bin \
         HOME=/nonexistent-ccs-home \
         SUDO_USER=root \
@@ -428,6 +434,8 @@ run_scenario() {
         CCS_UNIX_DISPOSABLE_HOME="$home" \
         CCS_UNIX_OTHER_UID="$other_uid" \
         CCS_UNIX_OTHER_HOME="$other_home" \
+        CCS_UNIX_ADMIN_USER="$admin_user" \
+        CCS_UNIX_ADMIN_PASSWORD="$admin_password" \
         "$staged_test" --ignored --exact --show-output unix_fs::elevated::tests::hosted_scenario \
         > "$log" 2>&1 || status=$?
     cat "$log"
@@ -707,6 +715,85 @@ grep -F 'not in a root-controlled location' "$space/cli-unstaged.log"
 assert_payload "$cache/top.bin"
 assert_payload "$cache/pkg/data.tgz"
 assert_payload "$home/outside-sentinel.txt"
+
+# ---------------------------------------------------------------------------
+# The macOS administrator prompt that the desktop app uses.
+#
+# Nobody can type on a hosted runner, so the scenarios hand the prompt the
+# password of a third disposable account, an administrator. The app side runs
+# as the first disposable user, who is not one. The dialog itself needs a check
+# on a real Mac.
+# ---------------------------------------------------------------------------
+
+if [[ $os_name == Darwin ]]; then
+    admin_user="ccs-ci-c$(random_hex 5)"
+    create_user "$admin_user"
+    admin_password=$(random_hex 12)
+    echo "::add-mask::$admin_password"
+    sudo -n dscl . -passwd "/Users/$admin_user" "$admin_password"
+    sudo -n dseditgroup -o edit -a "$admin_user" -t user admin
+
+    # Sign a user in to a new audit session, as the login window does, then run
+    # the rest of the arguments in it. Only root can.
+    login_session='
+import ctypes, os, sys
+class Info(ctypes.Structure):
+    _fields_ = [("user", ctypes.c_uint32), ("mask", ctypes.c_uint32 * 2),
+                ("port", ctypes.c_int32), ("kind", ctypes.c_uint32),
+                ("address", ctypes.c_uint32 * 4), ("session", ctypes.c_int32),
+                ("flags", ctypes.c_uint64)]
+info = Info(user=int(sys.argv[1]), kind=4, session=-1)
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.setaudit_addr(ctypes.byref(info), ctypes.sizeof(info)) != 0:
+    raise OSError(ctypes.get_errno(), "setaudit_addr")
+os.execvp(sys.argv[2], sys.argv[2:])
+'
+
+    # The app as its user installed it, with the helper beside its program.
+    fx_app() {
+        fx_standard
+        fx_user_dir Sample.app 0755
+        fx_user_dir Sample.app/Contents 0755
+        fx_user_dir Sample.app/Contents/MacOS 0755
+        sudo -n install -o "$fx_uid" -g "$fx_gid" -m 0755 "$cli_exe" \
+            "$fx_home/Sample.app/Contents/MacOS/ccs-elevate"
+    }
+    # Root's staged copy must be gone after every run.
+    assert_unstaged() {
+        if sudo -n ls -A /private/var/root | grep -F .ccs-elevated-; then
+            fail 'expected no staged helper in the home of root'
+        fi
+    }
+
+    fx_select "$disposable_home" "$disposable_uid" "$disposable_gid"
+    scenario_prefix=(sudo -n "$(command -v python3)" -c "$login_session" "$disposable_uid")
+
+    # The confirmed list goes and nothing else does.
+    fx_app
+    fx_user_file .bun/keep.txt
+    run_scenario desktop-prompt "$disposable_user" "$disposable_uid" "$disposable_home"
+    assert_absent "$cache/top.bin"
+    assert_absent "$cache/pkg"
+    assert_payload "$home/.bun/keep.txt"
+    assert_payload "$home/outside-sentinel.txt"
+    assert_unstaged
+
+    # A wrong password, a helper that was replaced after the app pinned it and a
+    # manifest that names another user or home change nothing.
+    for scenario in desktop-wrong-password desktop-swapped-helper desktop-forged-manifest; do
+        fx_app
+        run_scenario "$scenario" "$disposable_user" "$disposable_uid" "$disposable_home"
+        assert_payload "$cache/top.bin"
+        assert_payload "$cache/pkg/data.tgz"
+        assert_unstaged
+    done
+
+    # The app runs as a user who did not sign in to its session.
+    scenario_prefix=()
+    fx_app
+    run_scenario desktop-foreign-session "$disposable_user" "$disposable_uid" "$disposable_home"
+    assert_payload "$cache/top.bin"
+fi
 
 if [[ $failed -ne 0 ]]; then
     echo 'One or more Unix elevation scenarios failed.' >&2

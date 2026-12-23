@@ -24,13 +24,13 @@
 //! (approved scopes, root-controlled parents, exact identities) in force for
 //! everything else.
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use super::{SelectedEntry, sha256, transport};
 use crate::elevated_delete::{HelperError, HelperResult};
-use crate::live::MAX_SNAPSHOT_AGE;
+use crate::live::{MAX_SNAPSHOT_AGE, Sealed};
 use crate::run::{Confirmation, ItemStatus, ScanSnapshot};
 
 const MAX_SCAN_ID_BYTES: usize = 128;
@@ -101,6 +101,21 @@ pub(super) fn targets_digest(targets: &[SelectedEntry]) -> HelperResult<String> 
     Ok(sha256::hex_digest(&bytes))
 }
 
+/// The evidence that `snapshot`'s scan sealed and its age, while the scan can
+/// still authorize a cleanup.
+pub(super) fn current_evidence(snapshot: &ScanSnapshot) -> HelperResult<(&Sealed, Duration)> {
+    let sealed = snapshot
+        .sealed()
+        .ok_or(refused("the scan carries no sealed evidence; scan again"))?;
+    let age = sealed.age(Instant::now());
+    if age > MAX_SNAPSHOT_AGE {
+        return Err(refused(
+            "the scan is too old to authorize cleanup; scan again",
+        ));
+    }
+    Ok((sealed, age))
+}
+
 impl Consent {
     /// Record that the user confirmed `item_ids` from `snapshot`, and derive
     /// the exact entries to remove from the evidence that the scan sealed. The
@@ -113,15 +128,7 @@ impl Consent {
         confirmation: &Confirmation,
         item_ids: &[&str],
     ) -> HelperResult<(Self, Vec<SelectedEntry>)> {
-        let sealed = snapshot
-            .sealed()
-            .ok_or(refused("the scan carries no sealed evidence; scan again"))?;
-        let age = sealed.age(Instant::now());
-        if age > MAX_SNAPSHOT_AGE {
-            return Err(refused(
-                "the scan is too old to authorize cleanup; scan again",
-            ));
-        }
+        let (sealed, age) = current_evidence(snapshot)?;
         let kind = match confirmation {
             Confirmation::Confirmed => Kind::Confirmed,
             Confirmation::Typed(answer) if answer == "yes" => Kind::TypedYes,
@@ -152,6 +159,11 @@ impl Consent {
         };
         consent.check_shape()?;
         Ok((consent, targets))
+    }
+
+    /// Whether the record was made for the list with this digest.
+    pub(super) fn is_for(&self, digest: &str) -> bool {
+        self.targets_digest == digest
     }
 
     /// The scan that the entries came from.

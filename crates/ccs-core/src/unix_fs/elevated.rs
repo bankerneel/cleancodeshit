@@ -26,7 +26,8 @@
 //!   derives the home directory from the account database for that ID. The
 //!   launcher independently checks the socket owner and the server's kernel
 //!   credential (`uid == 0`). `SUDO_UID` or `PKEXEC_UID` must name the same
-//!   user. `HOME`, `SUDO_USER` and `PATH` are never read.
+//!   user. The macOS desktop prompt sets neither, so its helper takes the audit
+//!   user of the login session from the kernel. See [`desktop`]. `HOME`, `SUDO_USER` and `PATH` are never read.
 //! * One cleanup at a time may act on a home. The helper takes two exclusive,
 //!   non-blocking `flock`s before it touches anything: one on a root-owned file
 //!   keyed by the home's device and inode, so a direct invocation and a
@@ -71,6 +72,7 @@
 //!   verified again right before its own removal.
 
 mod consent;
+mod desktop;
 mod evidence;
 mod launcher;
 mod lock;
@@ -104,6 +106,7 @@ use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, Confirmation, ScanSnapshot};
 use crate::{ActionId, Catalog, Platform, Risk, RootKey};
 
+pub use desktop::{ElevatedPreview, HelperImage, PreviewEntry, launch_desktop, preview_desktop};
 pub use launcher::Launcher;
 pub use report::{ElevatedReport, EntryReport, EntryStatus, Refusal};
 
@@ -664,6 +667,21 @@ fn launched_user(sudo: Option<u32>, pkexec: Option<u32>) -> HelperResult<u32> {
     }
 }
 
+/// The user that this helper serves. The macOS prompt sets no launcher
+/// variable, so a copy that it staged takes the user of its login session,
+/// which the kernel keeps and only root can change. Every other helper needs
+/// `sudo` or `pkexec`.
+fn expected_user(sudo: Option<u32>, pkexec: Option<u32>, executable: &Path) -> HelperResult<u32> {
+    if cfg!(target_os = "macos")
+        && sudo.is_none()
+        && pkexec.is_none()
+        && desktop::is_staged(executable)
+    {
+        return desktop::session_user();
+    }
+    launched_user(sudo, pkexec)
+}
+
 /// Read one request from the intended client. Any failure refuses it, and the
 /// client learns why, because it is the user the launcher started the helper for.
 fn accept_request(
@@ -705,14 +723,19 @@ impl Session for Wire<'_> {
 }
 
 /// The hidden helper. It runs only as root, only from a root-controlled
-/// install, and only for the user that `sudo` or `pkexec` started it for. It
-/// returns `Ok` only when every entry was removed.
+/// install, and only for the user that `sudo`, `pkexec` or the macOS prompt
+/// started it for. It returns `Ok` only when every entry was removed.
 pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
     ensure_root_process()?;
     // A helper that a user could replace would run that user's code as root.
-    launcher::verify_root_controlled_helper(&std::env::current_exe()?)?;
+    let executable = std::env::current_exe()?;
+    launcher::verify_root_controlled_helper(&executable)?;
     let digest = parse_digest(digest)?;
-    let expected_uid = launched_user(launcher_uid("SUDO_UID")?, launcher_uid("PKEXEC_UID")?)?;
+    let expected_uid = expected_user(
+        launcher_uid("SUDO_UID")?,
+        launcher_uid("PKEXEC_UID")?,
+        &executable,
+    )?;
     let mut refusal = None;
     let (mut connection, request) =
         transport::serve(endpoint, HANDSHAKE_TIMEOUT, |connection, deadline| {
@@ -903,7 +926,10 @@ fn session(
             return Err(abandon(child, HelperError::Cancelled));
         }
         if let Some(status) = child.try_wait()? {
-            return Err(launcher::exit_error(launcher, status));
+            return Err(match launcher {
+                Launcher::MacAdministratorPrompt => desktop::exit_error(child, status.code()),
+                _ => launcher::exit_error(launcher, status),
+            });
         }
         if Instant::now() >= consent_deadline {
             return Err(abandon(child, HelperError::ConsentTimedOut));

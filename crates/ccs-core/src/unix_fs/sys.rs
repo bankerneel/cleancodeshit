@@ -590,6 +590,47 @@ pub(super) fn peer_uid(socket: &impl std::os::fd::AsRawFd) -> Result<u32> {
     Ok(euid)
 }
 
+/// The user who signed in to this process's session. The kernel keeps it across
+/// `setuid` and `exec`, and only root can change it. `None` means that the
+/// process belongs to no user's session. Only macOS uses it.
+#[cfg(target_os = "linux")]
+pub(super) fn login_uid() -> Result<Option<u32>> {
+    Ok(None)
+}
+
+/// The user who signed in to this process's session. The kernel keeps it across
+/// `setuid` and `exec`, and only root can change it. `None` means that the
+/// process belongs to no user's session, such as a system daemon.
+#[cfg(target_os = "macos")]
+pub(super) fn login_uid() -> Result<Option<u32>> {
+    /// `struct auditinfo_addr` from Darwin's <bsm/audit.h>.
+    #[repr(C)]
+    #[derive(Default)]
+    struct AuditInfo {
+        user: libc::uid_t,
+        mask: [libc::c_uint; 2],
+        port: i32,
+        kind: u32,
+        address: [u32; 4],
+        session: libc::pid_t,
+        flags: u64,
+    }
+
+    // SAFETY: this declaration matches Darwin's <bsm/audit.h>.
+    unsafe extern "C" {
+        fn getaudit_addr(info: *mut AuditInfo, length: libc::c_int) -> libc::c_int;
+    }
+
+    let mut info = AuditInfo::default();
+    let length = std::mem::size_of::<AuditInfo>() as libc::c_int;
+    // SAFETY: `info` is initialized, writable and exactly `length` bytes long.
+    if unsafe { getaudit_addr(&mut info, length) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // AU_DEFAUDITID: nobody signed in to this session.
+    Ok((info.user != libc::uid_t::MAX).then_some(info.user))
+}
+
 /// Inspect a root-controlled binary without following symlinks. Opens the
 /// binary descriptor when requested so ACL checks run on the pinned file.
 #[cfg(target_os = "linux")]
