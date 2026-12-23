@@ -188,7 +188,7 @@ fn a_list_that_differs_from_the_confirmed_one_is_refused_before_the_prompt() {
 }
 
 #[test]
-fn only_a_staged_helper_may_take_the_user_of_the_session() {
+fn only_a_staged_helper_may_take_the_user_from_the_prompt() {
     let staged = Path::new("/private/var/root/.ccs-elevated-aB3dE6gH9k/cleancodeshit");
     assert!(is_staged(staged));
     for other in [
@@ -201,16 +201,20 @@ fn only_a_staged_helper_may_take_the_user_of_the_session() {
     ] {
         assert!(!is_staged(Path::new(other)), "{other}");
         assert!(matches!(
-            expected_user(None, None, Path::new(other)),
+            expected_user(None, None, Some(501), Path::new(other)),
             Err(HelperError::Refused(_))
         ));
     }
+    assert_eq!(expected_user(None, None, Some(501), staged).unwrap(), 501);
+    assert!(expected_user(None, None, Some(0), staged).is_err());
+    assert!(expected_user(None, None, None, staged).is_err());
     // A launcher variable still decides when there is one.
-    assert_eq!(expected_user(Some(501), None, staged).unwrap(), 501);
-    assert!(expected_user(Some(501), Some(502), staged).is_err());
+    assert_eq!(
+        expected_user(Some(502), None, Some(501), staged).unwrap(),
+        502
+    );
+    assert!(expected_user(Some(501), Some(502), Some(501), staged).is_err());
     if cfg!(target_os = "linux") {
-        assert!(expected_user(None, None, staged).is_err());
-        assert!(session_user().is_err());
         assert!(matches!(
             Launcher::MacAdministratorPrompt.availability(),
             Err(HelperError::LauncherUnavailable(_))
@@ -247,6 +251,7 @@ fn the_prompt_takes_every_value_as_its_own_argument() {
             &"a".repeat(64),
             endpoint.to_str().unwrap(),
             &"b".repeat(64),
+            &getuid().as_raw().to_string(),
         ]
     );
     // The value shows up nowhere in script text.
@@ -260,6 +265,10 @@ fn the_prompt_takes_every_value_as_its_own_argument() {
 
 /// Run the root script as this user, with a scratch folder in place of root's.
 fn stage(parent: &Path, helper: &HelperImage) -> std::process::Output {
+    stage_for(parent, helper, "501")
+}
+
+fn stage_for(parent: &Path, helper: &HelperImage, user: &str) -> std::process::Output {
     Command::new("/bin/sh")
         .arg("-c")
         .arg(stage_script(parent.to_str().unwrap()))
@@ -267,7 +276,7 @@ fn stage(parent: &Path, helper: &HelperImage) -> std::process::Output {
         .arg(&helper.path)
         .arg(helper.size.to_string())
         .arg(&helper.sha256)
-        .args(["the socket", "the digest"])
+        .args(["the socket", "the digest", user])
         .env_clear()
         .output()
         .unwrap()
@@ -280,7 +289,7 @@ fn the_root_script_runs_only_the_pinned_helper_and_leaves_nothing_behind() {
     let parent = space.path().canonicalize().unwrap().join("root");
     std::fs::create_dir(&parent).unwrap();
     let empty = || std::fs::read_dir(&parent).unwrap().next().is_none();
-    let program = b"#!/bin/sh\nprintf '%s|' \"$0\" \"$@\"\nexit 7\n";
+    let program = b"#!/bin/sh\nprintf '%s|' \"$0\" \"$CCS_ELEVATED_UID\" \"$@\"\nexit 7\n";
     write(&path, program, 0o755);
     let helper = HelperImage::pin(&path).unwrap();
 
@@ -292,9 +301,16 @@ fn the_root_script_runs_only_the_pinned_helper_and_leaves_nothing_behind() {
     assert!(name.ends_with("/cleancodeshit"));
     assert_eq!(
         rest,
-        "elevated-delete|--manifest|the socket|--sha256|the digest|"
+        "501|elevated-delete|--manifest|the socket|--sha256|the digest|"
     );
     assert!(empty());
+    // The user is a plain number other than root.
+    for user in ["", "0", "-1", "501 502", "501;id"] {
+        let refused = stage_for(&parent, &helper, user);
+        assert_eq!(refused.status.code(), Some(70), "{user:?}");
+        assert!(refused.stdout.is_empty());
+        assert!(empty());
+    }
 
     // A helper that was swapped or shrank never starts.
     let mut swapped = program.to_vec();
@@ -440,7 +456,6 @@ pub(in crate::unix_fs::elevated) fn hosted(hosted: &Hosted, name: &str) -> bool 
         "desktop-wrong-password" => wrong_password(hosted),
         "desktop-swapped-helper" => swapped_helper(hosted),
         "desktop-forged-manifest" => forged_manifest(hosted),
-        "desktop-foreign-session" => foreign_session(hosted),
         _ => return false,
     }
     true
@@ -485,7 +500,6 @@ fn launch_previewed(helper: &HelperImage, password: &Password) -> HelperResult<E
 }
 
 fn prompt_removes_the_confirmed_list(hosted: &Hosted) {
-    assert_eq!(session_user().unwrap(), hosted.uid);
     let helper = HelperImage::pin(&bundled(hosted)).unwrap();
     let report = launch_previewed(&helper, &fixture_password()).unwrap();
     assert!(report.all_removed(), "{report:?}");
@@ -527,7 +541,8 @@ fn swapped_helper(hosted: &Hosted) {
 }
 
 /// A manifest that names another user or home is refused by the staged helper,
-/// which takes the user from the kernel.
+/// which
+/// takes the user from the kernel and the home from the account database.
 fn forged_manifest(hosted: &Hosted) {
     let helper = HelperImage::pin(&bundled(hosted)).unwrap();
     let home = UnixHome::open_current().unwrap();
@@ -573,39 +588,4 @@ fn forged_manifest(hosted: &Hosted) {
         );
         assert_eq!(top(hosted), PAYLOAD);
     }
-}
-
-/// The app runs as a user who did not sign in to this session, so the route
-/// closes before macOS asks for anything.
-fn foreign_session(hosted: &Hosted) {
-    assert_ne!(session_user().ok(), Some(hosted.uid));
-    let snapshot = scan_home(&["bun"]);
-    // No list, so no button.
-    assert!(matches!(
-        preview_desktop(&snapshot, &["bun"]),
-        Err(HelperError::LauncherUnavailable(_))
-    ));
-    let home = UnixHome::open_current().unwrap();
-    let preview = preview_in(
-        &home,
-        snapshot.sealed().unwrap().evidence().elevation(),
-        &["bun"],
-        production_authority(hosted.uid),
-    )
-    .unwrap();
-    assert_eq!(preview.entries.len(), 3, "{preview:?}");
-    let result = launch_with(
-        &snapshot,
-        &Confirmation::Confirmed,
-        &["bun"],
-        &preview.digest,
-        &HelperImage::pin(&bundled(hosted)).unwrap(),
-        &fixture_password(),
-        &CancellationToken::default(),
-    );
-    assert!(
-        matches!(result, Err(HelperError::LauncherUnavailable(_))),
-        "{result:?}"
-    );
-    assert_eq!(top(hosted), PAYLOAD);
 }

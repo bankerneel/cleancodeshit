@@ -707,6 +707,14 @@ cat "$space/cli-direct.log"
 test "$status" -ne 0
 grep -F 'not started by sudo or pkexec' "$space/cli-direct.log"
 
+# The user that the macOS prompt names counts only for a copy that it staged.
+status=0
+sudo -n env -u SUDO_UID -u PKEXEC_UID CCS_ELEVATED_UID="$disposable_uid" "$staged_cli" elevated-delete \
+    --manifest "$zero_sock" --sha256 "$zero_digest" > "$space/cli-direct.log" 2>&1 || status=$?
+cat "$space/cli-direct.log"
+test "$status" -ne 0
+grep -F 'not started by sudo or pkexec' "$space/cli-direct.log"
+
 # Root and started by sudo, but installed where a user can replace it.
 unstaged=$(mktemp -d "$RUNNER_TEMP/ccs-unstaged.XXXXXXXX")
 install -m 0755 "$cli_exe" "$unstaged/cleancodeshit"
@@ -775,10 +783,8 @@ os.execvp(sys.argv[2], sys.argv[2:])
     fx_select "$disposable_home" "$disposable_uid" "$disposable_gid"
     scenario_prefix=(sudo -n "$(command -v python3)" -c "$login_session" "$disposable_uid")
 
-    # What the prompt hands to its script: the user IDs, the audit session and
-    # the parent. The staged helper depends on them.
-    echo '== identity before the prompt'
-    "${scenario_prefix[@]}" sudo -n -u "$disposable_user" /bin/sh -c 'id -ru; id -u; sudo -n id -A || true'
+    # What the prompt hands to its script, for the log. macOS starts the script
+    # from a system service, so nothing in it names the user of the app.
     echo '== identity behind the prompt'
     "${scenario_prefix[@]}" sudo -n -u "$disposable_user" env -i PATH=/usr/bin:/bin /usr/bin/osascript \
         -e 'on run argv' \
@@ -807,15 +813,15 @@ os.execvp(sys.argv[2], sys.argv[2:])
         assert_unstaged
     done
 
-    # A staged helper runs in the session of the second user. The first user
+    # A staged helper was started for the second user. The first user
     # connects with a valid request anyway and is refused.
     fx_standard
     root_stage=$(sudo -n mktemp -d /private/var/root/.ccs-elevated-XXXXXXXXXX)
     sudo -n install -o 0 -g "$root_group" -m 0500 "$cli_exe" "$root_stage/cleancodeshit"
     scenario_prefix=()
     scenario_socket="$run_dir/ccs-elevated-$(random_hex 16).sock"
-    helper_log="$space/helper-session.log"
-    sudo -n env -u SUDO_UID "$(command -v python3)" -c "$login_session" "$other_uid" \
+    helper_log="$space/helper-staged.log"
+    sudo -n env -u SUDO_UID CCS_ELEVATED_UID="$other_uid" \
         "$root_stage/cleancodeshit" elevated-delete \
         --manifest "$scenario_socket" --sha256 "$zero_digest" > "$helper_log" 2>&1 &
     helper_pid=$!
@@ -825,19 +831,13 @@ os.execvp(sys.argv[2], sys.argv[2:])
     cat "$helper_log"
     test "$helper_status" -ne 0
     grep -F 'the connecting user is not the user the launcher started the helper for' "$helper_log" > /dev/null ||
-        fail 'the staged helper did not refuse the user of another session'
+        fail 'the staged helper did not refuse a user it was not started for'
     scenario_socket=''
     sudo -n rm -f "$root_stage/cleancodeshit"
     sudo -n rmdir "$root_stage"
     root_stage=''
     assert_payload "$cache/top.bin"
     assert_payload "$cache/pkg/data.tgz"
-
-    # The app runs as a user who did not sign in to its session.
-    scenario_prefix=()
-    fx_app
-    run_scenario desktop-foreign-session "$disposable_user" "$disposable_uid" "$disposable_home"
-    assert_payload "$cache/top.bin"
 fi
 
 if [[ $failed -ne 0 ]]; then

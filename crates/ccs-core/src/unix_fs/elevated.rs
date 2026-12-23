@@ -26,8 +26,8 @@
 //!   derives the home directory from the account database for that ID. The
 //!   launcher independently checks the socket owner and the server's kernel
 //!   credential (`uid == 0`). `SUDO_UID` or `PKEXEC_UID` must name the same
-//!   user. The macOS desktop prompt sets neither, so its helper takes the audit
-//!   user of the login session from the kernel. See [`desktop`]. `HOME`,
+//!   user. The macOS desktop prompt sets neither, so the command that it runs
+//!   names the user for the copy that it staged. See [`desktop`]. `HOME`,
 //!   `SUDO_USER` and `PATH` are never read.
 //! * One cleanup at a time may act on a home. The helper takes two exclusive,
 //!   non-blocking `flock`s before it touches anything: one on a root-owned file
@@ -671,16 +671,21 @@ fn launched_user(sudo: Option<u32>, pkexec: Option<u32>) -> HelperResult<u32> {
 }
 
 /// The user that this helper serves. The macOS prompt sets no launcher
-/// variable, so a copy that it staged takes the user of its login session,
-/// which the kernel keeps and only root can change. Every other helper needs
+/// variable, so a copy that it staged takes the user that the approved command
+/// named in `prompt`. That never selects the principal either: the
+/// kernel-authenticated client must be the same user. Every other helper needs
 /// `sudo` or `pkexec`.
-fn expected_user(sudo: Option<u32>, pkexec: Option<u32>, executable: &Path) -> HelperResult<u32> {
-    if cfg!(target_os = "macos")
-        && sudo.is_none()
-        && pkexec.is_none()
+fn expected_user(
+    sudo: Option<u32>,
+    pkexec: Option<u32>,
+    prompt: Option<u32>,
+    executable: &Path,
+) -> HelperResult<u32> {
+    if let (None, None, Some(uid)) = (sudo, pkexec, prompt)
+        && uid != 0
         && desktop::is_staged(executable)
     {
-        return desktop::session_user();
+        return Ok(uid);
     }
     launched_user(sudo, pkexec)
 }
@@ -737,6 +742,7 @@ pub(crate) fn run(endpoint: &Path, digest: &str) -> HelperResult<()> {
     let expected_uid = expected_user(
         launcher_uid("SUDO_UID")?,
         launcher_uid("PKEXEC_UID")?,
+        launcher_uid(desktop::USER_VARIABLE)?,
         &executable,
     )?;
     let mut refusal = None;

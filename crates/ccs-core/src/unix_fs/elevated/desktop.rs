@@ -8,6 +8,11 @@
 //! administrator accounts can replace an app in `/Applications`.
 //!
 //! Every value is an argument of the script. None is spliced into script text.
+//!
+//! macOS hands the script to a system service, so the helper is no child of the
+//! app and inherits nothing that names the user. The approved command names
+//! that user beside the digest of the request, as `sudo` does with `SUDO_UID`.
+//! It only narrows who may connect: the kernel says who does.
 
 use std::fs::File;
 use std::io::Read;
@@ -27,7 +32,7 @@ use super::{
 };
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::run::{CancellationToken, Confirmation, ItemStatus, ScanSnapshot};
-use crate::unix_fs::{EntryKind, FsError, UnixHome, ensure_standard_user, sys};
+use crate::unix_fs::{EntryKind, FsError, UnixHome, ensure_standard_user};
 
 /// The helper's file name beside the app's own program. The staged copy takes
 /// the name that the helper itself insists on.
@@ -45,6 +50,8 @@ pub(super) const PROMPT_TOOL: &str = "/usr/bin/osascript";
 pub(super) const STAGE_PARENT: &str = "/private/var/root";
 const STAGE_PREFIX: &str = ".ccs-elevated-";
 const STAGE_TOKEN_LENGTH: usize = 10;
+/// Tells a staged helper which user the prompt was shown for.
+pub(super) const USER_VARIABLE: &str = "CCS_ELEVATED_UID";
 
 /// Joins the arguments after the first into one quoted command and runs it as
 /// root. The first argument is the text that the prompt shows.
@@ -64,14 +71,15 @@ const HELPER_UNREADABLE: i32 = 71;
 const HELPER_DIFFERS: i32 = 73;
 
 /// The root script. Its arguments are the bundled helper, its size, its
-/// SHA-256, the socket and the request's digest. The file test keeps root from
-/// waiting on a pipe that took the helper's place, and `head` bounds what root
-/// reads. Neither is trusted: only the SHA-256 of the copy decides. The
-/// directory from `mktemp` is root's alone, so the copy cannot change between
-/// the check and the start.
+/// SHA-256, the socket, the request's digest and the user. The file test keeps
+/// root from waiting on a pipe that took the helper's place, and `head` bounds
+/// what root reads. Neither is trusted: only the SHA-256 of the copy decides.
+/// The directory from `mktemp` is root's alone, so the copy cannot change
+/// between the check and the start.
 fn stage_script(parent: &str) -> String {
     [
-        "[ \"$#\" -eq 5 ] || exit 70",
+        "[ \"$#\" -eq 6 ] || exit 70",
+        "case \"$6\" in ''|0|*[!0-9]*) exit 70 ;; esac",
         "umask 077",
         &format!("PATH={SCRUBBED_PATH}"),
         "export PATH",
@@ -85,13 +93,13 @@ fn stage_script(parent: &str) -> String {
         &format!("sum=$(/usr/bin/openssl dgst -sha256 -r \"$stage/{HELPER_NAME}\") || exit 72"),
         &format!("[ \"${{sum%% *}}\" = \"$3\" ] || exit {HELPER_DIFFERS}"),
         &format!("/bin/chmod 0500 \"$stage/{HELPER_NAME}\" || exit 74"),
-        &format!("\"$stage/{HELPER_NAME}\" elevated-delete --manifest \"$4\" --sha256 \"$5\""),
+        &format!("{USER_VARIABLE}=\"$6\" \"$stage/{HELPER_NAME}\" elevated-delete --manifest \"$4\" --sha256 \"$5\""),
     ]
     .join("; ")
 }
 
 /// Whether `executable` is a copy that [`stage_script`] placed. Only such a
-/// helper may take the user from the login session, so a helper that someone
+/// helper may take the user from [`USER_VARIABLE`], so a helper that someone
 /// starts by hand as root still needs `sudo` or `pkexec`.
 pub(super) fn is_staged(executable: &Path) -> bool {
     let Some(directory) = executable.parent() else {
@@ -106,26 +114,6 @@ pub(super) fn is_staged(executable: &Path) -> bool {
             token.len() == STAGE_TOKEN_LENGTH
                 && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
         })
-}
-
-/// The user who signed in to the login session that this process belongs to.
-pub(super) fn session_user() -> HelperResult<u32> {
-    sys::login_uid()?
-        .filter(|&uid| uid != 0)
-        .ok_or(HelperError::Refused(
-            "macOS did not say which user this login session belongs to",
-        ))
-}
-
-/// The app must run as the user who signed in, or the helper would refuse the
-/// request after the password was typed.
-pub(super) fn require_own_session() -> HelperResult<()> {
-    match session_user() {
-        Ok(uid) if uid == getuid().as_raw() => Ok(()),
-        _ => Err(HelperError::LauncherUnavailable(
-            "the app does not run as the user of this login session",
-        )),
-    }
 }
 
 /// The helper that the app ships, pinned by its content.
@@ -443,6 +431,7 @@ pub(super) fn arguments(
         helper.sha256.clone(),
         text(endpoint)?,
         digest.to_owned(),
+        getuid().as_raw().to_string(),
     ]);
     Ok(arguments)
 }

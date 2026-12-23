@@ -81,8 +81,7 @@ impl Launcher {
                         HelperError::LauncherUnavailable(
                             "osascript is missing or is not a root-controlled program",
                         )
-                    })?;
-                desktop::require_own_session()
+                    })
             }
             Self::MacAdministratorPrompt => Err(HelperError::LauncherUnavailable(
                 "the macOS administrator prompt is only offered on macOS",
