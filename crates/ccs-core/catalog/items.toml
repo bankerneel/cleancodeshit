@@ -1436,11 +1436,12 @@ roots = [{ root = "roaming_app_data", path = "Code", overrides = ["VSCODE_APPDAT
 [windows.docs]
 section = "Windows planning group: editors, agents, models and system storage"
 path = '%APPDATA%\Code. VSCODE_PORTABLE\user-data, VSCODE_APPDATA or an explicit --user-data-dir can relocate the root inside the home'
-action = 'Remove only logs, CachedData, Cache, CachedExtensionVSIXs, Code Cache and GPUCache under the user data root, with VS Code closed. The first four are the leaves the macOS and Linux item and the Bash cleaner remove. Code Cache and GPUCache are Chromium session caches, which Electron keeps in the user data folder by default. User (settings and history), Backups (unsaved work) and the extensions folder are never touched'
+action = 'Remove only logs, CachedData, Cache, CachedExtensionVSIXs, Code Cache and GPUCache under the user data root, with VS Code closed. The first four are the leaves the macOS and Linux item and the Bash cleaner remove. Code Cache and GPUCache are Chromium code and browser caches, which the Devin Desktop docs, for the same VS Code-derived layout, list as regenerated data along with cached extension installers. User (settings, state and history), Backups (unsaved work) and the extensions folder are never touched'
 sources = [
   { label = "VS Code user data resolution", url = "https://github.com/microsoft/vscode/blob/main/src/vs/platform/environment/node/userDataPath.ts" },
   { label = "VS Code portable mode", url = "https://code.visualstudio.com/docs/setup/portable" },
   { label = "Electron user data, session data and logs paths", url = "https://www.electronjs.org/docs/latest/api/app#appgetpathname" },
+  { label = "Devin Desktop file paths (regenerated caches)", url = "https://docs.devin.ai/desktop/devin-desktop-faq#what-local-file-paths-does-the-application-read-from-and-write-to" },
 ]
 
 [[windows]]
