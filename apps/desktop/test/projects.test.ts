@@ -28,8 +28,8 @@ test("a search result reads as a count, a place and a size", () => {
   assert.equal(foundTitle(none), "Nothing old in code");
   assert.equal(rowText(none), "Nothing old in code");
   assert.equal(folderName([]), "Home");
-  assert.equal(ageText(1), "unused for 1 day");
-  assert.equal(ageText(900), "unused for 2 years");
+  assert.equal(ageText(1), "unchanged for 1 day");
+  assert.equal(ageText(900), "unchanged for 2 years");
   assert(DAY_CHOICES.some(([days]) => days === DEFAULT_DAYS));
 });
 

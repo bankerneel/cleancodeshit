@@ -54,8 +54,8 @@ export function foundTitle(scan: ProjectScan): string {
 export function foundText(scan: ProjectScan): string {
   const days = daysText(scan.older_than_days);
   return scan.folders.length
-    ? `${formatByteSize(projectBytes(scan))} in projects where nothing changed for ${days}. Your tools make these folders again.`
-    : `No build or package folder here was left alone for ${days}.`;
+    ? `${formatByteSize(projectBytes(scan))} in projects where nothing changed for ${days}. Look through the list: a project you still run needs its folders.`
+    : `Every build or package folder here is newer than ${days}, or was left alone.`;
 }
 
 /** One line on the review screen about the last search. */
@@ -67,7 +67,7 @@ export function rowText(scan: ProjectScan | null): string {
 }
 
 export function ageText(days: number): string {
-  return days >= 730 ? `unused for ${Math.floor(days / 365)} years` : `unused for ${counted(days, "day")}`;
+  return `unchanged for ${days >= 730 ? `${Math.floor(days / 365)} years` : counted(days, "day")}`;
 }
 
 /** Why some folders with these names are not in the list, in plain words. */
@@ -75,7 +75,7 @@ export function leftOutText(reason: LeftOutReason, count: number, olderThanDays:
   const folders = counted(count, "folder");
   switch (reason) {
     case "recent":
-      return `${folders} in projects that changed in the last ${daysText(olderThanDays)}`;
+      return `${folders} in projects or repositories that changed in the last ${daysText(olderThanDays)}`;
     case "tracked":
       return `${folders} with files that Git tracks`;
     case "unclear":
@@ -87,7 +87,7 @@ export function leftOutText(reason: LeftOutReason, count: number, olderThanDays:
     case "protected":
       return `${folders} holding a disk image or another special file`;
     case "shared":
-      return `${folders} that other accounts can change`;
+      return `${folders} that other accounts own or can change`;
     case "unreadable":
       return `${folders} in projects that could not be read in full`;
     default:

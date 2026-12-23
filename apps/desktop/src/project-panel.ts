@@ -196,7 +196,7 @@ export class ProjectPanel {
     const { title, text, crumbs, list, action } = this.els;
     this.frame("choose");
     title.textContent = "Choose a project folder";
-    text.textContent = "Finds folders that your tools can make again, such as node_modules and target, in projects you no longer work on.";
+    text.textContent = "Finds folders that tools can usually make again, such as node_modules and target, in projects that have not changed for a while.";
     const steps: HTMLElement[] = ["Home", ...this.folder.slice(0, -1)].flatMap((name, index) => [
       button("projects-crumb", name, () => { void this.browse(this.folder.slice(0, index)); }),
       el("span", "projects-crumb__slash", "/"),

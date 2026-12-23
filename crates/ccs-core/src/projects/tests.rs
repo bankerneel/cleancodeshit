@@ -80,7 +80,7 @@ impl Fixture {
         self.file(&format!("{project}/node_modules/a/index.js"), OLD);
     }
 
-    fn git(&self, repository: &str, args: &[&str]) {
+    fn git(&self, repository: &str, args: &[&str]) -> String {
         let output = Command::new("/usr/bin/git")
             .current_dir(self.at(repository))
             .args(args)
@@ -95,6 +95,7 @@ impl Fixture {
             "git {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
     fn env(&self) -> ToolEnv {
@@ -432,7 +433,7 @@ type Change = fn(&Fixture);
 #[test]
 fn every_rule_is_checked_again_right_before_removal() {
     const FOLDER: &str = "code/app/node_modules";
-    let changes: [(&str, &str, Change); 11] = [
+    let changes: [(&str, &str, Change); 12] = [
         ("a source file was edited", "was used since", |fixture| {
             fixture.file("code/app/src/app.js", 0);
         }),
@@ -484,6 +485,10 @@ fn every_rule_is_checked_again_right_before_removal() {
                 fs::set_permissions(fixture.at("code/app"), mode).unwrap();
             },
         ),
+        ("the repository became shared", "not supported", |fixture| {
+            let mode = fs::Permissions::from_mode(0o664);
+            fs::set_permissions(fixture.at("code/app/.git/config"), mode).unwrap();
+        }),
     ];
     for (what, expected, change) in changes {
         let fixture = Fixture::new();
@@ -711,4 +716,146 @@ fn a_name_that_git_could_write_differently_is_left_out_on_macos() {
     } else {
         assert_eq!(offered(&snapshot).len(), 2);
     }
+}
+
+/// Git skips a folder of a sparse index that it cannot read, and still exits
+/// with 0. A partial clone would start its transport to get that folder.
+#[test]
+fn a_repository_with_a_missing_object_keeps_its_folders_and_runs_nothing() {
+    let fixture = Fixture::new();
+    fixture.npm("code/app/a");
+    fixture.file("code/app/b/notes.txt", OLD);
+    let git = |args: &[&str]| fixture.git("code/app", args);
+    git(&["init", "-q"]);
+    git(&["add", "-f", "."]);
+    let name = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    git(&[&name[..], &["commit", "-q", "-m", "all"]].concat());
+    git(&["sparse-checkout", "set", "--cone", "--sparse-index", "b"]);
+    let tree = git(&["rev-parse", "HEAD:a"]);
+    let object = format!("code/app/.git/objects/{}/{}", &tree[..2], &tree[2..]);
+    fs::remove_file(fixture.at(&object)).unwrap();
+    let marker = fixture.at("ran");
+    let url = format!("ext::sh -c touch% {}", marker.display());
+    for (key, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "o"),
+        ("remote.o.url", url.as_str()),
+        ("remote.o.promisor", "true"),
+        ("protocol.ext.allow", "always"),
+    ] {
+        git(&["config", key, value]);
+    }
+    // The checkout removed the folder. Tools and people make it again.
+    fixture.npm("code/app/a");
+
+    let snapshot = fixture.search();
+    assert_eq!(offered(&snapshot), Vec::<&str>::new());
+    assert_eq!(left_out(&snapshot), [(LeftOutReason::GitUnavailable, 1)]);
+    assert!(!marker.exists(), "a repository setting ran a program");
+}
+
+#[test]
+fn a_repository_that_others_may_change_is_not_asked() {
+    let fixture = Fixture::new();
+    for (project, part, mode) in [
+        ("code/folder", ".git", 0o775),
+        ("code/settings", ".git/config", 0o664),
+        ("code/index", ".git/index", 0o666),
+    ] {
+        fixture.npm(project);
+        fixture.git(project, &["init", "-q"]);
+        fixture.git(project, &["add", "package.json"]);
+        let part = fixture.at(project).join(part);
+        fs::set_permissions(part, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let snapshot = fixture.search();
+    assert_eq!(offered(&snapshot), Vec::<&str>::new());
+    assert_eq!(left_out(&snapshot), [(LeftOutReason::Repository, 3)]);
+}
+
+#[test]
+fn one_active_part_keeps_a_whole_repository() {
+    let fixture = Fixture::new();
+    // The same two packages, once in a repository and once in a plain folder.
+    for root in ["code/mono", "code/plain"] {
+        fixture.npm(&format!("{root}/packages/ui"));
+        fixture.npm(&format!("{root}/packages/app"));
+        fixture.file(&format!("{root}/packages/app/src/today.js"), 0);
+    }
+    fixture.git("code/mono", &["init", "-q"]);
+    fixture.git("code/mono", &["add", "packages/ui/package.json"]);
+    let snapshot = fixture.search();
+    assert_eq!(offered(&snapshot), ["plain/packages/ui/node_modules"]);
+    assert_eq!(left_out(&snapshot), [(LeftOutReason::Recent, 3)]);
+
+    // The recheck reads the whole repository too.
+    let fixture = Fixture::new();
+    fixture.npm("code/mono/packages/ui");
+    fixture.npm("code/mono/packages/app");
+    fixture.git("code/mono", &["init", "-q"]);
+    let snapshot = fixture.search();
+    assert_eq!(offered(&snapshot).len(), 2);
+    fixture.file("code/mono/packages/app/src/today.js", 0);
+    let (outcome, detail) = fixture.clean(&snapshot);
+    assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+    assert!(fixture.exists("code/mono/packages/ui/node_modules"));
+}
+
+/// The Bash cleaner takes the age from the files of the project itself.
+#[test]
+fn a_project_without_a_dated_file_of_its_own_is_left_out() {
+    let fixture = Fixture::new();
+    fixture.file("code/bare/node_modules/a.js", OLD);
+    fixture.git("code/bare", &["init", "-q"]);
+    fixture.npm("code/mono/packages/one");
+    fixture.file("code/mono/.next/build.js", OLD);
+    fixture.git("code/mono", &["init", "-q"]);
+    fixture.npm("code/undated");
+    for name in ["package.json", "src/app.js"] {
+        let file = File::open(fixture.at("code/undated").join(name)).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+    }
+    // A date in the future is recent.
+    fixture.npm("code/future");
+    let tomorrow = SystemTime::now() + Duration::from_secs(86_400);
+    let file = File::open(fixture.at("code/future/src/app.js")).unwrap();
+    file.set_modified(tomorrow).unwrap();
+
+    let snapshot = fixture.search();
+    assert_eq!(offered(&snapshot), ["mono/packages/one/node_modules"]);
+    assert_eq!(
+        left_out(&snapshot),
+        [(LeftOutReason::Recent, 1), (LeftOutReason::Unclear, 3)]
+    );
+}
+
+#[test]
+fn the_list_shows_whole_paths_and_no_hidden_characters() {
+    let fixture = Fixture::new();
+    let long = ["a".repeat(120), "b".repeat(120), "c".repeat(120)].join("/");
+    fixture.npm(&format!("code/{long}"));
+    fixture.npm("code/safe\u{202e}gpj.exe");
+    fixture.folder("code/zero\u{200b}width");
+    let snapshot = fixture.search();
+    assert_eq!(
+        offered(&snapshot),
+        [
+            format!("{long}/node_modules").as_str(),
+            "safe?gpj.exe/node_modules"
+        ]
+    );
+    let home = UnixHome::open(&fixture.home).unwrap();
+    let list = list_folders(&home, Path::new("code")).unwrap();
+    assert_eq!((list.folders.len(), list.omitted), (1, 2));
+}
+
+#[test]
+fn a_search_needs_an_id_of_its_own() {
+    let fixture = Fixture::new();
+    fixture.npm("code/app");
+    fixture.settle();
+    let mut snapshot = fixture.scan();
+    let result = fixture.add(&mut snapshot, "scan-1", "code", DAYS);
+    assert!(matches!(result, Err(RunError::Refused(_))));
+    assert!(snapshot.projects().is_none());
 }

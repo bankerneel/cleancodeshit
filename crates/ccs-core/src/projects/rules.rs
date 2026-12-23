@@ -59,16 +59,6 @@ pub(super) const MANIFEST_NAMES: [&str; 38] = [
     "Podfile",
 ];
 
-/// macOS volumes ignore case by default, so `[ -f package.json ]` in the Bash
-/// cleaner finds `Package.json` there. On Linux names are exact.
-fn same_name(name: &OsStr, wanted: &str) -> bool {
-    if cfg!(target_os = "macos") {
-        name.eq_ignore_ascii_case(wanted)
-    } else {
-        name == wanted
-    }
-}
-
 pub(super) fn is_generated_name(name: &OsStr) -> bool {
     GENERATED_NAMES.iter().any(|&wanted| name == wanted)
 }
@@ -78,6 +68,8 @@ pub(super) fn is_generated_name(name: &OsStr) -> bool {
 pub(super) struct Names {
     /// Any manifest file.
     manifest: bool,
+    /// A manifest in other letter case, such as `makefile`, on macOS.
+    other_case: bool,
     /// Any `.git` entry.
     pub git: bool,
     cargo_toml: bool,
@@ -94,8 +86,12 @@ pub(super) struct Names {
 impl Names {
     /// Record one regular file.
     pub(super) fn file(&mut self, name: &OsStr) {
-        let is = |wanted: &str| same_name(name, wanted);
+        let is = |wanted: &str| name == wanted;
         self.manifest |= MANIFEST_NAMES.iter().any(|&wanted| is(wanted));
+        self.other_case |= cfg!(target_os = "macos")
+            && MANIFEST_NAMES
+                .iter()
+                .any(|&wanted| !is(wanted) && name.eq_ignore_ascii_case(wanted));
         self.cargo_toml |= is("Cargo.toml");
         self.pom_xml |= is("pom.xml");
         self.gradle |= is("build.gradle") || is("build.gradle.kts");
@@ -106,7 +102,7 @@ impl Names {
 
     /// Record one real folder.
     pub(super) fn folder(&mut self, name: &OsStr) {
-        let is = |wanted: &str| same_name(name, wanted);
+        let is = |wanted: &str| name == wanted;
         self.cmake_files |= is("CMakeFiles");
         self.generated |= is("generated");
         self.maven_status |= is("maven-status");
@@ -114,6 +110,13 @@ impl Names {
 
     /// `stale_has_context` in the Bash cleaner.
     pub(super) fn is_project(&self) -> bool {
+        self.manifest || self.git || self.other_case
+    }
+
+    /// `[ -f Makefile ]` in the Bash cleaner finds `makefile` on a Mac volume
+    /// that ignores case, and not on one that does not. When only such a name
+    /// makes a folder a project, nothing in it is offered.
+    pub(super) fn is_certain(&self) -> bool {
         self.manifest || self.git
     }
 }
@@ -183,6 +186,13 @@ mod tests {
         for manifest in MANIFEST_NAMES {
             assert!(names(&[manifest], &[]).is_project(), "{manifest}");
         }
+        // Bash finds these on some Mac volumes only, so they are not certain.
+        for name in ["makefile", "Package.json"] {
+            let odd = names(&[name], &[]);
+            assert_eq!(odd.is_project(), cfg!(target_os = "macos"), "{name}");
+            assert!(!odd.is_certain(), "{name}");
+        }
+        assert!(names(&["makefile", "package.json"], &[]).is_certain());
         let git = Names {
             git: true,
             ..Names::default()

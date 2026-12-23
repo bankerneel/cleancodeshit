@@ -57,6 +57,11 @@ pub(super) struct Project {
     /// Everything below the project, nested projects and generated folders
     /// included.
     pub activity: Activity,
+    /// It has a dated file outside nested projects and generated folders. The
+    /// Bash cleaner takes the age from these and offers nothing without one.
+    pub has_source: bool,
+    /// Index of the nearest project above it.
+    pub above: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -82,6 +87,8 @@ struct Listing {
     names: Names,
     /// Each with the time a name was last added to it or removed from it.
     folders: Vec<(OsString, i64)>,
+    /// A file in it has a date after the start of 1970.
+    has_source: bool,
     activity: Activity,
     totals: Totals,
     obstacle: Option<Obstacle>,
@@ -104,7 +111,8 @@ impl Reader<'_> {
     }
 
     /// Only a cancel is an error. Whatever cannot be read makes the projects
-    /// around it incomplete, so none of their folders is offered.
+    /// around it incomplete, so none of their folders is offered. Returns what
+    /// the project above needs: the activity, and whether it has a source here.
     fn sources(
         &mut self,
         directory: &Directory,
@@ -112,14 +120,17 @@ impl Reader<'_> {
         depth: usize,
         above: Option<usize>,
         tree: &mut Tree,
-    ) -> Result<Activity, FsError> {
+    ) -> Result<(Activity, bool), FsError> {
         let listing = self.list(directory)?;
         let mut activity = listing.activity;
+        let mut has_source = listing.has_source;
         let own = listing.names.is_project().then(|| {
             tree.projects.push(Project {
                 path_len: path.len(),
                 names: listing.names,
                 activity,
+                has_source,
+                above,
             });
             tree.projects.len() - 1
         });
@@ -150,15 +161,18 @@ impl Reader<'_> {
                 });
                 found.activity
             } else {
-                self.sources(&child, path, depth + 1, project, tree)?
+                let (below, source) = self.sources(&child, path, depth + 1, project, tree)?;
+                has_source |= source;
+                below
             };
             path.pop();
             activity.absorb(below);
         }
         if let Some(own) = own {
             tree.projects[own].activity = activity;
+            tree.projects[own].has_source = has_source;
         }
-        Ok(activity)
+        Ok((activity, own.is_none() && has_source))
     }
 
     /// Everything inside one generated folder.
@@ -194,6 +208,7 @@ impl Reader<'_> {
         let mut listing = Listing {
             names: Names::default(),
             folders: Vec::new(),
+            has_source: false,
             activity: Activity::NONE,
             totals: Totals {
                 allocated_bytes: Some(0),
@@ -224,6 +239,7 @@ impl Reader<'_> {
                     allocated_bytes,
                 } => {
                     listing.names.file(name);
+                    listing.has_source |= modified > 0;
                     listing.activity.see(modified);
                     listing.totals = crate::walker::sum(
                         listing.totals,
@@ -235,8 +251,11 @@ impl Reader<'_> {
                     );
                 }
                 Seen::Link => listing.totals.entries += 1,
-                Seen::Git => {
+                Seen::Git { exact } => {
                     listing.names.git = true;
+                    // Git itself reads only `.git`. Another spelling may be a
+                    // plain folder of sources, and it is not read here.
+                    listing.activity.complete &= exact;
                     listing.obstacle = Some(Obstacle::Repository);
                 }
                 Seen::DiskImage { modified } => {

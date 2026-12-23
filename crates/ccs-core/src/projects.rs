@@ -27,15 +27,19 @@
 //!   install can unpack files with old dates. Bash looks at sources only, so it
 //!   can offer the `node_modules` of a workspace whose packages were edited
 //!   today, or a build folder that was written today.
+//! - When the project is in a repository, or in several, the whole of each
+//!   repository must be old, so an active monorepo keeps everything in it.
 //! - The limit is at least one day.
 //! - Rule 4 asks every repository between the folder and the chosen one, not
 //!   only the nearest. `.git` must be a plain folder of this account that
-//!   shares nothing with another repository. On macOS a path in a repository
+//!   shares nothing with another repository, and that no other account may
+//!   change. On macOS a path in a repository
 //!   with letters outside ASCII is left out: the disk and the index may write
-//!   the same name in different ways.
+//!   the same name in different ways. So is a project whose only manifest is
+//!   written in other letter case, such as `makefile`.
 //! - A folder that cleanup could not remove whole is left out: one with a disk
-//!   image, a socket or another volume in it, or with a folder that other
-//!   accounts may write to.
+//!   image, a socket or another volume in it, or with a folder that another
+//!   account owns or may write to.
 //! - The chosen folder is not hidden and not in `Library` or `Applications` on
 //!   macOS, where apps keep their own copies of these folders.
 //!
@@ -98,8 +102,9 @@ pub(crate) struct ProjectEvidence {
 #[derive(Debug)]
 pub(crate) struct BoundFolder {
     path: Vec<OsString>,
-    /// How many names of `path` lead to its project.
-    project_len: usize,
+    /// How many names of `path` lead to the folder that the recheck reads: its
+    /// project, or the outermost repository around it.
+    start_len: usize,
     identity: FileIdentity,
     pub(crate) root: RootBinding,
 }
@@ -192,10 +197,26 @@ fn join(base: &Path, names: &[OsString]) -> PathBuf {
     path
 }
 
+/// Characters that would let a name look like another one: they are invisible
+/// or change the direction of the text around them.
+fn misleads(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+                | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// Display text for the list that the user confirms, never shortened.
 fn show(names: &[OsString]) -> String {
-    crate::live::unix::join_display(names.iter().map(OsString::as_os_str))
+    let names: Vec<_> = names.iter().map(|name| name.to_string_lossy()).collect();
+    names
+        .join("/")
         .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| if misleads(c) { '?' } else { c })
         .collect()
 }
 
@@ -234,17 +255,22 @@ impl<'a> Judge<'a> {
         &mut self,
         folder: &Generated,
         project: &Project,
+        projects: &[Project],
     ) -> Result<Option<LeftOutReason>, FsError> {
-        if !project.activity.complete {
-            return Ok(Some(LeftOutReason::Unreadable));
+        for around in std::iter::once(project).chain(repositories_above(project, projects)) {
+            if !around.activity.complete {
+                return Ok(Some(LeftOutReason::Unreadable));
+            }
+            if around
+                .activity
+                .newest
+                .is_none_or(|newest| newest > self.cutoff)
+            {
+                return Ok(Some(LeftOutReason::Recent));
+            }
         }
-        // A project without a single file has no age, as in Bash.
-        if project
-            .activity
-            .newest
-            .is_none_or(|newest| newest > self.cutoff)
-        {
-            return Ok(Some(LeftOutReason::Recent));
+        if !project.has_source || !project.names.is_certain() {
+            return Ok(Some(LeftOutReason::Unclear));
         }
         if let Some(obstacle) = folder.obstacle {
             return Ok(Some(match obstacle {
@@ -338,6 +364,16 @@ impl<'a> Judge<'a> {
     }
 }
 
+/// The repositories around a project, from the nearest to the outermost.
+fn repositories_above<'p>(
+    project: &'p Project,
+    projects: &'p [Project],
+) -> impl Iterator<Item = &'p Project> {
+    let above = |project: &'p Project| project.above.and_then(|index| projects.get(index));
+    std::iter::successors(above(project), move |project| above(project))
+        .filter(|project| project.names.git)
+}
+
 fn name_of(folder: &Generated) -> &OsStr {
     folder
         .path
@@ -394,8 +430,10 @@ pub(crate) fn scan(
         let Some(project) = folder.project.and_then(|index| tree.projects.get(index)) else {
             continue;
         };
-        let verdict = match judge.check(folder, project) {
-            Ok(None) => bind(home, folder, project).ok_or(LeftOutReason::Unreadable),
+        let verdict = match judge.check(folder, project, &tree.projects) {
+            Ok(None) => {
+                bind(home, folder, project, &tree.projects).ok_or(LeftOutReason::Unreadable)
+            }
             Ok(Some(reason)) => Err(reason),
             Err(FsError::Cancelled) => return Err(RunError::Cancelled),
             Err(_) => Err(LeftOutReason::Unreadable),
@@ -452,12 +490,20 @@ pub(crate) fn scan(
 }
 
 /// Seal the identity of every folder from the home down to this one.
-fn bind(home: &UnixHome, folder: &Generated, project: &Project) -> Option<BoundFolder> {
+fn bind(
+    home: &UnixHome,
+    folder: &Generated,
+    project: &Project,
+    projects: &[Project],
+) -> Option<BoundFolder> {
+    let start = repositories_above(project, projects)
+        .last()
+        .unwrap_or(project);
     let root =
         crate::scan::bind_directory(home.root(), &join(Path::new(""), &folder.path)).ok()??;
     (root.leaf_identity() == Some(folder.identity)).then(|| BoundFolder {
         path: folder.path.clone(),
-        project_len: project.path_len,
+        start_len: start.path_len,
         identity: folder.identity,
         root,
     })
@@ -479,7 +525,7 @@ pub(crate) fn recheck(
     };
     let start = open_below(
         &chosen,
-        &folder.path[evidence.chosen.len()..folder.project_len],
+        &folder.path[evidence.chosen.len()..folder.start_len],
     )
     .map_err(changed)?
     .unwrap_or(chosen);
@@ -488,7 +534,7 @@ pub(crate) fn recheck(
         progress: &mut |_| {},
         seen: Totals::default(),
     }
-    .read(&start, folder.path[..folder.project_len].to_vec())
+    .read(&start, folder.path[..folder.start_len].to_vec())
     .map_err(|_| Refused::Cancelled)?;
     let Some(found) = tree
         .generated
@@ -504,7 +550,7 @@ pub(crate) fn recheck(
         return Err(Refused::Reason("its project folder changed since the scan"));
     };
     let mut judge = Judge::new(home, env, &evidence.chosen, evidence.cutoff, cancel);
-    match judge.check(found, project) {
+    match judge.check(found, project, &tree.projects) {
         Ok(None) => Ok(()),
         Ok(Some(reason)) => Err(Refused::Reason(reason.text())),
         Err(FsError::Cancelled) => Err(Refused::Cancelled),
@@ -512,8 +558,8 @@ pub(crate) fn recheck(
     }
 }
 
-/// The folders to choose from below `folder`. Hidden folders, links, other
-/// volumes and names that are not plain text are left out. A repository lists
+/// The folders to choose from below `folder`. Hidden folders, links and other
+/// volumes are left out, and names that are not plain text are only counted. A repository lists
 /// none, because it can only be chosen as a whole.
 pub(crate) fn list_folders(home: &UnixHome, folder: &Path) -> Result<ProjectFolderList, RunError> {
     let names = names_of(folder)?;
@@ -534,19 +580,21 @@ pub(crate) fn list_folders(home: &UnixHome, folder: &Path) -> Result<ProjectFold
         });
     }
     let mut folders = Vec::new();
+    let mut unnamed = 0;
     directory
         .survey(&|| false, &mut |seen| {
             if let crate::unix_fs::Seen::Folder { name, .. } = seen
                 && !is_off_limits(name, names.is_empty())
-                && let Some(name) = name.to_str()
-                && !name.contains(char::is_control)
             {
-                folders.push(name.to_owned());
+                match name.to_str() {
+                    Some(name) if !name.contains(misleads) => folders.push(name.to_owned()),
+                    _ => unnamed += 1,
+                }
             }
         })
         .map_err(text)?;
     folders.sort_by_key(|name| name.to_lowercase());
-    let omitted = folders.len().saturating_sub(MAX_LISTED);
+    let omitted = folders.len().saturating_sub(MAX_LISTED) + unnamed;
     folders.truncate(MAX_LISTED);
     Ok(ProjectFolderList {
         folders,

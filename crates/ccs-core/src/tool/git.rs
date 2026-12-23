@@ -15,7 +15,12 @@
 //! never run, and the child gets an environment built here from nothing. The
 //! repository's own configuration is still read, so the settings that could
 //! start another program are switched off on the command line, and a partial
-//! clone may not fetch what it lacks.
+//! clone may not fetch what it lacks. `GIT_ALLOW_PROTOCOL` does the latter for
+//! a Git that does not know `GIT_NO_LAZY_FETCH` yet: it is stronger than any
+//! `protocol.*.allow` of the repository.
+//!
+//! Git can meet a broken object, say so, skip the part it could not read and
+//! still exit with 0. So an answer with any warning is no answer.
 //!
 //! On a Mac without the command line tools, `/usr/bin/git` is a placeholder
 //! that opens an installer window. As in the Bash cleaner, it is run only when
@@ -101,7 +106,11 @@ impl<'a> Git<'a> {
     ) -> Result<(i32, CapturedOutput), String> {
         let mut args = repository_args(repository);
         args.extend(question);
-        self.launch(&self.binary, args, cancel)
+        let (code, stdout, stderr) = self.launch(&self.binary, args, cancel)?;
+        if stderr.total_bytes > 0 {
+            return Err(format!("git gave a warning (exit {code})"));
+        }
+        Ok((code, stdout))
     }
 
     fn launch(
@@ -109,7 +118,7 @@ impl<'a> Git<'a> {
         binary: &ResolvedBinary,
         args: Vec<OsString>,
         cancel: &CancellationToken,
-    ) -> Result<(i32, CapturedOutput), String> {
+    ) -> Result<(i32, CapturedOutput, CapturedOutput), String> {
         let spec = ProcessSpec {
             executable: binary.path.clone(),
             args,
@@ -123,8 +132,9 @@ impl<'a> Git<'a> {
             ProcessExit::Exited {
                 code: Some(code),
                 stdout,
+                stderr,
                 ..
-            } => Ok((code, stdout)),
+            } => Ok((code, stdout, stderr)),
             ProcessExit::Exited { code: None, .. } => Err("git was stopped by a signal".to_owned()),
             ProcessExit::TimedOut => Err(format!(
                 "git timed out after {}",
@@ -141,6 +151,7 @@ impl<'a> Git<'a> {
         let mut vars: Vec<(OsString, OsString)> = [
             ("HOME", "/dev/null"),
             ("LC_ALL", "C"),
+            ("GIT_ALLOW_PROTOCOL", ""),
             ("GIT_ATTR_NOSYSTEM", "1"),
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -173,7 +184,7 @@ impl<'a> Git<'a> {
             &self.search,
             0,
         )?;
-        let (code, stdout) = self.launch(&selector, vec!["-p".into()], cancel)?;
+        let (code, stdout, _) = self.launch(&selector, vec!["-p".into()], cancel)?;
         let folder = super::first_nonempty_line(&stdout).map(PathBuf::from);
         match folder {
             Some(folder) if code == 0 && folder.is_absolute() => {

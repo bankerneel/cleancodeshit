@@ -179,7 +179,7 @@ pub struct DirectoryEntry {
 pub(crate) enum Seen<'a> {
     Folder {
         name: &'a OsStr,
-        /// Another account may add or remove names in it, by its mode bits.
+        /// Another account owns it or may change it, by its mode bits.
         shared: bool,
         /// When a name was last added to it or removed from it.
         modified: i64,
@@ -192,8 +192,11 @@ pub(crate) enum Seen<'a> {
     },
     /// A symbolic link. Its target was not looked at.
     Link,
-    /// Any entry named `.git`.
-    Git,
+    /// Any entry named `.git`, or `.GIT` and the like.
+    Git {
+        /// Its name is `.git` to the letter.
+        exact: bool,
+    },
     /// A file with a protected disk image name.
     DiskImage { modified: i64 },
     /// A folder on another volume, or a disk image bundle. It is not entered.
@@ -211,8 +214,9 @@ pub(crate) enum GitMarker {
         /// False when nothing was ever added, so Git tracks no file.
         index: bool,
     },
-    /// A link, a file (worktrees and submodules), a folder of another account
-    /// or a layout that shares its data with another repository.
+    /// A link, a file (worktrees and submodules), a folder that another account
+    /// owns or may change, or a layout that shares its data with another
+    /// repository.
     Unsupported,
 }
 
@@ -956,6 +960,7 @@ impl Directory {
     ) -> Result<()> {
         ensure_standard_user()?;
         self.pinned.verify_chain(false)?;
+        let user = getuid().as_raw();
         for entry in sys::entries(&self.pinned.fd, true)? {
             if stop() {
                 return Err(FsError::Cancelled);
@@ -967,7 +972,9 @@ impl Directory {
                 continue;
             }
             if is_git_bytes(bytes) {
-                visit(Seen::Git);
+                visit(Seen::Git {
+                    exact: bytes == b".git",
+                });
                 continue;
             }
             let stat = fs::statat(&self.pinned.fd, raw, AtFlags::SYMLINK_NOFOLLOW)
@@ -983,7 +990,7 @@ impl Directory {
                 }
                 FileType::Directory => Seen::Folder {
                     name,
-                    shared: stat.st_mode & 0o022 != 0,
+                    shared: stat.st_mode & 0o022 != 0 || stat.st_uid != user,
                     modified: modified_seconds(&stat),
                 },
                 FileType::RegularFile if image => Seen::DiskImage {
@@ -1004,8 +1011,8 @@ impl Directory {
         self.pinned.verify_chain(false)
     }
 
-    /// Look at `.git` in this folder. Only its type, its owner and two names
-    /// inside it are read, never its contents.
+    /// Look at `.git` in this folder. Only its type, its owner, who may change
+    /// it and three names inside it are read, never its contents.
     pub(crate) fn git_marker(&self) -> Result<GitMarker> {
         ensure_standard_user()?;
         self.pinned.verify_chain(false)?;
@@ -1018,11 +1025,16 @@ impl Directory {
             Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(FsError::from(error)),
         };
+        // What Git reads must be the user's alone: its settings can name programs.
+        let private = |stat: &fs::Stat, kind: FileType| {
+            FileType::from_raw_mode(stat.st_mode) == kind
+                && stat.st_uid == getuid().as_raw()
+                && stat.st_mode & 0o022 == 0
+        };
         let Some(stat) = present(&self.pinned.fd, c".git")? else {
             return Ok(GitMarker::Absent);
         };
-        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
-            || stat.st_uid != getuid().as_raw()
+        if !private(&stat, FileType::Directory)
             || metadata_device(&stat) != self.pinned.identity.device
         {
             return Ok(GitMarker::Unsupported);
@@ -1031,15 +1043,20 @@ impl Directory {
         if directory_identity(&fs::fstat(&git)?)? != directory_identity(&stat)? {
             return Err(FsError::Changed);
         }
-        if present(&git, c"commondir")?.is_some() {
+        if present(&git, c"commondir")?.is_some() || sys::has_allow_acl(&git)? {
             return Ok(GitMarker::Unsupported);
         }
-        Ok(match present(&git, c"index")? {
-            None => GitMarker::Repository { index: false },
-            Some(index) if FileType::from_raw_mode(index.st_mode) == FileType::RegularFile => {
-                GitMarker::Repository { index: true }
-            }
-            Some(_) => GitMarker::Unsupported,
+        let index = present(&git, c"index")?;
+        let files = [&present(&git, c"config")?, &index];
+        if files
+            .into_iter()
+            .flatten()
+            .any(|file| !private(file, FileType::RegularFile))
+        {
+            return Ok(GitMarker::Unsupported);
+        }
+        Ok(GitMarker::Repository {
+            index: index.is_some(),
         })
     }
 

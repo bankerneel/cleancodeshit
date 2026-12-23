@@ -502,6 +502,12 @@ pub(crate) fn scan_projects_with(
             "the home differs from the one that was scanned; scan again".to_owned(),
         ));
     }
+    // An earlier plan names the earlier ID and must stop working.
+    if request.run_id == snapshot.run_id() {
+        return Err(RunError::Refused(
+            "a project search needs a new run ID".to_owned(),
+        ));
+    }
     let info = snapshot
         .items()
         .iter()

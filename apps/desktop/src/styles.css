@@ -729,7 +729,7 @@ button.projects-crumb:hover { color: var(--text); }
   text-align: left;
 }
 .projects-folder:hover { background: var(--raised); }
-.projects-folder__name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.projects-folder__name { flex: 1; min-width: 0; overflow-wrap: anywhere; unicode-bidi: isolate; }
 .projects-folder__open { flex: none; padding-right: 4px; color: var(--muted); }
 .projects-empty { padding: 10px 0; font-size: 13px; line-height: 1.5; color: var(--muted); }
 .projects-days { display: flex; align-items: center; gap: 8px; font-size: 13px; }
@@ -755,7 +755,7 @@ button.projects-crumb:hover { color: var(--text); }
 }
 .projects-found { display: flex; align-items: baseline; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--line); }
 .projects-found__text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.projects-found__path { font-size: 13px; overflow-wrap: anywhere; }
+.projects-found__path { font-size: 13px; overflow-wrap: anywhere; unicode-bidi: isolate; }
 .projects-found__age { font-size: 12px; color: var(--muted); }
 .projects-found__size { flex: none; font-size: 13px; white-space: nowrap; }
 .projects-left { padding: 12px 0 4px; font-size: 12px; line-height: 1.6; color: var(--muted); }

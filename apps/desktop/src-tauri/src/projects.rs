@@ -79,7 +79,8 @@ pub(crate) async fn list_project_folders(
 /// Search one folder and add what is old to the scan the window shows. While
 /// it runs, nothing can be cleaned from that scan. Afterwards the scan is
 /// stored again with its first age: as it was when the search did not finish,
-/// and under the ID of the search when it did.
+/// and under the ID of the search when it did. When the window lost the last
+/// event it still names the old ID, and a cleanup is refused until a new scan.
 #[tauri::command]
 pub(crate) async fn start_project_scan(
     mode: State<'_, PreviewMode>,

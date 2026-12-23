@@ -209,7 +209,8 @@ pub enum LeftOutReason {
     GitUnavailable,
     /// It holds a disk image, a socket or another volume.
     Protected,
-    /// Another account may write to it or to a folder above it.
+    /// Another account owns a part of it, or may write to it or to a folder
+    /// above it.
     Shared,
     /// Its project could not be read in full.
     Unreadable,
@@ -226,7 +227,7 @@ impl LeftOutReason {
             Self::Repository => "it holds or belongs to a repository that is not supported",
             Self::GitUnavailable => "Git could not check it",
             Self::Protected => "it holds a protected entry",
-            Self::Shared => "another account may write to it",
+            Self::Shared => "another account owns part of it or may write to it",
             Self::Unreadable => "its project could not be read in full",
         }
     }
