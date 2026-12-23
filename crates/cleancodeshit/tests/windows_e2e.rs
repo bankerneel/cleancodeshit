@@ -15,9 +15,12 @@
 
 mod windows_e2e {
     use std::fs;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output, Stdio};
     use std::sync::{Mutex, MutexGuard};
+    use std::thread;
+    use std::time::Duration;
 
     use ccs_core::windows_fs::WindowsHome;
 
@@ -53,8 +56,40 @@ mod windows_e2e {
         command
     }
 
+    #[cfg(target_os = "linux")]
+    fn text_busy(err: &io::Error) -> bool {
+        err.raw_os_error() == Some(26)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn text_busy(_err: &io::Error) -> bool {
+        false
+    }
+
+    /// Runs a test spawn, retrying briefly on Linux ETXTBSY (raw OS error
+    /// 26) while a parallel test holds a just-written executable open in a
+    /// forked child until exec. This file only builds on Windows, where
+    /// the check never fires, so the spawn happens exactly once there.
+    fn output_with_text_busy_retry<F>(mut attempt: F) -> io::Result<Output>
+    where
+        F: FnMut() -> io::Result<Output>,
+    {
+        let mut retries = 0_u32;
+        loop {
+            match attempt() {
+                Ok(output) => return Ok(output),
+                Err(err) if text_busy(&err) && retries < 10 => {
+                    retries += 1;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     fn run(exe: &Path, args: &[&str]) -> Output {
-        command(exe, args).output().expect("run the CLI")
+        let mut command = command(exe, args);
+        output_with_text_busy_retry(|| command.output()).expect("run the CLI")
     }
 
     fn text(bytes: &[u8]) -> String {
