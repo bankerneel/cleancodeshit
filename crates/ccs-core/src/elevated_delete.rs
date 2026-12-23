@@ -13,7 +13,7 @@ use crate::unix_fs::FsError;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use crate::unix_fs::elevated::{
     ElevatedPreview, ElevatedReport, EntryReport, EntryStatus, HelperImage, Launcher, PreviewEntry,
-    Refusal, launch_desktop, launch_unix, preview_desktop,
+    Refusal, display_path, launch_desktop, launch_unix, preview_desktop,
 };
 #[cfg(windows)]
 use crate::windows_fs::FsError;
@@ -65,6 +65,10 @@ pub enum HelperError {
     /// The system did not grant administrator rights. Nothing was started.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ConsentDenied,
+    /// The bundled helper is not the one that the running app pinned, such as
+    /// after an update while the app was open. Nothing was started.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    HelperReplaced,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     NotElevated,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -130,6 +134,10 @@ impl fmt::Display for HelperError {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::ConsentDenied => formatter.write_str("administrator rights were not granted"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::HelperReplaced => {
+                formatter.write_str("the bundled helper changed while the app was open")
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::NotElevated => {
                 formatter.write_str("the elevated helper requires root privileges")
             }
@@ -147,6 +155,22 @@ impl fmt::Display for HelperError {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Incomplete => formatter
                 .write_str("some entries were not removed; the report lists each outcome"),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl HelperError {
+    /// Whether the request was refused because the scan, the consent or an entry
+    /// no longer passes its checks, so that only a new scan can help. Nothing
+    /// was removed.
+    pub fn needs_new_scan(&self) -> bool {
+        match self {
+            Self::Consent(_) | Self::Filesystem(_) => true,
+            Self::Refused(reason) => Refusal::ENTRY_CHECKS
+                .iter()
+                .any(|check| check.describe() == *reason),
+            _ => false,
         }
     }
 }

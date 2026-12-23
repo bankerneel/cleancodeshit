@@ -760,7 +760,9 @@ os.execvp(sys.argv[2], sys.argv[2:])
     }
     # Root's staged copy must be gone after every run.
     assert_unstaged() {
-        if sudo -n ls -A /private/var/root | grep -F .ccs-elevated-; then
+        local listing
+        listing=$(sudo -n ls -A /private/var/root) || fail 'cannot list the home of root'
+        if grep -F .ccs-elevated- <<< "$listing"; then
             fail 'expected no staged helper in the home of root'
         fi
     }
@@ -787,6 +789,31 @@ os.execvp(sys.argv[2], sys.argv[2:])
         assert_payload "$cache/pkg/data.tgz"
         assert_unstaged
     done
+
+    # A staged helper runs in the session of the second user. The first user
+    # connects with a valid request anyway and is refused.
+    fx_standard
+    root_stage=$(sudo -n mktemp -d /private/var/root/.ccs-elevated-XXXXXXXXXX)
+    sudo -n install -o 0 -g "$root_group" -m 0500 "$cli_exe" "$root_stage/cleancodeshit"
+    scenario_prefix=()
+    scenario_socket="$run_dir/ccs-elevated-$(random_hex 16).sock"
+    helper_log="$space/helper-session.log"
+    sudo -n env -u SUDO_UID "$(command -v python3)" -c "$login_session" "$other_uid" \
+        "$root_stage/cleancodeshit" elevated-delete \
+        --manifest "$scenario_socket" --sha256 "$zero_digest" > "$helper_log" 2>&1 &
+    helper_pid=$!
+    run_scenario launched-for-other-user "$disposable_user" "$disposable_uid" "$disposable_home"
+    helper_status=0
+    wait "$helper_pid" || helper_status=$?
+    cat "$helper_log"
+    test "$helper_status" -ne 0
+    grep -F 'the connecting user is not the user the launcher started the helper for' "$helper_log" > /dev/null ||
+        fail 'the staged helper did not refuse the user of another session'
+    scenario_socket=''
+    sudo -n rm -f "$root_stage/cleancodeshit"
+    sudo -n rmdir "$root_stage"
+    assert_payload "$cache/top.bin"
+    assert_payload "$cache/pkg/data.tgz"
 
     # The app runs as a user who did not sign in to its session.
     scenario_prefix=()

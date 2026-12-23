@@ -207,6 +207,7 @@ fn a_closed_prompt_and_every_other_stop_say_whether_anything_was_removed() {
         (Stopped::Cancelled, "cancelled", false),
         (Stopped::Busy, "busy", false),
         (Stopped::Changed, "changed", true),
+        (Stopped::AppReplaced, "app_replaced", false),
         (Stopped::Failed, "failed", false),
         (Stopped::Unknown, "unknown_result", true),
     ] {

@@ -38,6 +38,17 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// The refusals that come from checking an entry against the filesystem.
+    pub(crate) const ENTRY_CHECKS: [Self; 7] = [
+        Self::NotElevatedWork,
+        Self::ParentNotRootControlled,
+        Self::OwnedByAnotherAccount,
+        Self::SharedWritable,
+        Self::Changed,
+        Self::MountBoundary,
+        Self::Unsafe,
+    ];
+
     /// A fixed description that is safe to show to the user.
     pub fn describe(self) -> &'static str {
         match self {

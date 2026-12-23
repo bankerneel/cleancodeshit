@@ -2,8 +2,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 
 use super::super::evidence::Candidates;
 use super::super::tests::{
-    Hosted, PAYLOAD, assert_refused, bun_entry, cache_fixture, consent_for, engine_authority,
-    sample_entry, scan_home,
+    Hosted, PAYLOAD, bun_entry, cache_fixture, consent_for, engine_authority, sample_entry,
+    scan_home,
 };
 use super::super::{Request, expected_user};
 use super::*;
@@ -96,6 +96,42 @@ fn the_preview_names_the_exact_sealed_list_and_changes_nothing() {
     let changed = preview_in(&home, &evidence, &asked, engine_authority()).unwrap();
     assert!(changed.item_ids.is_empty() && changed.entries.is_empty());
     assert_ne!(changed.digest, preview.digest);
+}
+
+#[test]
+fn a_name_cannot_hide_or_reorder_what_the_list_shows() {
+    let shown = |name: &str| display_path(&[".bun".to_owned(), name.to_owned()]);
+    assert_eq!(shown("plain name.tgz"), ".bun/plain name.tgz");
+    assert_eq!(shown("caf\u{e9}-\u{65e5}"), ".bun/caf\u{e9}-\u{65e5}");
+    for odd in [
+        '\n', '\u{1b}', '\u{7f}', '\u{85}', '\u{ad}', '\u{61c}', '\u{200b}', '\u{200e}',
+        '\u{2028}', '\u{202e}', '\u{2060}', '\u{2066}', '\u{2069}', '\u{feff}',
+    ] {
+        assert_eq!(shown(&format!("a{odd}b")), ".bun/a?b", "{odd:?}");
+    }
+}
+
+#[test]
+fn a_changed_entry_asks_for_a_new_scan_and_a_failed_start_does_not() {
+    use crate::elevated_delete::Refusal;
+    for check in Refusal::ENTRY_CHECKS {
+        assert!(
+            super::super::refusal_error(check).needs_new_scan(),
+            "{check:?}"
+        );
+    }
+    assert!(super::super::refusal_error(Refusal::Consent).needs_new_scan());
+    assert!(super::super::refusal_error(Refusal::Replayed).needs_new_scan());
+    for other in [
+        super::super::refusal_error(Refusal::Request),
+        super::super::refusal_error(Refusal::Busy),
+        HelperError::ConsentCancelled,
+        HelperError::ConsentDenied,
+        HelperError::HelperReplaced,
+        HelperError::OutcomeUnknown,
+    ] {
+        assert!(!other.needs_new_scan(), "{other:?}");
+    }
 }
 
 #[test]
@@ -266,6 +302,11 @@ fn the_root_script_runs_only_the_pinned_helper_and_leaves_nothing_behind() {
     assert!(!String::from_utf8(same.stdout).unwrap().contains("more"));
     std::fs::remove_file(&path).unwrap();
     assert_eq!(stage(&parent, &helper).status.code(), Some(71));
+    // A link is not followed, even to the pinned program itself.
+    let elsewhere = space.path().join("elsewhere");
+    write(&elsewhere, program, 0o755);
+    symlink(&elsewhere, &path).unwrap();
+    assert_eq!(stage(&parent, &helper).status.code(), Some(71));
     assert!(empty());
 }
 
@@ -349,7 +390,22 @@ fn a_dismissed_or_failed_prompt_has_its_own_answer() {
     ));
     assert!(matches!(
         session_with("The command exited with a non-zero status. (73)"),
-        HelperError::Refused("the bundled helper did not pass its check")
+        HelperError::HelperReplaced
+    ));
+    assert!(matches!(
+        session_with("The command exited with a non-zero status. (72)"),
+        HelperError::Refused("the bundled helper could not be prepared")
+    ));
+    // The words can be in an encoding other than UTF-8.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "printf 'Annul\\351 par l utilisateur. (-128)\\n' >&2"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.wait().unwrap();
+    assert!(matches!(
+        exit_error(&mut child, Some(1)),
+        HelperError::ConsentCancelled
     ));
     assert!(matches!(
         session_with("something else (12)"),
@@ -370,7 +426,7 @@ pub(in crate::unix_fs::elevated) fn hosted(hosted: &Hosted, name: &str) -> bool 
         "desktop-wrong-password" => wrong_password(hosted),
         "desktop-swapped-helper" => swapped_helper(hosted),
         "desktop-forged-manifest" => forged_manifest(hosted),
-        "desktop-foreign-session" => foreign_session(),
+        "desktop-foreign-session" => foreign_session(hosted),
         _ => return false,
     }
     true
@@ -447,13 +503,17 @@ fn swapped_helper(hosted: &Hosted) {
     let marker = hosted.home.join("Sample.app/ran-as-root");
     let script = format!("#!/bin/sh\n/usr/bin/touch {}\n", marker.display());
     write(&path, script.as_bytes(), 0o755);
-    assert_refused(launch_previewed(&helper, &fixture_password()));
+    let result = launch_previewed(&helper, &fixture_password());
+    assert!(
+        matches!(result, Err(HelperError::HelperReplaced)),
+        "{result:?}"
+    );
     assert!(!marker.exists());
     assert_eq!(top(hosted), PAYLOAD);
 }
 
-/// A manifest that names another user is refused by the staged helper, which
-/// takes the user from the session and the socket.
+/// A manifest that names another user or home is refused by the staged helper,
+/// which takes the user from the kernel.
 fn forged_manifest(hosted: &Hosted) {
     let helper = HelperImage::pin(&bundled(hosted)).unwrap();
     let home = UnixHome::open_current().unwrap();
@@ -484,23 +544,54 @@ fn forged_manifest(hosted: &Hosted) {
         )
         .unwrap();
         let mut child = command(&arguments).spawn().unwrap();
-        assert_refused(session(
+        let result = session(
             &mut child,
             Launcher::MacAdministratorPrompt,
             &endpoint,
             &request,
             &CancellationToken::default(),
-        ));
+        );
+        // The helper itself answered, so the staging worked.
+        assert!(
+            matches!(&result, Err(HelperError::Refused(reason))
+                if *reason == crate::elevated_delete::Refusal::Request.describe()),
+            "{result:?}"
+        );
         assert_eq!(top(hosted), PAYLOAD);
     }
 }
 
 /// The app runs as a user who did not sign in to this session, so the route
 /// closes before macOS asks for anything.
-fn foreign_session() {
-    assert_ne!(session_user().ok(), Some(getuid().as_raw()));
+fn foreign_session(hosted: &Hosted) {
+    assert_ne!(session_user().ok(), Some(hosted.uid));
+    let snapshot = scan_home(&["bun"]);
+    // No list, so no button.
     assert!(matches!(
-        Launcher::MacAdministratorPrompt.availability(),
+        preview_desktop(&snapshot, &["bun"]),
         Err(HelperError::LauncherUnavailable(_))
     ));
+    let home = UnixHome::open_current().unwrap();
+    let preview = preview_in(
+        &home,
+        snapshot.sealed().unwrap().evidence().elevation(),
+        &["bun"],
+        production_authority(hosted.uid),
+    )
+    .unwrap();
+    assert_eq!(preview.entries.len(), 3, "{preview:?}");
+    let result = launch_with(
+        &snapshot,
+        &Confirmation::Confirmed,
+        &["bun"],
+        &preview.digest,
+        &HelperImage::pin(&bundled(hosted)).unwrap(),
+        &fixture_password(),
+        &CancellationToken::default(),
+    );
+    assert!(
+        matches!(result, Err(HelperError::LauncherUnavailable(_))),
+        "{result:?}"
+    );
+    assert_eq!(top(hosted), PAYLOAD);
 }

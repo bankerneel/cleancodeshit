@@ -1256,12 +1256,22 @@ export class Desktop {
     this.renderScreen();
     const view = elevatedView(state, []);
     if (state.phase === "none" || !view) return;
+    if (state.phase === "finished") void this.reloadDoneDisk();
     const title = view.title || (state.phase === "offer" && state.notice);
     if (title) {
       setText(byId("announcer"), title);
       this.terminal.write(`administrator removal: ${title}`, "mute");
       document.querySelector<HTMLElement>("[data-elevated-title]")?.focus({ preventScroll: true });
     }
+  }
+
+  // The After bar was worked out from the clean alone. Ask the system again.
+  private async reloadDoneDisk(): Promise<void> {
+    const data = this.doneData;
+    await this.loadDisk();
+    if (this.phase !== "result" || this.doneData !== data || this.diskFree === null) return;
+    this.doneDiskAfter = this.diskFree;
+    this.renderScreen();
   }
 
   private pressElevated(action: ElevatedButton): void {

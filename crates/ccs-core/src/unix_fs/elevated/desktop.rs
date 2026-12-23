@@ -22,8 +22,8 @@ use super::consent::{Consent, targets_digest};
 use super::evidence::UnixEvidence;
 use super::launcher::{HELPER_NAME, Launcher, SCRUBBED_PATH};
 use super::{
-    Authority, ElevatedReport, MAX_TARGETS, SelectedEntry, build_request, consent,
-    production_authority, require_local_home, session, sha256, transport, verified_parent,
+    Authority, ElevatedReport, MAX_MANIFEST_BYTES, MAX_TARGETS, SelectedEntry, build_request,
+    consent, production_authority, require_local_home, session, sha256, transport, verified_parent,
 };
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::run::{CancellationToken, Confirmation, ItemStatus, ScanSnapshot};
@@ -36,6 +36,8 @@ const BUNDLED_NAME: &str = "ccs-elevate";
 /// the `.app` folder.
 const BUNDLE_LEVELS: usize = 3;
 const MAX_HELPER_BYTES: u64 = 64 * 1024 * 1024;
+/// Room in a manifest for everything but its entries.
+const MANIFEST_RESERVE: usize = 64 * 1024;
 
 pub(super) const PROMPT_TOOL: &str = "/usr/bin/osascript";
 /// Root's own home. Every directory above it belongs to root and only root can
@@ -58,11 +60,15 @@ const PROMPT_SCRIPT: &[&str] = &[
 
 /// The script's own exit codes, before the helper has started.
 const STAGE_FAILURES: std::ops::RangeInclusive<i32> = 70..=75;
+const HELPER_UNREADABLE: i32 = 71;
+const HELPER_DIFFERS: i32 = 73;
 
 /// The root script. Its arguments are the bundled helper, its size, its
-/// SHA-256, the socket and the request's digest. `head` bounds what a file that
-/// was replaced meanwhile can make root read. The directory from `mktemp` is
-/// root's alone, so the copy cannot change between the check and the start.
+/// SHA-256, the socket and the request's digest. The file test keeps root from
+/// waiting on a pipe that took the helper's place, and `head` bounds what root
+/// reads. Neither is trusted: only the SHA-256 of the copy decides. The
+/// directory from `mktemp` is root's alone, so the copy cannot change between
+/// the check and the start.
 fn stage_script(parent: &str) -> String {
     [
         "[ \"$#\" -eq 5 ] || exit 70",
@@ -72,9 +78,12 @@ fn stage_script(parent: &str) -> String {
         &format!("stage=$(/usr/bin/mktemp -d {parent}/{STAGE_PREFIX}XXXXXXXXXX) || exit 70"),
         &format!("trap '/bin/rm -f \"$stage/{HELPER_NAME}\"; /bin/rmdir \"$stage\"' EXIT"),
         "trap 'exit 75' HUP INT TERM",
-        &format!("/usr/bin/head -c \"$2\" \"$1\" > \"$stage/{HELPER_NAME}\" || exit 71"),
+        &format!("[ -f \"$1\" ] && [ ! -L \"$1\" ] || exit {HELPER_UNREADABLE}"),
+        &format!(
+            "/usr/bin/head -c \"$2\" \"$1\" > \"$stage/{HELPER_NAME}\" || exit {HELPER_UNREADABLE}"
+        ),
         &format!("sum=$(/usr/bin/openssl dgst -sha256 -r \"$stage/{HELPER_NAME}\") || exit 72"),
-        "[ \"${sum%% *}\" = \"$3\" ] || exit 73",
+        &format!("[ \"${{sum%% *}}\" = \"$3\" ] || exit {HELPER_DIFFERS}"),
         &format!("/bin/chmod 0500 \"$stage/{HELPER_NAME}\" || exit 74"),
         &format!("\"$stage/{HELPER_NAME}\" elevated-delete --manifest \"$4\" --sha256 \"$5\""),
     ]
@@ -196,7 +205,7 @@ fn open_unshared(path: &Path, kind: FileType) -> HelperResult<File> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreviewEntry {
     pub item_id: String,
-    /// The path from the home, for display only.
+    /// The path from the home, for display only. See [`display_path`].
     pub path: String,
     pub directory: bool,
     pub logical_bytes: u64,
@@ -214,14 +223,30 @@ pub struct ElevatedPreview {
     pub digest: String,
 }
 
+/// A path from the home as text to look at. A character that would hide,
+/// reorder or break the name shows as `?`, so a name cannot read as another one.
+pub fn display_path(components: &[String]) -> String {
+    let hides = |character: char| {
+        character.is_control()
+            || matches!(
+                character,
+                '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            )
+    };
+    components.join("/").replace(hides, "?")
+}
+
 /// The exact entries that `snapshot`'s scan sealed for `item_ids` and that only
 /// root can remove, checked again now as the user. An item with nothing to
 /// offer, with an entry that changed since the scan, or that would take the list
-/// past what one run takes, is left out. This changes nothing.
+/// past what one run takes, is left out. Where the prompt is not available, so
+/// is the preview. This changes nothing.
 pub fn preview_desktop(
     snapshot: &ScanSnapshot,
     item_ids: &[&str],
 ) -> HelperResult<ElevatedPreview> {
+    Launcher::MacAdministratorPrompt.availability()?;
     let (sealed, _) = consent::current_evidence(snapshot)?;
     ensure_standard_user()?;
     let home = UnixHome::open_current()?;
@@ -257,6 +282,7 @@ pub(super) fn preview_in(
     };
     let mut kept: Vec<String> = Vec::new();
     let mut targets: Vec<SelectedEntry> = Vec::new();
+    let mut bytes = 0;
     for id in item_ids {
         if kept.iter().any(|seen| seen == id) {
             continue;
@@ -267,6 +293,13 @@ pub(super) fn preview_in(
         if targets.len() + found.len() > MAX_TARGETS || !found.iter().all(unchanged) {
             continue;
         }
+        let encoded = serde_json::to_vec(&found)
+            .map_err(HelperError::Manifest)?
+            .len();
+        if bytes + encoded > MAX_MANIFEST_BYTES - MANIFEST_RESERVE {
+            continue;
+        }
+        bytes += encoded;
         kept.push((*id).to_owned());
         targets.extend(found);
     }
@@ -276,7 +309,7 @@ pub(super) fn preview_in(
             .iter()
             .map(|target| PreviewEntry {
                 item_id: target.item_id.clone(),
-                path: target.components.join("/"),
+                path: display_path(&target.components),
                 directory: target.entry.kind == EntryKind::Directory,
                 logical_bytes: target.entry.logical_bytes,
                 allocated_bytes: target.entry.allocated_bytes,
@@ -350,13 +383,17 @@ pub(super) fn launch_with(
         &sha256::hex_digest(&request.bytes),
     )?;
     let mut child = command(&arguments).spawn()?;
-    session(
+    let result = session(
         &mut child,
         Launcher::MacAdministratorPrompt,
         &endpoint,
         &request,
         cancel,
-    )
+    );
+    // The app lives on, so a prompt that is still ending must not stay behind
+    // as a zombie.
+    std::thread::spawn(move || child.wait());
+    result
 }
 
 fn prompt_text(count: usize) -> String {
@@ -422,18 +459,20 @@ fn command(arguments: &[String]) -> Command {
 
 /// Describe a prompt that ended before the helper took the request.
 pub(super) fn exit_error(child: &mut Child, code: Option<i32>) -> HelperError {
-    let mut text = String::new();
+    let mut text = Vec::new();
     if let Some(stderr) = child.stderr.take() {
         // Best effort. Without the text the exit code has to do.
-        let _ = stderr.take(16 * 1024).read_to_string(&mut text);
+        let _ = stderr.take(16 * 1024).read_to_end(&mut text);
     }
-    match error_number(&text) {
+    // The words can be in any encoding. The number at the end is plain.
+    match error_number(&String::from_utf8_lossy(&text)) {
         // userCanceledErr and errAuthorizationCanceled.
         Some(-128 | -60006) => HelperError::ConsentCancelled,
         // errAuthorizationDenied and errAuthorizationInteractionNotAllowed.
         Some(-60005 | -60007) => HelperError::ConsentDenied,
+        Some(HELPER_UNREADABLE | HELPER_DIFFERS) => HelperError::HelperReplaced,
         Some(number) if STAGE_FAILURES.contains(&number) => {
-            HelperError::Refused("the bundled helper did not pass its check")
+            HelperError::Refused("the bundled helper could not be prepared")
         }
         Some(number) => HelperError::LauncherExited(number),
         None => HelperError::LauncherExited(code.unwrap_or(-1)),

@@ -27,7 +27,8 @@
 //!   launcher independently checks the socket owner and the server's kernel
 //!   credential (`uid == 0`). `SUDO_UID` or `PKEXEC_UID` must name the same
 //!   user. The macOS desktop prompt sets neither, so its helper takes the audit
-//!   user of the login session from the kernel. See [`desktop`]. `HOME`, `SUDO_USER` and `PATH` are never read.
+//!   user of the login session from the kernel. See [`desktop`]. `HOME`,
+//!   `SUDO_USER` and `PATH` are never read.
 //! * One cleanup at a time may act on a home. The helper takes two exclusive,
 //!   non-blocking `flock`s before it touches anything: one on a root-owned file
 //!   keyed by the home's device and inode, so a direct invocation and a
@@ -106,7 +107,9 @@ use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{CancellationToken, Confirmation, ScanSnapshot};
 use crate::{ActionId, Catalog, Platform, Risk, RootKey};
 
-pub use desktop::{ElevatedPreview, HelperImage, PreviewEntry, launch_desktop, preview_desktop};
+pub use desktop::{
+    ElevatedPreview, HelperImage, PreviewEntry, display_path, launch_desktop, preview_desktop,
+};
 pub use launcher::Launcher;
 pub use report::{ElevatedReport, EntryReport, EntryStatus, Refusal};
 

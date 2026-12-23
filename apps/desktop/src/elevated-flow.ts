@@ -205,7 +205,7 @@ export function elevatedView(state: ElevatedState, uncovered: readonly string[])
       view.title = state.stopping ? "Stopping" : "Waiting for macOS";
       view.lines = [state.stopping
         ? "Entries that are already gone stay gone. The rest stay in place."
-        : "Answer the macOS window that asks for an administrator. The files go right after that."];
+        : "Answer the macOS window that asks for an administrator. Removing starts right after that and can take a moment."];
       view.buttons = [{ action: "stop", label: "Stop", primary: false }];
       return view;
     case "failed":

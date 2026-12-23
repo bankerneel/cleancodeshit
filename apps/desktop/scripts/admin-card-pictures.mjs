@@ -20,6 +20,8 @@ const states = [
   ["offer", [], "Remove with administrator rights"],
   ["confirm", ["review"], "Remove these 26 entries?"],
   ["waiting", ["review", "confirm"], "Waiting for macOS"],
+  ["stopping", ["review", "confirm", "stop"], "Stopping"],
+  ["changed", ["review", "confirm"], "These files changed since the scan"],
   ["declined", ["review", "confirm"], "You closed the macOS prompt"],
   ["removed", ["review", "confirm"], "Removed 26 entries"],
   ["partial", ["review", "confirm"], "Removed 23 of 26 entries"],
@@ -94,6 +96,12 @@ function standIn(state) {
       }
       if (state === "declined") {
         throw { kind: "declined", message: "You closed the macOS prompt. Nothing was removed.", rescan: false };
+      }
+      if (state === "changed") {
+        throw {
+          kind: "changed", rescan: true,
+          message: "These files changed since the scan. Scan again to see what is there now. Nothing was removed.",
+        };
       }
       return new Promise(() => {});
     },
@@ -229,7 +237,7 @@ try {
       }
     }
     // Scan again waits while macOS asks.
-    assert.equal(await evaluate("document.getElementById('done-scan').disabled"), state === "waiting");
+    assert.equal(await evaluate("document.getElementById('done-scan').disabled"), ["waiting", "stopping"].includes(state));
   }
   assert.deepEqual(problems, []);
   console.log(`${states.length * sizes.length * themes.length} pictures, nothing clipped or overlapping.`);

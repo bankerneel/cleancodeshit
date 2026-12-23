@@ -69,6 +69,8 @@ pub(crate) enum Stopped {
     Busy,
     /// The list or the files no longer match what was confirmed.
     Changed,
+    /// The app on disk is not the one that is open, such as after an update.
+    AppReplaced,
     Failed,
     /// The helper took the request and was not heard again.
     Unknown,
@@ -109,7 +111,7 @@ struct Native {
 #[cfg(target_os = "macos")]
 mod native {
     use ccs_core::elevated_delete::{
-        EntryStatus, HelperError, HelperImage, PreviewEntry, Refusal, launch_desktop,
+        EntryStatus, HelperError, HelperImage, PreviewEntry, Refusal, display_path, launch_desktop,
         preview_desktop,
     };
     use ccs_core::run::{CancellationToken, Confirmation};
@@ -126,13 +128,16 @@ mod native {
 
     impl From<HelperError> for Stopped {
         fn from(error: HelperError) -> Self {
+            if error.needs_new_scan() {
+                return Self::Changed;
+            }
             match error {
                 HelperError::ConsentCancelled => Self::Declined,
                 HelperError::ConsentDenied => Self::Denied,
                 HelperError::ConsentTimedOut => Self::TimedOut,
                 HelperError::Cancelled => Self::Cancelled,
                 HelperError::Busy => Self::Busy,
-                HelperError::Consent(_) | HelperError::Filesystem(_) => Self::Changed,
+                HelperError::HelperReplaced => Self::AppReplaced,
                 HelperError::LauncherUnavailable(_) => Self::Unavailable,
                 HelperError::OutcomeUnknown => Self::Unknown,
                 _ => Self::Failed,
@@ -214,7 +219,7 @@ mod native {
                     };
                     let listed = ListedEntry {
                         item_id: entry.item_id,
-                        path: entry.components.join("/"),
+                        path: display_path(&entry.components),
                         directory: false,
                         bytes: 0,
                     };
@@ -334,6 +339,7 @@ impl ElevatedError {
                 Stopped::Cancelled => "cancelled",
                 Stopped::Busy => "busy",
                 Stopped::Changed => "changed",
+                Stopped::AppReplaced => "app_replaced",
                 Stopped::Failed => "failed",
                 Stopped::Unknown => "unknown_result",
             },
@@ -361,6 +367,9 @@ impl ElevatedError {
                 }
                 Stopped::Changed => {
                     "These files changed since the scan. Scan again to see what is there now. Nothing was removed."
+                }
+                Stopped::AppReplaced => {
+                    "The app on disk changed while it was open. Quit the app, open it again and scan. Nothing was removed."
                 }
                 Stopped::Failed => {
                     "The administrator step could not start. Nothing was removed."
