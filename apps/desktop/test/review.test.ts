@@ -26,6 +26,41 @@ test("backend reasons map to the plain words the owner was promised", () => {
   assert.equal(mapReason("go is not installed").text, "go is not installed");
   assert.equal(mapReason("tool is not installed").text, "The tool for this item is not installed");
   assert.equal(mapReason("uv was refused: it is inside the cache being cleaned").text, "uv could not be verified");
+  assert.deepEqual(mapReason("VS Code is open. Close it, then scan again."), {
+    text: "VS Code is open. Close it, then scan again.",
+    hidden: false,
+    known: true,
+  });
+  assert.equal(
+    mapReason("Windsurf is open. Close it, then scan again.").known,
+    true,
+  );
+  assert.equal(
+    mapReason("Devin Desktop is open. Close it, then scan again.").text,
+    "Devin Desktop is open. Close it, then scan again.",
+  );
+  assert.deepEqual(mapReason("Could not check whether VS Code is open. Close it, then scan again."), {
+    text: "Could not check whether VS Code is open. Close it, then scan again.",
+    hidden: false,
+    known: true,
+  });
+  assert.equal(
+    mapReason("Could not check whether Windsurf is open. Close it, then scan again.").known,
+    true,
+  );
+  assert.deepEqual(mapReason("A Gradle build or daemon is running. Stop it, then scan again."), {
+    text: "A Gradle build or daemon is running. Stop it, then scan again.",
+    hidden: false,
+    known: true,
+  });
+  assert.deepEqual(
+    mapReason("Could not check whether Gradle is running. Stop any Gradle build or daemon, then scan again."),
+    {
+      text: "Could not check whether Gradle is running. Stop any Gradle build or daemon, then scan again.",
+      hidden: false,
+      known: true,
+    },
+  );
 });
 
 test("nothing-found reasons hide the row, and unknown reasons never leak raw text", () => {
@@ -77,6 +112,9 @@ test("every reason the core can emit today is mapped (checked against the Rust s
   check("skip_reason", literals(live, "pub(crate) fn skip_reason", "\n/// Only catalog rules"));
   check("decide", literals(live, "fn decide(", "\n/// Why a live clean would skip"));
   check("blockers", literals(live, "fn blockers_with", "\n/// Execute a selection"));
+  check("running reasons", literals(
+    read("crates/ccs-core/src/live/running.rs"), "impl Rule {", "\nconst VS_CODE",
+  ));
   check("unix binding_blocker", literals(
     read("crates/ccs-core/src/live/unix.rs"), "fn binding_blocker", "\n    fn clean_item(",
   ));
