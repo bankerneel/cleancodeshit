@@ -65,7 +65,8 @@
 //!
 //! # Discovery is read only
 //!
-//! A scan must not change anything. Only two discovery commands exist:
+//! A scan must not change anything. Besides Docker, only two discovery
+//! commands exist:
 //!
 //! - `npm config get cache` runs only when `npm_config_cache` is not set. npm
 //!   prunes old log files in its logs directory on every start, even with
@@ -77,6 +78,8 @@
 //!   explicit store root. It runs in the empty private directory, so pnpm does
 //!   not find a `package.json` and cannot switch itself to the version pinned
 //!   by `packageManager`.
+//!
+//! `docker` answers four read-only questions during a scan. See [`docker`].
 //!
 //! `uv`, `go`, `brew` and `dotnet` are never launched during a scan. Their
 //! cache folders come from environment variables and fixed defaults, and only
@@ -106,6 +109,7 @@ use crate::process::{
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 use crate::{ActionId, Platform};
 
+pub(crate) mod docker;
 #[cfg(test)]
 mod tests;
 
@@ -577,7 +581,7 @@ fn discover_npm_cache(
     if is_batch_script(&binary.path) && validate_batch_args(&args).is_err() {
         return Ok(None);
     }
-    let Ok(plan) = check_interpreter(ToolAction::NpmCacheClean, binary, env, search) else {
+    let Ok(plan) = check_interpreter("npm", binary, env, search) else {
         return Ok(None);
     };
     // `plan` holds the pinned shim, node and script handles until this
@@ -704,8 +708,7 @@ fn discover_pnpm_store(
     {
         return Err(TargetError::Unavailable(error.to_string()));
     }
-    let plan = check_interpreter(ToolAction::PnpmStorePrune, binary, env, search)
-        .map_err(TargetError::Unavailable)?;
+    let plan = check_interpreter("pnpm", binary, env, search).map_err(TargetError::Unavailable)?;
     // `plan` holds the pinned shim, node and script handles until this
     // discovery launch exits.
     let (executable, args) = plan.executable_and_args(binary, args);
@@ -809,7 +812,7 @@ fn check_launchable(
             return Err(error.to_string());
         }
     }
-    let plan = check_interpreter(action, &binary, env, search)?;
+    let plan = check_interpreter(action.binary_name(), &binary, env, search)?;
     Ok((binary, plan))
 }
 
@@ -1911,24 +1914,21 @@ fn check_shim_interpreter(
 /// `scoop_refusal`).
 #[cfg(windows)]
 fn check_interpreter(
-    action: ToolAction,
+    name: &str,
     binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
 ) -> Result<LaunchPlan, String> {
-    if let Some(reason) = scoop_refusal(&binary.path, action.binary_name()) {
+    if let Some(reason) = scoop_refusal(&binary.path, name) {
         return Err(reason);
     }
     if is_batch_script(&binary.path) {
-        if matches!(
-            action,
-            ToolAction::NpmCacheClean | ToolAction::PnpmStorePrune
-        ) {
+        if matches!(name, "npm" | "pnpm") {
             return check_shim_interpreter(binary, env, search);
         }
         return Err(format!(
             "{} is installed through a script wrapper this version cannot check",
-            action.binary_name()
+            name
         ));
     }
     // Every other program launched on Windows must end in `.exe` (see
@@ -1940,7 +1940,7 @@ fn check_interpreter(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     {
-        return Err(format!("{} must be a .exe program", action.binary_name()));
+        return Err(format!("{} must be a .exe program", name));
     }
     Ok(LaunchPlan::plain())
 }
@@ -1962,7 +1962,7 @@ const MAX_INTERPRETER_DEPTH: usize = 4;
 /// the checked interpreter itself, so the launch plan is plain on Unix.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_interpreter(
-    _action: ToolAction,
+    _name: &str,
     binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,

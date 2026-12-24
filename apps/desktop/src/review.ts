@@ -13,7 +13,7 @@ import type { Kind } from "./view.ts";
 export type ReasonPlatform = "macos" | "windows" | "linux";
 
 export const NOT_SUPPORTED_TEXT = "Not supported in this version yet";
-export const DOCKER_TEXT = "Docker cleanup comes in a later version";
+export const DOCKER_TEXT = "Docker containers, images and volumes come in a later version";
 export const STALE_TEXT = "Project folders are cleaned in a later version";
 export const SCAN_AGAIN_TEXT = "Scan again to clean this item";
 export const INCOMPLETE_TEXT = "Scanning did not finish for this item";
@@ -56,12 +56,24 @@ const hiddenReasons = new Set([
 // platform wording is built at call time.
 const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["active application check pending", () => "Close the app using this item, then scan again"],
+  // The Gradle check in the core (live/running.rs) blocks the Gradle item
+  // while a Gradle build or daemon runs, or when it could not check.
+  ["a gradle build or daemon is running. stop it, then scan again.", () => "A Gradle build or daemon is running. Stop it, then scan again."],
+  ["could not check whether gradle is running. stop any gradle build or daemon, then scan again.", () => "Could not check whether Gradle is running. Stop any Gradle build or daemon, then scan again."],
   ["npx cleanup is not supported yet", () => NOT_SUPPORTED_TEXT],
   ["npx cache location is not a directory", () => "The npx cache is not a folder"],
   ["entry filter pending; whole-root deletion is not verified for this item", () => NOT_SUPPORTED_TEXT],
   ["homebrew is unavailable on windows", opts => platformGenericText(opts.platform)],
   ["nuget windows cache cleanup is only supported on windows", opts => platformGenericText(opts.platform)],
-  ["docker cleanup requires endpoint discovery and pinning", () => DOCKER_TEXT],
+  ["docker containers, images and volumes are not cleaned yet", () => DOCKER_TEXT],
+  ["docker is not running or cannot be reached", () => "Start Docker, then scan again"],
+  ["docker did not answer in time", () => "Docker did not answer, so scan again"],
+  ["docker did not report what can be cleaned", () => "Docker did not say what can be cleaned"],
+  ["could not identify the docker endpoint", () => "Docker could not be verified"],
+  ["the docker endpoint is not a docker engine", () => "Only Docker itself can be cleaned"],
+  ["the docker endpoint is not a local socket", () => "Docker runs on another computer or over the network"],
+  ["the docker endpoint changed since the scan; scan again", () => SCAN_AGAIN_TEXT],
+  ["docker changed since the scan; scan again", () => SCAN_AGAIN_TEXT],
   ["stale artifact cleanup needs project verification first", () => STALE_TEXT],
   ["inventory only", () => NOT_SUPPORTED_TEXT],
   ["no verified catalog action", () => NOT_SUPPORTED_TEXT],
@@ -109,6 +121,20 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
       hidden: false,
       known: true,
     };
+  }
+  // The core could not check whether the editor is open. Only catalog app
+  // names can reach this branch, and it must come before the open branch
+  // below, whose capture would otherwise swallow the whole prefix.
+  const unchecked = /^Could not check whether ([A-Za-z0-9][A-Za-z0-9 .+\-]{0,39}) is open\. Close it, then scan again\.$/.exec(text);
+  if (unchecked) {
+    return { text: `Could not check whether ${unchecked[1]} is open. Close it, then scan again.`, hidden: false, known: true };
+  }
+  // The core names the editor application itself ("VS Code is open...").
+  // Only catalog app names can reach this branch, and the character set
+  // and length bound keep anything else on the generic fallback below.
+  const appOpen = /^([A-Za-z0-9][A-Za-z0-9 .+\-]{0,39}) is open\. Close it, then scan again\.$/.exec(text);
+  if (appOpen) {
+    return { text: `${appOpen[1]} is open. Close it, then scan again.`, hidden: false, known: true };
   }
   const refused = /^([a-z0-9][a-z0-9.+\-_]*) was refused\b/i.exec(text);
   if (refused) return { text: `${refused[1]} could not be verified`, hidden: false, known: true };
