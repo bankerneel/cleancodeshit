@@ -60,6 +60,7 @@ use windows_sys::Win32::Foundation::{
 
 use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
+use crate::tool::docker::{self, DockerBinding};
 use crate::tool::{CacheMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
 use crate::walker;
 use crate::windows_fs::helper::{MAX_TARGETS, SelectedEntry};
@@ -96,6 +97,7 @@ pub(crate) struct Evidence {
     home: FileIdentity,
     items: HashMap<String, ItemEvidence>,
     tools: HashMap<String, ToolBinding>,
+    docker: HashMap<String, DockerBinding>,
 }
 
 /// The evidence holds the account identifier and the profile path, and a
@@ -107,6 +109,7 @@ impl std::fmt::Debug for Evidence {
             .debug_struct("Evidence")
             .field("items", &self.items.len())
             .field("tools", &self.tools.len())
+            .field("docker", &self.docker.len())
             .finish_non_exhaustive()
     }
 }
@@ -118,6 +121,7 @@ impl Evidence {
         home: FileIdentity,
         items: HashMap<String, ItemEvidence>,
         tools: HashMap<String, ToolBinding>,
+        docker: HashMap<String, DockerBinding>,
     ) -> Self {
         Self {
             principal,
@@ -125,6 +129,7 @@ impl Evidence {
             home,
             items,
             tools,
+            docker,
         }
     }
 }
@@ -281,7 +286,7 @@ impl LiveBackend for Windows {
     }
 
     fn binding_blocker(evidence: &Evidence, item_id: &str) -> Option<String> {
-        if evidence.items.contains_key(item_id) {
+        if evidence.items.contains_key(item_id) || evidence.docker.contains_key(item_id) {
             return None;
         }
         if let Some(tool) = evidence.tools.get(item_id) {
@@ -301,6 +306,12 @@ impl LiveBackend for Windows {
     ) -> ItemReport {
         if let Some(tool) = evidence.tools.get(item_id) {
             return self.clean_tool(tool, control);
+        }
+        if let Some(binding) = evidence.docker.get(item_id) {
+            let cancel = control.cancel().clone();
+            return docker::clean(binding, &self.tool_env, &cancel, &mut |done, total| {
+                control.progress(done, total);
+            });
         }
         let Some(item) = evidence.items.get(item_id) else {
             return ItemReport::skipped("the scan did not bind verified target identities");
@@ -1701,6 +1712,7 @@ mod tests {
             Principal::test_value(&[1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 171, 172, 173]),
             PathBuf::from(r"D:\fixture-home\profile-marker"),
             FileIdentity::test_value(7),
+            HashMap::new(),
             HashMap::new(),
             HashMap::new(),
         );

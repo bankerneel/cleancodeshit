@@ -2,6 +2,7 @@
 // Tauri, so Node can test every step. The window only ever holds item IDs and
 // the consent the user gave. The scan stays sealed in the backend.
 import type { CleanOutcome, Risk, RunEvent } from "./events.ts";
+import type { ProjectScan } from "./projects.ts";
 
 export const DANGER_WORD = "yes";
 const riskOrder: Record<Risk, number> = { safe: 0, caution: 1, danger: 2 };
@@ -28,6 +29,9 @@ export interface CleanPlan {
   reason: string | null;
   expires_in_secs: number | null;
   items: PlanItem[];
+  // Whether project folders can be searched here, and what the last search found.
+  projects_supported?: boolean;
+  projects?: ProjectScan | null;
 }
 export interface Consent { confirmed: boolean; typed: string | null }
 export interface CleanRequest { scan_id: string; run_id: string; item_ids: string[]; consent: Consent }

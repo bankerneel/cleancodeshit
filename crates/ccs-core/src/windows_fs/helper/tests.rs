@@ -1904,3 +1904,21 @@ fn hosted_client() {
         _ => panic!("unknown fixture operation"),
     }
 }
+
+#[test]
+fn every_item_of_the_helper_removes_files_and_needs_no_closed_application() {
+    let catalog = crate::Catalog::builtin().unwrap();
+    for id in super::ELEVATED_ITEMS {
+        let item = catalog
+            .windows
+            .iter()
+            .find(|item| item.id == *id)
+            .unwrap_or_else(|| panic!("{id} is not a Windows catalog item"));
+        assert_eq!(item.action_id, crate::ActionId::RemoveEntries, "{id}");
+        assert!(item.must_close.is_empty(), "{id}");
+        assert_ne!(item.risk, crate::Risk::Danger, "{id}");
+    }
+    // The editors are cleaned on Windows only while they are closed.
+    assert!(!super::ELEVATED_ITEMS.contains(&"vscode"));
+    assert!(!super::ELEVATED_ITEMS.contains(&"windsurf"));
+}

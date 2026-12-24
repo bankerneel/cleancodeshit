@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ccs_core::Risk;
-use ccs_core::run::{Confirmation, EventSink, RunError};
+use ccs_core::run::{Confirmation, EventSink, ProjectScan, RunError};
 
 use super::*;
 
@@ -293,6 +293,10 @@ impl Scanned for Scan {
 
     fn blockers(&self) -> Vec<(String, Option<String>)> {
         Vec::new()
+    }
+
+    fn projects(&self) -> Option<&ProjectScan> {
+        None
     }
 
     fn clean(

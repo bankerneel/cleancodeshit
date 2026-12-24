@@ -10,6 +10,8 @@ pub mod elevated_delete;
 mod live;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod process;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod projects;
 mod protected;
 pub mod run;
 mod scan;

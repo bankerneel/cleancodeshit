@@ -48,6 +48,17 @@ pub use self::report::{ElevatedReport, EntryReport, EntryStatus, Refusal, Termin
 
 const MANIFEST_VERSION: u32 = 2;
 pub(crate) const MAX_TARGETS: usize = 4096;
+/// The items whose denied entries this helper may remove. Items that need their
+/// application closed are left out, because the helper cannot check that.
+pub(crate) const ELEVATED_ITEMS: &[&str] = &[
+    "bun",
+    "cargo",
+    "codex_logs",
+    "copilot_logs",
+    "npx",
+    "opencode_logs",
+    "playwright",
+];
 const MAX_COMPONENTS: usize = 32;
 /// Room in a manifest for everything but its entries.
 const MANIFEST_RESERVE: usize = 64 * 1024;
@@ -837,7 +848,7 @@ fn validate_targets(
                 && item.action_id == crate::ActionId::RemoveEntries
                 && matches!(item.risk, crate::Risk::Safe | crate::Risk::Caution)
                 && item.must_close.is_empty()
-                && crate::live::WHOLE_ROOT_WINDOWS.contains(&item.id.as_str())
+                && ELEVATED_ITEMS.contains(&item.id.as_str())
         });
         let Some(item) = scope else {
             return Err(HelperError::Refused(

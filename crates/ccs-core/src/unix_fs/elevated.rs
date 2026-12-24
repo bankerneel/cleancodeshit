@@ -242,13 +242,12 @@ const SCOPES: &[Scope] = &[
         base: &[".npm", "_cacache"],
         shape: Shape::AtOrBelow,
     },
-    // No `npx` scope, on purpose. On Linux and macOS `npx` is not cleanable
-    // in this build, because its real root depends on npm configuration the
-    // scan cannot reproduce exactly. If it is ever enabled, a scope here
-    // would approve only the default `~/.npm/_npx` and could seal or
-    // authorize entries for a root the scan did not measure. So `npx` stays
-    // out of elevated collection and authorization alike: no scope, no
-    // candidates, no consent, no elevated run.
+    // No `npx` scope, on purpose. On Linux and macOS its root is the folder
+    // npm reports, which can be anywhere in the home. A scope here approves
+    // only a fixed default, so it could seal or authorize entries for a root
+    // the scan did not measure. So `npx` stays out of elevated collection and
+    // authorization alike: no scope, no candidates, no consent, no elevated
+    // run. The ordinary cleanup reports what the user cannot remove.
 ];
 
 /// Names that no cleanup removes: `.git` and disk images.

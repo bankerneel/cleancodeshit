@@ -1,11 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { RunEvent } from "./events.ts";
 import { LiveClean } from "./clean.ts";
+import type { LoadedPlan } from "./clean.ts";
 import type { FlowState } from "./clean-flow.ts";
-import { liveRunId, scanLive } from "./live.ts";
+import { listLive, liveRunId, scanLive, searchLive } from "./live.ts";
 import { CATEGORIES, categoryIndex, categoryOf } from "./categories.ts";
 import { gateCatalog, isPresetItem, replayClean, replayScan, sampleDiskFree, sampleDiskTotal } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
+import { ProjectPanel, projectRows } from "./project-panel.ts";
+import {
+  PROJECTS_ID, PROJECTS_PENDING, daysText, folderName, foundTitle, projectBytes, rowText,
+  sampleFolders, sampleSearch, searchErrorText,
+} from "./projects.ts";
+import type { ProjectScan } from "./projects.ts";
 import { ReviewScreen } from "./review-screen.ts";
 import type { ReviewGroup } from "./space-map.ts";
 import { computeTotals, formatByteSize, formatDiskUsed } from "./totals.ts";
@@ -30,7 +37,7 @@ import type { LineClass } from "./terminal.ts";
 import { diskShares, kindOf, measured, scanProgressAnnouncement, summarizePlan } from "./view.ts";
 import "./styles.css";
 
-type Phase = "idle" | "scan" | "stopped" | "review" | "ready" | "clean" | "result" | "empty" | "error";
+type Phase = "idle" | "scan" | "stopped" | "review" | "projects" | "ready" | "clean" | "result" | "empty" | "error";
 type TerminalEvent = Extract<RunEvent, { type: "done" | "cancelled" | "error" }>;
 type Run = { id: string; control: AbortController; terminal?: TerminalEvent };
 type Preset = "safe" | "all" | "clear";
@@ -141,6 +148,12 @@ export class Desktop {
   private crumbsEl: HTMLElement | null = null;
   private legendEl: HTMLElement | null = null;
 
+  // The project search that this scan holds, and whether this system can
+  // search at all.
+  private projects: ProjectScan | null = null;
+  private projectsSupported: boolean;
+  private readonly projectPanel: ProjectPanel;
+
   // Live cleanup. Null in sample and gate modes, which never call the backend.
   private readonly live: LiveClean | null;
   // Administrator removal on the done screen. Live scans on macOS and Windows.
@@ -151,7 +164,7 @@ export class Desktop {
   private drawnAttention: { data: DoneSummary; elevated: ElevatedState | null } | null = null;
 
   constructor(private readonly catalog: SampleItem[] | null, gate = false) {
-    void gate;
+    this.projectsSupported = catalog !== null && !gate && this.platform !== "windows";
     this.live = catalog === null ? new LiveClean({
       onRescan: () => { this.lastAction = this.scan(); },
       onInlineState: state => this.onLiveFlow(state),
@@ -204,6 +217,30 @@ export class Desktop {
       },
       onHover: key => { this.hoverKey = key; },
       onFlush: event => this.flushFromBin(event),
+    });
+    this.projectPanel = new ProjectPanel({
+      title: byId("projects-title"),
+      text: byId("projects-text"),
+      crumbs: byId("projects-crumbs"),
+      list: byId("projects-list"),
+      controls: byId("projects-controls"),
+      daysRow: byId("projects-days-row"),
+      days: byId<HTMLSelectElement>("projects-days"),
+      note: byId("projects-note"),
+      again: byId<HTMLButtonElement>("projects-again"),
+      back: byId<HTMLButtonElement>("projects-back"),
+      action: byId<HTMLButtonElement>("projects-action"),
+    }, {
+      list: folder => this.catalog ? Promise.resolve(sampleFolders(folder)) : listLive(folder),
+      onSearch: (folder, days) => { this.lastAction = this.searchProjects(folder, days); },
+      onStop: () => this.run?.control.abort(),
+      onAdd: () => this.addProjects(),
+      onBack: () => this.closeProjects(),
+    });
+    byId("projects-open").addEventListener("click", () => {
+      if (this.phase !== "review" || this.run || this.planLoading) return;
+      this.setPhase("projects");
+      this.projectPanel.open(this.projects, this.selectedIds.has(PROJECTS_ID));
     });
     const sample = catalog !== null;
     byId("term-mode").textContent = sample ? "sample" : "live";
@@ -305,6 +342,7 @@ export class Desktop {
       }
       if (!byId("log-drawer").hidden) this.setLogOpen(false);
       else if (!byId("more-menu").hidden) this.setMoreOpen(false, true);
+      else if (!this.projectPanel.searching) this.closeProjects();
     });
     this.updateMotion();
     this.renderDisk();
@@ -469,7 +507,7 @@ export class Desktop {
     for (const item of this.items.values()) {
       if (item.cleaned) continue;
       const row = classifyReviewItem(item, {
-        interactive: !planOnly, includeStale: false, platform: this.platform,
+        interactive: !planOnly, includeStale: this.projects !== null, platform: this.platform,
       });
       if (!reviewItemVisible(item, row)) continue;
       this.foundCount++;
@@ -810,6 +848,8 @@ export class Desktop {
     this.clearDrains(false);
     this.items.clear();
     this.selectedIds.clear();
+    this.projects = null;
+    this.projectPanel.reset();
     if (this.catalog) this.dry.checked = true;
     this.typedNeeded = false;
     this.danger.value = "";
@@ -849,11 +889,7 @@ export class Desktop {
       this.renderScreen();
       const plan = await this.live.load(run.id);
       this.planLoading = false;
-      for (const item of this.items.values()) {
-        item.info.selectable = plan.cleanable.has(item.info.id);
-        item.reason = plan.reasons.get(item.info.id) ?? null;
-      }
-      this.groupsVersion++;
+      this.applyPlan(plan);
     }
     this.recount();
     if (terminal?.type === "done") {
@@ -873,6 +909,118 @@ export class Desktop {
       this.errorText = "Something went wrong. The scan did not finish. Nothing was removed.";
       this.setPhase("error");
     }
+  }
+
+  private applyPlan(plan: LoadedPlan): void {
+    for (const item of this.items.values()) {
+      item.info.selectable = plan.cleanable.has(item.info.id);
+      item.reason = plan.reasons.get(item.info.id) ?? null;
+    }
+    this.projects = plan.projects;
+    this.projectsSupported = plan.projectsSupported;
+    this.groupsVersion++;
+  }
+
+  /* ---------- old project folders ---------- */
+
+  private closeProjects(): void {
+    if (this.phase !== "projects" || this.run || this.planLoading) return;
+    this.setPhase("review");
+    byId("projects-open").focus({ preventScroll: true });
+  }
+
+  // Only this press, or the row's own checkbox, selects what a search found.
+  // No preset does.
+  private addProjects(): void {
+    if (this.phase !== "projects" || this.run || !this.projects) return;
+    this.selectedIds.add(PROJECTS_ID);
+    this.setPhase("review", false);
+    this.updateSelection();
+    byId("projects-open").focus({ preventScroll: true });
+  }
+
+  // A search adds to the scan in the backend and gives it a new id. When it
+  // does not finish, the backend keeps the scan as it was, and so does this
+  // window: nothing here changes before the last event says done.
+  private async searchProjects(folder: string[], days: number): Promise<void> {
+    if (this.phase !== "projects" || this.run || this.planLoading) return;
+    const run = this.startRun("scan");
+    const name = folderName(folder);
+    let found: Extract<RunEvent, { type: "item_done" }> | undefined;
+    const receive = (events: RunEvent[]): void => {
+      for (const event of events) {
+        if (event.run_id !== run.id || run.terminal) continue;
+        if (event.type === "item_progress") this.projectPanel.progress(event.entries);
+        else if (event.type === "item_done") found = event;
+        else if (event.type === "done" || event.type === "cancelled" || event.type === "error") run.terminal = event;
+      }
+    };
+    this.projectPanel.showSearch();
+    this.terminal.write(`$ look in ${name}, unchanged for ${daysText(days)}`, "p");
+    this.renderScreen();
+    if (this.catalog) await this.searchSample(run, receive);
+    else await searchLive({ scanId: this.currentScanId, runId: run.id, folder, days }, receive, run.control.signal);
+    const terminal = run.terminal;
+    this.run = undefined;
+    const item = this.items.get(PROJECTS_ID);
+    if (terminal?.type !== "done" || !found || !item) {
+      const stopped = terminal?.type === "cancelled";
+      this.projectPanel.choose(stopped
+        ? "Stopped. Nothing was changed."
+        : searchErrorText(terminal?.type === "error" ? terminal.message : ""));
+      this.terminal.write(stopped ? "! search stopped" : "! search did not finish", "red");
+      this.renderScreen();
+      return;
+    }
+    this.currentScanId = run.id;
+    this.selectedIds.delete(PROJECTS_ID);
+    item.totals = {
+      logical_bytes: found.logical_bytes, allocated_bytes: found.allocated_bytes, entries: found.entries,
+    };
+    item.status = found.status;
+    item.detail = found.detail;
+    if (this.live) {
+      this.planLoading = true;
+      const plan = await this.live.load(run.id);
+      this.planLoading = false;
+      this.applyPlan(plan);
+      for (const id of [...this.selectedIds]) {
+        if (!plan.cleanable.has(id)) this.selectedIds.delete(id);
+      }
+    } else {
+      this.projects = sampleSearch(folder, days);
+      const bytes = projectBytes(this.projects);
+      item.totals = { logical_bytes: bytes, allocated_bytes: bytes, entries: found.entries };
+      item.status = bytes > 0 ? "complete" : "missing";
+      item.info.selectable = true;
+      this.groupsVersion++;
+    }
+    this.updateSelection();
+    if (!this.projects) {
+      this.projectPanel.choose(searchErrorText(""));
+      return;
+    }
+    this.projectPanel.showFound(this.projects, false);
+    this.terminal.write(`  ${rowText(this.projects)}`, "ok");
+    setText(byId("announcer"), rowText(this.projects));
+  }
+
+  private async searchSample(run: Run, receive: (events: RunEvent[]) => void): Promise<void> {
+    const item = { run_id: run.id, item_id: PROJECTS_ID, logical_bytes: 0, allocated_bytes: 0 };
+    let entries = 0;
+    for (let step = 0; step < 6 && !run.control.signal.aborted; step++) {
+      entries += 4_117;
+      receive([{ type: "item_progress", ...item, entries }]);
+      await new Promise(resolve => setTimeout(resolve, 120));
+    }
+    if (run.control.signal.aborted) {
+      receive([{ type: "cancelled", run_id: run.id, operation: "scan" }]);
+      return;
+    }
+    receive([
+      { type: "item_done", ...item, entries, status: "complete", detail: null },
+      { type: "done", run_id: run.id, operation: "scan", disk_free_before: null, disk_free_after: null, freed_bytes: null },
+    ]);
   }
 
   private preset(preset: Preset): void {
@@ -925,7 +1073,7 @@ export class Desktop {
     for (const item of this.items.values()) {
       if (item.cleaned && !this.drainingIds.has(item.info.id)) continue;
       const row = classifyReviewItem(item, {
-        interactive: this.interactive, includeStale: false, platform: this.platform,
+        interactive: this.interactive, includeStale: this.projects !== null, platform: this.platform,
       });
       if (!reviewItemVisible(item, row)) continue;
       const category = categoryOf(item.info.id);
@@ -1319,6 +1467,12 @@ export class Desktop {
     byId("error-panel").hidden = phase !== "error";
     byId("done-panel").hidden = phase !== "result";
     byId("ready-panel").hidden = phase !== "ready";
+    byId("projects-panel").hidden = phase !== "projects";
+    byId("projects-row").hidden = phase !== "review" || !this.projectsSupported;
+    if (phase === "review") {
+      setText(byId("projects-row-text"), rowText(this.projects));
+      setText(byId("projects-open"), this.projects ? "Show" : "Choose a folder");
+    }
     if (phase === "error") {
       setText(byId("error-sentence"), this.errorText);
       byId<HTMLButtonElement>("error-retry").textContent = this.errorScanAgain ? "Scan again" : "Retry";
@@ -1326,7 +1480,8 @@ export class Desktop {
     // About never covers a running clean, and Scan again waits while a
     // plan is still loading.
     byId<HTMLButtonElement>("about-open").disabled = phase === "clean" || this.countdown.active;
-    byId<HTMLButtonElement>("scan-again").disabled = this.planLoading;
+    byId<HTMLButtonElement>("scan-again").disabled = this.planLoading
+      || (phase === "projects" && this.run !== undefined);
     const sideModes = phase === "scan" || phase === "stopped" || phase === "review" || phase === "clean";
     byId("side-head").hidden = !sideModes;
     byId("review-items").hidden = !sideModes;
@@ -1392,6 +1547,8 @@ export class Desktop {
     } else if (phase === "stopped") {
       captionOverride = { name: "Scan stopped", size: "", detail: "What was found so far is shown." };
       sideSubOverride = "Scan stopped. What was found so far is shown.";
+    } else if (phase === "projects") {
+      captionOverride = { name: "Old project folders", size: "", detail: "" };
     } else if (phase === "ready") {
       captionOverride = { name: "Ready to flush", size: "", detail: "" };
     } else if (phase === "clean") {
@@ -1477,6 +1634,10 @@ export class Desktop {
         top.append(el("span", "num ready-row__size", row.sizeText));
         line.append(top);
         if (row.note) line.append(el("p", "ready-row__note", row.note));
+        // Every folder is named before anything can be flushed.
+        if (row.id === PROJECTS_ID && this.projects) {
+          line.append(el("p", "ready-row__note", `${foundTitle(this.projects)}:`), ...projectRows(this.projects));
+        }
         return line;
       }));
     }
@@ -1656,7 +1817,9 @@ async function start(): Promise<void> {
     if (preview.mode !== "live" && !preview.items.length) throw new Error("empty catalog");
     const gate = preview.mode === "linux_gate" || preview.mode === "linux_gate_no_scroll";
     const desktop = new Desktop(preview.mode === "live" ? null
-      : gate ? gateCatalog(preview.items) : preview.items, gate);
+      : gate ? gateCatalog(preview.items)
+      // As in a live scan, project folders have no size before a search.
+      : preview.items.map(item => item.id === PROJECTS_ID ? { ...item, availability: PROJECTS_PENDING } : item), gate);
     if (gate) {
       const interactive = performance.now();
       const { runGate } = await import("./linux-gate.ts");
