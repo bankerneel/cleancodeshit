@@ -596,7 +596,7 @@ body[data-theme="light"] .hatch-line { fill: #b9bdc6; }
 .done-paths summary { cursor: pointer; color: var(--text); font-size: 13px; }
 .done-paths ul { margin: 6px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
 .done-attention__title:focus { outline: none; }
-/* Administrator removal inside the needs-admin card, on macOS. */
+/* Administrator removal inside the needs-admin card, on macOS and Windows. */
 .elevated-list {
   max-height: 260px;
   overflow-y: auto;

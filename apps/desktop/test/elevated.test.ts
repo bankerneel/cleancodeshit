@@ -20,6 +20,7 @@ const plan: ElevatedPlan = {
     { item_id: "cargo", path: ".cargo/registry/cache/r/serde.crate", directory: false, bytes: 2 * MB },
   ],
   bytes: 5 * MB,
+  hint: "",
 };
 
 const report = (patch: Partial<ElevatedReport> = {}): ElevatedReport => ({
@@ -82,7 +83,7 @@ test("an empty, failed or late plan offers nothing", async () => {
   const { flow, phases } = controller(api);
   await flow.load("scan-1", []);
   assert.deepEqual(api.planned, []);
-  api.offer = async () => ({ list_id: "", items: [], entries: [], bytes: 0 });
+  api.offer = async () => ({ list_id: "", items: [], entries: [], bytes: 0, hint: "" });
   await flow.load("scan-1", ["npm"]);
   api.offer = async () => { throw new Error("gone"); };
   await flow.load("scan-1", ["npm"]);
@@ -95,6 +96,40 @@ test("an empty, failed or late plan offers nothing", async () => {
   await late;
   assert.equal(flow.current.phase, "none");
   assert.deepEqual(phases, []);
+});
+
+test("without an offer the card can say how to get one, until the next scan", async () => {
+  const api = new FakeApi();
+  const hint = "Install Clean Code Shit for all users to remove these files from here.";
+  api.offer = async () => ({ list_id: "", items: [], entries: [], bytes: 0, hint });
+  const { flow, phases } = controller(api);
+  await flow.load("scan-1", ["bun"]);
+  assert.deepEqual(flow.current, { phase: "none", hint });
+  assert.equal(elevatedView(flow.current, [], "windows"), null);
+  // There is nothing to confirm.
+  flow.review();
+  await flow.confirm();
+  assert.deepEqual(api.requests, []);
+  flow.reset();
+  assert.deepEqual(flow.current, { phase: "none", hint: "" });
+  assert.deepEqual(phases, ["none", "none"]);
+});
+
+test("on Windows the words name its prompt and the second list, never macOS", () => {
+  const entries = [{ item_id: "bun", path: ".bun\\install\\cache\\a.bin", directory: false, bytes: MB }];
+  const windows: ElevatedPlan = { ...plan, items: [plan.items[0]], entries };
+  const confirm = elevatedView({ phase: "confirm", plan: windows }, [], "windows");
+  assert.equal(confirm?.groups[0].entries[0].path, "~\\.bun\\install\\cache\\a.bin");
+  assert.match(confirm?.lines[0] ?? "", /Windows asks for permission\. Then a second window lists the same entries/);
+  const running = elevatedView({ phase: "running", plan: windows, runId: "r", stopping: false }, [], "windows");
+  assert.equal(running?.title, "Waiting for Windows");
+  assert.match(running?.lines[0] ?? "", /press Delete/);
+  const finished = elevatedView({
+    phase: "finished", plan: windows,
+    report: report({ removed: 0, freed_bytes: 0, left_count: 1, left: [{ path: entries[0].path, reason: "It is in use." }] }),
+  }, [], "windows");
+  assert.deepEqual(finished?.left, [{ path: "~\\.bun\\install\\cache\\a.bin", reason: "It is in use." }]);
+  assert.doesNotMatch(JSON.stringify([confirm, running, finished]), /macOS|password/);
 });
 
 test("closing the macOS prompt returns to the offer and says nothing was removed", async () => {

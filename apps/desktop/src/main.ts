@@ -27,7 +27,7 @@ import type { DoneRowInput, DoneSummary, ReadyPlan } from "./done.ts";
 import { tauriElevatedApi } from "./elevated-api.ts";
 import { elevatedNodes } from "./elevated-card.ts";
 import { ElevatedController, elevatedView } from "./elevated-flow.ts";
-import type { ElevatedButton, ElevatedState } from "./elevated-flow.ts";
+import type { ElevatedButton, ElevatedState, ElevatedSystem } from "./elevated-flow.ts";
 import {
   classifyReviewItem, cleanStatusText, detectPlatform, presetSelectionIds, reviewItemVisible,
 } from "./review.ts";
@@ -156,8 +156,9 @@ export class Desktop {
 
   // Live cleanup. Null in sample and gate modes, which never call the backend.
   private readonly live: LiveClean | null;
-  // Administrator removal on the done screen. Live scans on macOS only.
+  // Administrator removal on the done screen. Live scans on macOS and Windows.
   private readonly elevated: ElevatedController | null;
+  private readonly elevatedSystem: ElevatedSystem;
   // What the attention cards show now. They are redrawn only when it changes,
   // so the list keeps its scroll position and buttons keep the focus.
   private drawnAttention: { data: DoneSummary; elevated: ElevatedState | null } | null = null;
@@ -171,7 +172,8 @@ export class Desktop {
         if (!this.updatingSelection) this.renderScreen();
       },
     }) : null;
-    this.elevated = catalog === null && this.platform === "macos"
+    this.elevatedSystem = this.platform === "windows" ? "windows" : "macos";
+    this.elevated = catalog === null && this.platform === this.elevatedSystem
       ? new ElevatedController(tauriElevatedApi, cleanRunId, () => this.onElevated())
       : null;
     this.reviewScreen = new ReviewScreen({
@@ -1402,7 +1404,7 @@ export class Desktop {
     if (this.phase !== "result" || !this.elevated) return;
     const state = this.elevated.current;
     this.renderScreen();
-    const view = elevatedView(state, []);
+    const view = elevatedView(state, [], this.elevatedSystem);
     if (state.phase === "none" || !view) return;
     if (state.phase === "finished") void this.reloadDoneDisk();
     const title = view.title || (state.phase === "offer" && state.notice);
@@ -1690,7 +1692,9 @@ export class Desktop {
       const offered = kind === "admin" && elevated && elevated.phase !== "none"
         ? new Set(elevated.plan.items.map(item => item.id)) : new Set<string>();
       const view = kind === "admin" && elevated
-        ? elevatedView(elevated, rows.filter(row => !offered.has(row.id)).map(row => row.label)) : null;
+        ? elevatedView(
+          elevated, rows.filter(row => !offered.has(row.id)).map(row => row.label), this.elevatedSystem,
+        ) : null;
       const title = view?.title ? view.title : kind === "admin"
         ? `${plural(rows.length, "item")} need${rows.length === 1 ? "s" : ""} administrator rights`
         : kind === "skipped"
@@ -1740,6 +1744,9 @@ export class Desktop {
         list.append(...elevatedNodes(view, action => this.pressElevated(action)));
       } else if (kind === "admin" && rows[0]) {
         list.append(el("p", "done-attention__reason", rows[0].reasonText));
+        if (elevated?.phase === "none" && elevated.hint) {
+          list.append(el("p", "done-attention__reason", elevated.hint));
+        }
       }
       card.append(list);
       attentionHost.append(card);

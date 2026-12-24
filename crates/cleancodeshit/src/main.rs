@@ -41,3 +41,18 @@ fn main() -> ExitCode {
     }
     ExitCode::from(app::run(argv))
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cli_help_keeps_elevated_delete_internal_only() {
+        let text = crate::args::usage("cleancodeshit", "2.0.0");
+        assert!(!text.contains("elevated-delete"), "{text}");
+        #[cfg(windows)]
+        {
+            let err = ccs_core::elevated_delete::windows_helper_trust().unwrap_err();
+            let msg = err.to_string();
+            assert!(!msg.contains("cleancodeshit.exe"), "{msg}");
+        }
+    }
+}

@@ -31,7 +31,7 @@ use super::{
     Authority, ElevatedReport, MAX_MANIFEST_BYTES, MAX_TARGETS, SelectedEntry, build_request,
     consent, production_authority, require_local_home, session, sha256, transport, verified_parent,
 };
-use crate::elevated_delete::{HelperError, HelperResult};
+use crate::elevated_delete::{HelperError, HelperResult, hides_in_a_list};
 use crate::run::{CancellationToken, Confirmation, ItemStatus, ScanSnapshot};
 use crate::unix_fs::{EntryKind, FsError, UnixHome, ensure_standard_user, sys};
 
@@ -216,17 +216,7 @@ pub struct ElevatedPreview {
 /// reorder or break the name shows as `?`. Only the digest decides what the list
 /// is.
 pub fn display_path(components: &[String]) -> String {
-    let hides = |character: char| {
-        character.is_control()
-            || matches!(
-                character,
-                '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
-                    | '\u{e0000}'..='\u{e0fff}'
-            )
-    };
-    components.join("/").replace(hides, "?")
+    components.join("/").replace(hides_in_a_list, "?")
 }
 
 /// The exact entries that `snapshot`'s scan sealed for `item_ids` and that only

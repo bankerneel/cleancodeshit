@@ -381,11 +381,22 @@ pub struct CleanedItem {
     pub outcome: CleanOutcome,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct CleanResult {
     pub items: Vec<CleanedItem>,
     pub disk_free_before: Option<u64>,
     pub disk_free_after: Option<u64>,
+    #[cfg(windows)]
+    pub(crate) elevated: Option<crate::windows_fs::helper::SealedElevation>,
+}
+
+impl CleanResult {
+    /// The entries that Windows denied during this clean, sealed for the
+    /// administrator retry, or `None` when nothing needs administrator rights.
+    #[cfg(windows)]
+    pub(crate) fn elevated_evidence(&self) -> Option<&crate::windows_fs::helper::SealedElevation> {
+        self.elevated.as_ref()
+    }
 }
 
 const BUSY_MESSAGE: &str = "another cleanup is already running for this home; nothing was cleaned";
@@ -519,6 +530,8 @@ fn preview_clean(
         items,
         disk_free_before: None,
         disk_free_after: None,
+        #[cfg(windows)]
+        elevated: None,
     })
 }
 

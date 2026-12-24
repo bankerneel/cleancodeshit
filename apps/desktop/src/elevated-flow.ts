@@ -1,8 +1,8 @@
 // "Remove with administrator rights" on the Done screen, as a pure state
 // machine and the words that each state shows. Nothing here touches the DOM or
 // Tauri. The window sends item IDs and the id of the list that the person saw,
-// never a path. macOS asks for the administrator password itself, so no
-// password ever passes through this window.
+// never a path. The system asks for administrator rights itself, so no password
+// ever passes through this window.
 import { failureFrom } from "./clean-flow.ts";
 import { formatByteSize } from "./totals.ts";
 
@@ -14,6 +14,8 @@ export interface ElevatedPlan {
   items: ElevatedItem[];
   entries: ElevatedEntry[];
   bytes: number;
+  /** Without an offer, what the person can do to get one. */
+  hint: string;
 }
 export interface ElevatedRequest {
   scan_id: string;
@@ -38,8 +40,9 @@ export interface ElevatedApi {
 }
 
 export type ElevatedState =
-  // No offer. The card keeps its advice to remove the files by hand.
-  | { phase: "none" }
+  // No offer. The card keeps its advice to remove the files by hand, and adds
+  // the hint when there is one.
+  | { phase: "none"; hint: string }
   | { phase: "offer"; plan: ElevatedPlan; notice: string }
   | { phase: "confirm"; plan: ElevatedPlan }
   | { phase: "running"; plan: ElevatedPlan; runId: string; stopping: boolean }
@@ -47,7 +50,10 @@ export type ElevatedState =
   // The list no longer holds or the result is not known. Only a scan helps.
   | { phase: "failed"; plan: ElevatedPlan; message: string };
 
-const none: ElevatedState = { phase: "none" };
+const none: ElevatedState = { phase: "none", hint: "" };
+
+/** The systems that have an administrator route. */
+export type ElevatedSystem = "macos" | "windows";
 
 export class ElevatedController {
   private state: ElevatedState = none;
@@ -69,7 +75,7 @@ export class ElevatedController {
     return this.state;
   }
 
-  /** True while macOS asks or the helper works. A scan has to wait. */
+  /** True while the system asks or the helper works. A scan has to wait. */
   get busy(): boolean {
     return this.state.phase === "running";
   }
@@ -82,7 +88,7 @@ export class ElevatedController {
   reset(): void {
     if (this.busy) return;
     this.round++;
-    if (this.state.phase !== "none") this.set(none);
+    if (this.state !== none) this.set(none);
   }
 
   /** Ask what could be removed from the items that a clean left behind. */
@@ -94,7 +100,9 @@ export class ElevatedController {
     const round = this.round;
     try {
       const plan = await this.api.plan(scanId, itemIds);
-      if (round === this.round && plan.entries.length > 0) this.set({ phase: "offer", plan, notice: "" });
+      if (round !== this.round) return;
+      if (plan.entries.length > 0) this.set({ phase: "offer", plan, notice: "" });
+      else if (plan.hint) this.set({ phase: "none", hint: plan.hint });
     } catch {
       // No offer. The advice to remove the files by hand still stands.
     }
@@ -145,6 +153,23 @@ const unknownResult = "The administrator step stopped answering. Some of these f
 
 /* ---------- words ---------- */
 
+// What comes after the person confirms differs between the systems. Windows only
+// asks for permission, so the helper shows the list once more before it starts.
+const words: Record<ElevatedSystem, { home: string; next: string; waiting: string; answer: string }> = {
+  macos: {
+    home: "~/",
+    next: "Next, macOS asks for an administrator name and password.",
+    waiting: "Waiting for macOS",
+    answer: "Answer the macOS window that asks for an administrator. Removing starts right after that and can take a moment.",
+  },
+  windows: {
+    home: "~\\",
+    next: "Next, Windows asks for permission. Then a second window lists the same entries, and Delete there removes them.",
+    waiting: "Waiting for Windows",
+    answer: "Allow the Windows prompt, then press Delete in the window that lists the entries. Removing can take a moment.",
+  },
+};
+
 export type ElevatedButton = "review" | "back" | "confirm" | "stop";
 
 export interface ElevatedView {
@@ -167,10 +192,13 @@ function entries(count: number): string {
  * administrator rights and are not part of the offer. Null keeps the card's
  * own rows and advice.
  */
-export function elevatedView(state: ElevatedState, uncovered: readonly string[]): ElevatedView | null {
+export function elevatedView(
+  state: ElevatedState, uncovered: readonly string[], system: ElevatedSystem = "macos",
+): ElevatedView | null {
   if (state.phase === "none") return null;
   const view: ElevatedView = { title: "", lines: [], groups: [], left: [], leftMore: 0, buttons: [] };
   const { plan } = state;
+  const { home, next, waiting, answer } = words[system];
   const byHand = uncovered.length
     ? [`Not included: ${uncovered.join(", ")}. Remove by hand with administrator rights, then scan again.`]
     : [];
@@ -186,13 +214,13 @@ export function elevatedView(state: ElevatedState, uncovered: readonly string[])
     case "confirm":
       view.title = `Remove ${plan.entries.length === 1 ? "this" : "these"} ${entries(plan.entries.length)}?`;
       view.lines = [
-        `${formatByteSize(plan.bytes)} will be gone for good. Next, macOS asks for an administrator name and password.`,
+        `${formatByteSize(plan.bytes)} will be gone for good. ${next}`,
       ];
       view.groups = plan.items.map(item => ({
         label: item.label,
         sizeText: formatByteSize(item.bytes),
         entries: plan.entries.filter(entry => entry.item_id === item.id).map(entry => ({
-          path: `~/${entry.path}`,
+          path: `${home}${entry.path}`,
           sizeText: entry.directory ? "folder" : formatByteSize(entry.bytes),
         })),
       }));
@@ -202,10 +230,10 @@ export function elevatedView(state: ElevatedState, uncovered: readonly string[])
       ];
       return view;
     case "running":
-      view.title = state.stopping ? "Stopping" : "Waiting for macOS";
+      view.title = state.stopping ? "Stopping" : waiting;
       view.lines = [state.stopping
         ? "Entries that are already gone stay gone. The rest stay in place."
-        : "Answer the macOS window that asks for an administrator. Removing starts right after that and can take a moment."];
+        : answer];
       view.buttons = [{ action: "stop", label: "Stop", primary: false }];
       return view;
     case "failed":
@@ -227,7 +255,7 @@ export function elevatedView(state: ElevatedState, uncovered: readonly string[])
       }
       if (report.left_count > 0) {
         view.lines.push(`${entries(report.left_count)} stayed in place:`);
-        view.left = report.left.map(({ path, reason }) => ({ path: `~/${path}`, reason }));
+        view.left = report.left.map(({ path, reason }) => ({ path: `${home}${path}`, reason }));
         view.leftMore = Math.max(0, report.left_count - report.left.length);
       }
       view.lines.push(...byHand);

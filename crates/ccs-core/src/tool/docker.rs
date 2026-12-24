@@ -377,6 +377,10 @@ fn ended(outcome: CleanOutcome, freed_bytes: Option<u64>, detail: String) -> Ite
         freed_estimated: freed_bytes.is_some_and(|bytes| bytes > 0),
         detail: Some(detail),
         elevation: None,
+        #[cfg(windows)]
+        elevated_targets: Vec::new(),
+        #[cfg(windows)]
+        elevated_too_many: false,
     }
 }
 
