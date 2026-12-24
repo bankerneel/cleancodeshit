@@ -678,6 +678,19 @@ function verifyFixture(installer) {
     );
     return found === true;
   }
+  // Right after a credentialed process exits, Windows may still be
+  // unloading that account's profile hive, and a read in that window can
+  // miss a key the process wrote before it exited. Checks that a key must be
+  // present poll for it for a bounded time; a key that never appears still
+  // fails. Checks that a key must be absent do not use this.
+  function perUserKeyPresent(timeoutMs = 30000) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (regExistsPerUser()) return true;
+      if (Date.now() >= deadline) return false;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    }
+  }
   function perUserHiveDump() {
     const dump = withPerUserHiveLoaded(() => {
       const a = spawnSync("reg.exe", ["query", `HKU\\${perUserSid}\\Software\\cleancodeshit`, "/s"], {
@@ -774,7 +787,7 @@ function verifyFixture(installer) {
     const exe = join(installDir, "cleancodeshit-desktop.exe");
     const elevateExe = join(installDir, "ccs-elevate.exe");
     need(existsSync(exe) && existsSync(elevateExe) && existsSync(join(installDir, "uninstall.exe")), `${name}: installer did not install all binaries`);
-    if (!regExistsPerUser()) {
+    if (!perUserKeyPresent()) {
       need(false, `${name}: installer did not write ${perUserRegKey()}; disposable hive dump:\n${perUserHiveDump()}`);
     }
     need(!regExists(HKLM_REG_KEY), `${name}: per-user installer unexpectedly wrote ${HKLM_REG_KEY}`);
@@ -901,7 +914,7 @@ function verifyFixture(installer) {
       "registered-machine: silent per-user install did not install into the /D directory",
     );
     need(!probe(perMachineDir), "registered-machine: silent per-user install wrote into Program Files");
-    need(regExistsPerUser(), "registered-machine: silent per-user install did not write the per-user key");
+    need(perUserKeyPresent(), "registered-machine: silent per-user install did not write the per-user key");
     const machineModeQuery = spawnSync("reg.exe", ["query", registeredMachineKey, "/v", "AllUsers"], { encoding: "utf8", windowsHide: true });
     need(
       machineModeQuery.status === 0 && (machineModeQuery.stdout ?? "").includes("1"),
@@ -1064,7 +1077,7 @@ function verifyFixture(installer) {
     runAsPerUser(installer, ["/S", "/NS", "/CurrentUser", `/D=${installDir}`], "coexist: per-user install");
     need(existsSync(join(installDir, "cleancodeshit-desktop.exe")), "coexist: per-user install missing");
     need(existsSync(pmExe), "coexist: machine install missing after per-user install");
-    need(regExistsPerUser(), "coexist: per-user registration missing");
+    need(perUserKeyPresent(), "coexist: per-user registration missing");
     need(regExists(HKLM_REG_KEY), "coexist: machine registration missing");
 
     // An elevated per-user uninstaller pointed at the machine directory
@@ -1160,7 +1173,7 @@ function verifyFixture(installer) {
       existsSync(join(installDir, "cleancodeshit-desktop.exe")),
       "coexist: machine uninstall removed the per-user install",
     );
-    need(regExistsPerUser(), "coexist: machine uninstall removed the per-user registration");
+    need(perUserKeyPresent(), "coexist: machine uninstall removed the per-user registration");
     need(readFileSync(join(owned, "EBWebView", "Default", "Cache", "data.bin"), "utf8") === "cache", "per-machine: cache was changed or removed");
     need(readFileSync(join(owned, "top.txt"), "utf8") === "top", "per-machine: top.txt was changed or removed");
     need(probe(join(owned, "EBWebView", "junction-out"))?.isSymbolicLink(), "per-machine: junction-out was removed");
