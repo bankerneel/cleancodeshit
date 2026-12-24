@@ -244,13 +244,20 @@ impl<E> Sealed<E> {
         &self.evidence
     }
 
+    /// For evidence that a later search adds to a scan. The age stays that of
+    /// the scan.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn evidence_mut(&mut self) -> &mut E {
+        &mut self.evidence
+    }
+
     /// How long before `now` the scan sealed this evidence.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.created)
     }
 
-    fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
+    pub(crate) fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
         if now.saturating_duration_since(self.created) > MAX_SNAPSHOT_AGE {
             return Err(refused(
                 "the scan is too old to authorize cleanup; scan again",
@@ -443,7 +450,11 @@ pub(crate) fn skip_reason(
         // `tool::docker`.
         ActionId::DockerPruneBuildCache | ActionId::DockerPruneNetworks => None,
         ActionId::RemoveStaleArtifacts => {
-            Some("stale artifact cleanup needs project verification first".to_owned())
+            if platform == Platform::Windows {
+                Some("project folder cleanup is not supported on Windows yet".to_owned())
+            } else {
+                None
+            }
         }
         ActionId::InventoryOnly => Some("inventory only".to_owned()),
         ActionId::Unavailable => Some("no verified catalog action".to_owned()),
@@ -1092,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_never_deletes_tool_driven_stale_or_unverified_items() {
+    fn policy_never_deletes_tool_driven_or_unverified_items() {
         let none: &[String] = &[];
         for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
             let windows = platform == Platform::Windows;
@@ -1138,6 +1149,13 @@ mod tests {
                     "{platform}: {action}"
                 );
             }
+            // Project folders are cleaned on macOS and Linux, and only what a
+            // project search bound: see `Evidence::projects`.
+            assert_eq!(
+                skip_reason(platform, "stale", ActionId::RemoveStaleArtifacts, none).is_some(),
+                windows,
+                "{platform}: stale"
+            );
             // The two items the Bash cleaner rates safe go to the adapter,
             // which cleans only what a scan bound.
             for action in [
@@ -1151,7 +1169,6 @@ mod tests {
                 );
             }
             for (action, id) in [
-                (ActionId::RemoveStaleArtifacts, "stale"),
                 (ActionId::InventoryOnly, "nuget_global_packages"),
                 (ActionId::Unavailable, "cursor"),
             ] {
@@ -1564,7 +1581,7 @@ mod tests {
                 .unwrap()
                 .contains("nothing was found")
         );
-        assert!(blockers["stale"].is_some());
+        assert_eq!(blockers["stale"].is_some(), cfg!(windows));
         assert_eq!(
             blockers["claude_history"].is_some(),
             crate::scan::current_platform().unwrap() == Platform::Windows,

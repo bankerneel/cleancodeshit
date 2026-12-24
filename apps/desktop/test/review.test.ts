@@ -23,7 +23,8 @@ test("backend reasons map to the plain words the owner was promised", () => {
   assert.equal(mapReason("tool discovery pending", { id: "dk_volumes" }).text, DOCKER_TEXT);
   assert.equal(mapReason("Docker is not running or cannot be reached").text, "Start Docker, then scan again");
   assert.equal(mapReason("docker is not installed").text, "docker is not installed");
-  assert.equal(mapReason("stale artifact cleanup needs project verification first").text, STALE_TEXT);
+  assert.equal(mapReason("explicit project scan pending").text, STALE_TEXT);
+  assert.equal(mapReason("project folder cleanup is not supported on Windows yet").text, NOT_SUPPORTED_TEXT);
   assert.equal(mapReason("npm is not installed").text, "npm is not installed");
   assert.equal(mapReason("pnpm is not installed").text, "pnpm is not installed");
   assert.equal(mapReason("go is not installed").text, "go is not installed");

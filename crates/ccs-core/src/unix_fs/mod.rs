@@ -169,6 +169,55 @@ pub struct EntryMetadata {
 pub struct DirectoryEntry {
     pub name: OsString,
     pub metadata: EntryMetadata,
+    /// Last content change, in whole seconds since the epoch.
+    pub(crate) modified: i64,
+}
+
+/// One entry of a folder as [`Directory::survey`] saw it, without following a
+/// link. Every entry is reported, also the ones that [`Entries`] leaves out.
+#[derive(Debug)]
+pub(crate) enum Seen<'a> {
+    Folder {
+        name: &'a OsStr,
+        /// Another account owns it or may change it, by its mode bits.
+        shared: bool,
+        /// When a name was last added to it or removed from it.
+        modified: i64,
+    },
+    File {
+        name: &'a OsStr,
+        modified: i64,
+        logical_bytes: u64,
+        allocated_bytes: Option<u64>,
+    },
+    /// A symbolic link. Its target was not looked at.
+    Link,
+    /// Any entry named `.git`, or `.GIT` and the like.
+    Git {
+        /// Its name is `.git` to the letter.
+        exact: bool,
+    },
+    /// A file with a protected disk image name.
+    DiskImage { modified: i64 },
+    /// A folder on another volume, or a disk image bundle. It is not entered.
+    ClosedFolder,
+    /// A socket, pipe or device.
+    Special,
+}
+
+/// What a folder says about being the top of a Git repository.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GitMarker {
+    Absent,
+    /// A plain `.git` folder that belongs to the user.
+    Repository {
+        /// False when nothing was ever added, so Git tracks no file.
+        index: bool,
+    },
+    /// A link, a file (worktrees and submodules), a folder that another account
+    /// owns or may change, or a layout that shares its data with another
+    /// repository.
+    Unsupported,
 }
 
 pub fn ensure_standard_user() -> Result<()> {
@@ -927,6 +976,220 @@ impl Directory {
         self.entries_with_policy(true, true)
     }
 
+    /// Report every entry of this folder, without following a link or opening
+    /// one. Fails when the folder cannot be read in full.
+    pub(crate) fn survey(
+        &self,
+        stop: &dyn Fn() -> bool,
+        visit: &mut dyn FnMut(Seen<'_>),
+    ) -> Result<()> {
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        let user = getuid().as_raw();
+        for entry in sys::entries(&self.pinned.fd, true)? {
+            if stop() {
+                return Err(FsError::Cancelled);
+            }
+            let entry = entry?;
+            let raw = entry.file_name();
+            let bytes = raw.to_bytes();
+            if matches!(bytes, b"." | b"..") {
+                continue;
+            }
+            if is_git_bytes(bytes) {
+                visit(Seen::Git {
+                    exact: bytes == b".git",
+                });
+                continue;
+            }
+            let stat = fs::statat(&self.pinned.fd, raw, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| changed_if_missing(error.into()))?;
+            let name = OsStr::from_bytes(bytes);
+            let image = is_unix_disk_image(bytes);
+            visit(match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Symlink => Seen::Link,
+                FileType::Directory
+                    if image || metadata_device(&stat) != self.pinned.identity.device =>
+                {
+                    Seen::ClosedFolder
+                }
+                FileType::Directory => Seen::Folder {
+                    name,
+                    shared: stat.st_mode & 0o022 != 0 || stat.st_uid != user,
+                    modified: modified_seconds(&stat),
+                },
+                FileType::RegularFile if image => Seen::DiskImage {
+                    modified: modified_seconds(&stat),
+                },
+                FileType::RegularFile => {
+                    let entry = metadata(&stat, None)?;
+                    Seen::File {
+                        name,
+                        modified: modified_seconds(&stat),
+                        logical_bytes: entry.logical_bytes,
+                        allocated_bytes: entry.allocated_bytes,
+                    }
+                }
+                _ => Seen::Special,
+            });
+        }
+        self.pinned.verify_chain(false)
+    }
+
+    /// Look at `.git` in this folder. Only its type, its owner, who may change
+    /// it and the same of the settings and the index are read, never contents.
+    pub(crate) fn git_marker(&self) -> Result<GitMarker> {
+        ensure_standard_user()?;
+        self.pinned.verify_chain(false)?;
+        let present = |folder: &OwnedFd, name: &CStr| match fs::statat(
+            folder,
+            name,
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => Ok(Some(stat)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(FsError::from(error)),
+        };
+        // The settings can name programs and the index says what is tracked, so
+        // no other account may change either.
+        let private = |stat: &fs::Stat, kind: FileType| {
+            FileType::from_raw_mode(stat.st_mode) == kind
+                && stat.st_uid == getuid().as_raw()
+                && stat.st_mode & 0o022 == 0
+        };
+        let Some(stat) = present(&self.pinned.fd, c".git")? else {
+            return Ok(GitMarker::Absent);
+        };
+        if !private(&stat, FileType::Directory)
+            || metadata_device(&stat) != self.pinned.identity.device
+        {
+            return Ok(GitMarker::Unsupported);
+        }
+        let git = sys::directory(&self.pinned.fd, c".git", true, true)?;
+        if directory_identity(&fs::fstat(&git)?)? != directory_identity(&stat)? {
+            return Err(FsError::Changed);
+        }
+        if present(&git, c"commondir")?.is_some() || sys::has_allow_acl(&git)? {
+            return Ok(GitMarker::Unsupported);
+        }
+        for entry in sys::entries(&git, false)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            // On a volume that ignores case Git opens these under any spelling.
+            let plain = name.to_bytes().to_ascii_lowercase();
+            if !matches!(plain.as_slice(), b"config" | b"config.worktree" | b"index")
+                && !plain.starts_with(b"sharedindex.")
+            {
+                continue;
+            }
+            let stat = fs::statat(&git, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if !private(&stat, FileType::RegularFile) {
+                return Ok(GitMarker::Unsupported);
+            }
+            let file = fs::openat(
+                &git,
+                name,
+                fs::OFlags::RDONLY
+                    | fs::OFlags::NOFOLLOW
+                    | fs::OFlags::CLOEXEC
+                    | fs::OFlags::NONBLOCK,
+                fs::Mode::empty(),
+            )?;
+            if sys::has_allow_acl(&file)? {
+                return Ok(GitMarker::Unsupported);
+            }
+        }
+        // Asked by name, as Git and the Bash cleaner do, so the volume decides
+        // which spelling counts.
+        let index = present(&git, c"index")?;
+        if index
+            .as_ref()
+            .is_some_and(|stat| !private(stat, FileType::RegularFile))
+        {
+            return Ok(GitMarker::Unsupported);
+        }
+        Ok(GitMarker::Repository {
+            index: index.is_some(),
+        })
+    }
+
+    /// Whether removal would be allowed in this folder: every folder of the
+    /// chain belongs to root or the user and nobody else may write to it.
+    pub(crate) fn check_removable_chain(&self) -> Result<()> {
+        ensure_standard_user()?;
+        self.pinned.verify_chain(true)
+    }
+
+    /// The symbolic links directly in this folder, each with the identity of
+    /// the link itself. No target is looked at.
+    pub(crate) fn links(&self, stop: &dyn Fn() -> bool) -> Result<Vec<(OsString, FileIdentity)>> {
+        ensure_standard_user()?;
+        self.pinned.verify_chain(true)?;
+        let mut links = Vec::new();
+        for entry in sys::entries(&self.pinned.fd, false)? {
+            if stop() {
+                return Err(FsError::Cancelled);
+            }
+            let entry = entry?;
+            if !matches!(entry.file_type(), FileType::Symlink | FileType::Unknown)
+                || is_git_bytes(entry.file_name().to_bytes())
+            {
+                continue;
+            }
+            match fs::statat(
+                &self.pinned.fd,
+                entry.file_name(),
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(stat) => {
+                    if let Some(identity) = link_identity(&stat) {
+                        links.push((
+                            OsStr::from_bytes(entry.file_name().to_bytes()).to_os_string(),
+                            identity,
+                        ));
+                    }
+                }
+                Err(Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(links)
+    }
+
+    /// Remove one symbolic link itself. `unlinkat` never follows it, so its
+    /// target stays as it is. The chain and the link are checked right before.
+    pub(crate) fn remove_link(
+        &self,
+        name: &OsStr,
+        expected: FileIdentity,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Removed> {
+        let bytes = name.as_bytes();
+        if matches!(bytes, b"" | b"." | b"..") || bytes.contains(&b'/') || is_git_bytes(bytes) {
+            return Err(FsError::InvalidName);
+        }
+        let name = CString::new(bytes).map_err(|_| FsError::InvalidName)?;
+        ensure_standard_user()?;
+        self.pinned.verify_chain(true)?;
+        let stat = fs::statat(&self.pinned.fd, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if link_identity(&stat) != Some(expected) {
+            return Err(FsError::Changed);
+        }
+        if expected.device != self.pinned.identity.device {
+            return Err(FsError::MountBoundary);
+        }
+        #[cfg(target_os = "macos")]
+        sys::check_protected_stat(&stat)?;
+        if stop() {
+            return Err(FsError::Cancelled);
+        }
+        fs::unlinkat(&self.pinned.fd, &name, AtFlags::empty())?;
+        Ok(Removed {
+            freed_bytes: Some(0),
+            logical_bytes: 0,
+        })
+    }
+
     fn entries_with_policy(
         &self,
         skip_exclusions: bool,
@@ -1006,14 +1269,15 @@ impl Entries<'_> {
                 self.skipped = self.skipped.saturating_add(1);
                 continue;
             }
-            match self
-                .directory
-                .inspect_component(name, false, self.allow_fallback)
-            {
-                Ok(metadata) if metadata.identity.inode == entry.ino() => {
+            let inspected =
+                sys::inspect(&self.directory.pinned.fd, name, false, self.allow_fallback)
+                    .and_then(|(stat, _)| Ok((metadata(&stat, None)?, modified_seconds(&stat))));
+            match inspected {
+                Ok((metadata, modified)) if metadata.identity.inode == entry.ino() => {
                     return Some(Ok(DirectoryEntry {
                         name: OsStr::from_bytes(bytes).to_os_string(),
                         metadata,
+                        modified,
                     }));
                 }
                 Err(FsError::UnsafeEntry | FsError::MountBoundary) if self.skip_exclusions => {
@@ -1130,6 +1394,20 @@ fn metadata(stat: &fs::Stat, birth: Option<BirthTime>) -> Result<EntryMetadata> 
         allocated_bytes,
         birth,
     })
+}
+
+/// The identity of a symbolic link itself, or `None` for anything else.
+fn link_identity(stat: &fs::Stat) -> Option<FileIdentity> {
+    (FileType::from_raw_mode(stat.st_mode) == FileType::Symlink).then(|| FileIdentity {
+        device: metadata_device(stat),
+        inode: stat.st_ino,
+    })
+}
+
+/// Last content change in whole seconds, as `stat` prints it.
+#[allow(clippy::unnecessary_cast)] // Linux and Darwin typedefs differ.
+fn modified_seconds(stat: &fs::Stat) -> i64 {
+    stat.st_mtime as i64
 }
 
 fn directory_identity(stat: &fs::Stat) -> Result<FileIdentity> {

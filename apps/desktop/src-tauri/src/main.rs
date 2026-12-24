@@ -14,6 +14,7 @@ use tauri::{AppHandle, Manager, State, WindowEvent};
 
 mod clean;
 mod elevated;
+mod projects;
 mod scan;
 
 #[derive(Serialize)]
@@ -299,6 +300,8 @@ fn main() -> ExitCode {
             scan::start_scan,
             scan::cancel_scan,
             scan::ack_scan_batch,
+            projects::list_project_folders,
+            projects::start_project_scan,
             clean::clean_plan,
             clean::clean,
             clean::cancel_clean,

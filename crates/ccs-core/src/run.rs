@@ -6,6 +6,7 @@
 //! run with a unique ID and can batch events for display or IPC.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -168,6 +169,98 @@ pub struct ScannedItem {
     pub detail: Option<String>,
 }
 
+/// A search for old generated folders in one project folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRequest {
+    /// Becomes the ID of the snapshot when the search finishes.
+    pub run_id: String,
+    /// Relative to the home of the account, without `.` or `..`.
+    pub folder: PathBuf,
+    /// A project counts as old when nothing in it changed for this many days.
+    pub older_than_days: u32,
+}
+
+/// One old folder that a clean of the `stale` item would remove.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProjectFolder {
+    /// Display text, relative to the chosen folder.
+    pub path: String,
+    pub bytes: u64,
+    /// Whole days since anything in its project changed.
+    pub age_days: u32,
+}
+
+/// Why a folder with a generated name was not offered. The order is the order
+/// in which reports list them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutReason {
+    /// Something in its project changed within the chosen number of days.
+    Recent,
+    /// Git tracks a file in it.
+    Tracked,
+    /// Nothing shows that a build tool made it.
+    Unclear,
+    /// It holds a repository, or its repository has a layout that is not
+    /// supported, such as a worktree or a submodule.
+    Repository,
+    /// Git is missing, was refused or gave no clear answer.
+    GitUnavailable,
+    /// It holds a disk image, a socket or another volume.
+    Protected,
+    /// Another account owns a part of it, or may write to it or to a folder
+    /// above it.
+    Shared,
+    /// Its project could not be read in full.
+    Unreadable,
+}
+
+impl LeftOutReason {
+    /// The reason as a cleanup log words it.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Self::Recent => "its project was used since the scan",
+            Self::Tracked => "Git tracks a file in it",
+            Self::Unclear => "nothing shows that a build tool made it",
+            Self::Repository => "it holds or belongs to a repository that is not supported",
+            Self::GitUnavailable => "Git could not check it",
+            Self::Protected => "it holds a protected entry",
+            Self::Shared => "another account owns part of it or may write to it",
+            Self::Unreadable => "its project could not be read in full",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct LeftOut {
+    pub reason: LeftOutReason,
+    pub count: u32,
+}
+
+/// What a project search found, for display. The folders a clean removes are
+/// sealed apart from this and cannot be changed through it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProjectScan {
+    /// Display text, relative to the home.
+    pub folder: String,
+    pub older_than_days: u32,
+    /// Every folder that a clean would remove, largest first.
+    pub folders: Vec<ProjectFolder>,
+    pub left_out: Vec<LeftOut>,
+}
+
+/// Folders that a folder chooser can show.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProjectFolderList {
+    pub folders: Vec<String>,
+    /// How many more there are than the list holds.
+    pub omitted: u32,
+    /// True for a Git repository. It can be chosen, but not a folder in it.
+    pub repository: bool,
+}
+
 /// The immutable result of a scan.
 ///
 /// Only [`scan`] can seal the evidence that lets a live clean run. The
@@ -179,6 +272,9 @@ pub struct ScanSnapshot {
     run_id: String,
     items: Vec<ScannedItem>,
     live: Option<crate::live::NativeSealed>,
+    projects: Option<ProjectScan>,
+    /// The IDs this snapshot had before a project search gave it a new one.
+    earlier_ids: Vec<String>,
 }
 
 impl ScanSnapshot {
@@ -187,6 +283,8 @@ impl ScanSnapshot {
             run_id,
             items,
             live: None,
+            projects: None,
+            earlier_ids: Vec::new(),
         }
     }
 
@@ -197,6 +295,39 @@ impl ScanSnapshot {
 
     pub(crate) fn sealed(&self) -> Option<&crate::live::NativeSealed> {
         self.live.as_ref()
+    }
+
+    /// Add a finished project search. The snapshot takes the ID of that search,
+    /// so a plan made from the earlier ID no longer applies, and it keeps the
+    /// time of the first scan.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn add_projects(
+        &mut self,
+        run_id: String,
+        item: ScannedItem,
+        projects: ProjectScan,
+    ) -> Option<&mut crate::live::NativeSealed> {
+        let sealed = self.live.as_mut()?;
+        let slot = self
+            .items
+            .iter_mut()
+            .find(|known| known.info.id == item.info.id)?;
+        *slot = item;
+        let earlier = std::mem::replace(&mut self.run_id, run_id);
+        self.earlier_ids.push(earlier);
+        self.projects = Some(projects);
+        Some(sealed)
+    }
+
+    /// Whether this snapshot has or had this ID.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn has_used_id(&self, run_id: &str) -> bool {
+        self.run_id == run_id || self.earlier_ids.iter().any(|id| id == run_id)
+    }
+
+    /// The project search that this snapshot holds, if one was added.
+    pub fn projects(&self) -> Option<&ProjectScan> {
+        self.projects.as_ref()
     }
 
     pub fn run_id(&self) -> &str {
@@ -286,6 +417,28 @@ pub fn scan(
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
     crate::scan::scan(request, events, cancel)
+}
+
+/// Whether this system can search project folders and clean them.
+pub const PROJECTS_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+/// Search one project folder for old generated folders and add them to a scan
+/// as its `stale` item. On any error, a cancel included, the snapshot stays as
+/// it was. The rules are in the `projects` module of this crate.
+pub fn scan_projects(
+    snapshot: &mut ScanSnapshot,
+    request: ProjectRequest,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), RunError> {
+    let run_id = request.run_id.clone();
+    let result = crate::scan::scan_projects(snapshot, request, events, cancel);
+    complete_run(run_id, Operation::Scan, events, result)
+}
+
+/// The folders below `folder`, relative to the home, for a folder chooser.
+pub fn project_folders(folder: &std::path::Path) -> Result<ProjectFolderList, RunError> {
+    crate::scan::project_folders(folder)
 }
 
 /// Execute a selection against a trusted snapshot.

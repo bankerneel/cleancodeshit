@@ -14,7 +14,7 @@ export type ReasonPlatform = "macos" | "windows" | "linux";
 
 export const NOT_SUPPORTED_TEXT = "Not supported in this version yet";
 export const DOCKER_TEXT = "Docker containers, images and volumes come in a later version";
-export const STALE_TEXT = "Project folders are cleaned in a later version";
+export const STALE_TEXT = "Choose a project folder first";
 export const SCAN_AGAIN_TEXT = "Scan again to clean this item";
 export const INCOMPLETE_TEXT = "Scanning did not finish for this item";
 
@@ -75,7 +75,7 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["the docker endpoint is not a local socket", () => "Docker runs on another computer or over the network"],
   ["the docker endpoint changed since the scan; scan again", () => SCAN_AGAIN_TEXT],
   ["docker changed since the scan; scan again", () => SCAN_AGAIN_TEXT],
-  ["stale artifact cleanup needs project verification first", () => STALE_TEXT],
+  ["project folder cleanup is not supported on windows yet", () => NOT_SUPPORTED_TEXT],
   ["inventory only", () => NOT_SUPPORTED_TEXT],
   ["no verified catalog action", () => NOT_SUPPORTED_TEXT],
   ["tool discovery pending", opts => (opts.id?.startsWith("dk_") ? DOCKER_TEXT : NOT_SUPPORTED_TEXT)],
@@ -189,8 +189,8 @@ export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions):
   if (opts.withReason === false) {
     return { cleanable: false, hidden: item.status === "unavailable" && !raw, reasonText: null };
   }
-  // Stale folders are not offered for selection yet. Say so in plain words
-  // instead of a backend reason.
+  // Project folders are offered only after the user searched one. Say so in
+  // plain words instead of a backend reason.
   if (item.kind === "stale" && !opts.includeStale && item.status === "complete" && selectableOk) {
     return { cleanable: false, hidden: false, reasonText: STALE_TEXT };
   }

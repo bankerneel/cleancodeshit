@@ -3,14 +3,18 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use super::{Candidate, Probe};
 use crate::live::unix::{
-    ChainBinding, Evidence, ItemEvidence, MAX_FILTERED_ROOTS, RootBinding, UnixToolBinding,
-    join_display,
+    ChainBinding, Evidence, ItemEvidence, MAX_FILTERED_ROOTS, PROJECTS_ITEM, RootBinding,
+    UnixToolBinding, join_display,
 };
 use crate::protected::{is_git_bytes, is_unix_disk_image};
-use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
+use crate::run::{
+    CancellationToken, Event, EventSink, ItemStatus, ProjectFolderList, ProjectRequest, RunError,
+    ScanSnapshot, ScannedItem, Totals,
+};
 use crate::tool::docker::DockerAction;
 use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
 use crate::unix_fs::elevated::{Candidates, UnixEvidence};
@@ -674,6 +678,110 @@ fn resolve(
             allow_file,
         ),
     ))
+}
+
+/// Record the identity of every folder from the home down to `path`, for a
+/// folder that a clean may remove. `None` when it is too deep to bind.
+pub(crate) fn bind_directory(
+    root: &Directory,
+    path: &Path,
+) -> Result<Option<RootBinding>, FsError> {
+    resolve(root, path, false).map(|(_, binding)| binding)
+}
+
+/// Search one project folder and add what it holds to a scan of this home.
+pub(crate) fn scan_projects(
+    snapshot: &mut ScanSnapshot,
+    request: ProjectRequest,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), RunError> {
+    cancel.check()?;
+    let home = UnixHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
+    let env = ToolEnv::for_unix(&home);
+    scan_projects_with(&home, &env, snapshot, request, events, cancel)
+}
+
+pub(crate) fn scan_projects_with(
+    home: &UnixHome,
+    env: &ToolEnv,
+    snapshot: &mut ScanSnapshot,
+    request: ProjectRequest,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), RunError> {
+    cancel.check()?;
+    let sealed = snapshot.sealed().ok_or_else(|| {
+        RunError::Refused("this scan carries no verified target evidence; scan again".to_owned())
+    })?;
+    sealed.check_fresh(Instant::now())?;
+    if !sealed.evidence().is_for(home) {
+        return Err(RunError::Refused(
+            "the home differs from the one that was scanned; scan again".to_owned(),
+        ));
+    }
+    // An earlier plan names the earlier ID and must stop working.
+    if snapshot.has_used_id(&request.run_id) {
+        return Err(RunError::Refused(
+            "a project search needs a new run ID".to_owned(),
+        ));
+    }
+    let info = snapshot
+        .items()
+        .iter()
+        .find(|item| item.info.id == PROJECTS_ITEM)
+        .map(|item| item.info.clone())
+        .ok_or_else(|| RunError::Refused("item absent from this scan: stale".to_owned()))?;
+    events(Event::ScanStarted {
+        run_id: request.run_id.clone(),
+        items: vec![info.clone()],
+    });
+    let mut throttle = super::Throttle::new();
+    let found = crate::projects::scan(
+        home,
+        env,
+        &request,
+        &mut |totals| {
+            if throttle.should_emit(totals, Instant::now()) {
+                events(Event::ItemProgress {
+                    run_id: request.run_id.clone(),
+                    item_id: PROJECTS_ITEM.to_owned(),
+                    totals,
+                });
+            }
+        },
+        cancel,
+    )?;
+    let status = if found.evidence.folders.is_empty() {
+        ItemStatus::Missing
+    } else {
+        ItemStatus::Complete
+    };
+    events(Event::ItemDone {
+        run_id: request.run_id.clone(),
+        item_id: PROJECTS_ITEM.to_owned(),
+        totals: found.totals,
+        status,
+        detail: None,
+    });
+    cancel.check()?;
+    let item = ScannedItem {
+        info,
+        totals: found.totals,
+        status,
+        detail: None,
+    };
+    // Everything that can fail is done. From here the snapshot changes whole.
+    if let Some(sealed) = snapshot.add_projects(request.run_id, item, found.view) {
+        sealed.evidence_mut().set_projects(found.evidence);
+    }
+    Ok(())
+}
+
+/// List folders for a folder chooser, below the account's own home.
+pub(crate) fn project_folders(folder: &Path) -> Result<ProjectFolderList, RunError> {
+    let home = UnixHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
+    crate::projects::list_folders(&home, folder)
 }
 
 pub(crate) struct WalkListing<'a> {
