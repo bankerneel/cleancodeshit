@@ -60,7 +60,6 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   // while a Gradle build or daemon runs, or when it could not check.
   ["a gradle build or daemon is running. stop it, then scan again.", () => "A Gradle build or daemon is running. Stop it, then scan again."],
   ["could not check whether gradle is running. stop any gradle build or daemon, then scan again.", () => "Could not check whether Gradle is running. Stop any Gradle build or daemon, then scan again."],
-  ["npx cleanup is not supported yet", () => NOT_SUPPORTED_TEXT],
   ["npx cache location is not a directory", () => "The npx cache is not a folder"],
   ["entry filter pending; whole-root deletion is not verified for this item", () => NOT_SUPPORTED_TEXT],
   ["entry filter missing for this item", () => NOT_SUPPORTED_TEXT],
@@ -111,6 +110,9 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
   const exact = exactReasons.get(lower);
   if (exact) return { text: exact(opts), hidden: false, known: true };
   if (lower.startsWith("the scan was incomplete")) return { text: INCOMPLETE_TEXT, hidden: false, known: true };
+  if (lower.startsWith("npx cache location is unknown")) {
+    return { text: "npm did not clearly say where its cache is", hidden: false, known: true };
+  }
   if (lower.startsWith("scanned item is not in the catalog")) return { text: generic, hidden: false, known: true };
   if (lower.startsWith("scanned risk does not match")) return { text: SCAN_AGAIN_TEXT, hidden: false, known: true };
   if (lower.startsWith("this scan carries no verified target evidence")) return { text: SCAN_AGAIN_TEXT, hidden: false, known: true };

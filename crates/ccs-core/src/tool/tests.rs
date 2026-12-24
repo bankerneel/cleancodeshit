@@ -11,6 +11,8 @@ use crate::process::tests::{fake_binary, temp_dir};
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 
 mod docker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod npx;
 
 const TAB: char = '\t';
 
@@ -1799,53 +1801,6 @@ fn npm_discovery_and_cleanup_use_a_private_logs_dir_and_leave_real_logs_alone() 
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn e2e_unix_npx_is_unavailable_and_no_npm_is_launched() {
-    let setup = FakeToolSetup::new();
-    let cancel = CancellationToken::default();
-    let custom_npm = setup.home.join("custom-npm");
-    let npx_file = populate_cache_file(&custom_npm.join("_npx"), "tool.js", 4096);
-    // A working fake npm is on PATH and would happily report the custom
-    // cache. The `npx` scan must still not launch it: the item is statically
-    // unavailable on this platform, with nothing bound.
-    setup.install_fake(
-        "npm",
-        &[
-            ("mode", "npm"),
-            ("npm_config_cache", &custom_npm.to_string_lossy()),
-        ],
-    );
-    let env = setup.env();
-    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &env, &cancel);
-    let item = snapshot
-        .items()
-        .iter()
-        .find(|i| i.info.id == "npx")
-        .unwrap();
-    assert_eq!(item.status, crate::run::ItemStatus::Unavailable, "{item:?}");
-    assert_eq!(
-        item.detail.as_deref(),
-        Some("npx cleanup is not supported yet"),
-        "{item:?}"
-    );
-    let blockers: std::collections::HashMap<_, _> = snapshot.live_blockers().into_iter().collect();
-    assert_eq!(
-        blockers.get("npx"),
-        Some(&Some("npx cleanup is not supported yet".to_owned()))
-    );
-    let sealed = snapshot.sealed().expect("the scan seals its evidence");
-    assert!(
-        sealed.evidence().elevation().candidates("npx").is_none(),
-        "no elevated candidates may be sealed for npx"
-    );
-    assert!(
-        !setup.log.exists(),
-        "no npm process may be launched for the npx item"
-    );
-    assert_eq!(fs::read(&npx_file).unwrap(), vec![0x5Au8; 4096]);
-}
-
 #[cfg(windows)]
 #[test]
 fn e2e_windows_npx_uses_the_default_cache_and_requires_a_directory() {
@@ -3361,6 +3316,15 @@ fn the_child_environment_never_carries_node_path() {
             .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("NODE_PATH")),
         "{child_env:?}"
     );
+    // Both compile caches live in the shared temp folder, so both are off.
+    for name in ["NODE_DISABLE_COMPILE_CACHE", "DISABLE_V8_COMPILE_CACHE"] {
+        assert!(
+            child_env
+                .iter()
+                .any(|(key, value)| key == name && value == "1"),
+            "{child_env:?}"
+        );
+    }
 }
 
 #[cfg(windows)]

@@ -65,7 +65,7 @@
 //!
 //! # Discovery is read only
 //!
-//! A scan must not change anything. Besides Docker, only two discovery
+//! A scan must not change anything. Besides Docker, only three discovery
 //! commands exist:
 //!
 //! - `npm config get cache` runs only when `npm_config_cache` is not set. npm
@@ -78,6 +78,9 @@
 //!   explicit store root. It runs in the empty private directory, so pnpm does
 //!   not find a `package.json` and cannot switch itself to the version pinned
 //!   by `packageManager`.
+//! - `npm config get cache` again for the `npx` item on macOS and Linux, with
+//!   the user's real environment. See [`npx`] for why it differs and what it
+//!   refuses.
 //!
 //! `docker` answers four read-only questions during a scan. See [`docker`].
 //!
@@ -115,8 +118,13 @@ use crate::{ActionId, Platform};
 pub(crate) mod docker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod git;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod npx;
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use npx::npx_cache_rel;
 
 #[cfg(windows)]
 pub(crate) type ToolFileIdentity = crate::windows_fs::FileIdentity;
@@ -329,6 +337,20 @@ impl ToolEnv {
 
     pub(crate) fn nonempty_var(&self, key: &str) -> Option<OsString> {
         self.var(key).filter(|value| !value.is_empty())
+    }
+
+    /// Every variable this program was started with. Only the question in
+    /// [`npx`] passes these on, every other launch gets an allowlist.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn all_vars(&self) -> Vec<(OsString, OsString)> {
+        match &self.source {
+            EnvSource::Process => std::env::vars_os().collect(),
+            #[cfg(test)]
+            EnvSource::Map(map) => map
+                .iter()
+                .map(|(name, value)| (OsString::from(name), value.clone()))
+                .collect(),
+        }
     }
 
     fn uv_lock_timeout(&self) -> Result<Duration, &'static str> {
@@ -2260,6 +2282,17 @@ pub(crate) fn build_clean_args(
     }
 }
 
+/// npm and pnpm turn on Node's compile cache, which by default is a folder in
+/// the shared temp folder. Node runs what it finds there without looking at the
+/// owner, so another account could make that folder first and plant code. This
+/// variable turns the cache off. Programs other than Node ignore it.
+const NO_COMPILE_CACHE: (&str, &str) = ("NODE_DISABLE_COMPILE_CACHE", "1");
+
+/// The same for pnpm on Node versions without a built-in compile cache. There
+/// it uses the `v8-compile-cache` package, which has its own switch and also
+/// keeps its files in the shared temp folder.
+const NO_V8_COMPILE_CACHE: (&str, &str) = ("DISABLE_V8_COMPILE_CACHE", "1");
+
 /// The `PATH` a child gets: the trusted entries of the user's `PATH` in their
 /// original order, with the folder of a Windows shim's own interpreter first.
 fn minimal_child_env(
@@ -2283,6 +2316,10 @@ fn minimal_child_env(
     // child's search path. Recognised Windows shims are run as a direct
     // `node` invocation (see `LaunchPlan`), so nothing a shim template
     // would set reaches the child either.
+
+    for (name, value) in [NO_COMPILE_CACHE, NO_V8_COMPILE_CACHE] {
+        push(name, OsString::from(value));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

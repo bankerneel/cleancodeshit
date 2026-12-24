@@ -17,7 +17,10 @@ test("backend reasons map to the plain words the owner was promised", () => {
     mapReason("entry filter pending; whole-root deletion is not verified for this item").text,
     NOT_SUPPORTED_TEXT,
   );
-  assert.equal(mapReason("npx cleanup is not supported yet").text, NOT_SUPPORTED_TEXT);
+  assert.equal(
+    mapReason("npx cache location is unknown: npm did not answer in time").text,
+    "npm did not clearly say where its cache is",
+  );
   assert.equal(mapReason("npx cache location is not a directory").text, "The npx cache is not a folder");
   assert.equal(mapReason("Docker containers, images and volumes are not cleaned yet").text, DOCKER_TEXT);
   assert.equal(mapReason("tool discovery pending", { id: "dk_volumes" }).text, DOCKER_TEXT);
@@ -127,6 +130,9 @@ test("every reason the core can emit today is mapped (checked against the Rust s
   ));
   check("unsupported binding_blocker", literals(
     read("crates/ccs-core/src/live/unsupported.rs"), "fn binding_blocker", "\n    fn clean_item(",
+  ));
+  check("npx on macOS and Linux", literals(
+    read("crates/ccs-core/src/tool/npx.rs"), "fn unknown(", "\n/// The home-relative path of",
   ));
   check("docker reasons", literals(
     read("crates/ccs-core/src/tool/docker.rs"), "const NOT_IDENTIFIED", "\n/// The Docker items this build can clean",

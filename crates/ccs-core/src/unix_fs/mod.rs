@@ -1178,6 +1178,9 @@ impl Directory {
         if expected.device != self.pinned.identity.device {
             return Err(FsError::MountBoundary);
         }
+        if !name.to_bytes().is_ascii() {
+            sys::reject_git_alias(&self.pinned.fd, &stat)?;
+        }
         #[cfg(target_os = "macos")]
         sys::check_protected_stat(&stat)?;
         if stop() {

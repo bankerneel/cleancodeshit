@@ -16,7 +16,9 @@ use crate::run::{
     ScanSnapshot, ScannedItem, Totals,
 };
 use crate::tool::docker::DockerAction;
-use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
+use crate::tool::{
+    TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, npx_cache_rel, resolve_tool_target,
+};
 use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
@@ -180,21 +182,24 @@ impl Backend {
         if let Some(action) = DockerAction::from_action_id(candidate.action) {
             return Probe::docker(action, &self.tool_env, cancel);
         }
-        // `npx` is not supported on Linux or macOS in this build: the scan
-        // cannot guarantee a derived `_npx` root matches the cache a
-        // terminal npm run would use, so the item is statically unavailable
-        // and no npm process is launched for it.
-        if candidate.info.id == "npx" {
-            return Probe::unavailable(crate::live::NPX_UNSUPPORTED_REASON);
-        }
         // An editor item whose application is running is unavailable at
         // scan time, with the plain reason, and binds nothing.
         if let Some(reason) = crate::live::open_reason(self.platform, candidate.must_close) {
             return Probe::unavailable(reason);
         }
-        let paths = match paths(candidate, self.platform, configured) {
-            Ok(paths) => paths,
-            Err(reason) => return Probe::unavailable(reason),
+        let paths = if candidate.info.id == "npx" {
+            // Only npm knows where its cache is. The folder it names is bound
+            // below like any other root, and cleanup never asks again.
+            match npx_cache_rel(&self.tool_env, cancel) {
+                Ok(rel) => vec![rel.iter().collect()],
+                Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
+                Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
+            }
+        } else {
+            match paths(candidate, self.platform, configured) {
+                Ok(paths) => paths,
+                Err(reason) => return Probe::unavailable(reason),
+            }
         };
         if let Some(filter) = filter {
             return self.probe_filtered(
@@ -285,7 +290,13 @@ impl Backend {
             .flatten();
         let detail = report.problem.or_else(|| {
             (status == ItemStatus::Complete)
-                .then(|| skipped_note(report.skipped))
+                .then(|| {
+                    if crate::live::removes_links(id) {
+                        links_note(report.skipped)
+                    } else {
+                        skipped_note(report.skipped)
+                    }
+                })
                 .flatten()
         });
         Probe {
@@ -518,16 +529,22 @@ fn skipped_note(count: u64) -> Option<String> {
     }
 }
 
+/// The note for an item whose links are removed too. The walk counts links and
+/// protected entries together, so the note covers both.
+fn links_note(count: u64) -> Option<String> {
+    (count > 0).then(|| {
+        "links and protected entries are not counted; links are removed but never followed, \
+         and protected entries stay in place"
+            .to_owned()
+    })
+}
+
 fn paths(
     candidate: &Candidate<'_>,
     platform: Platform,
     configured: impl Fn(&str) -> bool,
 ) -> Result<Vec<PathBuf>, &'static str> {
     let id = candidate.info.id.as_str();
-    if id == "npx" {
-        return Err(crate::live::NPX_UNSUPPORTED_REASON);
-    }
-
     let mut paths = Vec::new();
     for target in candidate
         .roots
