@@ -372,11 +372,12 @@ pub(crate) fn skip_reason(
         | ActionId::DockerPruneStoppedContainers
         | ActionId::DockerRemoveMatchingImages
         | ActionId::DockerPruneImages
-        | ActionId::DockerPruneBuildCache
-        | ActionId::DockerPruneNetworks
         | ActionId::DockerPruneVolumes => {
-            Some("Docker cleanup requires endpoint discovery and pinning".to_owned())
+            Some("Docker containers, images and volumes are not cleaned yet".to_owned())
         }
+        // The scan binds the daemon and the clean checks it again. See
+        // `tool::docker`.
+        ActionId::DockerPruneBuildCache | ActionId::DockerPruneNetworks => None,
         ActionId::RemoveStaleArtifacts => {
             Some("stale artifact cleanup needs project verification first".to_owned())
         }
@@ -920,6 +921,7 @@ mod tests {
                 item("codex_logs", Risk::Safe, ItemStatus::Complete),
                 item("playwright", Risk::Caution, ItemStatus::Complete),
                 item("dk_build", Risk::Safe, ItemStatus::Complete),
+                item("dk_images", Risk::Danger, ItemStatus::Complete),
                 item("claude_history", Risk::Danger, ItemStatus::Complete),
                 item("stale", Risk::Caution, ItemStatus::Complete),
                 item("copilot_logs", Risk::Safe, ItemStatus::Missing),
@@ -1057,14 +1059,24 @@ mod tests {
                 ActionId::DockerPruneStoppedContainers,
                 ActionId::DockerRemoveMatchingImages,
                 ActionId::DockerPruneImages,
-                ActionId::DockerPruneBuildCache,
-                ActionId::DockerPruneNetworks,
                 ActionId::DockerPruneVolumes,
             ] {
                 assert!(
-                    skip_reason(platform, "dk_build", action, none)
+                    skip_reason(platform, "dk_images", action, none)
                         .unwrap()
                         .contains("Docker"),
+                    "{platform}: {action}"
+                );
+            }
+            // The two items the Bash cleaner rates safe go to the adapter,
+            // which cleans only what a scan bound.
+            for action in [
+                ActionId::DockerPruneBuildCache,
+                ActionId::DockerPruneNetworks,
+            ] {
+                assert_eq!(
+                    skip_reason(platform, "dk_build", action, none),
+                    None,
                     "{platform}: {action}"
                 );
             }
@@ -1399,17 +1411,18 @@ mod tests {
     #[test]
     fn presets_exclude_danger_and_stale_and_skip_what_the_scan_cannot_authorize() {
         let outcome = run_simple(Selection::All, Confirmation::Confirmed);
-        // dk_build (Docker) is disabled and codex_logs has no scan binding,
-        // so bun, npm, and playwright reach the adapter.
-        assert_eq!(outcome.calls, ["bun", "npm", "playwright"]);
+        // codex_logs has no scan binding, so the other complete items reach
+        // the adapter.
+        assert_eq!(outcome.calls, ["bun", "npm", "playwright", "dk_build"]);
         let events = cleaned_events(&outcome);
         let seen: Vec<_> = events.iter().map(|(id, _)| *id).collect();
         assert!(!seen.contains(&"claude_history"), "danger is not a preset");
+        assert!(!seen.contains(&"dk_images"), "danger is not a preset");
         assert!(!seen.contains(&"stale"), "stale is not a preset");
         for (id, expected) in [
             ("bun", CleanOutcome::Cleaned),
             ("npm", CleanOutcome::Cleaned),
-            ("dk_build", CleanOutcome::Skipped),
+            ("dk_build", CleanOutcome::Cleaned),
             ("codex_logs", CleanOutcome::Skipped),
             ("copilot_logs", CleanOutcome::Skipped),
             ("opencode_logs", CleanOutcome::Skipped),
@@ -1419,7 +1432,7 @@ mod tests {
         }
 
         let outcome = run_simple(Selection::Safe, Confirmation::Confirmed);
-        assert_eq!(outcome.calls, ["bun", "npm"]);
+        assert_eq!(outcome.calls, ["bun", "npm", "dk_build"]);
         let seen: Vec<_> = cleaned_events(&outcome)
             .into_iter()
             .map(|(id, _)| id)
@@ -1434,10 +1447,10 @@ mod tests {
         let blockers: HashMap<_, _> = blockers_with::<Mock<'_>>(&snapshot, fresh.as_ref())
             .into_iter()
             .collect();
-        for id in ["bun", "npm", "playwright"] {
+        for id in ["bun", "npm", "playwright", "dk_build"] {
             assert_eq!(blockers[id], None, "{id} goes to the adapter");
         }
-        assert!(blockers["dk_build"].as_deref().unwrap().contains("Docker"));
+        assert!(blockers["dk_images"].as_deref().unwrap().contains("Docker"));
         assert!(
             blockers["codex_logs"]
                 .as_deref()
@@ -1477,13 +1490,13 @@ mod tests {
     fn skip_reasons_are_reported_without_calling_the_adapter() {
         let outcome = run_simple(
             ids(&[
-                "dk_build",
+                "dk_images",
                 "codex_logs",
                 "copilot_logs",
                 "opencode_logs",
                 "cargo",
             ]),
-            Confirmation::Confirmed,
+            Confirmation::Typed("yes".to_owned()),
         );
         assert!(outcome.calls.is_empty());
         let reasons: HashMap<_, _> = outcome
@@ -1499,7 +1512,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(reasons["dk_build"].contains("Docker"));
+        assert!(reasons["dk_images"].contains("Docker"));
         assert!(reasons["codex_logs"].contains("did not bind"));
         assert!(reasons["copilot_logs"].contains("nothing was found"));
         assert!(reasons["opencode_logs"].contains("incomplete"));

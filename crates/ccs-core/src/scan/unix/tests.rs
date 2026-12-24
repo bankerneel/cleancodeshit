@@ -10,6 +10,7 @@ fn empty_bound() -> crate::scan::CollectedBound {
     crate::scan::CollectedBound {
         items: std::collections::HashMap::new(),
         tools: std::collections::HashMap::new(),
+        docker: std::collections::HashMap::new(),
     }
 }
 

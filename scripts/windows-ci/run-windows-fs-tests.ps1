@@ -266,6 +266,20 @@ $toolStandardTests = @(
     'tool::tests::e2e_uv_lock_timeout_and_tree_kill_on_timeout_and_cancel'
     'tool::tests::e2e_windows_unsafe_batch_arg_and_access_denied_map_correctly'
     'tool::tests::e2e_env_overrides_and_npm_config_discovery'
+    'tool::tests::docker::an_unchanged_endpoint_is_cleaned_with_the_exact_commands'
+    'tool::tests::docker::a_changed_endpoint_is_refused_before_anything_is_removed'
+    'tool::tests::docker::a_changed_docker_host_is_refused'
+    'tool::tests::docker::a_missing_docker_command_and_a_daemon_that_is_down_leave_nothing_to_select'
+    'tool::tests::docker::remote_endpoints_and_other_engines_are_never_used'
+    'tool::tests::docker::the_endpoint_follows_the_same_variables_as_the_bash_cleaner'
+    'tool::tests::docker::pinned_commands_see_none_of_the_users_docker_settings'
+    'tool::tests::docker::failed_and_stopped_prunes_say_what_is_known'
+    'tool::tests::docker::a_stop_while_the_daemon_is_checked_says_that_nothing_ran'
+    'tool::tests::docker::a_figure_after_the_prune_comes_only_from_the_same_daemon'
+    'tool::tests::docker::an_unreadable_or_late_answer_stops_before_the_prune'
+    'tool::tests::docker::a_relative_docker_config_is_refused_without_starting_docker'
+    'tool::tests::docker::a_replaced_docker_command_is_refused'
+    'tool::tests::docker::containers_images_and_volumes_are_never_touched'
 )
 # The CLI end-to-end cases. The first runs as the runner's elevated token and
 # proves the CLI refuses it. The others run as the disposable standard account,

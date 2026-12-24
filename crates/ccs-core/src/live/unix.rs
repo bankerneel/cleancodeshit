@@ -14,6 +14,9 @@
 //! `PATH` and every scan-bound directory component, and are re-measured by the
 //! read-only walker to report freed bytes and any `NeedsElevation`.
 //!
+//! Docker items run their prune through [`crate::tool::docker`] against the
+//! daemon the scan bound, under the same lock. They touch no file below home.
+//!
 //! Entries with immutable/append/restricted flags (`UF_IMMUTABLE`,
 //! `SF_IMMUTABLE`, `UF_APPEND`, `SF_APPEND`, `SF_RESTRICTED` on macOS;
 //! `FS_IMMUTABLE_FL`, `FS_APPEND_FL` via `FS_IOC_GETFLAGS` on Linux, failing
@@ -32,6 +35,7 @@ use std::path::PathBuf;
 use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::protected::is_git_bytes;
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
+use crate::tool::docker::{self, DockerBinding};
 use crate::tool::{CacheMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
 use crate::unix_fs::elevated::UnixEvidence;
 use crate::unix_fs::{
@@ -60,6 +64,8 @@ pub(crate) struct Evidence {
     items: HashMap<String, ItemEvidence>,
     /// Sealed bindings of tool-driven items, keyed by catalog id.
     tools: HashMap<String, UnixToolBinding>,
+    /// Sealed bindings of Docker items, keyed by catalog id.
+    docker: HashMap<String, DockerBinding>,
     /// The entries that only root can remove, which elevation derives its
     /// target list from. The direct path never reads them.
     elevation: UnixEvidence,
@@ -72,6 +78,7 @@ impl std::fmt::Debug for Evidence {
             .debug_struct("Evidence")
             .field("items", &self.items.len())
             .field("tools", &self.tools.len())
+            .field("docker", &self.docker.len())
             .finish_non_exhaustive()
     }
 }
@@ -89,6 +96,7 @@ impl Evidence {
             home_id,
             items,
             tools: HashMap::new(),
+            docker: HashMap::new(),
             elevation: UnixEvidence::default(),
         }
     }
@@ -96,6 +104,12 @@ impl Evidence {
     /// Seal the tool-driven items the scan bound.
     pub(crate) fn with_tools(mut self, tools: HashMap<String, UnixToolBinding>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// Seal the Docker items the scan bound.
+    pub(crate) fn with_docker(mut self, docker: HashMap<String, DockerBinding>) -> Self {
+        self.docker = docker;
         self
     }
 
@@ -307,7 +321,7 @@ impl LiveBackend for Unix {
                 Err(reason) => Some(reason.clone()),
             };
         }
-        if evidence.items.contains_key(item_id) {
+        if evidence.items.contains_key(item_id) || evidence.docker.contains_key(item_id) {
             None
         } else {
             Some("the scan did not bind verified target identities".to_owned())
@@ -330,6 +344,12 @@ impl LiveBackend for Unix {
                 || self.verify_pre_run(binding),
                 |walk_cancel| self.measure_post_run(binding, walk_cancel),
             );
+        }
+        if let Some(binding) = evidence.docker.get(item_id) {
+            let cancel = control.cancel().clone();
+            return docker::clean(binding, &self.tool_env, &cancel, &mut |done, total| {
+                control.progress(done, total);
+            });
         }
         let Some(item) = evidence.items.get(item_id) else {
             return ItemReport::skipped("the scan did not bind verified target identities");
