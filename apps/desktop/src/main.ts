@@ -14,8 +14,13 @@ import {
   FlushCountdown, PressGuard, countdownBindingMatches, flushReady, previewForMode,
 } from "./flush-countdown.ts";
 import type { CountdownBinding } from "./flush-countdown.ts";
+import { cleanRunId } from "./clean-api.ts";
 import { buildDoneSummary, failureScreenText, readyFlushLabel, readyRowsFor } from "./done.ts";
 import type { DoneRowInput, DoneSummary, ReadyPlan } from "./done.ts";
+import { tauriElevatedApi } from "./elevated-api.ts";
+import { elevatedNodes } from "./elevated-card.ts";
+import { ElevatedController, elevatedView } from "./elevated-flow.ts";
+import type { ElevatedButton, ElevatedState } from "./elevated-flow.ts";
 import {
   classifyReviewItem, cleanStatusText, detectPlatform, presetSelectionIds, reviewItemVisible,
 } from "./review.ts";
@@ -138,6 +143,11 @@ export class Desktop {
 
   // Live cleanup. Null in sample and gate modes, which never call the backend.
   private readonly live: LiveClean | null;
+  // Administrator removal on the done screen. Live scans on macOS only.
+  private readonly elevated: ElevatedController | null;
+  // What the attention cards show now. They are redrawn only when it changes,
+  // so the list keeps its scroll position and buttons keep the focus.
+  private drawnAttention: { data: DoneSummary; elevated: ElevatedState | null } | null = null;
 
   constructor(private readonly catalog: SampleItem[] | null, gate = false) {
     void gate;
@@ -148,6 +158,9 @@ export class Desktop {
         if (!this.updatingSelection) this.renderScreen();
       },
     }) : null;
+    this.elevated = catalog === null && this.platform === "macos"
+      ? new ElevatedController(tauriElevatedApi, cleanRunId, () => this.onElevated())
+      : null;
     this.reviewScreen = new ReviewScreen({
       root: byId("review-view"),
       svg: byId("space-svg"),
@@ -784,7 +797,8 @@ export class Desktop {
   private async scan(): Promise<void> {
     if (this.run || this.planLoading) return;
     if (this.phase === "clean") return;
-    if (this.live?.current.phase === "running") return;
+    if (this.live?.current.phase === "running" || this.elevated?.busy) return;
+    this.elevated?.reset();
     this.countdown.stop();
     this.readyPlan = null;
     this.flushNotice = "";
@@ -1165,6 +1179,7 @@ export class Desktop {
       this.terminal.write(`clean done, ${this.doneData.headline}`, "tot");
       this.recount();
       this.setPhase("result");
+      void this.elevated?.load(this.currentScanId, summary.needsAdmin.rows.map(row => row.id));
       return;
     }
     if (state.phase === "failed") {
@@ -1235,7 +1250,41 @@ export class Desktop {
     this.setPhase("result");
   }
 
+  private onElevated(): void {
+    if (this.phase !== "result" || !this.elevated) return;
+    const state = this.elevated.current;
+    this.renderScreen();
+    const view = elevatedView(state, []);
+    if (state.phase === "none" || !view) return;
+    if (state.phase === "finished") void this.reloadDoneDisk();
+    const title = view.title || (state.phase === "offer" && state.notice);
+    if (title) {
+      setText(byId("announcer"), title);
+      this.terminal.write(`administrator removal: ${title}`, "mute");
+      document.querySelector<HTMLElement>("[data-elevated-title]")?.focus({ preventScroll: true });
+    }
+  }
+
+  // The After bar was worked out from the clean alone. Ask the system again.
+  private async reloadDoneDisk(): Promise<void> {
+    const data = this.doneData;
+    await this.loadDisk();
+    if (this.phase !== "result" || this.doneData !== data || this.diskFree === null) return;
+    this.doneDiskAfter = this.diskFree;
+    this.renderScreen();
+  }
+
+  private pressElevated(action: ElevatedButton): void {
+    if (action === "review") this.elevated?.review();
+    else if (action === "back") {
+      this.elevated?.back();
+      document.querySelector<HTMLElement>("[data-elevated=review]")?.focus();
+    } else if (action === "confirm") void this.elevated?.confirm();
+    else this.elevated?.stop();
+  }
+
   private scanAgainFromDone(): void {
+    if (this.elevated?.busy) return;
     if (this.live?.inlineActive) {
       this.live.dismissInline();
       return;
@@ -1455,8 +1504,12 @@ export class Desktop {
       byId("done-before-fill").style.width = `${Math.min(100, Math.max(0, this.doneDiskBefore / this.diskTotal * 100))}%`;
       byId("done-after-fill").style.width = `${Math.min(100, Math.max(0, this.doneDiskAfter / this.diskTotal * 100))}%`;
     }
+    const elevated = this.elevated?.current ?? null;
+    byId<HTMLButtonElement>("done-scan").disabled = elevated?.phase === "running";
     const attentionHost = byId("done-attention");
-    attentionHost.replaceChildren();
+    const redraw = this.drawnAttention?.data !== data || this.drawnAttention.elevated !== elevated;
+    this.drawnAttention = { data, elevated };
+    if (redraw) attentionHost.replaceChildren();
     const kinds: { kind: "admin" | "skipped" | "failed"; total: number; unit: string }[] = [
       { kind: "admin", total: data.heldBytes, unit: "held" },
       { kind: "skipped", total: data.skippedBytes, unit: "" },
@@ -1468,23 +1521,38 @@ export class Desktop {
       if (text) node.textContent = text;
       return node;
     };
-    for (const { kind, total, unit } of kinds) {
+    for (const { kind, total, unit } of redraw ? kinds : []) {
       const rows = data.attention.filter(row => row.kind === kind);
       if (!rows.length) continue;
       const card = el("div", "done-attention");
       const head = el("div", "done-attention__head");
-      const title = kind === "admin"
+      const offered = kind === "admin" && elevated && elevated.phase !== "none"
+        ? new Set(elevated.plan.items.map(item => item.id)) : new Set<string>();
+      const view = kind === "admin" && elevated
+        ? elevatedView(elevated, rows.filter(row => !offered.has(row.id)).map(row => row.label)) : null;
+      const title = view?.title ? view.title : kind === "admin"
         ? `${plural(rows.length, "item")} need${rows.length === 1 ? "s" : ""} administrator rights`
         : kind === "skipped"
           ? `${plural(rows.length, "item")} skipped`
           : `${plural(rows.length, "item")} could not be fully cleaned`;
       // The admin card says administrator rights once: in its title.
       // Its rows are name and size only, with one next-step sentence.
-      head.append(el("p", "done-attention__title", title));
+      const heading = el("p", "done-attention__title", title);
+      if (view) {
+        heading.dataset.elevatedTitle = "";
+        heading.tabIndex = -1;
+      }
+      head.append(heading);
       if (kind !== "admin") {
         head.append(el("span", "num done-attention__size", `${formatByteSize(total)}${unit ? ` ${unit}` : ""}`));
       }
       card.append(head);
+      if (view?.title) {
+        // Confirming, running or finished: this step fills the whole card.
+        card.append(...elevatedNodes(view, action => this.pressElevated(action)));
+        attentionHost.append(card);
+        continue;
+      }
       const list = el("div", "done-rows");
       for (const row of rows) {
         const line = el("div", "done-row");
@@ -1507,7 +1575,9 @@ export class Desktop {
           list.append(paths);
         }
       }
-      if (kind === "admin" && rows[0]) {
+      if (view) {
+        list.append(...elevatedNodes(view, action => this.pressElevated(action)));
+      } else if (kind === "admin" && rows[0]) {
         list.append(el("p", "done-attention__reason", rows[0].reasonText));
       }
       card.append(list);

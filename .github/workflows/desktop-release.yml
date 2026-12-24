@@ -187,6 +187,10 @@ jobs:
           expected=x86_64
           if [ "$CCS_TARGET" = aarch64-apple-darwin ]; then expected=arm64; fi
           test "$(lipo -archs "$bundle/Contents/MacOS/cleancodeshit-desktop")" = "$expected"
+          # The administrator helper ships beside the app's program.
+          helper="$bundle/Contents/MacOS/ccs-elevate"
+          codesign --verify --strict "$helper"
+          test "$(lipo -archs "$helper")" = "$expected"
       - name: Verify Windows application and installer icon resources
         if: runner.os == 'Windows'
         shell: bash

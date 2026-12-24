@@ -6,6 +6,8 @@ use crate::run::{
     CancellationToken, Event, EventSink, ItemInfo, ItemStatus, Operation, RunError, ScanRequest,
     ScanSnapshot, ScannedItem, Totals, complete_run,
 };
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use crate::tool::docker::{self, DockerAction, DockerBinding, DockerProbe};
 use crate::{ActionId, Catalog, Platform, Target, WindowsStatus};
 
 // The Unix scan applies these filters. They are pure name checks, so their
@@ -32,12 +34,13 @@ type BoundEvidence = live::windows::ItemEvidence;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 type BoundEvidence = live::unix::ItemEvidence;
 
-/// What a scan bound: verified direct-deletion roots and tool-driven items,
-/// keyed by catalog id.
+/// What a scan bound: verified direct-deletion roots, tool-driven items and
+/// Docker items, keyed by catalog id.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) struct CollectedBound {
     pub items: std::collections::HashMap<String, BoundEvidence>,
     pub tools: std::collections::HashMap<String, ToolBound>,
+    pub docker: std::collections::HashMap<String, DockerBinding>,
 }
 
 struct Candidate<'a> {
@@ -80,6 +83,9 @@ struct Probe {
     /// Sealed evidence for complete tool-driven items.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     tool_evidence: Option<ToolBound>,
+    /// Sealed evidence for Docker items with something to clean.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    docker_evidence: Option<DockerBinding>,
 }
 
 impl Probe {
@@ -92,6 +98,41 @@ impl Probe {
             evidence: None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             tool_evidence: None,
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            docker_evidence: None,
+        }
+    }
+
+    /// The same read-only questions on every system, asked of the daemon the
+    /// user's docker command would use.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn docker(
+        action: DockerAction,
+        env: &crate::tool::ToolEnv,
+        cancel: &CancellationToken,
+    ) -> Self {
+        match docker::probe(action, env, cancel) {
+            DockerProbe::Found {
+                totals,
+                note,
+                binding,
+            } => Self {
+                totals,
+                status: ItemStatus::Complete,
+                detail: note,
+                evidence: None,
+                tool_evidence: None,
+                docker_evidence: Some(binding),
+            },
+            DockerProbe::Nothing => Self {
+                totals: Totals::default(),
+                status: ItemStatus::Missing,
+                detail: Some("nothing was found at scan time".to_owned()),
+                evidence: None,
+                tool_evidence: None,
+                docker_evidence: None,
+            },
+            DockerProbe::Unavailable(reason) => Self::unavailable(reason),
         }
     }
 }
@@ -239,6 +280,7 @@ fn collect(
     let mut bound = CollectedBound {
         items: std::collections::HashMap::new(),
         tools: std::collections::HashMap::new(),
+        docker: std::collections::HashMap::new(),
     };
     events(Event::ScanStarted {
         run_id: request.run_id.clone(),
@@ -282,6 +324,10 @@ fn collect(
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(found) = probe.tool_evidence.take() {
             bound.tools.insert(item_id.clone(), found);
+        }
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        if let Some(found) = probe.docker_evidence.take() {
+            bound.docker.insert(item_id.clone(), found);
         }
         items.push(ScannedItem {
             info: candidate.info,
@@ -359,8 +405,6 @@ fn unavailable_action(action: ActionId) -> Option<&'static str> {
         | ActionId::DockerPruneStoppedContainers
         | ActionId::DockerRemoveMatchingImages
         | ActionId::DockerPruneImages
-        | ActionId::DockerPruneBuildCache
-        | ActionId::DockerPruneNetworks
         | ActionId::DockerPruneVolumes => Some("tool discovery pending"),
         ActionId::RemoveStaleArtifacts => Some("explicit project scan pending"),
         ActionId::InventoryOnly => Some("inventory only"),

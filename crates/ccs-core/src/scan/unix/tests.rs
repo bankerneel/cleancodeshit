@@ -10,6 +10,7 @@ fn empty_bound() -> crate::scan::CollectedBound {
     crate::scan::CollectedBound {
         items: std::collections::HashMap::new(),
         tools: std::collections::HashMap::new(),
+        docker: std::collections::HashMap::new(),
     }
 }
 
@@ -74,20 +75,59 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
     assert!(codex.evidence.is_none());
     assert_eq!(codex.totals.entries, 0);
     assert_eq!(probe("cargo", |_| false).status, ItemStatus::Missing);
+    // pip binds only the four Bash folders that exist (here `wheels`), never
+    // the file at the cache root, so it is sealed for direct deletion.
     let pip = probe("pip", |_| false);
     assert_eq!(pip.status, ItemStatus::Complete);
-    assert!(pip.evidence.is_none());
+    assert!(pip.evidence.is_some());
     assert_eq!(pip.totals.logical_bytes, 5);
-    assert_eq!(
-        probe("pip", |name| name == "XDG_CACHE_HOME").status,
-        ItemStatus::Unavailable
-    );
+    let overridden = probe("pip", |name| name == "XDG_CACHE_HOME");
+    assert_eq!(overridden.status, ItemStatus::Unavailable);
+    assert!(overridden.evidence.is_none());
     // `.codex` is a link, so no Codex transcript root can be bound.
     let codex_history = probe("codex_history", |_| false);
     assert_eq!(codex_history.status, ItemStatus::Incomplete);
     assert!(codex_history.evidence.is_none());
     assert_eq!(codex_history.totals.entries, 0);
     assert_eq!(fs::read(outside.join("sentinel")).unwrap(), [0; 31]);
+}
+
+/// The Bash cleaner follows `GRADLE_USER_HOME` and leaves the default caches
+/// alone. This build does not verify overrides, so it must bind neither.
+#[test]
+fn a_configured_gradle_user_home_binds_no_gradle_root() {
+    let (_space, home, backend) = fixture();
+    let caches = home.join(".gradle/caches");
+    fs::create_dir_all(&caches).unwrap();
+    fs::write(caches.join("module.bin"), b"data").unwrap();
+
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Linux);
+    let item = candidates
+        .iter()
+        .find(|item| item.info.id == "gradle")
+        .unwrap();
+    let probe = |configured: fn(&str) -> bool| {
+        backend.probe_with(
+            item,
+            item.direct_deletion(Platform::Linux),
+            &CancellationToken::default(),
+            &mut |_| {},
+            configured,
+        )
+    };
+
+    let default = probe(|_| false);
+    assert_eq!(default.status, ItemStatus::Complete);
+    assert!(default.evidence.is_some());
+
+    let overridden = probe(|name| name == "GRADLE_USER_HOME");
+    assert_eq!(overridden.status, ItemStatus::Unavailable);
+    assert_eq!(
+        overridden.detail.as_deref(),
+        Some("configured cache location verification pending")
+    );
+    assert!(overridden.evidence.is_none());
 }
 
 #[test]
