@@ -18,6 +18,7 @@ import { CleanController } from "./clean-controller.ts";
 import type { CleanApi } from "./clean-controller.ts";
 import { buttonState, failureFrom } from "./clean-flow.ts";
 import type { CleanCandidate, CleanPlan, FlowState } from "./clean-flow.ts";
+import type { ProjectScan } from "./projects.ts";
 
 export interface LiveCleanOptions {
   /** Start a new scan, because a finished cleanup no longer matches the disk. */
@@ -27,6 +28,13 @@ export interface LiveCleanOptions {
   onInlineState?: (state: FlowState) => void;
   /** The plan, expiry or selection changed. Re-read canClean and noteText. */
   onPlanChange?: () => void;
+}
+
+export interface LoadedPlan {
+  cleanable: ReadonlySet<string>;
+  reasons: ReadonlyMap<string, string>;
+  projectsSupported: boolean;
+  projects: ProjectScan | null;
 }
 
 export class LiveClean {
@@ -105,7 +113,7 @@ export class LiveClean {
    * Ask the backend what this scan can clean. Returns the cleanable item IDs
    * and, for the rest, the backend reason a cleanup would skip each item.
    */
-  async load(scanId: string): Promise<{ cleanable: ReadonlySet<string>; reasons: ReadonlyMap<string, string> }> {
+  async load(scanId: string): Promise<LoadedPlan> {
     this.reset();
     try {
       const plan = await this.api.plan(scanId);
@@ -129,7 +137,12 @@ export class LiveClean {
         else if (item.reason) reasons.set(item.id, item.reason);
       }
     }
-    return { cleanable, reasons };
+    return {
+      cleanable,
+      reasons,
+      projectsSupported: this.active && this.plan?.projects_supported === true,
+      projects: this.plan?.projects ?? null,
+    };
   }
 
   setSelection(candidates: CleanCandidate[]): void {

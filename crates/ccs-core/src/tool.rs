@@ -65,7 +65,8 @@
 //!
 //! # Discovery is read only
 //!
-//! A scan must not change anything. Only three discovery commands exist:
+//! A scan must not change anything. Besides Docker, only three discovery
+//! commands exist:
 //!
 //! - `npm config get cache` runs only when `npm_config_cache` is not set. npm
 //!   prunes old log files in its logs directory on every start, even with
@@ -80,6 +81,11 @@
 //! - `npm config get cache` again for the `npx` item on macOS and Linux, with
 //!   the user's real environment. See [`npx`] for why it differs and what it
 //!   refuses.
+//!
+//! `docker` answers four read-only questions during a scan. See [`docker`].
+//!
+//! `git` answers two read-only questions during a scan of project folders. See
+//! [`git`].
 //!
 //! `uv`, `go`, `brew` and `dotnet` are never launched during a scan. Their
 //! cache folders come from environment variables and fixed defaults, and only
@@ -109,6 +115,9 @@ use crate::process::{
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 use crate::{ActionId, Platform};
 
+pub(crate) mod docker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod npx;
 #[cfg(test)]
@@ -599,7 +608,7 @@ fn discover_npm_cache(
     if is_batch_script(&binary.path) && validate_batch_args(&args).is_err() {
         return Ok(None);
     }
-    let Ok(plan) = check_interpreter(ToolAction::NpmCacheClean, binary, env, search) else {
+    let Ok(plan) = check_interpreter("npm", binary, env, search) else {
         return Ok(None);
     };
     // `plan` holds the pinned shim, node and script handles until this
@@ -726,8 +735,7 @@ fn discover_pnpm_store(
     {
         return Err(TargetError::Unavailable(error.to_string()));
     }
-    let plan = check_interpreter(ToolAction::PnpmStorePrune, binary, env, search)
-        .map_err(TargetError::Unavailable)?;
+    let plan = check_interpreter("pnpm", binary, env, search).map_err(TargetError::Unavailable)?;
     // `plan` holds the pinned shim, node and script handles until this
     // discovery launch exits.
     let (executable, args) = plan.executable_and_args(binary, args);
@@ -831,7 +839,7 @@ fn check_launchable(
             return Err(error.to_string());
         }
     }
-    let plan = check_interpreter(action, &binary, env, search)?;
+    let plan = check_interpreter(action.binary_name(), &binary, env, search)?;
     Ok((binary, plan))
 }
 
@@ -1933,24 +1941,21 @@ fn check_shim_interpreter(
 /// `scoop_refusal`).
 #[cfg(windows)]
 fn check_interpreter(
-    action: ToolAction,
+    name: &str,
     binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
 ) -> Result<LaunchPlan, String> {
-    if let Some(reason) = scoop_refusal(&binary.path, action.binary_name()) {
+    if let Some(reason) = scoop_refusal(&binary.path, name) {
         return Err(reason);
     }
     if is_batch_script(&binary.path) {
-        if matches!(
-            action,
-            ToolAction::NpmCacheClean | ToolAction::PnpmStorePrune
-        ) {
+        if matches!(name, "npm" | "pnpm") {
             return check_shim_interpreter(binary, env, search);
         }
         return Err(format!(
             "{} is installed through a script wrapper this version cannot check",
-            action.binary_name()
+            name
         ));
     }
     // Every other program launched on Windows must end in `.exe` (see
@@ -1962,7 +1967,7 @@ fn check_interpreter(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
     {
-        return Err(format!("{} must be a .exe program", action.binary_name()));
+        return Err(format!("{} must be a .exe program", name));
     }
     Ok(LaunchPlan::plain())
 }
@@ -1984,7 +1989,7 @@ const MAX_INTERPRETER_DEPTH: usize = 4;
 /// the checked interpreter itself, so the launch plan is plain on Unix.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_interpreter(
-    _action: ToolAction,
+    _name: &str,
     binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
@@ -2283,6 +2288,11 @@ pub(crate) fn build_clean_args(
 /// variable turns the cache off. Programs other than Node ignore it.
 const NO_COMPILE_CACHE: (&str, &str) = ("NODE_DISABLE_COMPILE_CACHE", "1");
 
+/// The same for pnpm on Node versions without a built-in compile cache. There
+/// it uses the `v8-compile-cache` package, which has its own switch and also
+/// keeps its files in the shared temp folder.
+const NO_V8_COMPILE_CACHE: (&str, &str) = ("DISABLE_V8_COMPILE_CACHE", "1");
+
 /// The `PATH` a child gets: the trusted entries of the user's `PATH` in their
 /// original order, with the folder of a Windows shim's own interpreter first.
 fn minimal_child_env(
@@ -2307,7 +2317,9 @@ fn minimal_child_env(
     // `node` invocation (see `LaunchPlan`), so nothing a shim template
     // would set reaches the child either.
 
-    push(NO_COMPILE_CACHE.0, OsString::from(NO_COMPILE_CACHE.1));
+    for (name, value) in [NO_COMPILE_CACHE, NO_V8_COMPILE_CACHE] {
+        push(name, OsString::from(value));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

@@ -202,7 +202,12 @@ stop_during_scan() (
   cp -- "$CONSOLE" "$CASE_ROOT/plain"
   run ccs --list
   [ "$status" -eq 0 ]
-  [ "$output" = "$(cat "$CASE_ROOT/plain")" ]
+  # On a mismatch, show both outputs, so a failure says what differed.
+  if [ "$output" != "$(cat "$CASE_ROOT/plain")" ]; then
+    printf '%s\n' "$output" > "$CASE_ROOT/redirected"
+    diff -u "$CASE_ROOT/plain" "$CASE_ROOT/redirected" || :
+    return 1
+  fi
   lacks 'Scanning'
   lacks $'\r'
   lacks $'\033'

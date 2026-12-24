@@ -168,6 +168,12 @@ fn log_invocation(cfg: &HashMap<String, String>) {
             "NUGET_HTTP_CACHE_PATH",
             "NUGET_PLUGINS_CACHE_PATH",
             "NUGET_SCRATCH",
+            "DOCKER_CONFIG",
+            "DOCKER_CONTEXT",
+            "DOCKER_HOST",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_BUILDKIT",
+            "BUILDX_BUILDER",
             "LC_ALL",
         ] {
             if let Some(val) = env::var_os(key) {
@@ -264,6 +270,88 @@ fn clear_target(cfg: &HashMap<String, String>) {
     }
 }
 
+/// A docker command whose daemon is a folder of small files, `state`:
+/// `context` holds the current endpoint and `<name>.<file>` holds what the
+/// daemon behind the endpoint ending in `<name>` answers.
+fn docker(cfg: &HashMap<String, String>, args: &[String]) -> i32 {
+    let state = PathBuf::from(cfg.get("state").expect("docker state folder"));
+    let read = |name: &str| fs::read_to_string(state.join(name)).ok();
+    if args.first().map(String::as_str) != Some("--host") {
+        // Only the endpoint question may be asked without a pinned host.
+        assert_eq!(args[..2], ["context", "inspect"], "an unpinned command");
+        return match read("context") {
+            Some(host) => {
+                println!("{}", host.trim());
+                0
+            }
+            None => 1,
+        };
+    }
+    let config = env::var_os("DOCKER_CONFIG").expect("a pinned command has its own config");
+    assert_eq!(fs::read_dir(config).unwrap().count(), 0, "the config folder is empty");
+    let name = args[1].rsplit('/').next().unwrap_or("").to_owned();
+    let daemon = |file: &str| state.join(format!("{name}.{file}"));
+    let Ok(engine) = fs::read_to_string(daemon("engine")) else {
+        eprintln!("Cannot connect to the Docker daemon at {}", args[1]);
+        return 1;
+    };
+    let command: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+    let print = |file: &str| match fs::read_to_string(daemon(file)) {
+        Ok(text) => {
+            print!("{text}");
+            0
+        }
+        Err(_) => 1,
+    };
+    match command[..] {
+        ["version", ..] => {
+            while state.join("version-hangs").exists() {
+                thread::sleep(Duration::from_millis(100));
+            }
+            println!("{}", engine.trim());
+            0
+        }
+        ["network", "inspect", "none", ..] => print("id"),
+        ["system", "df", ..] | ["network", "ls", ..] => {
+            let code = print(if command[0] == "system" { "df" } else { "networks" });
+            // Something else happens while the daemon is being measured.
+            if let Some(host) = read("context-after-measuring") {
+                fs::write(state.join("context"), host).unwrap();
+            }
+            if let Some(id) = read("id-after-measuring") {
+                fs::write(daemon("id"), id).unwrap();
+            }
+            code
+        }
+        ["builder", "prune", "-af"] | ["network", "prune", "-f"] => {
+            if let Some(code) = read("prune-exit") {
+                eprintln!("Error response from daemon: secret detail");
+                return code.trim().parse().unwrap();
+            }
+            if command[0] == "builder" {
+                fs::copy(daemon("df-after"), daemon("df")).unwrap();
+            } else {
+                fs::write(daemon("networks"), "").unwrap();
+            }
+            if state.join("prune-hangs").exists() {
+                fs::write(state.join("pruning"), "").unwrap();
+                loop {
+                    thread::sleep(Duration::from_secs(60));
+                }
+            }
+            if let Some(id) = read("id-after-prune") {
+                fs::write(daemon("id"), id).unwrap();
+            }
+            if state.join("down-after-prune").exists() {
+                fs::remove_file(daemon("engine")).unwrap();
+            }
+            println!("Total reclaimed space: 4MB");
+            0
+        }
+        _ => panic!("unexpected docker command {command:?}"),
+    }
+}
+
 fn main() {
     let cfg = load_cfg();
     let mode = cfg.get("mode").map(String::as_str).unwrap_or("");
@@ -334,6 +422,9 @@ fn main() {
         return;
     }
     let args = user_args();
+    if mode == "docker" {
+        std::process::exit(docker(&cfg, &args));
+    }
     deny_dir(&cfg);
     if mode == "npm" {
         // Emulate npm pruning its logs directory on every start: the one given

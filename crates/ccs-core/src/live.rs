@@ -56,6 +56,8 @@ use crate::run::{
 };
 use crate::{ActionId, Catalog, Platform, Risk};
 
+#[allow(unsafe_code)]
+pub(crate) mod running;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod unix;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -85,6 +87,9 @@ const MAX_DETAIL_CHARS: usize = 400;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Windows direct-deletion items whose catalog root is removed whole-root.
+/// The editor items bind their allowlisted cache and log leaves (see the
+/// Windows scan paths), each removed whole, as the Bash cleaner removes
+/// the same leaves on macOS and Linux; the running check below gates them.
 const WHOLE_ROOT_WINDOWS: &[&str] = &[
     "bun",
     "cargo",
@@ -93,47 +98,122 @@ const WHOLE_ROOT_WINDOWS: &[&str] = &[
     "npx",
     "opencode_logs",
     "playwright",
+    "vscode",
+    "windsurf",
 ];
 
-/// Linux direct-deletion items whose catalog root is removed whole-root.
-const WHOLE_ROOT_LINUX: &[&str] = &[
+/// The Unix items the scan cleans by entry filter: the scan binds only the
+/// entries below the catalog root that the item's filter selects, one root
+/// per entry, and never the catalog root itself. The bool marks the items
+/// whose selected entries can be regular files. This is the one list of
+/// these ids: the Linux and macOS whole-root lists below append it, the
+/// Unix `allows_file_root` derives from it, and the Unix scan refuses these
+/// ids in its normal (unfiltered) probe, so no consumer can drift from the
+/// mapping in `scan::unix::Filter::for_id` and bind a catalog root whole.
+pub(crate) const UNIX_FILTERED_ITEMS: &[(&str, bool)] = &[
+    ("claude_debug", true),
+    ("claude_history", true),
+    ("codex_history", true),
+    ("gemini_history", true),
+    ("hf_hub", false),
+    ("lm_studio", true),
+    ("precommit", true),
+    ("yarn", false),
+];
+
+/// Whether `id` is one of the Unix entry-filtered items in
+/// [`UNIX_FILTERED_ITEMS`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn is_unix_filtered_item(id: &str) -> bool {
+    UNIX_FILTERED_ITEMS
+        .iter()
+        .any(|(item_id, _)| *item_id == id)
+}
+
+/// Linux whole-root items before the entry-filtered ids are appended.
+const WHOLE_ROOT_LINUX_BASE: &[&str] = &[
     "bun",
     "cargo",
     "codex_logs",
     "copilot_logs",
     "electron",
+    "gradle",
     "nodegyp",
     "npx",
     "opencode_logs",
+    "pip",
     "playwright",
     "puppeteer",
     "torch_hub",
     "typescript",
+    "vscode",
+    "windsurf",
 ];
 
-/// macOS direct-deletion items whose catalog root is removed whole-root.
-const WHOLE_ROOT_MACOS: &[&str] = &[
+/// Linux direct-deletion items whose bound roots are removed whole-root,
+/// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
+/// the filtered items the scan binds only the selected entries below the
+/// catalog root, never the root itself.
+const WHOLE_ROOT_LINUX: [&str; WHOLE_ROOT_LINUX_BASE.len() + UNIX_FILTERED_ITEMS.len()] = {
+    let mut items = [""; WHOLE_ROOT_LINUX_BASE.len() + UNIX_FILTERED_ITEMS.len()];
+    let mut index = 0;
+    while index < WHOLE_ROOT_LINUX_BASE.len() {
+        items[index] = WHOLE_ROOT_LINUX_BASE[index];
+        index += 1;
+    }
+    while index < items.len() {
+        items[index] = UNIX_FILTERED_ITEMS[index - WHOLE_ROOT_LINUX_BASE.len()].0;
+        index += 1;
+    }
+    items
+};
+
+/// macOS whole-root items before the entry-filtered ids are appended.
+const WHOLE_ROOT_MACOS_BASE: &[&str] = &[
     "bun",
     "cargo",
     "cocoapods",
     "codex_logs",
     "copilot_logs",
+    "cursor",
     "electron",
+    "gradle",
     "nodegyp",
     "npx",
     "opencode_logs",
+    "pip",
     "playwright",
     "puppeteer",
     "torch_hub",
     "typescript",
+    "vscode",
+    "windsurf",
     "xcode",
 ];
+
+/// macOS direct-deletion items whose bound roots are removed whole-root,
+/// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
+/// the filtered items the scan binds only the selected entries below the
+/// catalog root, never the root itself.
+const WHOLE_ROOT_MACOS: [&str; WHOLE_ROOT_MACOS_BASE.len() + UNIX_FILTERED_ITEMS.len()] = {
+    let mut items = [""; WHOLE_ROOT_MACOS_BASE.len() + UNIX_FILTERED_ITEMS.len()];
+    let mut index = 0;
+    while index < WHOLE_ROOT_MACOS_BASE.len() {
+        items[index] = WHOLE_ROOT_MACOS_BASE[index];
+        index += 1;
+    }
+    while index < items.len() {
+        items[index] = UNIX_FILTERED_ITEMS[index - WHOLE_ROOT_MACOS_BASE.len()].0;
+        index += 1;
+    }
+    items
+};
 
 fn whole_root_items(platform: Platform) -> &'static [&'static str] {
     match platform {
         Platform::Windows => WHOLE_ROOT_WINDOWS,
-        Platform::Linux => WHOLE_ROOT_LINUX,
-        Platform::Macos => WHOLE_ROOT_MACOS,
+        Platform::Linux => &WHOLE_ROOT_LINUX[..],
+        Platform::Macos => &WHOLE_ROOT_MACOS[..],
     }
 }
 
@@ -161,13 +241,20 @@ impl<E> Sealed<E> {
         &self.evidence
     }
 
+    /// For evidence that a later search adds to a scan. The age stays that of
+    /// the scan.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn evidence_mut(&mut self) -> &mut E {
+        &mut self.evidence
+    }
+
     /// How long before `now` the scan sealed this evidence.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.created)
     }
 
-    fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
+    pub(crate) fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
         if now.saturating_duration_since(self.created) > MAX_SNAPSHOT_AGE {
             return Err(refused(
                 "the scan is too old to authorize cleanup; scan again",
@@ -306,15 +393,22 @@ pub(crate) fn skip_reason(
     id: &str,
     action: ActionId,
     must_close: &[String],
-) -> Option<&'static str> {
+) -> Option<String> {
     match action {
         ActionId::RemoveEntries => {
-            if !must_close.is_empty() {
-                return Some("active application check pending");
+            if !must_close.is_empty() && !running::has_editor_check(must_close) {
+                // A must-close application this build does not check yet
+                // (the editor check covers only the editor labels in
+                // `running`) keeps the pending reason.
+                return Some("active application check pending".to_owned());
+            }
+            if let Some(reason) = open_reason(platform, must_close) {
+                return Some(reason);
             }
             if !whole_root_items(platform).contains(&id) {
                 return Some(
-                    "entry filter pending; whole-root deletion is not verified for this item",
+                    "entry filter pending; whole-root deletion is not verified for this item"
+                        .to_owned(),
                 );
             }
             None
@@ -325,7 +419,7 @@ pub(crate) fn skip_reason(
         | ActionId::GoCacheClean => None,
         ActionId::BrewCleanup => {
             if platform == Platform::Windows {
-                Some("Homebrew is unavailable on Windows")
+                Some("Homebrew is unavailable on Windows".to_owned())
             } else {
                 None
             }
@@ -336,31 +430,65 @@ pub(crate) fn skip_reason(
             if platform == Platform::Windows {
                 None
             } else {
-                Some("NuGet Windows cache cleanup is only supported on Windows")
+                Some("NuGet Windows cache cleanup is only supported on Windows".to_owned())
             }
         }
         ActionId::DockerRemoveAllContainers
         | ActionId::DockerPruneStoppedContainers
         | ActionId::DockerRemoveMatchingImages
         | ActionId::DockerPruneImages
-        | ActionId::DockerPruneBuildCache
-        | ActionId::DockerPruneNetworks
         | ActionId::DockerPruneVolumes => {
-            Some("Docker cleanup requires endpoint discovery and pinning")
+            Some("Docker containers, images and volumes are not cleaned yet".to_owned())
         }
+        // The scan binds the daemon and the clean checks it again. See
+        // `tool::docker`.
+        ActionId::DockerPruneBuildCache | ActionId::DockerPruneNetworks => None,
         ActionId::RemoveStaleArtifacts => {
-            Some("stale artifact cleanup needs project verification first")
+            if platform == Platform::Windows {
+                Some("project folder cleanup is not supported on Windows yet".to_owned())
+            } else {
+                None
+            }
         }
-        ActionId::InventoryOnly => Some("inventory only"),
-        ActionId::Unavailable => Some("no verified catalog action"),
+        ActionId::InventoryOnly => Some("inventory only".to_owned()),
+        ActionId::Unavailable => Some("no verified catalog action".to_owned()),
+    }
+}
+
+/// Why an item with a checked must-close application is blocked right
+/// now, or `None` when its application is closed (or the item names no
+/// checked application). Reads the process list afresh on every call and
+/// only when every label is recognised, so a scan, a blocker plan and the
+/// moment before a deletion can each ask. A failed process check blocks
+/// with its own reason, like the Bash cleaner's failed `ps`: never read as
+/// closed. So does a Gradle check that could not read the arguments of a
+/// process it had to look at.
+pub(crate) fn open_reason(platform: Platform, must_close: &[String]) -> Option<String> {
+    if !running::has_editor_check(must_close) {
+        return None;
+    }
+    let first = running::first_rule(must_close)?;
+    match running::current_processes() {
+        Ok(processes) => match running::check(platform, must_close, &processes) {
+            running::Check::Closed => None,
+            running::Check::Open(rule) => Some(rule.open_reason()),
+            running::Check::Unknown(rule) => Some(rule.failed_reason()),
+        },
+        Err(()) => Some(first.failed_reason()),
     }
 }
 
 /// Only catalog rules that explicitly authorize a regular-file root allow a
-/// file at the bound leaf (none on Unix today).
+/// file at the bound leaf. On Unix those are the filtered items whose 1.x
+/// Bash cleaner removes single files: Claude Code debug logs, the Claude
+/// Code, Codex and Gemini CLI session transcripts, LM Studio GGUF files and
+/// the pre-commit `db.db` index. Derived from
+/// [`UNIX_FILTERED_ITEMS`], whose bool marks exactly those items.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn allows_file_root(_id: &str) -> bool {
-    false
+pub(crate) fn allows_file_root(id: &str) -> bool {
+    UNIX_FILTERED_ITEMS
+        .iter()
+        .any(|(item_id, file_root)| *item_id == id && *file_root)
 }
 
 /// Whether cleanup removes the symbolic links below an item's root. The links
@@ -419,14 +547,14 @@ fn is_stale(id: &str, action: ActionId) -> bool {
 }
 
 enum Step<'a> {
-    Clean(&'a ScannedItem),
+    Clean(&'a ScannedItem, &'a [String]),
     Skip(&'a ScannedItem, String),
 }
 
 impl Step<'_> {
     fn item(&self) -> &ScannedItem {
         match self {
-            Self::Clean(item) | Self::Skip(item, _) => item,
+            Self::Clean(item, _) | Self::Skip(item, _) => item,
         }
     }
 }
@@ -435,7 +563,7 @@ impl Step<'_> {
 /// the entire run.
 fn plan<'a>(
     request: &'a CleanRequest<'_>,
-    catalog: &Catalog,
+    catalog: &'a Catalog,
     platform: Platform,
     binding_blocker: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<Step<'a>>, RunError> {
@@ -493,7 +621,7 @@ fn plan<'a>(
         .into_iter()
         .map(
             |(item, rule)| match decide(platform, item, rule, binding_blocker(&item.info.id)) {
-                None => Step::Clean(item),
+                None => Step::Clean(item, rule.must_close),
                 Some(reason) => Step::Skip(item, reason),
             },
         )
@@ -551,7 +679,7 @@ fn decide(
         }
     }
     if let Some(reason) = skip_reason(platform, &item.info.id, rule.action, rule.must_close) {
-        return Some(reason.to_owned());
+        return Some(reason);
     }
     binding_blocker
 }
@@ -649,7 +777,15 @@ pub(crate) fn run<B: LiveBackend>(
     })?;
     cancel.check()?;
     let backend = open(evidence)?;
-    execute(&backend, evidence, steps, &request.run_id, events, cancel)
+    execute(
+        &backend,
+        evidence,
+        steps,
+        &request.run_id,
+        events,
+        cancel,
+        platform,
+    )
 }
 
 fn execute<B: LiveBackend>(
@@ -659,6 +795,7 @@ fn execute<B: LiveBackend>(
     run_id: &str,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
+    platform: Platform,
 ) -> Result<CleanResult, RunError> {
     let mut items = Vec::with_capacity(steps.len());
     let mut steps = steps.into_iter();
@@ -670,19 +807,27 @@ fn execute<B: LiveBackend>(
         let item_id = step.item().info.id.clone();
         let report = match step {
             Step::Skip(_, reason) => ItemReport::skipped(reason),
-            Step::Clean(_) => {
-                let mut gate = ProgressGate::default();
-                let mut emit = |done: u64, total: Option<u64>| {
-                    if gate.admit(Instant::now()) {
-                        events(Event::CleanProgress {
-                            run_id: run_id.to_owned(),
-                            item_id: item_id.clone(),
-                            entries_done: done,
-                            entries_total: total,
-                        });
-                    }
-                };
-                backend.clean_item(evidence, &item_id, &mut Control::new(cancel, &mut emit))
+            Step::Clean(_, must_close) => {
+                // The application may have started after the scan and after
+                // the plan. Ask again now, immediately before this item
+                // would be handed to the adapter, and touch nothing when
+                // it is open.
+                if let Some(reason) = open_reason(platform, must_close) {
+                    ItemReport::skipped(reason)
+                } else {
+                    let mut gate = ProgressGate::default();
+                    let mut emit = |done: u64, total: Option<u64>| {
+                        if gate.admit(Instant::now()) {
+                            events(Event::CleanProgress {
+                                run_id: run_id.to_owned(),
+                                item_id: item_id.clone(),
+                                entries_done: done,
+                                entries_total: total,
+                            });
+                        }
+                    };
+                    backend.clean_item(evidence, &item_id, &mut Control::new(cancel, &mut emit))
+                }
             }
         };
         let ItemReport {
@@ -860,6 +1005,7 @@ mod tests {
                 item("codex_logs", Risk::Safe, ItemStatus::Complete),
                 item("playwright", Risk::Caution, ItemStatus::Complete),
                 item("dk_build", Risk::Safe, ItemStatus::Complete),
+                item("dk_images", Risk::Danger, ItemStatus::Complete),
                 item("claude_history", Risk::Danger, ItemStatus::Complete),
                 item("stale", Risk::Caution, ItemStatus::Complete),
                 item("copilot_logs", Risk::Safe, ItemStatus::Missing),
@@ -960,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_never_deletes_tool_driven_stale_or_unverified_items() {
+    fn policy_never_deletes_tool_driven_or_unverified_items() {
         let none: &[String] = &[];
         for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
             let windows = platform == Platform::Windows;
@@ -997,19 +1143,35 @@ mod tests {
                 ActionId::DockerPruneStoppedContainers,
                 ActionId::DockerRemoveMatchingImages,
                 ActionId::DockerPruneImages,
-                ActionId::DockerPruneBuildCache,
-                ActionId::DockerPruneNetworks,
                 ActionId::DockerPruneVolumes,
             ] {
                 assert!(
-                    skip_reason(platform, "dk_build", action, none)
+                    skip_reason(platform, "dk_images", action, none)
                         .unwrap()
                         .contains("Docker"),
                     "{platform}: {action}"
                 );
             }
+            // Project folders are cleaned on macOS and Linux, and only what a
+            // project search bound: see `Evidence::projects`.
+            assert_eq!(
+                skip_reason(platform, "stale", ActionId::RemoveStaleArtifacts, none).is_some(),
+                windows,
+                "{platform}: stale"
+            );
+            // The two items the Bash cleaner rates safe go to the adapter,
+            // which cleans only what a scan bound.
+            for action in [
+                ActionId::DockerPruneBuildCache,
+                ActionId::DockerPruneNetworks,
+            ] {
+                assert_eq!(
+                    skip_reason(platform, "dk_build", action, none),
+                    None,
+                    "{platform}: {action}"
+                );
+            }
             for (action, id) in [
-                (ActionId::RemoveStaleArtifacts, "stale"),
                 (ActionId::InventoryOnly, "nuget_global_packages"),
                 (ActionId::Unavailable, "cursor"),
             ] {
@@ -1018,24 +1180,42 @@ mod tests {
                     "{platform}: {action}"
                 );
             }
+            // The test seam installs no processes, so a recognised editor
+            // label reads as closed and the whole-root rule decides. An
+            // unrecognised must-close label keeps the pending reason.
             let close = vec!["Code".to_owned()];
             assert_eq!(
                 skip_reason(platform, "bun", ActionId::RemoveEntries, &close),
-                Some("active application check pending")
+                None,
+                "{platform}: Code closed"
             );
-            for id in [
-                "yarn",
-                "pip",
-                "hf_hub",
-                "claude_debug",
-                "claude_history",
-                "vscode",
-                "gradle",
-                "ollama",
-            ] {
-                assert!(
+            let unchecked = vec!["gradle".to_owned()];
+            assert_eq!(
+                skip_reason(platform, "bun", ActionId::RemoveEntries, &unchecked),
+                Some("active application check pending".to_owned()),
+                "{platform}: gradle check pending"
+            );
+            // A recognised label mixed with an unchecked one keeps the
+            // pending reason: the check covers an item only when it
+            // covers every label.
+            let mixed = vec!["VS Code".to_owned(), "gradle".to_owned()];
+            assert_eq!(
+                skip_reason(platform, "vscode", ActionId::RemoveEntries, &mixed),
+                Some("active application check pending".to_owned()),
+                "{platform}: mixed labels stay pending"
+            );
+            assert!(
+                skip_reason(platform, "ollama", ActionId::RemoveEntries, none).is_some(),
+                "{platform}: ollama needs an entry filter before whole-root deletion"
+            );
+            // The Unix scan binds only the entries these items' filters
+            // select, so they are cleanable on Linux and macOS and stay
+            // blocked on Windows.
+            for (id, _) in UNIX_FILTERED_ITEMS {
+                assert_eq!(
                     skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
-                    "{platform}: {id} needs an entry filter before whole-root deletion"
+                    windows,
+                    "{platform}: {id}"
                 );
             }
             for id in whole_root_items(platform) {
@@ -1057,12 +1237,50 @@ mod tests {
         );
         assert!(skip_reason(Platform::Linux, "xcode", ActionId::RemoveEntries, none).is_some());
         assert!(skip_reason(Platform::Linux, "cocoapods", ActionId::RemoveEntries, none).is_some());
+        // The Bash cleaner removes the whole Gradle `caches` folder on Linux and
+        // macOS. The Windows entry names a must-close process and is not listed.
+        // For pip it removes `http`, `http-v2`, `wheels` and `selfcheck`, the
+        // four folders the Unix scan binds as separate roots. Windows pip is a
+        // different catalog entry and is not listed.
+        for platform in [Platform::Linux, Platform::Macos] {
+            for id in ["gradle", "pip"] {
+                assert_eq!(
+                    skip_reason(platform, id, ActionId::RemoveEntries, none),
+                    None,
+                    "{platform}: {id}"
+                );
+            }
+        }
+        for id in ["gradle", "pip"] {
+            assert!(
+                skip_reason(Platform::Windows, id, ActionId::RemoveEntries, none).is_some(),
+                "windows: {id}"
+            );
+        }
         // The scan decides which `_npx` folder is bound, if any.
         for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
             assert_eq!(
                 skip_reason(platform, "npx", ActionId::RemoveEntries, none),
                 None,
                 "{platform}: npx"
+            );
+        }
+    }
+
+    #[test]
+    fn unix_filtered_items_are_the_whole_root_unix_ids_and_no_windows_ids() {
+        for (id, _) in UNIX_FILTERED_ITEMS {
+            assert!(
+                whole_root_items(Platform::Linux).contains(id),
+                "Linux: {id}"
+            );
+            assert!(
+                whole_root_items(Platform::Macos).contains(id),
+                "macOS: {id}"
+            );
+            assert!(
+                !whole_root_items(Platform::Windows).contains(id),
+                "Windows: {id}"
             );
         }
     }
@@ -1077,7 +1295,12 @@ mod tests {
                 .find(|item| item.id == *id)
                 .unwrap_or_else(|| panic!("{id} is not a Windows catalog item"));
             assert_eq!(item.action_id, ActionId::RemoveEntries, "{id}");
-            assert!(item.must_close.is_empty(), "{id}");
+            assert!(
+                item.must_close
+                    .iter()
+                    .all(|label| running::is_editor_app(label)),
+                "{id}: only editor labels the running check covers may stay"
+            );
             assert!(!item.roots.is_empty(), "{id}");
         }
         for platform in [Platform::Linux, Platform::Macos] {
@@ -1088,10 +1311,144 @@ mod tests {
                     .find(|item| item.id == *id && item.platforms.contains(&platform))
                     .unwrap_or_else(|| panic!("{id} is not a {platform} catalog item"));
                 assert_eq!(item.action_id, ActionId::RemoveEntries, "{platform}: {id}");
-                assert!(item.must_close.is_empty(), "{platform}: {id}");
+                assert!(
+                    item.must_close
+                        .iter()
+                        .all(|label| running::is_editor_app(label)),
+                    "{platform}: {id} only editor labels the running check covers may stay"
+                );
                 assert!(!item.roots.is_empty(), "{platform}: {id}");
             }
         }
+    }
+
+    #[test]
+    fn an_open_editor_blocks_with_the_plain_reason_through_the_test_seam() {
+        let _running = running::ProcessGuard::set(vec![running::ProcessInfo::new("Code")]);
+        assert_eq!(
+            open_reason(Platform::Linux, &["VS Code".to_owned()]),
+            Some("VS Code is open. Close it, then scan again.".to_owned())
+        );
+        assert_eq!(
+            skip_reason(
+                Platform::Windows,
+                "vscode",
+                ActionId::RemoveEntries,
+                &["Code".to_owned()]
+            ),
+            Some("VS Code is open. Close it, then scan again.".to_owned())
+        );
+        assert_eq!(
+            skip_reason(
+                Platform::Linux,
+                "vscode",
+                ActionId::RemoveEntries,
+                &["VS Code".to_owned()]
+            ),
+            Some("VS Code is open. Close it, then scan again.".to_owned())
+        );
+        // An unrelated must-close label is not this check.
+        assert_eq!(open_reason(Platform::Windows, &["gradle".to_owned()]), None);
+    }
+
+    #[test]
+    fn gradle_blocks_while_running_and_when_the_check_fails() {
+        let close = ["Gradle".to_owned()];
+        let daemon = running::ProcessInfo::with_args(
+            "java",
+            &[
+                "java",
+                "-cp",
+                "gradle-daemon-main-8.10.jar",
+                "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+                "8.10",
+            ],
+        );
+        for platform in [Platform::Linux, Platform::Macos] {
+            {
+                let _running = running::ProcessGuard::set(vec![daemon.clone()]);
+                assert_eq!(
+                    skip_reason(platform, "gradle", ActionId::RemoveEntries, &close),
+                    Some(running::GRADLE_RUNNING_REASON.to_owned()),
+                    "{platform}"
+                );
+            }
+            {
+                let _running = running::ProcessGuard::fail();
+                assert_eq!(
+                    skip_reason(platform, "gradle", ActionId::RemoveEntries, &close),
+                    Some(running::GRADLE_UNCHECKED_REASON.to_owned()),
+                    "{platform}: the process list could not be read"
+                );
+            }
+            {
+                let _running =
+                    running::ProcessGuard::set(vec![running::ProcessInfo::with_unread_args(
+                        "java",
+                    )]);
+                assert_eq!(
+                    skip_reason(platform, "gradle", ActionId::RemoveEntries, &close),
+                    Some(running::GRADLE_UNCHECKED_REASON.to_owned()),
+                    "{platform}: a Java process whose arguments could not be read"
+                );
+            }
+            let _running = running::ProcessGuard::set(vec![
+                running::ProcessInfo::with_args("java", &["java", "-jar", "server.jar"]),
+                running::ProcessInfo::new("code"),
+            ]);
+            assert_eq!(
+                skip_reason(platform, "gradle", ActionId::RemoveEntries, &close),
+                None,
+                "{platform}: other JVMs and editors are not Gradle"
+            );
+        }
+        // The Windows item keeps its unchecked lowercase label.
+        let _running = running::ProcessGuard::set(vec![daemon]);
+        assert_eq!(
+            skip_reason(
+                Platform::Windows,
+                "gradle",
+                ActionId::RemoveEntries,
+                &["gradle".to_owned()]
+            ),
+            Some("active application check pending".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_failed_process_check_blocks_instead_of_reading_as_closed() {
+        let _running = running::ProcessGuard::fail();
+        assert_eq!(
+            open_reason(Platform::Linux, &["VS Code".to_owned()]),
+            Some("Could not check whether VS Code is open. Close it, then scan again.".to_owned())
+        );
+        assert_eq!(
+            skip_reason(
+                Platform::Windows,
+                "vscode",
+                ActionId::RemoveEntries,
+                &["Code".to_owned()]
+            ),
+            Some("Could not check whether VS Code is open. Close it, then scan again.".to_owned())
+        );
+        assert_eq!(
+            open_reason(
+                Platform::Macos,
+                &["Windsurf".to_owned(), "Devin Desktop".to_owned()]
+            ),
+            Some("Could not check whether Windsurf is open. Close it, then scan again.".to_owned())
+        );
+        // Items outside this check are untouched by the failure.
+        assert_eq!(open_reason(Platform::Linux, &["gradle".to_owned()]), None);
+        assert_eq!(
+            skip_reason(
+                Platform::Linux,
+                "vscode",
+                ActionId::RemoveEntries,
+                &["VS Code".to_owned(), "gradle".to_owned()]
+            ),
+            Some("active application check pending".to_owned())
+        );
     }
 
     #[test]
@@ -1114,14 +1471,27 @@ mod tests {
             Confirmation::Typed("yes".to_owned()),
         );
         assert!(outcome.result.is_ok());
-        assert_eq!(outcome.calls, ["bun"]);
-        assert_eq!(
-            cleaned_events(&outcome),
-            [
-                ("bun", CleanOutcome::Cleaned),
-                ("claude_history", CleanOutcome::Skipped)
-            ]
-        );
+        // Linux and macOS clean the transcripts the scan's entry filter
+        // bound once `yes` is typed. Windows keeps them blocked.
+        if crate::scan::current_platform().unwrap() == Platform::Windows {
+            assert_eq!(outcome.calls, ["bun"]);
+            assert_eq!(
+                cleaned_events(&outcome),
+                [
+                    ("bun", CleanOutcome::Cleaned),
+                    ("claude_history", CleanOutcome::Skipped)
+                ]
+            );
+        } else {
+            assert_eq!(outcome.calls, ["bun", "claude_history"]);
+            assert_eq!(
+                cleaned_events(&outcome),
+                [
+                    ("bun", CleanOutcome::Cleaned),
+                    ("claude_history", CleanOutcome::Cleaned)
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1157,17 +1527,18 @@ mod tests {
     #[test]
     fn presets_exclude_danger_and_stale_and_skip_what_the_scan_cannot_authorize() {
         let outcome = run_simple(Selection::All, Confirmation::Confirmed);
-        // dk_build (Docker) is disabled and codex_logs has no scan binding,
-        // so bun, npm, and playwright reach the adapter.
-        assert_eq!(outcome.calls, ["bun", "npm", "playwright"]);
+        // codex_logs has no scan binding, so the other complete items reach
+        // the adapter.
+        assert_eq!(outcome.calls, ["bun", "npm", "playwright", "dk_build"]);
         let events = cleaned_events(&outcome);
         let seen: Vec<_> = events.iter().map(|(id, _)| *id).collect();
         assert!(!seen.contains(&"claude_history"), "danger is not a preset");
+        assert!(!seen.contains(&"dk_images"), "danger is not a preset");
         assert!(!seen.contains(&"stale"), "stale is not a preset");
         for (id, expected) in [
             ("bun", CleanOutcome::Cleaned),
             ("npm", CleanOutcome::Cleaned),
-            ("dk_build", CleanOutcome::Skipped),
+            ("dk_build", CleanOutcome::Cleaned),
             ("codex_logs", CleanOutcome::Skipped),
             ("copilot_logs", CleanOutcome::Skipped),
             ("opencode_logs", CleanOutcome::Skipped),
@@ -1177,7 +1548,7 @@ mod tests {
         }
 
         let outcome = run_simple(Selection::Safe, Confirmation::Confirmed);
-        assert_eq!(outcome.calls, ["bun", "npm"]);
+        assert_eq!(outcome.calls, ["bun", "npm", "dk_build"]);
         let seen: Vec<_> = cleaned_events(&outcome)
             .into_iter()
             .map(|(id, _)| id)
@@ -1192,10 +1563,10 @@ mod tests {
         let blockers: HashMap<_, _> = blockers_with::<Mock<'_>>(&snapshot, fresh.as_ref())
             .into_iter()
             .collect();
-        for id in ["bun", "npm", "playwright"] {
+        for id in ["bun", "npm", "playwright", "dk_build"] {
             assert_eq!(blockers[id], None, "{id} goes to the adapter");
         }
-        assert!(blockers["dk_build"].as_deref().unwrap().contains("Docker"));
+        assert!(blockers["dk_images"].as_deref().unwrap().contains("Docker"));
         assert!(
             blockers["codex_logs"]
                 .as_deref()
@@ -1208,8 +1579,12 @@ mod tests {
                 .unwrap()
                 .contains("nothing was found")
         );
-        assert!(blockers["stale"].is_some());
-        assert!(blockers["claude_history"].is_some());
+        assert_eq!(blockers["stale"].is_some(), cfg!(windows));
+        assert_eq!(
+            blockers["claude_history"].is_some(),
+            crate::scan::current_platform().unwrap() == Platform::Windows,
+            "transcripts are cleanable on Linux and macOS only"
+        );
         // Every blocker agrees with what a confirmed live run does.
         let all: Vec<String> = blockers.keys().cloned().collect();
         let outcome = run_simple(Selection::Ids(all), Confirmation::Typed("yes".to_owned()));
@@ -1235,13 +1610,13 @@ mod tests {
     fn skip_reasons_are_reported_without_calling_the_adapter() {
         let outcome = run_simple(
             ids(&[
-                "dk_build",
+                "dk_images",
                 "codex_logs",
                 "copilot_logs",
                 "opencode_logs",
                 "cargo",
             ]),
-            Confirmation::Confirmed,
+            Confirmation::Typed("yes".to_owned()),
         );
         assert!(outcome.calls.is_empty());
         let reasons: HashMap<_, _> = outcome
@@ -1257,7 +1632,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(reasons["dk_build"].contains("Docker"));
+        assert!(reasons["dk_images"].contains("Docker"));
         assert!(reasons["codex_logs"].contains("did not bind"));
         assert!(reasons["copilot_logs"].contains("nothing was found"));
         assert!(reasons["opencode_logs"].contains("incomplete"));

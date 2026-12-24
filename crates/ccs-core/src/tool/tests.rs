@@ -10,6 +10,7 @@ use super::*;
 use crate::process::tests::{fake_binary, temp_dir};
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 
+mod docker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod npx;
 
@@ -941,7 +942,7 @@ fn e2e_all_platform_tool_items_scan_blockers_and_clean_with_exact_args() {
     }
     assert!(
         blockers["dk_build"].is_some(),
-        "Docker item must remain blocked: {blockers:?}"
+        "no docker is on this PATH, so its item is blocked: {blockers:?}"
     );
 
     let (result, _) = e2e_clean(
@@ -3315,6 +3316,15 @@ fn the_child_environment_never_carries_node_path() {
             .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("NODE_PATH")),
         "{child_env:?}"
     );
+    // Both compile caches live in the shared temp folder, so both are off.
+    for name in ["NODE_DISABLE_COMPILE_CACHE", "DISABLE_V8_COMPILE_CACHE"] {
+        assert!(
+            child_env
+                .iter()
+                .any(|(key, value)| key == name && value == "1"),
+            "{child_env:?}"
+        );
+    }
 }
 
 #[cfg(windows)]

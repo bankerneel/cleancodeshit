@@ -3,13 +3,19 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use super::{Candidate, Probe};
 use crate::live::unix::{
-    ChainBinding, Evidence, ItemEvidence, RootBinding, UnixToolBinding, join_display,
+    ChainBinding, Evidence, ItemEvidence, MAX_FILTERED_ROOTS, PROJECTS_ITEM, RootBinding,
+    UnixToolBinding, join_display,
 };
 use crate::protected::{is_git_bytes, is_unix_disk_image};
-use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
+use crate::run::{
+    CancellationToken, Event, EventSink, ItemStatus, ProjectFolderList, ProjectRequest, RunError,
+    ScanSnapshot, ScannedItem, Totals,
+};
+use crate::tool::docker::DockerAction;
 use crate::tool::{
     TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, npx_cache_rel, resolve_tool_target,
 };
@@ -17,6 +23,17 @@ use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::{Platform, RootKey};
+use filter::{Filter, SelectError};
+
+mod filter;
+
+/// What a probe measured and bound across all of an item's roots.
+struct Gathered {
+    report: Report,
+    /// At least one root (or selected entry) was found.
+    found: bool,
+    bindings: Vec<Option<RootBinding>>,
+}
 
 pub(crate) struct Backend {
     home: UnixHome,
@@ -96,6 +113,7 @@ impl Backend {
             bound.items,
         )
         .with_tools(bound.tools)
+        .with_docker(bound.docker)
         .with_elevation(UnixEvidence::from(found)))
     }
 
@@ -137,8 +155,37 @@ impl Backend {
         progress: &mut dyn FnMut(Totals),
         configured: impl Fn(&str) -> bool,
     ) -> Probe {
+        self.probe_with_filter(
+            candidate,
+            direct,
+            cancel,
+            progress,
+            configured,
+            Filter::for_id(&candidate.info.id),
+        )
+    }
+
+    /// Probe with an already-resolved entry filter. Tests pass `None` for a
+    /// filtered id to prove the normal path below binds nothing for it.
+    fn probe_with_filter(
+        &self,
+        candidate: &Candidate<'_>,
+        direct: bool,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+        configured: impl Fn(&str) -> bool,
+        filter: Option<Filter>,
+    ) -> Probe {
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
+        }
+        if let Some(action) = DockerAction::from_action_id(candidate.action) {
+            return Probe::docker(action, &self.tool_env, cancel);
+        }
+        // An editor item whose application is running is unavailable at
+        // scan time, with the plain reason, and binds nothing.
+        if let Some(reason) = crate::live::open_reason(self.platform, candidate.must_close) {
+            return Probe::unavailable(reason);
         }
         let paths = if candidate.info.id == "npx" {
             // Only npm knows where its cache is. The folder it names is bound
@@ -154,6 +201,23 @@ impl Backend {
                 Err(reason) => return Probe::unavailable(reason),
             }
         };
+        if let Some(filter) = filter {
+            return self.probe_filtered(
+                &candidate.info.id,
+                filter,
+                paths,
+                direct,
+                cancel,
+                progress,
+            );
+        }
+        // A filtered id whose filter mapping is missing must never fall
+        // through and bind its catalog root whole in this normal probe.
+        if crate::live::is_unix_filtered_item(&candidate.info.id)
+            || crate::live::allows_file_root(&candidate.info.id)
+        {
+            return Probe::unavailable("entry filter missing for this item");
+        }
         let allow_file = !direct || crate::live::allows_file_root(&candidate.info.id);
         let mut report = Report::default();
         let mut found = false;
@@ -185,6 +249,32 @@ impl Backend {
             }
             progress(report.totals);
         }
+        self.finish(
+            &candidate.info.id,
+            Gathered {
+                report,
+                found,
+                bindings,
+            },
+            direct,
+            cancel,
+            crate::live::unix::MAX_ROOTS_PER_ITEM,
+        )
+    }
+
+    fn finish(
+        &self,
+        id: &str,
+        gathered: Gathered,
+        direct: bool,
+        cancel: &CancellationToken,
+        max_roots: usize,
+    ) -> Probe {
+        let Gathered {
+            report,
+            found,
+            bindings,
+        } = gathered;
         let status = if report.problem.is_some() {
             ItemStatus::Incomplete
         } else if found {
@@ -193,10 +283,10 @@ impl Backend {
             ItemStatus::Missing
         };
         if status == ItemStatus::Complete && !cancel.is_cancelled() {
-            self.note_elevation(&candidate.info.id, cancel);
+            self.note_elevation(id, cancel);
         }
         let evidence = (direct && status == ItemStatus::Complete)
-            .then(|| ItemEvidence::new(bindings))
+            .then(|| ItemEvidence::new(bindings, max_roots))
             .flatten();
         let detail = report.problem.or_else(|| {
             (status == ItemStatus::Complete)
@@ -215,7 +305,122 @@ impl Backend {
             detail,
             evidence,
             tool_evidence: None,
+            docker_evidence: None,
         }
+    }
+
+    /// Bind each entry below the catalog root that the item's filter selects
+    /// as a root of its own, and measure only those. The catalog root itself
+    /// is never bound, so a live clean removes the selected entries and
+    /// nothing else. The item's size is the sum of its bound roots.
+    fn probe_filtered(
+        &self,
+        id: &str,
+        filter: Filter,
+        paths: Vec<PathBuf>,
+        direct: bool,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+    ) -> Probe {
+        let mut report = Report::default();
+        let mut found = false;
+        let mut bindings = Vec::new();
+        for path in paths {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if filter::is_file_root(filter, &path) {
+                // `probe_target file`: a regular file reached without links
+                // is bound whole. Anything else there is passed over, as
+                // Bash's `home_path` and `-f` checks pass it over.
+                match resolve(self.home.root(), &path, true) {
+                    Ok((Target::File(_), _)) if bindings.len() >= MAX_FILTERED_ROOTS => {
+                        note_too_many(&mut report);
+                    }
+                    Ok((Target::File(totals), binding)) => {
+                        found = true;
+                        bindings.push(binding);
+                        report.add(totals);
+                    }
+                    Ok((Target::Directory(_), _)) => {}
+                    Err(error) if filter::absent(&error) => {}
+                    Err(error) => report.note(error),
+                }
+                progress(report.totals);
+                continue;
+            }
+            let root = match resolve(self.home.root(), &path, false) {
+                Ok((Target::Directory(root), _)) => root,
+                Ok((Target::File(_), _)) => {
+                    report.note(FsError::ExpectedDirectory);
+                    continue;
+                }
+                Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    report.note(error);
+                    continue;
+                }
+            };
+            let leaf = path.file_name().unwrap_or_default();
+            let selected = match filter::select(filter, leaf, &root, cancel) {
+                Ok(selected) if bindings.len() + selected.len() > MAX_FILTERED_ROOTS => {
+                    // An item with several roots may bind no more in total
+                    // than one root may.
+                    note_too_many(&mut report);
+                    continue;
+                }
+                Ok(selected) => selected,
+                Err(SelectError::TooMany) => {
+                    note_too_many(&mut report);
+                    continue;
+                }
+                Err(SelectError::Fs(error)) => {
+                    report.note(error);
+                    continue;
+                }
+            };
+            for entry in selected {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let mut target_path = path.clone();
+                target_path.extend(&entry.names);
+                let allow_file = entry.kind == EntryKind::File;
+                match resolve(self.home.root(), &target_path, allow_file) {
+                    Ok((Target::Directory(dir), binding)) if !allow_file => {
+                        found = true;
+                        bindings.push(binding);
+                        let walked = walker::walk(dir, self.workers, cancel, |current| {
+                            progress(walker::sum(report.totals, current));
+                        });
+                        report.add(walked.totals);
+                        report.skip(walked.skipped);
+                        if let Some(problem) = walked.problem {
+                            report.note(problem);
+                        }
+                    }
+                    Ok((Target::File(totals), binding)) if allow_file => {
+                        found = true;
+                        bindings.push(binding);
+                        report.add(totals);
+                    }
+                    Ok(_) => report.note(FsError::Changed),
+                    Err(error) => report.note(error),
+                }
+                progress(report.totals);
+            }
+        }
+        self.finish(
+            id,
+            Gathered {
+                report,
+                found,
+                bindings,
+            },
+            direct,
+            cancel,
+            MAX_FILTERED_ROOTS,
+        )
     }
 
     fn probe_tool(
@@ -238,6 +443,7 @@ impl Backend {
                     detail: Some("cache folder not found".to_owned()),
                     evidence: None,
                     tool_evidence: None,
+                    docker_evidence: None,
                 };
             }
             Err(error) => return Probe::unavailable(error.to_string()),
@@ -258,6 +464,7 @@ impl Backend {
                 detail: walked.problem,
                 evidence: None,
                 tool_evidence: None,
+                docker_evidence: None,
             };
         }
         let cache_display = join_display(target.measured_rel.iter().map(OsString::as_os_str));
@@ -279,6 +486,7 @@ impl Backend {
                 arg_chain,
                 measured_chain,
             }),
+            docker_evidence: None,
         }
     }
 }
@@ -302,6 +510,13 @@ fn resolve_chain(
             chain,
         },
     ))
+}
+
+/// More entries matched than one item may bind, so none are bound.
+fn note_too_many(report: &mut Report) {
+    report.note(format_args!(
+        "more than {MAX_FILTERED_ROOTS} entries match; none are bound"
+    ));
 }
 
 fn skipped_note(count: u64) -> Option<String> {
@@ -330,23 +545,16 @@ fn paths(
     configured: impl Fn(&str) -> bool,
 ) -> Result<Vec<PathBuf>, &'static str> {
     let id = candidate.info.id.as_str();
-    if matches!(id, "claude_history" | "codex_history" | "gemini_history") {
-        return Err("transcript filename filters pending");
-    }
-    if matches!(
-        id,
-        "claude_debug" | "hf_hub" | "lm_studio" | "precommit" | "yarn"
-    ) {
-        return Err("catalog entry filters pending");
-    }
-
     let mut paths = Vec::new();
     for target in candidate
         .roots
         .iter()
         .filter(|target| target.platforms.is_empty() || target.platforms.contains(&platform))
     {
-        let cache_default = if platform == Platform::Macos && !matches!(id, "uv" | "torch_hub") {
+        // These use `$XDG_CACHE` on macOS too in the Bash cleaner, which
+        // defaults to `~/.cache` there.
+        let xdg_cache_on_macos = matches!(id, "uv" | "torch_hub" | "hf_hub" | "precommit");
+        let cache_default = if platform == Platform::Macos && !xdg_cache_on_macos {
             ("Library/Caches", None)
         } else {
             (".cache", Some("XDG_CACHE_HOME"))
@@ -357,6 +565,15 @@ fn paths(
             RootKey::ConfigHome => (".config", Some("XDG_CONFIG_HOME")),
             RootKey::DataHome => (".local/share", Some("XDG_DATA_HOME")),
             RootKey::NpmCache if id == "npm" => (".npm", None),
+            // `YARN_CACHE` in the Bash cleaner: `$CACHE_ROOT/Yarn` on macOS
+            // and `$CACHE_ROOT/yarn`, so `$XDG_CACHE/yarn`, on Linux.
+            RootKey::YarnCache if id == "yarn" && target.path.is_empty() => {
+                if platform == Platform::Macos {
+                    ("Library/Caches/Yarn", None)
+                } else {
+                    (".cache/yarn", Some("XDG_CACHE_HOME"))
+                }
+            }
             RootKey::GoCache if id == "go" && target.path.is_empty() => (
                 if platform == Platform::Macos {
                     "Library/Caches/go-build"
@@ -375,11 +592,15 @@ fn paths(
         if !target.path.is_empty() && !is_literal_leaf(&target.path) {
             return Err("no bounded catalog leaf");
         }
-        if target.path.is_empty() && target.root != RootKey::GoCache {
+        if target.path.is_empty() && !matches!(target.root, RootKey::GoCache | RootKey::YarnCache) {
             return Err("no bounded catalog leaf");
         }
 
-        let path = Path::new(base).join(&target.path);
+        let path = if target.path.is_empty() {
+            PathBuf::from(base)
+        } else {
+            Path::new(base).join(&target.path)
+        };
         if id == "pip" {
             paths.extend(["http", "http-v2", "wheels", "selfcheck"].map(|name| path.join(name)));
         } else {
@@ -474,6 +695,110 @@ fn resolve(
             allow_file,
         ),
     ))
+}
+
+/// Record the identity of every folder from the home down to `path`, for a
+/// folder that a clean may remove. `None` when it is too deep to bind.
+pub(crate) fn bind_directory(
+    root: &Directory,
+    path: &Path,
+) -> Result<Option<RootBinding>, FsError> {
+    resolve(root, path, false).map(|(_, binding)| binding)
+}
+
+/// Search one project folder and add what it holds to a scan of this home.
+pub(crate) fn scan_projects(
+    snapshot: &mut ScanSnapshot,
+    request: ProjectRequest,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), RunError> {
+    cancel.check()?;
+    let home = UnixHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
+    let env = ToolEnv::for_unix(&home);
+    scan_projects_with(&home, &env, snapshot, request, events, cancel)
+}
+
+pub(crate) fn scan_projects_with(
+    home: &UnixHome,
+    env: &ToolEnv,
+    snapshot: &mut ScanSnapshot,
+    request: ProjectRequest,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), RunError> {
+    cancel.check()?;
+    let sealed = snapshot.sealed().ok_or_else(|| {
+        RunError::Refused("this scan carries no verified target evidence; scan again".to_owned())
+    })?;
+    sealed.check_fresh(Instant::now())?;
+    if !sealed.evidence().is_for(home) {
+        return Err(RunError::Refused(
+            "the home differs from the one that was scanned; scan again".to_owned(),
+        ));
+    }
+    // An earlier plan names the earlier ID and must stop working.
+    if snapshot.has_used_id(&request.run_id) {
+        return Err(RunError::Refused(
+            "a project search needs a new run ID".to_owned(),
+        ));
+    }
+    let info = snapshot
+        .items()
+        .iter()
+        .find(|item| item.info.id == PROJECTS_ITEM)
+        .map(|item| item.info.clone())
+        .ok_or_else(|| RunError::Refused("item absent from this scan: stale".to_owned()))?;
+    events(Event::ScanStarted {
+        run_id: request.run_id.clone(),
+        items: vec![info.clone()],
+    });
+    let mut throttle = super::Throttle::new();
+    let found = crate::projects::scan(
+        home,
+        env,
+        &request,
+        &mut |totals| {
+            if throttle.should_emit(totals, Instant::now()) {
+                events(Event::ItemProgress {
+                    run_id: request.run_id.clone(),
+                    item_id: PROJECTS_ITEM.to_owned(),
+                    totals,
+                });
+            }
+        },
+        cancel,
+    )?;
+    let status = if found.evidence.folders.is_empty() {
+        ItemStatus::Missing
+    } else {
+        ItemStatus::Complete
+    };
+    events(Event::ItemDone {
+        run_id: request.run_id.clone(),
+        item_id: PROJECTS_ITEM.to_owned(),
+        totals: found.totals,
+        status,
+        detail: None,
+    });
+    cancel.check()?;
+    let item = ScannedItem {
+        info,
+        totals: found.totals,
+        status,
+        detail: None,
+    };
+    // Everything that can fail is done. From here the snapshot changes whole.
+    if let Some(sealed) = snapshot.add_projects(request.run_id, item, found.view) {
+        sealed.evidence_mut().set_projects(found.evidence);
+    }
+    Ok(())
+}
+
+/// List folders for a folder chooser, below the account's own home.
+pub(crate) fn project_folders(folder: &Path) -> Result<ProjectFolderList, RunError> {
+    let home = UnixHome::open_current().map_err(|error| RunError::Refused(error.to_string()))?;
+    crate::projects::list_folders(&home, folder)
 }
 
 pub(crate) struct WalkListing<'a> {

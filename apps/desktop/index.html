@@ -195,6 +195,23 @@
               <button type="button" id="ready-flush" class="flush num ready-flush-btn" disabled>Flush</button>
             </div>
           </section>
+          <section id="projects-panel" class="ready-panel" hidden aria-label="Old project folders">
+            <div class="ready-head">
+              <h1 id="projects-title" class="panel-title" tabindex="-1">Choose a project folder</h1>
+              <p id="projects-text" class="panel-text num"></p>
+            </div>
+            <nav id="projects-crumbs" class="projects-crumbs" aria-label="Folder"></nav>
+            <div id="projects-list" class="ready-list" tabindex="0" role="group" aria-label="Folders"></div>
+            <div id="projects-controls" class="ready-controls">
+              <label id="projects-days-row" class="projects-days">Nothing changed for <select id="projects-days"></select></label>
+              <button type="button" id="projects-again" class="projects-again" hidden>Choose another folder</button>
+              <p id="projects-note" class="ready-note" aria-live="polite"></p>
+            </div>
+            <div class="ready-actions">
+              <button type="button" id="projects-back" class="ghost panel-ghost">Back</button>
+              <button type="button" id="projects-action" class="flush num ready-flush-btn" disabled>Look for old folders</button>
+            </div>
+          </section>
           <div id="review-items" class="review-items" tabindex="0" role="list" aria-label="Scan items by category"></div>
           <div id="clean-panel" class="clean-panel" hidden>
             <div class="clean-panel__row">
@@ -202,6 +219,13 @@
               <span id="clean-progress-wrap" class="clean-progress-wrap"><progress id="clean-progress" value="0" max="1" aria-label="Items completed"></progress></span>
             </div>
             <button type="button" id="clean-stop" class="flush clean-stop-btn">Stop</button>
+          </div>
+          <div id="projects-row" class="projects-row" hidden>
+            <div class="projects-row__text">
+              <p class="projects-row__title">Old project folders</p>
+              <p id="projects-row-text" class="projects-row__note num"></p>
+            </div>
+            <button type="button" id="projects-open" class="ghost">Choose a folder</button>
           </div>
           <div id="bin" class="bin">
             <div class="bin__top">

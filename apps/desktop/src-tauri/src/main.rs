@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
 mod clean;
+mod elevated;
+mod projects;
 mod scan;
 
 #[derive(Serialize)]
@@ -285,6 +287,7 @@ fn main() -> ExitCode {
         .manage(scan::ScanRuns::default())
         .manage(clean::SealedScans::default())
         .manage(clean::CleanRuns::default())
+        .manage(elevated::AppHelper::at_start(mode))
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {
                 window.state::<scan::ScanRuns>().cancel_active();
@@ -297,9 +300,13 @@ fn main() -> ExitCode {
             scan::start_scan,
             scan::cancel_scan,
             scan::ack_scan_batch,
+            projects::list_project_folders,
+            projects::start_project_scan,
             clean::clean_plan,
             clean::clean,
             clean::cancel_clean,
+            elevated::elevated_plan,
+            elevated::remove_elevated,
             mark_linux_gate_phase,
             finish_linux_gate,
             open_creator_website
