@@ -164,6 +164,10 @@ jobs:
           expected=x86_64
           if [ "$CCS_TARGET" = aarch64-apple-darwin ]; then expected=arm64; fi
           test "$(lipo -archs "$bundle/Contents/MacOS/cleancodeshit-desktop")" = "$expected"
+          # The administrator helper ships beside the app's program.
+          helper="$bundle/Contents/MacOS/ccs-elevate"
+          codesign --verify --strict "$helper"
+          test "$(lipo -archs "$helper")" = "$expected"
       - name: Verify Windows application and installer icon resources
         if: runner.os == 'Windows'
         shell: bash
@@ -185,6 +189,20 @@ jobs:
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "${dmgs[0]}"
           trap 'hdiutil detach "$mount" -force' EXIT
           node apps/desktop/scripts/verify-package-icons.mjs macos "$mount" "$mount/Clean Code Shit.app"
+      - name: Check and picture the administrator card with a stand-in backend
+        if: runner.os == 'Linux'
+        id: admin-card
+        timeout-minutes: 5
+        shell: bash
+        run: node apps/desktop/scripts/admin-card-pictures.mjs "$RUNNER_TEMP/ccs-admin-card"
+      - name: Upload the administrator card pictures
+        if: always() && steps.admin-card.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-preview-admin-card
+          path: ${{ runner.temp }}/ccs-admin-card/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Verify Linux installer files
         if: runner.os == 'Linux'
         shell: bash

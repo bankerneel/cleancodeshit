@@ -178,7 +178,7 @@ impl<S: Scanned> Scans<S> {
         }
     }
 
-    fn get(&self, scan_id: &str) -> Option<(Arc<S>, Instant)> {
+    pub(crate) fn get(&self, scan_id: &str) -> Option<(Arc<S>, Instant)> {
         let held = self.0.lock().ok()?;
         let held = held.as_ref()?;
         (held.snapshot.run_id() == scan_id).then(|| (Arc::clone(&held.snapshot), held.stored))
@@ -194,14 +194,14 @@ struct ActiveRun {
     cancel: CancellationToken,
 }
 
-struct CleanLease {
+pub(crate) struct CleanLease {
     runs: CleanRuns,
     id: String,
-    cancel: CancellationToken,
+    pub(crate) cancel: CancellationToken,
 }
 
 impl CleanRuns {
-    fn begin(&self, id: &str) -> Result<CleanLease, CleanError> {
+    pub(crate) fn begin(&self, id: &str) -> Result<CleanLease, CleanError> {
         if id.is_empty()
             || id.len() > MAX_RUN_ID_LEN
             || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -298,7 +298,7 @@ pub(crate) enum CleanError {
 }
 
 impl CleanError {
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::LiveCleanDisabled => "live_clean_disabled",
             Self::Unsupported => "unsupported",
@@ -347,7 +347,7 @@ impl CleanError {
     }
 
     /// Whether the window should offer a new scan.
-    fn rescan(&self) -> bool {
+    pub(crate) fn rescan(&self) -> bool {
         matches!(
             self,
             Self::NoScan
@@ -503,7 +503,7 @@ fn plan<S: Scanned>(
     })
 }
 
-fn remaining(stored: Instant, now: Instant) -> Option<Duration> {
+pub(crate) fn remaining(stored: Instant, now: Instant) -> Option<Duration> {
     STALE_AFTER
         .checked_sub(now.saturating_duration_since(stored))
         .filter(|left| !left.is_zero())
@@ -713,7 +713,7 @@ impl Collector {
     }
 }
 
-fn check_ids(item_ids: &[String]) -> Result<(), CleanError> {
+pub(crate) fn check_ids(item_ids: &[String]) -> Result<(), CleanError> {
     let valid = |id: &String| {
         !id.is_empty()
             && id.len() <= MAX_ID_LEN

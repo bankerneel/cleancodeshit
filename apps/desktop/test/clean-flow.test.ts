@@ -10,6 +10,7 @@ import type {
   CleanCandidate, CleanPlan, CleanReport, CleanRequest, FlowState, ProgressRow, ReportItem,
 } from "../src/clean-flow.ts";
 import type { RunEvent } from "../src/events.ts";
+import { isPresetItem } from "../src/mock.ts";
 
 const MiB = 1024 ** 2;
 const GiB = 1024 ** 3;
@@ -99,6 +100,26 @@ test("danger items need the exact word yes, and safe items need no typing", () =
   assert.equal(consentReady(safe, ""), true);
   assert.deepEqual(consentFor(safe, "yes"), { confirmed: true, typed: null });
   assert.equal(consentReady(buildConfirm([]), ""), false, "an empty selection is never ready");
+});
+
+test("every agent session history item is a danger row that needs the typed yes and no preset takes", () => {
+  for (const [id, label] of [
+    ["claude_history", "Claude Code session transcripts"],
+    ["codex_history", "Codex CLI session transcripts"],
+    ["gemini_history", "Gemini CLI session transcripts"],
+  ]) {
+    const row: CleanCandidate = { id, label, group: "AI coding agents", risk: "danger", bytes: 7 * MiB };
+    const plan = buildConfirm([bun, row]);
+    assert.equal(plan.hasDanger, true, id);
+    assert.equal(plan.dangerCount, 1, id);
+    assert.equal(consentReady(plan, ""), false, id);
+    assert.equal(consentReady(plan, "Yes"), false, id);
+    assert.equal(consentReady(plan, "yes"), true, id);
+    assert.deepEqual(consentFor(plan, "yes"), { confirmed: true, typed: "yes" }, id);
+    const info = { id, group: row.group, label, risk: "danger" as const, selectable: true };
+    assert.equal(isPresetItem(info, "safe"), false, id);
+    assert.equal(isPresetItem(info, "all"), false, id);
+  }
 });
 
 test("typing into the sheet does not start anything until the word is exact", async () => {

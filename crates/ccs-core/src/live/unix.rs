@@ -19,6 +19,9 @@
 //! before each folder. Inside such a folder symbolic links are removed
 //! themselves, never followed, and files newer than the search's limit stay.
 //!
+//! Docker items run their prune through [`crate::tool::docker`] against the
+//! daemon the scan bound, under the same lock. They touch no file below home.
+//!
 //! Entries with immutable/append/restricted flags (`UF_IMMUTABLE`,
 //! `SF_IMMUTABLE`, `UF_APPEND`, `SF_APPEND`, `SF_RESTRICTED` on macOS;
 //! `FS_IMMUTABLE_FL`, `FS_APPEND_FL` via `FS_IOC_GETFLAGS` on Linux, failing
@@ -38,6 +41,7 @@ use super::{Control, Elevation, ItemReport, LiveBackend};
 use crate::projects::{self, ProjectEvidence};
 use crate::protected::is_git_bytes;
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
+use crate::tool::docker::{self, DockerBinding};
 use crate::tool::{CacheMeasurement, PreRunStop, ToolEnv, ToolEvidenceSpec, run_tool_cleanup};
 use crate::unix_fs::elevated::UnixEvidence;
 use crate::unix_fs::{
@@ -47,7 +51,11 @@ use crate::unix_fs::{
 use crate::walker;
 
 /// A direct-deletion item binds at most this many roots.
-const MAX_ROOTS_PER_ITEM: usize = 8;
+pub(crate) const MAX_ROOTS_PER_ITEM: usize = 8;
+/// Items with an entry filter bind each matching entry as its own root, so
+/// the scan stops binding and reports the item incomplete beyond this many
+/// matches. Only filtered items may use this larger limit.
+pub(crate) const MAX_FILTERED_ROOTS: usize = 10_000;
 /// A bound root has at most this many components below the home.
 const MAX_ROOT_DEPTH: usize = 16;
 /// Directories deeper than this under a root are not entered.
@@ -70,6 +78,8 @@ pub(crate) struct Evidence {
     tools: HashMap<String, UnixToolBinding>,
     /// Old generated folders that a project search bound, if one ran.
     projects: Option<ProjectEvidence>,
+    /// Sealed bindings of Docker items, keyed by catalog id.
+    docker: HashMap<String, DockerBinding>,
     /// The entries that only root can remove, which elevation derives its
     /// target list from. The direct path never reads them.
     elevation: UnixEvidence,
@@ -82,6 +92,7 @@ impl std::fmt::Debug for Evidence {
             .debug_struct("Evidence")
             .field("items", &self.items.len())
             .field("tools", &self.tools.len())
+            .field("docker", &self.docker.len())
             .finish_non_exhaustive()
     }
 }
@@ -100,6 +111,7 @@ impl Evidence {
             items,
             tools: HashMap::new(),
             projects: None,
+            docker: HashMap::new(),
             elevation: UnixEvidence::default(),
         }
     }
@@ -120,6 +132,12 @@ impl Evidence {
     /// Seal the folders of a finished project search in place of earlier ones.
     pub(crate) fn set_projects(&mut self, projects: ProjectEvidence) {
         self.projects = Some(projects);
+    }
+
+    /// Seal the Docker items the scan bound.
+    pub(crate) fn with_docker(mut self, docker: HashMap<String, DockerBinding>) -> Self {
+        self.docker = docker;
+        self
     }
 
     /// Seal the entries that only root can remove along with the rest.
@@ -152,9 +170,11 @@ pub(crate) struct ItemEvidence {
 }
 
 impl ItemEvidence {
-    /// `None` when any root could not be bound or the item has too many.
-    pub(crate) fn new(roots: Vec<Option<RootBinding>>) -> Option<Self> {
-        if roots.is_empty() || roots.len() > MAX_ROOTS_PER_ITEM {
+    /// `None` when any root could not be bound or the item has more roots
+    /// than `max_roots`. Callers pass [`MAX_ROOTS_PER_ITEM`] for ordinary
+    /// items and [`MAX_FILTERED_ROOTS`] only for entry-filtered items.
+    pub(crate) fn new(roots: Vec<Option<RootBinding>>, max_roots: usize) -> Option<Self> {
+        if roots.is_empty() || roots.len() > max_roots {
             return None;
         }
         let roots = roots.into_iter().collect::<Option<Vec<_>>>()?;
@@ -336,7 +356,7 @@ impl LiveBackend for Unix {
                 .as_ref()
                 .is_some_and(|projects| !projects.folders.is_empty())
         } else {
-            evidence.items.contains_key(item_id)
+            evidence.items.contains_key(item_id) || evidence.docker.contains_key(item_id)
         };
         if bound {
             None
@@ -367,6 +387,12 @@ impl LiveBackend for Unix {
                 Some(projects) => self.clean_projects(projects, control),
                 None => ItemReport::skipped("the scan did not bind verified target identities"),
             };
+        }
+        if let Some(binding) = evidence.docker.get(item_id) {
+            let cancel = control.cancel().clone();
+            return docker::clean(binding, &self.tool_env, &cancel, &mut |done, total| {
+                control.progress(done, total);
+            });
         }
         let Some(item) = evidence.items.get(item_id) else {
             return ItemReport::skipped("the scan did not bind verified target identities");
@@ -1371,6 +1397,8 @@ mod tests {
     };
     use crate::scan::{current_platform, scan_in_fixture};
 
+    mod filtered;
+
     const SENTINEL: &[u8] = b"outside-sentinel";
 
     struct Fixture {
@@ -1652,10 +1680,37 @@ mod tests {
             .is_none()
         );
         let root = || make(&["a"]);
-        assert!(ItemEvidence::new(vec![root()]).is_some());
-        assert!(ItemEvidence::new(vec![]).is_none());
-        assert!(ItemEvidence::new(vec![root(), None]).is_none());
-        assert!(ItemEvidence::new((0..=MAX_ROOTS_PER_ITEM).map(|_| root()).collect()).is_none());
+        assert!(ItemEvidence::new(vec![root()], MAX_ROOTS_PER_ITEM).is_some());
+        assert!(ItemEvidence::new(vec![], MAX_ROOTS_PER_ITEM).is_none());
+        assert!(ItemEvidence::new(vec![root(), None], MAX_ROOTS_PER_ITEM).is_none());
+        assert!(
+            ItemEvidence::new(
+                (0..=MAX_ROOTS_PER_ITEM).map(|_| root()).collect(),
+                MAX_ROOTS_PER_ITEM
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn non_filtered_items_still_refuse_more_than_eight_roots() {
+        let root = || {
+            RootBinding::new(
+                vec![OsString::from("a")],
+                vec![FileIdentity::test_value(1)],
+                vec![None],
+                EntryKind::Directory,
+                0,
+                false,
+            )
+        };
+        // Nine roots exceed the general limit of eight, so an ordinary item
+        // stays unbound instead of gaining the filtered items' larger limit.
+        assert_eq!(MAX_ROOTS_PER_ITEM, 8);
+        assert!(ItemEvidence::new((0..9).map(|_| root()).collect(), MAX_ROOTS_PER_ITEM).is_none());
+        assert!(ItemEvidence::new((0..8).map(|_| root()).collect(), MAX_ROOTS_PER_ITEM).is_some());
+        // The larger limit exists only for entry-filtered items.
+        assert!(ItemEvidence::new((0..9).map(|_| root()).collect(), MAX_FILTERED_ROOTS).is_some());
     }
 
     #[test]
@@ -1685,6 +1740,247 @@ mod tests {
         assert!(!cache.exists());
         f.assert_intact(".bun/install/keep.txt", b"keep");
         f.assert_sentinel();
+    }
+
+    struct EditorCase {
+        id: &'static str,
+        app: &'static str,
+        roots: Vec<String>,
+        decoy: String,
+        process: &'static str,
+        reason: &'static str,
+    }
+
+    fn editor_cases() -> Vec<EditorCase> {
+        let platform = current_platform().unwrap();
+        let mut cases = Vec::new();
+        if platform == Platform::Macos {
+            cases.push(EditorCase {
+                id: "cursor",
+                app: "Cursor",
+                roots: [
+                    "Library/Application Support/Cursor/logs",
+                    "Library/Application Support/Cursor/CachedData",
+                    "Library/Application Support/Cursor/Cache",
+                    "Library/Application Support/Cursor/Code Cache",
+                    "Library/Application Support/Cursor/GPUCache",
+                    "Library/Application Support/Cursor/CachedExtensionVSIXs",
+                ]
+                .iter()
+                .map(|root| (*root).to_owned())
+                .collect(),
+                decoy: "Library/Application Support/Cursor/User/settings.json".to_owned(),
+                process: "Cursor",
+                reason: "Cursor is open. Close it, then scan again.",
+            });
+        }
+        let (code_prefix, windsurf_prefix, devin_prefix) = if platform == Platform::Macos {
+            (
+                "Library/Application Support/Code",
+                "Library/Application Support/Windsurf",
+                "Library/Application Support/Devin",
+            )
+        } else {
+            (".config/Code", ".config/Windsurf", ".config/Devin")
+        };
+        cases.push(EditorCase {
+            id: "vscode",
+            app: "VS Code",
+            roots: ["logs", "CachedData", "Cache", "CachedExtensionVSIXs"]
+                .iter()
+                .map(|name| format!("{code_prefix}/{name}"))
+                .collect(),
+            decoy: format!("{code_prefix}/User/settings.json"),
+            process: "code",
+            reason: "VS Code is open. Close it, then scan again.",
+        });
+        cases.push(EditorCase {
+            id: "windsurf",
+            app: "Windsurf",
+            roots: vec![
+                format!("{windsurf_prefix}/logs"),
+                format!("{windsurf_prefix}/crashpad"),
+                format!("{devin_prefix}/logs"),
+                format!("{devin_prefix}/crashpad"),
+            ],
+            decoy: format!("{windsurf_prefix}/User/settings.json"),
+            process: "windsurf",
+            reason: "Windsurf is open. Close it, then scan again.",
+        });
+        cases
+    }
+
+    fn stage_editor(f: &Fixture, case: &EditorCase) {
+        for root in &case.roots {
+            f.write(&format!("{root}/blob.bin"), &[5u8; 4096]);
+        }
+        f.write(&case.decoy, b"keep-me");
+    }
+
+    #[test]
+    fn editor_open_at_scan_is_unavailable_and_binds_nothing() {
+        use crate::live::running::{ProcessGuard, ProcessInfo};
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let snapshot = {
+                let _running = ProcessGuard::set(vec![ProcessInfo::new(case.process)]);
+                f.scan(&[case.id])
+            };
+            let item = snapshot
+                .items()
+                .iter()
+                .find(|item| item.info.id == case.id)
+                .unwrap();
+            assert_eq!(item.status, ItemStatus::Unavailable, "{}", case.id);
+            assert_eq!(item.detail.as_deref(), Some(case.reason), "{}", case.id);
+            assert_eq!(item.totals.entries, 0, "{}", case.id);
+            assert_eq!(
+                snapshot.live_blockers(),
+                [(case.id.to_owned(), Some(case.reason.to_owned()))],
+                "{}",
+                case.id
+            );
+            for root in &case.roots {
+                f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
+    }
+
+    #[test]
+    fn editor_started_between_scan_and_clean_skips_and_deletes_nothing() {
+        use crate::live::running::{ProcessGuard, ProcessInfo};
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let snapshot = {
+                let _running = ProcessGuard::set(Vec::new());
+                let snapshot = f.scan(&[case.id]);
+                assert_eq!(
+                    snapshot.live_blockers(),
+                    [(case.id.to_owned(), None)],
+                    "{}",
+                    case.id
+                );
+                snapshot
+            };
+            let (result, events) = {
+                let _running = ProcessGuard::set(vec![ProcessInfo::new(case.process)]);
+                f.clean(&snapshot, Selection::Ids(vec![case.id.to_owned()]))
+            };
+            assert_eq!(result.items.len(), 1, "{}", case.id);
+            let (outcome, freed, detail) = item_event(&events, case.id);
+            assert_eq!(outcome, CleanOutcome::Skipped, "{}: {detail}", case.id);
+            assert_eq!(freed, None, "{}", case.id);
+            assert_eq!(detail, case.reason, "{}", case.id);
+            for root in &case.roots {
+                f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
+    }
+
+    #[test]
+    fn editor_closed_clean_removes_only_the_editor_roots() {
+        use crate::live::running::ProcessGuard;
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let snapshot = {
+                let _running = ProcessGuard::set(Vec::new());
+                f.scan(&[case.id])
+            };
+            let (result, events) = {
+                let _running = ProcessGuard::set(Vec::new());
+                f.clean(&snapshot, Selection::Ids(vec![case.id.to_owned()]))
+            };
+            assert_eq!(result.items.len(), 1, "{}", case.id);
+            let (outcome, _freed, detail) = item_event(&events, case.id);
+            assert_eq!(outcome, CleanOutcome::Cleaned, "{}: {detail}", case.id);
+            for root in &case.roots {
+                f.assert_gone(root);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
+    }
+
+    #[test]
+    fn failed_process_check_at_scan_is_unavailable_and_binds_nothing() {
+        use crate::live::running::ProcessGuard;
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let reason = format!(
+                "Could not check whether {} is open. Close it, then scan again.",
+                case.app
+            );
+            let snapshot = {
+                let _running = ProcessGuard::fail();
+                f.scan(&[case.id])
+            };
+            let item = snapshot
+                .items()
+                .iter()
+                .find(|item| item.info.id == case.id)
+                .unwrap();
+            assert_eq!(item.status, ItemStatus::Unavailable, "{}", case.id);
+            assert_eq!(item.detail.as_deref(), Some(reason.as_str()), "{}", case.id);
+            assert_eq!(
+                snapshot.live_blockers(),
+                [(case.id.to_owned(), Some(reason))],
+                "{}",
+                case.id
+            );
+            for root in &case.roots {
+                f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
+    }
+
+    #[test]
+    fn failed_process_check_before_clean_skips_and_deletes_nothing() {
+        use crate::live::running::ProcessGuard;
+
+        for case in editor_cases() {
+            let f = Fixture::new();
+            stage_editor(&f, &case);
+            let snapshot = {
+                let _running = ProcessGuard::set(Vec::new());
+                f.scan(&[case.id])
+            };
+            let (result, events) = {
+                let _running = ProcessGuard::fail();
+                f.clean(&snapshot, Selection::Ids(vec![case.id.to_owned()]))
+            };
+            assert_eq!(result.items.len(), 1, "{}", case.id);
+            let (outcome, freed, detail) = item_event(&events, case.id);
+            assert_eq!(outcome, CleanOutcome::Skipped, "{}: {detail}", case.id);
+            assert_eq!(freed, None, "{}", case.id);
+            assert_eq!(
+                detail,
+                format!(
+                    "Could not check whether {} is open. Close it, then scan again.",
+                    case.app
+                ),
+                "{}",
+                case.id
+            );
+            for root in &case.roots {
+                f.assert_intact(&format!("{root}/blob.bin"), &[5u8; 4096]);
+            }
+            f.assert_intact(&case.decoy, b"keep-me");
+            f.assert_sentinel();
+        }
     }
 
     #[test]
@@ -1731,6 +2027,12 @@ mod tests {
             ],
         );
         stage_tree("torch_hub", &[".cache/torch/hub".to_owned()]);
+        stage_tree("gradle", &[".gradle/caches".to_owned()]);
+        stage_tree(
+            "pip",
+            &["http", "http-v2", "wheels", "selfcheck"]
+                .map(|name| format!("{cache_base}/pip/{name}")),
+        );
         if platform == Platform::Macos {
             stage_tree("xcode", &["Library/Developer/Xcode/DerivedData".to_owned()]);
             stage_tree("cocoapods", &["Library/Caches/CocoaPods".to_owned()]);
@@ -1742,8 +2044,11 @@ mod tests {
         f.write(".copilot/config.json", b"{}");
         f.write(".local/share/opencode/opencode.db", b"sqlite");
         f.write(".cache/puppeteer/other-keep.txt", b"keep");
+        f.write(&format!("{cache_base}/pip/other/keep.bin"), b"keep");
 
-        // Disabled items checked via `live_blockers`.
+        // Editor items checked via `live_blockers` below. With the test
+        // process list empty they read as closed, so they are selectable;
+        // they are not in this clean selection, so their logs stay.
         let vscode_log = if platform == Platform::Macos {
             "Library/Application Support/Code/logs/app.log"
         } else {
@@ -1756,15 +2061,14 @@ mod tests {
         };
         f.write(vscode_log, b"vscode");
         f.write(windsurf_log, b"windsurf");
-        f.write(&format!("{cache_base}/pip/http/p.bin"), b"pip");
-        f.write(".gradle/caches/modules.bin", b"gradle");
+        f.write(".gradle/gradle.properties", b"gradle");
         f.write(".npm/_cacache/index", b"npm");
         f.write(".npm/_npx/tool.js", b"npx");
 
         let mut clean_ids: Vec<&str> = expected_freed.keys().map(String::as_str).collect();
         clean_ids.sort_unstable();
         let mut scan_ids = clean_ids.clone();
-        scan_ids.extend(["vscode", "windsurf", "pip", "gradle", "npm", "npx"]);
+        scan_ids.extend(["vscode", "windsurf", "npm", "npx"]);
 
         let snapshot = f.scan(&scan_ids);
         let blockers: HashMap<String, Option<String>> =
@@ -1776,28 +2080,10 @@ mod tests {
                 "unexpected blocker for {id}"
             );
         }
-        assert_eq!(
-            blockers.get("vscode"),
-            Some(&Some("active application check pending".to_owned()))
-        );
-        assert_eq!(
-            blockers.get("windsurf"),
-            Some(&Some("active application check pending".to_owned()))
-        );
-        assert_eq!(
-            blockers.get("pip"),
-            Some(&Some(
-                "entry filter pending; whole-root deletion is not verified for this item"
-                    .to_owned()
-            ))
-        );
-        assert_eq!(
-            blockers.get("gradle"),
-            Some(&Some(
-                "entry filter pending; whole-root deletion is not verified for this item"
-                    .to_owned()
-            ))
-        );
+        // The fake process list is empty in tests, so both editors read
+        // as closed and carry no blocker.
+        assert_eq!(blockers.get("vscode"), Some(&None));
+        assert_eq!(blockers.get("windsurf"), Some(&None));
         // npm is cleaned through its own command. The fixture has no `PATH`,
         // so it is blocked because npm is not installed, never deleted
         // directly.
@@ -1841,10 +2127,312 @@ mod tests {
         f.assert_intact(".cache/puppeteer/other-keep.txt", b"keep");
         f.assert_intact(vscode_log, b"vscode");
         f.assert_intact(windsurf_log, b"windsurf");
-        f.assert_intact(&format!("{cache_base}/pip/http/p.bin"), b"pip");
-        f.assert_intact(".gradle/caches/modules.bin", b"gradle");
+        f.assert_intact(&format!("{cache_base}/pip/other/keep.bin"), b"keep");
+        f.assert_intact(".gradle/gradle.properties", b"gradle");
         f.assert_intact(".npm/_cacache/index", b"npm");
         f.assert_intact(".npm/_npx/tool.js", b"npx");
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn gradle_clean_removes_only_the_caches_root_and_keeps_siblings_and_link_targets() {
+        let f = Fixture::new();
+        let removed = [
+            ".gradle/caches/modules-2/files-2.1/org.example/lib/1.0/hash/lib-1.0.jar",
+            ".gradle/caches/8.10/fileHashes/fileHashes.bin",
+            ".gradle/caches/build-cache-1/0123abcd",
+            ".gradle/caches/journal-1/file-access.bin",
+        ];
+        for path in removed {
+            f.write(path, &[6u8; 8192]);
+        }
+        // Everything else the Gradle user home, a project and the home hold.
+        let kept = [
+            ".gradle/gradle.properties",
+            ".gradle/init.d/company.gradle",
+            ".gradle/wrapper/dists/gradle-8.10-bin/hash/gradle-8.10-bin.zip",
+            ".gradle/daemon/8.10/daemon-1.out.log",
+            ".gradle/jdks/jdk-21/release",
+            ".gradle/caches-backup/keep.bin",
+            ".m2/repository/org/example/lib.jar",
+            "project/.gradle/caches/keep.bin",
+            "project/build/outputs/app.bin",
+        ];
+        for path in kept {
+            f.write(path, b"keep");
+        }
+        let outside_file = f.path(".gradle/caches/escape-file");
+        let outside_dir = f.path(".gradle/caches/modules-2/escape-dir");
+        let sibling_dir = f.path(".gradle/caches/link-to-wrapper");
+        symlink(f.outside.join("sentinel.txt"), &outside_file).unwrap();
+        symlink(&f.outside, &outside_dir).unwrap();
+        symlink(f.path(".gradle/wrapper"), &sibling_dir).unwrap();
+
+        let snapshot = f.scan(&["gradle"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        assert_eq!(
+            snapshot.items()[0].totals.logical_bytes,
+            removed.len() as u64 * 8192,
+            "only the regular files under the root are sized, never a link target"
+        );
+        assert_eq!(snapshot.live_blockers(), [("gradle".to_owned(), None)]);
+
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "gradle");
+        // The links stay in place, so the root is only partly emptied.
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("protected or skipped"), "{detail}");
+        assert_eq!(freed, snapshot.items()[0].totals.allocated_bytes);
+        for path in removed {
+            f.assert_gone(path);
+        }
+        for path in kept {
+            f.assert_intact(path, b"keep");
+        }
+        for link in [&outside_file, &outside_dir, &sibling_dir] {
+            assert!(
+                fs::symlink_metadata(link).unwrap().file_type().is_symlink(),
+                "{} should still be a link",
+                link.display()
+            );
+        }
+        f.assert_sentinel();
+
+        // A root that is itself a link out of the home is never followed.
+        let f = Fixture::new();
+        fs::create_dir(f.path(".gradle")).unwrap();
+        symlink(&f.outside, f.path(".gradle/caches")).unwrap();
+        let snapshot = f.scan(&["gradle"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Incomplete);
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "gradle");
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert_eq!(freed, None);
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn gradle_running_or_unchecked_blocks_at_scan_and_before_clean() {
+        use crate::live::running::{
+            GRADLE_RUNNING_REASON, GRADLE_UNCHECKED_REASON, ProcessGuard, ProcessInfo,
+        };
+
+        let daemon = || {
+            ProcessInfo::with_args(
+                "java",
+                &[
+                    "java",
+                    "-cp",
+                    "gradle-daemon-main-8.10.jar",
+                    "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+                    "8.10",
+                ],
+            )
+        };
+        let worker = || {
+            ProcessInfo::with_args(
+                "java",
+                &[
+                    "java",
+                    "worker.org.gradle.process.internal.worker.GradleWorkerMain",
+                    "'Gradle Worker Daemon 1'",
+                ],
+            )
+        };
+        let stage = |f: &Fixture| {
+            f.write(".gradle/caches/modules-2/lib.jar", &[6u8; 4096]);
+            f.write(".gradle/gradle.properties", b"keep");
+        };
+        let intact = |f: &Fixture| {
+            f.assert_intact(".gradle/caches/modules-2/lib.jar", &[6u8; 4096]);
+            f.assert_intact(".gradle/gradle.properties", b"keep");
+            f.assert_sentinel();
+        };
+        // `None` installs a process list that could not be read.
+        let cases: [(&str, Option<Vec<ProcessInfo>>, &str); 4] = [
+            ("daemon", Some(vec![daemon()]), GRADLE_RUNNING_REASON),
+            ("worker", Some(vec![worker()]), GRADLE_RUNNING_REASON),
+            ("failed list", None, GRADLE_UNCHECKED_REASON),
+            (
+                "unread arguments",
+                Some(vec![ProcessInfo::with_unread_args("java")]),
+                GRADLE_UNCHECKED_REASON,
+            ),
+        ];
+        for (name, processes, reason) in &cases {
+            let running = || match processes {
+                Some(list) => ProcessGuard::set(list.clone()),
+                None => ProcessGuard::fail(),
+            };
+            // Running at scan time: unavailable, nothing bound, nothing gone.
+            let f = Fixture::new();
+            stage(&f);
+            let snapshot = {
+                let _running = running();
+                f.scan(&["gradle"])
+            };
+            let item = &snapshot.items()[0];
+            assert_eq!(item.status, ItemStatus::Unavailable, "{name}");
+            assert_eq!(item.detail.as_deref(), Some(*reason), "{name}");
+            assert_eq!(item.totals.entries, 0, "{name}");
+            assert_eq!(
+                snapshot.live_blockers(),
+                [("gradle".to_owned(), Some((*reason).to_owned()))],
+                "{name}"
+            );
+            let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]));
+            let (outcome, freed, _) = item_event(&events, "gradle");
+            assert_eq!(outcome, CleanOutcome::Skipped, "{name}");
+            assert_eq!(freed, None, "{name}");
+            intact(&f);
+
+            // Started between the scan and the clean: skipped, nothing gone.
+            let f = Fixture::new();
+            stage(&f);
+            let snapshot = {
+                let _running = ProcessGuard::set(Vec::new());
+                f.scan(&["gradle"])
+            };
+            assert_eq!(
+                snapshot.live_blockers(),
+                [("gradle".to_owned(), None)],
+                "{name}"
+            );
+            let (_, events) = {
+                let _running = running();
+                f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]))
+            };
+            let (outcome, freed, detail) = item_event(&events, "gradle");
+            assert_eq!(outcome, CleanOutcome::Skipped, "{name}: {detail}");
+            assert_eq!(freed, None, "{name}");
+            assert_eq!(detail, *reason, "{name}");
+            intact(&f);
+        }
+
+        // Closed, with other JVMs running: the caches root goes, the rest
+        // of the Gradle home stays.
+        let f = Fixture::new();
+        stage(&f);
+        let others = || {
+            ProcessGuard::set(vec![
+                ProcessInfo::with_args("java", &["java", "-jar", "server.jar"]),
+                ProcessInfo::new("code"),
+            ])
+        };
+        let snapshot = {
+            let _running = others();
+            f.scan(&["gradle"])
+        };
+        let (_, events) = {
+            let _running = others();
+            f.clean(&snapshot, Selection::Ids(vec!["gradle".to_owned()]))
+        };
+        let (outcome, _, detail) = item_event(&events, "gradle");
+        assert_eq!(outcome, CleanOutcome::Cleaned, "{detail}");
+        f.assert_gone(".gradle/caches");
+        f.assert_intact(".gradle/gradle.properties", b"keep");
+        f.assert_sentinel();
+    }
+
+    #[test]
+    fn pip_clean_removes_only_the_four_bash_folders_and_keeps_the_rest_of_the_cache() {
+        let f = Fixture::new();
+        let pip = if current_platform().unwrap() == Platform::Macos {
+            "Library/Caches/pip"
+        } else {
+            ".cache/pip"
+        };
+        let removed = [
+            format!("{pip}/http/a/b/c/d/e/0123abcd"),
+            format!("{pip}/http-v2/a/b/c/d/e/4567ef01.body"),
+            format!("{pip}/wheels/ab/cd/ef/example-1.0-py3-none-any.whl"),
+            format!("{pip}/selfcheck/0123456789abcdef.json"),
+        ];
+        let mut allocated = 0;
+        for path in &removed {
+            allocated += allocated_of(&f.write(path, &[5u8; 8192]));
+        }
+        // A folder the Bash cleaner does not name, a file at the cache root,
+        // pip's own config and files elsewhere in the home stay.
+        let kept = [
+            format!("{pip}/other/keep.bin"),
+            format!("{pip}/cache-root-file.txt"),
+            ".config/pip/pip.conf".to_owned(),
+            ".local/lib/python3.12/site-packages/example/__init__.py".to_owned(),
+            "project/.venv/lib/keep.py".to_owned(),
+        ];
+        for path in &kept {
+            f.write(path, b"keep");
+        }
+        // A link at the cache root that points outside the home is not one of
+        // the four folders and is never touched.
+        let root_link = f.path(&format!("{pip}/link-out"));
+        symlink(&f.outside, &root_link).unwrap();
+
+        let snapshot = f.scan(&["pip"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        assert_eq!(
+            snapshot.items()[0].totals.logical_bytes,
+            removed.len() as u64 * 8192,
+            "only the four folders are sized"
+        );
+        assert_eq!(snapshot.live_blockers(), [("pip".to_owned(), None)]);
+
+        let (result, events) = f.clean(&snapshot, Selection::Ids(vec!["pip".to_owned()]));
+        assert_eq!(result.items.len(), 1);
+        let (outcome, freed, detail) = item_event(&events, "pip");
+        assert_eq!(outcome, CleanOutcome::Cleaned, "{detail}");
+        assert_eq!(freed, Some(allocated));
+        for name in ["http", "http-v2", "wheels", "selfcheck"] {
+            f.assert_gone(&format!("{pip}/{name}"));
+        }
+        for path in &kept {
+            f.assert_intact(path, b"keep");
+        }
+        assert!(
+            fs::symlink_metadata(&root_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        f.assert_sentinel();
+
+        // A link inside one of the four folders is left in place and its
+        // target outside the home is not followed.
+        let f = Fixture::new();
+        f.write(&format!("{pip}/wheels/keep-out/x.whl"), &[5u8; 4096]);
+        f.write(&format!("{pip}/other/keep.bin"), b"keep");
+        let inner_link = f.path(&format!("{pip}/http/escape"));
+        fs::create_dir_all(inner_link.parent().unwrap()).unwrap();
+        symlink(&f.outside, &inner_link).unwrap();
+        let snapshot = f.scan(&["pip"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete);
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["pip".to_owned()]));
+        let (outcome, _, detail) = item_event(&events, "pip");
+        assert_eq!(outcome, CleanOutcome::Failed, "{detail}");
+        assert!(detail.contains("protected or skipped"), "{detail}");
+        f.assert_gone(&format!("{pip}/wheels"));
+        assert!(
+            fs::symlink_metadata(&inner_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        f.assert_intact(&format!("{pip}/other/keep.bin"), b"keep");
+        f.assert_sentinel();
+
+        // One of the four folders being itself a link out of the home makes
+        // the scan incomplete, so nothing is removed.
+        let f = Fixture::new();
+        f.write(&format!("{pip}/http/keep.bin"), b"keep");
+        symlink(&f.outside, f.path(&format!("{pip}/selfcheck"))).unwrap();
+        let snapshot = f.scan(&["pip"]);
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Incomplete);
+        let (_, events) = f.clean(&snapshot, Selection::Ids(vec!["pip".to_owned()]));
+        let (outcome, freed, detail) = item_event(&events, "pip");
+        assert_eq!(outcome, CleanOutcome::Skipped, "{detail}");
+        assert_eq!(freed, None);
+        f.assert_intact(&format!("{pip}/http/keep.bin"), b"keep");
         f.assert_sentinel();
     }
 
@@ -2332,7 +2920,10 @@ mod tests {
             false,
         );
         let mut items = HashMap::new();
-        items.insert("bun".to_owned(), ItemEvidence::new(vec![binding]).unwrap());
+        items.insert(
+            "bun".to_owned(),
+            ItemEvidence::new(vec![binding], MAX_ROOTS_PER_ITEM).unwrap(),
+        );
         let stale_evidence = Evidence::new(
             home.uid(),
             home.path().to_path_buf(),
@@ -2555,7 +3146,7 @@ mod tests {
             let mut items = HashMap::new();
             items.insert(
                 "bun".to_owned(),
-                ItemEvidence::new(vec![forged_binding]).unwrap(),
+                ItemEvidence::new(vec![forged_binding], MAX_ROOTS_PER_ITEM).unwrap(),
             );
             let forged_evidence = Evidence::new(
                 opened_mount_home.uid(),

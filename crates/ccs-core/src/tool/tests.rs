@@ -10,6 +10,8 @@ use super::*;
 use crate::process::tests::{fake_binary, temp_dir};
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 
+mod docker;
+
 const TAB: char = '\t';
 
 /// Drops the private `--logs-dir=...` argument npm is given, so tests can
@@ -938,7 +940,7 @@ fn e2e_all_platform_tool_items_scan_blockers_and_clean_with_exact_args() {
     }
     assert!(
         blockers["dk_build"].is_some(),
-        "Docker item must remain blocked: {blockers:?}"
+        "no docker is on this PATH, so its item is blocked: {blockers:?}"
     );
 
     let (result, _) = e2e_clean(
