@@ -107,8 +107,36 @@ const WHOLE_ROOT_WINDOWS: &[&str] = &[
 /// item is unavailable there. Windows keeps its reviewed fixed default.
 pub(crate) const NPX_UNSUPPORTED_REASON: &str = "npx cleanup is not supported yet";
 
-/// Linux direct-deletion items whose catalog root is removed whole-root.
-const WHOLE_ROOT_LINUX: &[&str] = &[
+/// The Unix items the scan cleans by entry filter: the scan binds only the
+/// entries below the catalog root that the item's filter selects, one root
+/// per entry, and never the catalog root itself. The bool marks the items
+/// whose selected entries can be regular files. This is the one list of
+/// these ids: the Linux and macOS whole-root lists below append it, the
+/// Unix `allows_file_root` derives from it, and the Unix scan refuses these
+/// ids in its normal (unfiltered) probe, so no consumer can drift from the
+/// mapping in `scan::unix::Filter::for_id` and bind a catalog root whole.
+pub(crate) const UNIX_FILTERED_ITEMS: &[(&str, bool)] = &[
+    ("claude_debug", true),
+    ("claude_history", true),
+    ("codex_history", true),
+    ("gemini_history", true),
+    ("hf_hub", false),
+    ("lm_studio", true),
+    ("precommit", true),
+    ("yarn", false),
+];
+
+/// Whether `id` is one of the Unix entry-filtered items in
+/// [`UNIX_FILTERED_ITEMS`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn is_unix_filtered_item(id: &str) -> bool {
+    UNIX_FILTERED_ITEMS
+        .iter()
+        .any(|(item_id, _)| *item_id == id)
+}
+
+/// Linux whole-root items before the entry-filtered ids are appended.
+const WHOLE_ROOT_LINUX_BASE: &[&str] = &[
     "bun",
     "cargo",
     "codex_logs",
@@ -126,8 +154,26 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
     "windsurf",
 ];
 
-/// macOS direct-deletion items whose catalog root is removed whole-root.
-const WHOLE_ROOT_MACOS: &[&str] = &[
+/// Linux direct-deletion items whose bound roots are removed whole-root,
+/// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
+/// the filtered items the scan binds only the selected entries below the
+/// catalog root, never the root itself.
+const WHOLE_ROOT_LINUX: [&str; WHOLE_ROOT_LINUX_BASE.len() + UNIX_FILTERED_ITEMS.len()] = {
+    let mut items = [""; WHOLE_ROOT_LINUX_BASE.len() + UNIX_FILTERED_ITEMS.len()];
+    let mut index = 0;
+    while index < WHOLE_ROOT_LINUX_BASE.len() {
+        items[index] = WHOLE_ROOT_LINUX_BASE[index];
+        index += 1;
+    }
+    while index < items.len() {
+        items[index] = UNIX_FILTERED_ITEMS[index - WHOLE_ROOT_LINUX_BASE.len()].0;
+        index += 1;
+    }
+    items
+};
+
+/// macOS whole-root items before the entry-filtered ids are appended.
+const WHOLE_ROOT_MACOS_BASE: &[&str] = &[
     "bun",
     "cargo",
     "cocoapods",
@@ -148,11 +194,29 @@ const WHOLE_ROOT_MACOS: &[&str] = &[
     "xcode",
 ];
 
+/// macOS direct-deletion items whose bound roots are removed whole-root,
+/// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
+/// the filtered items the scan binds only the selected entries below the
+/// catalog root, never the root itself.
+const WHOLE_ROOT_MACOS: [&str; WHOLE_ROOT_MACOS_BASE.len() + UNIX_FILTERED_ITEMS.len()] = {
+    let mut items = [""; WHOLE_ROOT_MACOS_BASE.len() + UNIX_FILTERED_ITEMS.len()];
+    let mut index = 0;
+    while index < WHOLE_ROOT_MACOS_BASE.len() {
+        items[index] = WHOLE_ROOT_MACOS_BASE[index];
+        index += 1;
+    }
+    while index < items.len() {
+        items[index] = UNIX_FILTERED_ITEMS[index - WHOLE_ROOT_MACOS_BASE.len()].0;
+        index += 1;
+    }
+    items
+};
+
 fn whole_root_items(platform: Platform) -> &'static [&'static str] {
     match platform {
         Platform::Windows => WHOLE_ROOT_WINDOWS,
-        Platform::Linux => WHOLE_ROOT_LINUX,
-        Platform::Macos => WHOLE_ROOT_MACOS,
+        Platform::Linux => &WHOLE_ROOT_LINUX[..],
+        Platform::Macos => &WHOLE_ROOT_MACOS[..],
     }
 }
 
@@ -410,10 +474,16 @@ pub(crate) fn open_reason(platform: Platform, must_close: &[String]) -> Option<S
 }
 
 /// Only catalog rules that explicitly authorize a regular-file root allow a
-/// file at the bound leaf (none on Unix today).
+/// file at the bound leaf. On Unix those are the filtered items whose 1.x
+/// Bash cleaner removes single files: Claude Code debug logs, the Claude
+/// Code, Codex and Gemini CLI session transcripts, LM Studio GGUF files and
+/// the pre-commit `db.db` index. Derived from
+/// [`UNIX_FILTERED_ITEMS`], whose bool marks exactly those items.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn allows_file_root(_id: &str) -> bool {
-    false
+pub(crate) fn allows_file_root(id: &str) -> bool {
+    UNIX_FILTERED_ITEMS
+        .iter()
+        .any(|(item_id, file_root)| *item_id == id && *file_root)
 }
 
 #[derive(Clone, Copy)]
@@ -1114,18 +1184,18 @@ mod tests {
                 Some("active application check pending".to_owned()),
                 "{platform}: mixed labels stay pending"
             );
-            for id in [
-                "yarn",
-                "hf_hub",
-                "claude_debug",
-                "claude_history",
-                "precommit",
-                "lm_studio",
-                "ollama",
-            ] {
-                assert!(
+            assert!(
+                skip_reason(platform, "ollama", ActionId::RemoveEntries, none).is_some(),
+                "{platform}: ollama needs an entry filter before whole-root deletion"
+            );
+            // The Unix scan binds only the entries these items' filters
+            // select, so they are cleanable on Linux and macOS and stay
+            // blocked on Windows.
+            for (id, _) in UNIX_FILTERED_ITEMS {
+                assert_eq!(
                     skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
-                    "{platform}: {id} needs an entry filter before whole-root deletion"
+                    windows,
+                    "{platform}: {id}"
                 );
             }
             for id in whole_root_items(platform) {
@@ -1178,6 +1248,24 @@ mod tests {
                 skip_reason(platform, "npx", ActionId::RemoveEntries, none),
                 Some(NPX_UNSUPPORTED_REASON.to_owned()),
                 "{platform}: npx"
+            );
+        }
+    }
+
+    #[test]
+    fn unix_filtered_items_are_the_whole_root_unix_ids_and_no_windows_ids() {
+        for (id, _) in UNIX_FILTERED_ITEMS {
+            assert!(
+                whole_root_items(Platform::Linux).contains(id),
+                "Linux: {id}"
+            );
+            assert!(
+                whole_root_items(Platform::Macos).contains(id),
+                "macOS: {id}"
+            );
+            assert!(
+                !whole_root_items(Platform::Windows).contains(id),
+                "Windows: {id}"
             );
         }
     }
@@ -1368,14 +1456,27 @@ mod tests {
             Confirmation::Typed("yes".to_owned()),
         );
         assert!(outcome.result.is_ok());
-        assert_eq!(outcome.calls, ["bun"]);
-        assert_eq!(
-            cleaned_events(&outcome),
-            [
-                ("bun", CleanOutcome::Cleaned),
-                ("claude_history", CleanOutcome::Skipped)
-            ]
-        );
+        // Linux and macOS clean the transcripts the scan's entry filter
+        // bound once `yes` is typed. Windows keeps them blocked.
+        if crate::scan::current_platform().unwrap() == Platform::Windows {
+            assert_eq!(outcome.calls, ["bun"]);
+            assert_eq!(
+                cleaned_events(&outcome),
+                [
+                    ("bun", CleanOutcome::Cleaned),
+                    ("claude_history", CleanOutcome::Skipped)
+                ]
+            );
+        } else {
+            assert_eq!(outcome.calls, ["bun", "claude_history"]);
+            assert_eq!(
+                cleaned_events(&outcome),
+                [
+                    ("bun", CleanOutcome::Cleaned),
+                    ("claude_history", CleanOutcome::Cleaned)
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1464,7 +1565,11 @@ mod tests {
                 .contains("nothing was found")
         );
         assert!(blockers["stale"].is_some());
-        assert!(blockers["claude_history"].is_some());
+        assert_eq!(
+            blockers["claude_history"].is_some(),
+            crate::scan::current_platform().unwrap() == Platform::Windows,
+            "transcripts are cleanable on Linux and macOS only"
+        );
         // Every blocker agrees with what a confirmed live run does.
         let all: Vec<String> = blockers.keys().cloned().collect();
         let outcome = run_simple(Selection::Ids(all), Confirmation::Typed("yes".to_owned()));

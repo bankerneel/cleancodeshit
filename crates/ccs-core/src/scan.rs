@@ -10,6 +10,10 @@ use crate::run::{
 use crate::tool::docker::{self, DockerAction, DockerBinding, DockerProbe};
 use crate::{ActionId, Catalog, Platform, Target, WindowsStatus};
 
+// The Unix scan applies these filters. They are pure name checks, so their
+// unit tests run on every platform.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+pub(crate) mod names;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix;
 #[cfg(windows)]

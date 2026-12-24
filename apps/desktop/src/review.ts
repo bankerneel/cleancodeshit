@@ -63,6 +63,7 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["npx cleanup is not supported yet", () => NOT_SUPPORTED_TEXT],
   ["npx cache location is not a directory", () => "The npx cache is not a folder"],
   ["entry filter pending; whole-root deletion is not verified for this item", () => NOT_SUPPORTED_TEXT],
+  ["entry filter missing for this item", () => NOT_SUPPORTED_TEXT],
   ["homebrew is unavailable on windows", opts => platformGenericText(opts.platform)],
   ["nuget windows cache cleanup is only supported on windows", opts => platformGenericText(opts.platform)],
   ["docker containers, images and volumes are not cleaned yet", () => DOCKER_TEXT],
