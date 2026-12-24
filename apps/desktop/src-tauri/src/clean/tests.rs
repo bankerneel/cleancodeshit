@@ -64,6 +64,10 @@ impl Scanned for Fake {
         self.blockers.clone()
     }
 
+    fn projects(&self) -> Option<&ProjectScan> {
+        None
+    }
+
     fn clean(
         &self,
         run_id: &str,
@@ -328,6 +332,46 @@ fn plan_marks_cleanable_items_and_keeps_the_core_reason() {
             },
         ]
     );
+}
+
+#[test]
+fn a_project_search_borrows_the_scan_and_keeps_its_age() {
+    let now = Instant::now();
+    let stored = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
+    let scans = scans_with(Fake::new("scan-1", frees_everything()), stored);
+    assert!(scans.take("scan-0", now).is_none());
+
+    // A cleanup that still uses the scan keeps it.
+    let in_use = scans.get("scan-1").unwrap();
+    assert!(scans.take("scan-1", now).is_none());
+    drop(in_use);
+    assert!(scans.get("scan-1").is_some());
+
+    // While the search has it, nothing can be cleaned or planned from it.
+    let (mut fake, age) = scans.take("scan-1", now).unwrap();
+    assert_eq!(age, stored);
+    let runs = CleanRuns::default();
+    let early = prepare(
+        support(),
+        &scans,
+        &runs,
+        &request(&["bun"], true, None),
+        now,
+    );
+    assert!(matches!(early, Err(CleanError::NoScan)));
+    assert_eq!(
+        plan(support(), &scans, "scan-1", now),
+        Err(CleanError::NoScan)
+    );
+
+    // Back under the ID of the search, it expires when the scan would have.
+    fake.id = "projects-1".to_owned();
+    scans.store_at(fake, age);
+    assert!(scans.get("scan-1").is_none());
+    let later = stored + STALE_AFTER;
+    assert!(plan(support(), &scans, "projects-1", now).is_ok());
+    assert!(scans.take("projects-1", later).is_none());
+    assert!(scans.get("projects-1").is_some());
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //!
 //! The scan that the user reviewed stays sealed in this process. The window
 //! only ever names catalog item IDs and the consent the user gave, never a
-//! path. The core decides whether a run may touch anything: it checks the
+//! path to remove. The core decides whether a run may touch anything: it checks the
 //! typed word, the age of the scan, the per-home lock and every ID before the
 //! first mutation, and this module reports what it did.
 
@@ -11,13 +11,15 @@ use std::time::{Duration, Instant};
 
 use ccs_core::Risk;
 use ccs_core::run::{
-    CancellationToken, CleanOutcome, CleanRequest as CoreRequest, Confirmation, Event, EventSink,
-    RunError, ScanSnapshot, Selection, clean as core_clean,
+    CancellationToken, CleanOutcome, CleanRequest as CoreRequest, CleanResult, Confirmation, Event,
+    EventSink, PROJECTS_SUPPORTED, ProjectScan, RunError, ScanSnapshot, Selection,
+    clean as core_clean,
 };
 use serde::{Deserialize, Serialize, Serializer};
 use tauri::{State, ipc::Channel};
 
 use crate::PreviewMode;
+use crate::elevated::LeftBehind;
 
 /// The core refuses a scan older than 30 minutes. This build refuses a little
 /// earlier, because it starts counting after the scan returns, so a scan the
@@ -50,6 +52,8 @@ pub(crate) trait Scanned: Send + Sync + 'static {
     fn run_id(&self) -> &str;
     fn items(&self) -> Vec<ItemSummary>;
     fn blockers(&self) -> Vec<(String, Option<String>)>;
+    /// The old project folders a search added to this scan.
+    fn projects(&self) -> Option<&ProjectScan>;
     fn clean(
         &self,
         run_id: &str,
@@ -58,6 +62,20 @@ pub(crate) trait Scanned: Send + Sync + 'static {
         events: &mut EventSink<'_>,
         cancel: &CancellationToken,
     ) -> Result<(), RunError>;
+
+    /// The same clean, with the core's sealed result where there is one. The
+    /// administrator retry on Windows takes its list from it.
+    fn clean_sealed(
+        &self,
+        run_id: &str,
+        item_ids: Vec<String>,
+        confirmation: Confirmation,
+        events: &mut EventSink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<CleanResult>, RunError> {
+        self.clean(run_id, item_ids, confirmation, events, cancel)
+            .map(|()| None)
+    }
 }
 
 impl Scanned for ScanSnapshot {
@@ -85,6 +103,10 @@ impl Scanned for ScanSnapshot {
         self.live_blockers()
     }
 
+    fn projects(&self) -> Option<&ProjectScan> {
+        ScanSnapshot::projects(self)
+    }
+
     fn clean(
         &self,
         run_id: &str,
@@ -93,6 +115,18 @@ impl Scanned for ScanSnapshot {
         events: &mut EventSink<'_>,
         cancel: &CancellationToken,
     ) -> Result<(), RunError> {
+        self.clean_sealed(run_id, item_ids, confirmation, events, cancel)
+            .map(drop)
+    }
+
+    fn clean_sealed(
+        &self,
+        run_id: &str,
+        item_ids: Vec<String>,
+        confirmation: Confirmation,
+        events: &mut EventSink<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<CleanResult>, RunError> {
         core_clean(
             CoreRequest {
                 run_id: run_id.to_owned(),
@@ -104,7 +138,7 @@ impl Scanned for ScanSnapshot {
             events,
             cancel,
         )
-        .map(|_| ())
+        .map(Some)
     }
 }
 
@@ -136,7 +170,8 @@ impl<S: Scanned> Scans<S> {
         self.store_at(snapshot, Instant::now());
     }
 
-    fn store_at(&self, snapshot: S, stored: Instant) {
+    /// Store a scan that is as old as `stored` says.
+    pub(crate) fn store_at(&self, snapshot: S, stored: Instant) {
         if let Ok(mut held) = self.0.lock() {
             *held = Some(Held {
                 snapshot: Arc::new(snapshot),
@@ -152,7 +187,26 @@ impl<S: Scanned> Scans<S> {
         }
     }
 
-    fn get(&self, scan_id: &str) -> Option<(Arc<S>, Instant)> {
+    /// Take the scan out, so nothing can be cleaned from it while a search adds
+    /// to it. `None` when it is gone, is too old, or a cleanup still uses it.
+    pub(crate) fn take(&self, scan_id: &str, now: Instant) -> Option<(S, Instant)> {
+        let mut slot = self.0.lock().ok()?;
+        let held = slot.take_if(|held| {
+            held.snapshot.run_id() == scan_id && remaining(held.stored, now).is_some()
+        })?;
+        match Arc::try_unwrap(held.snapshot) {
+            Ok(snapshot) => Some((snapshot, held.stored)),
+            Err(snapshot) => {
+                *slot = Some(Held {
+                    snapshot,
+                    stored: held.stored,
+                });
+                None
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, scan_id: &str) -> Option<(Arc<S>, Instant)> {
         let held = self.0.lock().ok()?;
         let held = held.as_ref()?;
         (held.snapshot.run_id() == scan_id).then(|| (Arc::clone(&held.snapshot), held.stored))
@@ -168,14 +222,14 @@ struct ActiveRun {
     cancel: CancellationToken,
 }
 
-struct CleanLease {
+pub(crate) struct CleanLease {
     runs: CleanRuns,
     id: String,
-    cancel: CancellationToken,
+    pub(crate) cancel: CancellationToken,
 }
 
 impl CleanRuns {
-    fn begin(&self, id: &str) -> Result<CleanLease, CleanError> {
+    pub(crate) fn begin(&self, id: &str) -> Result<CleanLease, CleanError> {
         if id.is_empty()
             || id.len() > MAX_RUN_ID_LEN
             || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -272,7 +326,7 @@ pub(crate) enum CleanError {
 }
 
 impl CleanError {
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::LiveCleanDisabled => "live_clean_disabled",
             Self::Unsupported => "unsupported",
@@ -321,7 +375,7 @@ impl CleanError {
     }
 
     /// Whether the window should offer a new scan.
-    fn rescan(&self) -> bool {
+    pub(crate) fn rescan(&self) -> bool {
         matches!(
             self,
             Self::NoScan
@@ -404,6 +458,10 @@ pub(crate) struct CleanPlan {
     /// Seconds until this build stops offering cleanup from the scan.
     expires_in_secs: Option<u64>,
     items: Vec<PlanItem>,
+    /// Whether this system can search project folders.
+    projects_supported: bool,
+    /// Every old project folder that a clean of `stale` would remove.
+    projects: Option<ProjectScan>,
 }
 
 /// Where this process stands on live cleanup, from the mode and the OS.
@@ -446,6 +504,8 @@ fn plan<S: Scanned>(
                 reason: Some(CleanError::Unsupported.message()),
                 expires_in_secs: None,
                 items: Vec::new(),
+                projects_supported: false,
+                projects: None,
             });
         }
         Err(error) => return Err(error),
@@ -466,10 +526,12 @@ fn plan<S: Scanned>(
         reason: None,
         expires_in_secs: Some(remaining.as_secs()),
         items,
+        projects_supported: PROJECTS_SUPPORTED,
+        projects: snapshot.projects().cloned(),
     })
 }
 
-fn remaining(stored: Instant, now: Instant) -> Option<Duration> {
+pub(crate) fn remaining(stored: Instant, now: Instant) -> Option<Duration> {
     STALE_AFTER
         .checked_sub(now.saturating_duration_since(stored))
         .filter(|left| !left.is_zero())
@@ -679,7 +741,7 @@ impl Collector {
     }
 }
 
-fn check_ids(item_ids: &[String]) -> Result<(), CleanError> {
+pub(crate) fn check_ids(item_ids: &[String]) -> Result<(), CleanError> {
     let valid = |id: &String| {
         !id.is_empty()
             && id.len() <= MAX_ID_LEN
@@ -721,12 +783,23 @@ fn prepare<S: Scanned>(
 
 /// Run the core's clean on the calling thread and stream its events. Cancel
 /// flips the lease's token. A window that stops listening cancels the run.
+#[cfg(test)]
 fn execute<S: Scanned>(
     snapshot: &S,
     lease: &CleanLease,
     request: CleanRequest,
-    mut send: impl FnMut(CleanBatch) -> Result<(), CleanError>,
+    send: impl FnMut(CleanBatch) -> Result<(), CleanError>,
 ) -> Result<CleanReport, CleanError> {
+    execute_sealed(snapshot, lease, request, send).map(|(report, _)| report)
+}
+
+/// The same, with the core's sealed result of a clean that ran to its end.
+fn execute_sealed<S: Scanned>(
+    snapshot: &S,
+    lease: &CleanLease,
+    request: CleanRequest,
+    mut send: impl FnMut(CleanBatch) -> Result<(), CleanError>,
+) -> Result<(CleanReport, Option<CleanResult>), CleanError> {
     let CleanRequest {
         run_id,
         item_ids,
@@ -751,7 +824,7 @@ fn execute<S: Scanned>(
     // One message up front proves the channel works and lets the window retry
     // a cancel that arrived before this run registered.
     deliver(Vec::new());
-    let result = snapshot.clean(
+    let result = snapshot.clean_sealed(
         &run_id,
         item_ids.clone(),
         confirmation,
@@ -764,14 +837,14 @@ fn execute<S: Scanned>(
     if closed {
         return Err(CleanError::ReceiverClosed);
     }
-    let status = match result {
-        Ok(()) => ReportStatus::Complete,
+    let (status, sealed) = match result {
+        Ok(sealed) => (ReportStatus::Complete, sealed),
         Err(error) => match CleanError::from_core(error) {
-            None => ReportStatus::Cancelled,
+            None => (ReportStatus::Cancelled, None),
             Some(error) => return Err(error),
         },
     };
-    Ok(collector.report(&item_ids, status))
+    Ok((collector.report(&item_ids, status), sealed))
 }
 
 #[tauri::command]
@@ -793,6 +866,7 @@ pub(crate) async fn clean(
     mode: State<'_, PreviewMode>,
     scans: State<'_, SealedScans>,
     runs: State<'_, CleanRuns>,
+    left: State<'_, LeftBehind>,
     request: CleanRequest,
     events: Channel<CleanBatch>,
 ) -> Result<CleanReport, CleanError> {
@@ -803,10 +877,17 @@ pub(crate) async fn clean(
         &request,
         Instant::now(),
     )?;
+    let left = left.inner().clone();
+    left.clear();
     tauri::async_runtime::spawn_blocking(move || {
-        execute(&*snapshot, &lease, request, |batch| {
+        let scan_id = request.scan_id.clone();
+        let (report, sealed) = execute_sealed(&*snapshot, &lease, request, |batch| {
             events.send(batch).map_err(|_| CleanError::ReceiverClosed)
-        })
+        })?;
+        if let Some(sealed) = sealed {
+            left.keep(scan_id, sealed);
+        }
+        Ok(report)
     })
     .await
     .map_err(|_| CleanError::WorkerFailed)?

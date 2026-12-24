@@ -847,6 +847,24 @@ fn acl_denied_entries_are_reported_as_needing_admin_and_never_counted_as_freed()
     assert!(freed >= 2 * 8192, "{freed}");
     assert_eq!(freed + held, total);
 
+    // The denied file is sealed for the administrator retry, with its identity.
+    let clean_result = run.result.unwrap();
+    let sealed = clean_result
+        .elevated_evidence()
+        .expect("the denied entry is sealed");
+    assert!(!sealed.too_many);
+    let [target] = sealed.targets.as_slice() else {
+        panic!("one denied entry: {sealed:?}");
+    };
+    assert_eq!(target.item_id, "bun");
+    assert_eq!(
+        target.components,
+        [".bun", "install", "cache", "locked", "denied.bin"]
+    );
+    assert_eq!(target.parents.len(), target.components.len());
+    assert_eq!(target.logical_bytes, 8192);
+    assert_eq!(target.allocated_bytes.unwrap_or(target.logical_bytes), held);
+
     f.assert_gone(".bun/install/cache/a.bin");
     f.assert_gone(".bun/install/cache/nested");
     f.assert_intact(".bun/install/cache/locked/denied.bin", &[3; 8192]);

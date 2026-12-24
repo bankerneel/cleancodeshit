@@ -13,8 +13,8 @@ import type { Kind } from "./view.ts";
 export type ReasonPlatform = "macos" | "windows" | "linux";
 
 export const NOT_SUPPORTED_TEXT = "Not supported in this version yet";
-export const DOCKER_TEXT = "Docker cleanup comes in a later version";
-export const STALE_TEXT = "Project folders are cleaned in a later version";
+export const DOCKER_TEXT = "Docker containers, images and volumes come in a later version";
+export const STALE_TEXT = "Choose a project folder first";
 export const SCAN_AGAIN_TEXT = "Scan again to clean this item";
 export const INCOMPLETE_TEXT = "Scanning did not finish for this item";
 
@@ -60,13 +60,21 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   // while a Gradle build or daemon runs, or when it could not check.
   ["a gradle build or daemon is running. stop it, then scan again.", () => "A Gradle build or daemon is running. Stop it, then scan again."],
   ["could not check whether gradle is running. stop any gradle build or daemon, then scan again.", () => "Could not check whether Gradle is running. Stop any Gradle build or daemon, then scan again."],
-  ["npx cleanup is not supported yet", () => NOT_SUPPORTED_TEXT],
   ["npx cache location is not a directory", () => "The npx cache is not a folder"],
   ["entry filter pending; whole-root deletion is not verified for this item", () => NOT_SUPPORTED_TEXT],
+  ["entry filter missing for this item", () => NOT_SUPPORTED_TEXT],
   ["homebrew is unavailable on windows", opts => platformGenericText(opts.platform)],
   ["nuget windows cache cleanup is only supported on windows", opts => platformGenericText(opts.platform)],
-  ["docker cleanup requires endpoint discovery and pinning", () => DOCKER_TEXT],
-  ["stale artifact cleanup needs project verification first", () => STALE_TEXT],
+  ["docker containers, images and volumes are not cleaned yet", () => DOCKER_TEXT],
+  ["docker is not running or cannot be reached", () => "Start Docker, then scan again"],
+  ["docker did not answer in time", () => "Docker did not answer, so scan again"],
+  ["docker did not report what can be cleaned", () => "Docker did not say what can be cleaned"],
+  ["could not identify the docker endpoint", () => "Docker could not be verified"],
+  ["the docker endpoint is not a docker engine", () => "Only Docker itself can be cleaned"],
+  ["the docker endpoint is not a local socket", () => "Docker runs on another computer or over the network"],
+  ["the docker endpoint changed since the scan; scan again", () => SCAN_AGAIN_TEXT],
+  ["docker changed since the scan; scan again", () => SCAN_AGAIN_TEXT],
+  ["project folder cleanup is not supported on windows yet", () => NOT_SUPPORTED_TEXT],
   ["inventory only", () => NOT_SUPPORTED_TEXT],
   ["no verified catalog action", () => NOT_SUPPORTED_TEXT],
   ["tool discovery pending", opts => (opts.id?.startsWith("dk_") ? DOCKER_TEXT : NOT_SUPPORTED_TEXT)],
@@ -102,6 +110,9 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
   const exact = exactReasons.get(lower);
   if (exact) return { text: exact(opts), hidden: false, known: true };
   if (lower.startsWith("the scan was incomplete")) return { text: INCOMPLETE_TEXT, hidden: false, known: true };
+  if (lower.startsWith("npx cache location is unknown")) {
+    return { text: "npm did not clearly say where its cache is", hidden: false, known: true };
+  }
   if (lower.startsWith("scanned item is not in the catalog")) return { text: generic, hidden: false, known: true };
   if (lower.startsWith("scanned risk does not match")) return { text: SCAN_AGAIN_TEXT, hidden: false, known: true };
   if (lower.startsWith("this scan carries no verified target evidence")) return { text: SCAN_AGAIN_TEXT, hidden: false, known: true };
@@ -180,8 +191,8 @@ export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions):
   if (opts.withReason === false) {
     return { cleanable: false, hidden: item.status === "unavailable" && !raw, reasonText: null };
   }
-  // Stale folders are not offered for selection yet. Say so in plain words
-  // instead of a backend reason.
+  // Project folders are offered only after the user searched one. Say so in
+  // plain words instead of a backend reason.
   if (item.kind === "stale" && !opts.includeStale && item.status === "complete" && selectableOk) {
     return { cleanable: false, hidden: false, reasonText: STALE_TEXT };
   }

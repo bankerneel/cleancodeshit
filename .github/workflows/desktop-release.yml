@@ -187,6 +187,10 @@ jobs:
           expected=x86_64
           if [ "$CCS_TARGET" = aarch64-apple-darwin ]; then expected=arm64; fi
           test "$(lipo -archs "$bundle/Contents/MacOS/cleancodeshit-desktop")" = "$expected"
+          # The administrator helper ships beside the app's program.
+          helper="$bundle/Contents/MacOS/ccs-elevate"
+          codesign --verify --strict "$helper"
+          test "$(lipo -archs "$helper")" = "$expected"
       - name: Verify Windows application and installer icon resources
         if: runner.os == 'Windows'
         shell: bash
@@ -196,6 +200,14 @@ jobs:
           test "${#installers[@]}" -eq 1
           node apps/desktop/scripts/verify-package-icons.mjs windows \
             "target/$CCS_TARGET/release/cleancodeshit-desktop.exe" "${installers[0]}"
+      - name: Verify release ccs-elevate PE imports, flags, and no autoconfirm
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          elevate="apps/desktop/src-tauri/binaries/ccs-elevate-$CCS_TARGET.exe"
+          test -f "$elevate"
+          node apps/desktop/scripts/verify-elevate-pe.mjs --forbid-ci-autoconfirm "$elevate"
       - name: Verify macOS app icon and DMG background read-only
         if: runner.os == 'macOS'
         shell: bash

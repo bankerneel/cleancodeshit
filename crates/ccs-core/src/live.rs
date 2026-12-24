@@ -102,16 +102,39 @@ const WHOLE_ROOT_WINDOWS: &[&str] = &[
     "windsurf",
 ];
 
-/// Why `npx` stays disabled on Linux and macOS: the scan cannot guarantee
-/// its derived root matches the cache a terminal npm run would use, so the
-/// item is unavailable there. Windows keeps its reviewed fixed default.
-pub(crate) const NPX_UNSUPPORTED_REASON: &str = "npx cleanup is not supported yet";
+/// The Unix items the scan cleans by entry filter: the scan binds only the
+/// entries below the catalog root that the item's filter selects, one root
+/// per entry, and never the catalog root itself. The bool marks the items
+/// whose selected entries can be regular files. This is the one list of
+/// these ids: the Linux and macOS whole-root lists below append it, the
+/// Unix `allows_file_root` derives from it, and the Unix scan refuses these
+/// ids in its normal (unfiltered) probe, so no consumer can drift from the
+/// mapping in `scan::unix::Filter::for_id` and bind a catalog root whole.
+pub(crate) const UNIX_FILTERED_ITEMS: &[(&str, bool)] = &[
+    ("claude_debug", true),
+    ("claude_history", true),
+    ("codex_history", true),
+    ("gemini_history", true),
+    ("hf_hub", false),
+    ("lm_studio", true),
+    ("precommit", true),
+    ("yarn", false),
+];
 
-/// Linux direct-deletion items whose catalog root is removed whole-root.
+/// Whether `id` is one of the Unix entry-filtered items in
+/// [`UNIX_FILTERED_ITEMS`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn is_unix_filtered_item(id: &str) -> bool {
+    UNIX_FILTERED_ITEMS
+        .iter()
+        .any(|(item_id, _)| *item_id == id)
+}
+
+/// Linux whole-root items before the entry-filtered ids are appended.
 /// `ollama` binds the model store's `blobs`, `manifests` and
 /// `manifests-v2` leaves, each removed whole, as the Bash `clean_ollama`
 /// removes the same leaves; the running check below gates it.
-const WHOLE_ROOT_LINUX: &[&str] = &[
+const WHOLE_ROOT_LINUX_BASE: &[&str] = &[
     "bun",
     "cargo",
     "codex_logs",
@@ -119,6 +142,7 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
     "electron",
     "gradle",
     "nodegyp",
+    "npx",
     "ollama",
     "opencode_logs",
     "pip",
@@ -130,9 +154,27 @@ const WHOLE_ROOT_LINUX: &[&str] = &[
     "windsurf",
 ];
 
-/// macOS direct-deletion items whose catalog root is removed whole-root.
+/// Linux direct-deletion items whose bound roots are removed whole-root,
+/// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
+/// the filtered items the scan binds only the selected entries below the
+/// catalog root, never the root itself.
+const WHOLE_ROOT_LINUX: [&str; WHOLE_ROOT_LINUX_BASE.len() + UNIX_FILTERED_ITEMS.len()] = {
+    let mut items = [""; WHOLE_ROOT_LINUX_BASE.len() + UNIX_FILTERED_ITEMS.len()];
+    let mut index = 0;
+    while index < WHOLE_ROOT_LINUX_BASE.len() {
+        items[index] = WHOLE_ROOT_LINUX_BASE[index];
+        index += 1;
+    }
+    while index < items.len() {
+        items[index] = UNIX_FILTERED_ITEMS[index - WHOLE_ROOT_LINUX_BASE.len()].0;
+        index += 1;
+    }
+    items
+};
+
+/// macOS whole-root items before the entry-filtered ids are appended.
 /// `ollama` is gated and bound as on Linux.
-const WHOLE_ROOT_MACOS: &[&str] = &[
+const WHOLE_ROOT_MACOS_BASE: &[&str] = &[
     "bun",
     "cargo",
     "cocoapods",
@@ -142,6 +184,7 @@ const WHOLE_ROOT_MACOS: &[&str] = &[
     "electron",
     "gradle",
     "nodegyp",
+    "npx",
     "ollama",
     "opencode_logs",
     "pip",
@@ -154,11 +197,29 @@ const WHOLE_ROOT_MACOS: &[&str] = &[
     "xcode",
 ];
 
+/// macOS direct-deletion items whose bound roots are removed whole-root,
+/// with the entry-filtered ids from [`UNIX_FILTERED_ITEMS`] appended. For
+/// the filtered items the scan binds only the selected entries below the
+/// catalog root, never the root itself.
+const WHOLE_ROOT_MACOS: [&str; WHOLE_ROOT_MACOS_BASE.len() + UNIX_FILTERED_ITEMS.len()] = {
+    let mut items = [""; WHOLE_ROOT_MACOS_BASE.len() + UNIX_FILTERED_ITEMS.len()];
+    let mut index = 0;
+    while index < WHOLE_ROOT_MACOS_BASE.len() {
+        items[index] = WHOLE_ROOT_MACOS_BASE[index];
+        index += 1;
+    }
+    while index < items.len() {
+        items[index] = UNIX_FILTERED_ITEMS[index - WHOLE_ROOT_MACOS_BASE.len()].0;
+        index += 1;
+    }
+    items
+};
+
 fn whole_root_items(platform: Platform) -> &'static [&'static str] {
     match platform {
         Platform::Windows => WHOLE_ROOT_WINDOWS,
-        Platform::Linux => WHOLE_ROOT_LINUX,
-        Platform::Macos => WHOLE_ROOT_MACOS,
+        Platform::Linux => &WHOLE_ROOT_LINUX[..],
+        Platform::Macos => &WHOLE_ROOT_MACOS[..],
     }
 }
 
@@ -186,13 +247,25 @@ impl<E> Sealed<E> {
         &self.evidence
     }
 
+    /// For evidence that a later search adds to a scan. The age stays that of
+    /// the scan.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    pub(crate) fn evidence_mut(&mut self) -> &mut E {
+        &mut self.evidence
+    }
+
     /// How long before `now` the scan sealed this evidence.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn age(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.created)
     }
 
-    fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
+    #[cfg(windows)]
+    pub(crate) fn created_at_instant(&self) -> Instant {
+        self.created
+    }
+
+    pub(crate) fn check_fresh(&self, now: Instant) -> Result<(), RunError> {
         if now.saturating_duration_since(self.created) > MAX_SNAPSHOT_AGE {
             return Err(refused(
                 "the scan is too old to authorize cleanup; scan again",
@@ -276,6 +349,10 @@ pub(crate) struct ItemReport {
     pub freed_estimated: bool,
     pub detail: Option<String>,
     pub elevation: Option<Elevation>,
+    #[cfg(windows)]
+    pub elevated_targets: Vec<crate::windows_fs::helper::SelectedEntry>,
+    #[cfg(windows)]
+    pub elevated_too_many: bool,
 }
 
 impl ItemReport {
@@ -286,6 +363,10 @@ impl ItemReport {
             freed_estimated: false,
             detail: Some(reason.into()),
             elevation: None,
+            #[cfg(windows)]
+            elevated_targets: Vec::new(),
+            #[cfg(windows)]
+            elevated_too_many: false,
         }
     }
 }
@@ -343,9 +424,6 @@ pub(crate) fn skip_reason(
             if let Some(reason) = open_reason(platform, must_close) {
                 return Some(reason);
             }
-            if id == "npx" && platform != Platform::Windows {
-                return Some(NPX_UNSUPPORTED_REASON.to_owned());
-            }
             if !whole_root_items(platform).contains(&id) {
                 return Some(
                     "entry filter pending; whole-root deletion is not verified for this item"
@@ -378,13 +456,18 @@ pub(crate) fn skip_reason(
         | ActionId::DockerPruneStoppedContainers
         | ActionId::DockerRemoveMatchingImages
         | ActionId::DockerPruneImages
-        | ActionId::DockerPruneBuildCache
-        | ActionId::DockerPruneNetworks
         | ActionId::DockerPruneVolumes => {
-            Some("Docker cleanup requires endpoint discovery and pinning".to_owned())
+            Some("Docker containers, images and volumes are not cleaned yet".to_owned())
         }
+        // The scan binds the daemon and the clean checks it again. See
+        // `tool::docker`.
+        ActionId::DockerPruneBuildCache | ActionId::DockerPruneNetworks => None,
         ActionId::RemoveStaleArtifacts => {
-            Some("stale artifact cleanup needs project verification first".to_owned())
+            if platform == Platform::Windows {
+                Some("project folder cleanup is not supported on Windows yet".to_owned())
+            } else {
+                None
+            }
         }
         ActionId::InventoryOnly => Some("inventory only".to_owned()),
         ActionId::Unavailable => Some("no verified catalog action".to_owned()),
@@ -415,10 +498,26 @@ pub(crate) fn open_reason(platform: Platform, must_close: &[String]) -> Option<S
 }
 
 /// Only catalog rules that explicitly authorize a regular-file root allow a
-/// file at the bound leaf (none on Unix today).
+/// file at the bound leaf. On Unix those are the filtered items whose 1.x
+/// Bash cleaner removes single files: Claude Code debug logs, the Claude
+/// Code, Codex and Gemini CLI session transcripts, LM Studio GGUF files and
+/// the pre-commit `db.db` index. Derived from
+/// [`UNIX_FILTERED_ITEMS`], whose bool marks exactly those items.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn allows_file_root(_id: &str) -> bool {
-    false
+pub(crate) fn allows_file_root(id: &str) -> bool {
+    UNIX_FILTERED_ITEMS
+        .iter()
+        .any(|(item_id, file_root)| *item_id == id && *file_root)
+}
+
+/// Whether cleanup removes the symbolic links below an item's root. The links
+/// themselves go, and what they point at is never opened or changed. Every tool
+/// that `npx` installs has links in `node_modules/.bin`, so without this its
+/// folders could never be emptied. Apart from project folders, links of other
+/// items stay in place.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn removes_links(id: &str) -> bool {
+    id == "npx"
 }
 
 #[derive(Clone, Copy)]
@@ -703,22 +802,32 @@ pub(crate) fn run<B: LiveBackend>(
         evidence,
         steps,
         &request.run_id,
+        request.snapshot.run_id(),
+        #[cfg(windows)]
+        sealed.created_at_instant(),
         events,
         cancel,
         platform,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute<B: LiveBackend>(
     backend: &B,
     evidence: &B::Evidence,
     steps: Vec<Step<'_>>,
     run_id: &str,
+    _scan_id: &str,
+    #[cfg(windows)] scan_created: Instant,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
     platform: Platform,
 ) -> Result<CleanResult, RunError> {
     let mut items = Vec::with_capacity(steps.len());
+    #[cfg(windows)]
+    let mut elevated_targets = Vec::new();
+    #[cfg(windows)]
+    let mut elevated_too_many = false;
     let mut steps = steps.into_iter();
     while let Some(step) = steps.next() {
         if cancel.is_cancelled() {
@@ -757,7 +866,25 @@ fn execute<B: LiveBackend>(
             freed_estimated,
             detail,
             elevation,
+            #[cfg(windows)]
+                elevated_targets: item_targets,
+            #[cfg(windows)]
+                elevated_too_many: item_too_many,
         } = report;
+        #[cfg(windows)]
+        {
+            // Only these items can go to the administrator helper. What another
+            // item was denied must not use up the room for them.
+            let helped = crate::windows_fs::helper::ELEVATED_ITEMS.contains(&item_id.as_str());
+            elevated_too_many |= helped && item_too_many;
+            for target in item_targets.into_iter().filter(|_| helped) {
+                if elevated_targets.len() >= crate::windows_fs::helper::MAX_TARGETS {
+                    elevated_too_many = true;
+                    break;
+                }
+                elevated_targets.push(target);
+            }
+        }
         if let Some(Elevation {
             paths,
             bytes,
@@ -791,10 +918,23 @@ fn execute<B: LiveBackend>(
         }
     }
     cancel.check()?;
+    #[cfg(windows)]
+    let elevated = if elevated_targets.is_empty() && !elevated_too_many {
+        None
+    } else {
+        Some(crate::windows_fs::helper::SealedElevation {
+            scan_id: _scan_id.to_owned(),
+            scanned_at: scan_created,
+            targets: elevated_targets,
+            too_many: elevated_too_many,
+        })
+    };
     Ok(CleanResult {
         items,
         disk_free_before: None,
         disk_free_after: None,
+        #[cfg(windows)]
+        elevated,
     })
 }
 
@@ -894,6 +1034,10 @@ mod tests {
             freed_estimated: false,
             detail: Some("removed".to_owned()),
             elevation: None,
+            #[cfg(windows)]
+            elevated_targets: Vec::new(),
+            #[cfg(windows)]
+            elevated_too_many: false,
         }
     }
 
@@ -926,6 +1070,7 @@ mod tests {
                 item("codex_logs", Risk::Safe, ItemStatus::Complete),
                 item("playwright", Risk::Caution, ItemStatus::Complete),
                 item("dk_build", Risk::Safe, ItemStatus::Complete),
+                item("dk_images", Risk::Danger, ItemStatus::Complete),
                 item("claude_history", Risk::Danger, ItemStatus::Complete),
                 item("stale", Risk::Caution, ItemStatus::Complete),
                 item("copilot_logs", Risk::Safe, ItemStatus::Missing),
@@ -1026,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_never_deletes_tool_driven_stale_or_unverified_items() {
+    fn policy_never_deletes_tool_driven_or_unverified_items() {
         let none: &[String] = &[];
         for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
             let windows = platform == Platform::Windows;
@@ -1063,19 +1208,35 @@ mod tests {
                 ActionId::DockerPruneStoppedContainers,
                 ActionId::DockerRemoveMatchingImages,
                 ActionId::DockerPruneImages,
-                ActionId::DockerPruneBuildCache,
-                ActionId::DockerPruneNetworks,
                 ActionId::DockerPruneVolumes,
             ] {
                 assert!(
-                    skip_reason(platform, "dk_build", action, none)
+                    skip_reason(platform, "dk_images", action, none)
                         .unwrap()
                         .contains("Docker"),
                     "{platform}: {action}"
                 );
             }
+            // Project folders are cleaned on macOS and Linux, and only what a
+            // project search bound: see `Evidence::projects`.
+            assert_eq!(
+                skip_reason(platform, "stale", ActionId::RemoveStaleArtifacts, none).is_some(),
+                windows,
+                "{platform}: stale"
+            );
+            // The two items the Bash cleaner rates safe go to the adapter,
+            // which cleans only what a scan bound.
+            for action in [
+                ActionId::DockerPruneBuildCache,
+                ActionId::DockerPruneNetworks,
+            ] {
+                assert_eq!(
+                    skip_reason(platform, "dk_build", action, none),
+                    None,
+                    "{platform}: {action}"
+                );
+            }
             for (action, id) in [
-                (ActionId::RemoveStaleArtifacts, "stale"),
                 (ActionId::InventoryOnly, "nuget_global_packages"),
                 (ActionId::Unavailable, "cursor"),
             ] {
@@ -1108,17 +1269,14 @@ mod tests {
                 Some("active application check pending".to_owned()),
                 "{platform}: mixed labels stay pending"
             );
-            for id in [
-                "yarn",
-                "hf_hub",
-                "claude_debug",
-                "claude_history",
-                "precommit",
-                "lm_studio",
-            ] {
-                assert!(
+            // The Unix scan binds only the entries these items' filters
+            // select, so they are cleanable on Linux and macOS and stay
+            // blocked on Windows.
+            for (id, _) in UNIX_FILTERED_ITEMS {
+                assert_eq!(
                     skip_reason(platform, id, ActionId::RemoveEntries, none).is_some(),
-                    "{platform}: {id} needs an entry filter before whole-root deletion"
+                    windows,
+                    "{platform}: {id}"
                 );
             }
             for id in whole_root_items(platform) {
@@ -1173,17 +1331,30 @@ mod tests {
                 "windows: {id}"
             );
         }
-        // `npx` is whole-root on Windows only. On Linux and macOS it stays
-        // blocked with the static reason, whatever a scan might resolve.
-        assert_eq!(
-            skip_reason(Platform::Windows, "npx", ActionId::RemoveEntries, none),
-            None
-        );
-        for platform in [Platform::Linux, Platform::Macos] {
+        // The scan decides which `_npx` folder is bound, if any.
+        for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
             assert_eq!(
                 skip_reason(platform, "npx", ActionId::RemoveEntries, none),
-                Some(NPX_UNSUPPORTED_REASON.to_owned()),
+                None,
                 "{platform}: npx"
+            );
+        }
+    }
+
+    #[test]
+    fn unix_filtered_items_are_the_whole_root_unix_ids_and_no_windows_ids() {
+        for (id, _) in UNIX_FILTERED_ITEMS {
+            assert!(
+                whole_root_items(Platform::Linux).contains(id),
+                "Linux: {id}"
+            );
+            assert!(
+                whole_root_items(Platform::Macos).contains(id),
+                "macOS: {id}"
+            );
+            assert!(
+                !whole_root_items(Platform::Windows).contains(id),
+                "Windows: {id}"
             );
         }
     }
@@ -1407,14 +1578,27 @@ mod tests {
             Confirmation::Typed("yes".to_owned()),
         );
         assert!(outcome.result.is_ok());
-        assert_eq!(outcome.calls, ["bun"]);
-        assert_eq!(
-            cleaned_events(&outcome),
-            [
-                ("bun", CleanOutcome::Cleaned),
-                ("claude_history", CleanOutcome::Skipped)
-            ]
-        );
+        // Linux and macOS clean the transcripts the scan's entry filter
+        // bound once `yes` is typed. Windows keeps them blocked.
+        if crate::scan::current_platform().unwrap() == Platform::Windows {
+            assert_eq!(outcome.calls, ["bun"]);
+            assert_eq!(
+                cleaned_events(&outcome),
+                [
+                    ("bun", CleanOutcome::Cleaned),
+                    ("claude_history", CleanOutcome::Skipped)
+                ]
+            );
+        } else {
+            assert_eq!(outcome.calls, ["bun", "claude_history"]);
+            assert_eq!(
+                cleaned_events(&outcome),
+                [
+                    ("bun", CleanOutcome::Cleaned),
+                    ("claude_history", CleanOutcome::Cleaned)
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1450,17 +1634,18 @@ mod tests {
     #[test]
     fn presets_exclude_danger_and_stale_and_skip_what_the_scan_cannot_authorize() {
         let outcome = run_simple(Selection::All, Confirmation::Confirmed);
-        // dk_build (Docker) is disabled and codex_logs has no scan binding,
-        // so bun, npm, and playwright reach the adapter.
-        assert_eq!(outcome.calls, ["bun", "npm", "playwright"]);
+        // codex_logs has no scan binding, so the other complete items reach
+        // the adapter.
+        assert_eq!(outcome.calls, ["bun", "npm", "playwright", "dk_build"]);
         let events = cleaned_events(&outcome);
         let seen: Vec<_> = events.iter().map(|(id, _)| *id).collect();
         assert!(!seen.contains(&"claude_history"), "danger is not a preset");
+        assert!(!seen.contains(&"dk_images"), "danger is not a preset");
         assert!(!seen.contains(&"stale"), "stale is not a preset");
         for (id, expected) in [
             ("bun", CleanOutcome::Cleaned),
             ("npm", CleanOutcome::Cleaned),
-            ("dk_build", CleanOutcome::Skipped),
+            ("dk_build", CleanOutcome::Cleaned),
             ("codex_logs", CleanOutcome::Skipped),
             ("copilot_logs", CleanOutcome::Skipped),
             ("opencode_logs", CleanOutcome::Skipped),
@@ -1470,7 +1655,7 @@ mod tests {
         }
 
         let outcome = run_simple(Selection::Safe, Confirmation::Confirmed);
-        assert_eq!(outcome.calls, ["bun", "npm"]);
+        assert_eq!(outcome.calls, ["bun", "npm", "dk_build"]);
         let seen: Vec<_> = cleaned_events(&outcome)
             .into_iter()
             .map(|(id, _)| id)
@@ -1485,10 +1670,10 @@ mod tests {
         let blockers: HashMap<_, _> = blockers_with::<Mock<'_>>(&snapshot, fresh.as_ref())
             .into_iter()
             .collect();
-        for id in ["bun", "npm", "playwright"] {
+        for id in ["bun", "npm", "playwright", "dk_build"] {
             assert_eq!(blockers[id], None, "{id} goes to the adapter");
         }
-        assert!(blockers["dk_build"].as_deref().unwrap().contains("Docker"));
+        assert!(blockers["dk_images"].as_deref().unwrap().contains("Docker"));
         assert!(
             blockers["codex_logs"]
                 .as_deref()
@@ -1501,8 +1686,12 @@ mod tests {
                 .unwrap()
                 .contains("nothing was found")
         );
-        assert!(blockers["stale"].is_some());
-        assert!(blockers["claude_history"].is_some());
+        assert_eq!(blockers["stale"].is_some(), cfg!(windows));
+        assert_eq!(
+            blockers["claude_history"].is_some(),
+            crate::scan::current_platform().unwrap() == Platform::Windows,
+            "transcripts are cleanable on Linux and macOS only"
+        );
         // Every blocker agrees with what a confirmed live run does.
         let all: Vec<String> = blockers.keys().cloned().collect();
         let outcome = run_simple(Selection::Ids(all), Confirmation::Typed("yes".to_owned()));
@@ -1528,13 +1717,13 @@ mod tests {
     fn skip_reasons_are_reported_without_calling_the_adapter() {
         let outcome = run_simple(
             ids(&[
-                "dk_build",
+                "dk_images",
                 "codex_logs",
                 "copilot_logs",
                 "opencode_logs",
                 "cargo",
             ]),
-            Confirmation::Confirmed,
+            Confirmation::Typed("yes".to_owned()),
         );
         assert!(outcome.calls.is_empty());
         let reasons: HashMap<_, _> = outcome
@@ -1550,7 +1739,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(reasons["dk_build"].contains("Docker"));
+        assert!(reasons["dk_images"].contains("Docker"));
         assert!(reasons["codex_logs"].contains("did not bind"));
         assert!(reasons["copilot_logs"].contains("nothing was found"));
         assert!(reasons["opencode_logs"].contains("incomplete"));
@@ -1635,6 +1824,10 @@ mod tests {
                     bytes: 4096,
                     bytes_exact: false,
                 }),
+                #[cfg(windows)]
+                elevated_targets: Vec::new(),
+                #[cfg(windows)]
+                elevated_too_many: false,
             }
         }
         let outcome = live(
@@ -1708,6 +1901,10 @@ mod tests {
                     freed_estimated: false,
                     detail: Some("cancelled after removing 3 entries".to_owned()),
                     elevation: None,
+                    #[cfg(windows)]
+                    elevated_targets: Vec::new(),
+                    #[cfg(windows)]
+                    elevated_too_many: false,
                 };
             }
             cleaned(id, control)

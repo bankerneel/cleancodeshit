@@ -19,11 +19,26 @@ fn run(exe: &Path, args: &[&str]) -> Output {
         .expect("run the built binary")
 }
 
-/// A copy of the binary under another name, as the installer makes `ccsh`.
+/// A scratch folder under Cargo's per-target temp folder, so it sits on the
+/// same filesystem as the built binary and [`named`] can link to it.
+fn scratch() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir")
+}
+
+/// The binary under another name, as the installer makes `ccsh`.
+///
+/// This is a hard link, not a copy. Writing a new executable opens it for
+/// writing, and a child that another test thread forks at that moment
+/// inherits that handle until it calls exec. Running the new file while such
+/// a child still holds it fails on Linux with "Text file busy". A link writes
+/// nothing, so there is no such handle. A copy is only the fallback where the
+/// filesystem refuses links.
 fn named(dir: &Path, name: &str) -> PathBuf {
-    let copy = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(EXE, &copy).expect("copy the binary");
-    copy
+    let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if fs::hard_link(EXE, &path).is_err() {
+        fs::copy(EXE, &path).expect("copy the binary");
+    }
+    path
 }
 
 fn stdout(output: &Output) -> String {
@@ -36,7 +51,7 @@ fn stderr(output: &Output) -> String {
 
 #[test]
 fn version_prints_exactly_the_canonical_line_under_every_name() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = scratch();
     let ccsh = named(dir.path(), "ccsh");
     let expected = format!("cleancodeshit {VERSION}\n");
     for exe in [Path::new(EXE), ccsh.as_path()] {
@@ -51,7 +66,7 @@ fn version_prints_exactly_the_canonical_line_under_every_name() {
 
 #[test]
 fn help_shows_the_invoked_name_the_exit_codes_and_a_quiet_credit() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = scratch();
     let ccsh = named(dir.path(), "ccsh");
     let short = run(&ccsh, &["--help"]);
     assert_eq!(short.status.code(), Some(0));
@@ -71,7 +86,7 @@ fn help_shows_the_invoked_name_the_exit_codes_and_a_quiet_credit() {
 
 #[test]
 fn bad_arguments_exit_2_and_name_the_program() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = scratch();
     let ccsh = named(dir.path(), "ccsh");
     for (args, message) in [
         (

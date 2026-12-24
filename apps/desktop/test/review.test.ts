@@ -17,10 +17,17 @@ test("backend reasons map to the plain words the owner was promised", () => {
     mapReason("entry filter pending; whole-root deletion is not verified for this item").text,
     NOT_SUPPORTED_TEXT,
   );
-  assert.equal(mapReason("npx cleanup is not supported yet").text, NOT_SUPPORTED_TEXT);
+  assert.equal(
+    mapReason("npx cache location is unknown: npm did not answer in time").text,
+    "npm did not clearly say where its cache is",
+  );
   assert.equal(mapReason("npx cache location is not a directory").text, "The npx cache is not a folder");
-  assert.equal(mapReason("Docker cleanup requires endpoint discovery and pinning").text, DOCKER_TEXT);
-  assert.equal(mapReason("stale artifact cleanup needs project verification first").text, STALE_TEXT);
+  assert.equal(mapReason("Docker containers, images and volumes are not cleaned yet").text, DOCKER_TEXT);
+  assert.equal(mapReason("tool discovery pending", { id: "dk_volumes" }).text, DOCKER_TEXT);
+  assert.equal(mapReason("Docker is not running or cannot be reached").text, "Start Docker, then scan again");
+  assert.equal(mapReason("docker is not installed").text, "docker is not installed");
+  assert.equal(mapReason("explicit project scan pending").text, STALE_TEXT);
+  assert.equal(mapReason("project folder cleanup is not supported on Windows yet").text, NOT_SUPPORTED_TEXT);
   assert.equal(mapReason("npm is not installed").text, "npm is not installed");
   assert.equal(mapReason("pnpm is not installed").text, "pnpm is not installed");
   assert.equal(mapReason("go is not installed").text, "go is not installed");
@@ -91,7 +98,7 @@ test("nothing-found reasons hide the row, and unknown reasons never leak raw tex
       assert(!mapped.text.includes("catalog"), raw);
       assert(!mapped.text.includes("${"), raw);
       assert(!mapped.text.includes("pending"), raw);
-      assert(!/dk_all|whole-root|endpoint discovery|npm config/.test(mapped.text), raw);
+      assert(!/dk_all|whole-root|endpoint|npm config/.test(mapped.text), raw);
     }
   }
 });
@@ -133,6 +140,12 @@ test("every reason the core can emit today is mapped (checked against the Rust s
   ));
   check("unsupported binding_blocker", literals(
     read("crates/ccs-core/src/live/unsupported.rs"), "fn binding_blocker", "\n    fn clean_item(",
+  ));
+  check("npx on macOS and Linux", literals(
+    read("crates/ccs-core/src/tool/npx.rs"), "fn unknown(", "\n/// The home-relative path of",
+  ));
+  check("docker reasons", literals(
+    read("crates/ccs-core/src/tool/docker.rs"), "const NOT_IDENTIFIED", "\n/// The Docker items this build can clean",
   ));
   check("scan availability", literals(read("crates/ccs-core/src/scan.rs"), "fn unavailable_action", "\nstruct Throttle"));
   check("desktop sample availability", literals(

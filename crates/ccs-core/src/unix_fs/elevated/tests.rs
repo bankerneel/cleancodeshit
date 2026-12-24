@@ -111,8 +111,9 @@ pub(super) fn manifest_of(home_path: &Path, targets: Vec<SelectedEntry>) -> Mani
 
 #[test]
 fn unqualified_routes_return_typed_refusals() {
+    // The macOS prompt never starts an installed helper.
     assert!(matches!(
-        Launcher::MacAdministratorPrompt.availability(),
+        Launcher::MacAdministratorPrompt.tool(),
         Err(HelperError::LauncherUnavailable(_))
     ));
     if cfg!(target_os = "macos") {
@@ -121,7 +122,11 @@ fn unqualified_routes_return_typed_refusals() {
             Err(HelperError::LauncherUnavailable(_))
         ));
     }
-    for launcher in [Launcher::Sudo, Launcher::Pkexec] {
+    for launcher in [
+        Launcher::Sudo,
+        Launcher::Pkexec,
+        Launcher::MacAdministratorPrompt,
+    ] {
         assert!(matches!(
             launcher.availability(),
             Ok(()) | Err(HelperError::LauncherUnavailable(_))
@@ -1065,7 +1070,8 @@ fn hosted_scenario() {
         "launched-for-other-user" => launched_for_other_user(&hosted),
         "rename-probe" => rename_probe(&hosted),
         other => assert!(
-            super::tests_safety::hosted(&hosted, other),
+            super::tests_safety::hosted(&hosted, other)
+                || super::desktop::tests::hosted(&hosted, other),
             "unknown hosted scenario: {other}"
         ),
     }

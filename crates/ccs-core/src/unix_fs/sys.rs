@@ -236,7 +236,7 @@ pub(super) fn inspect(
     ))
 }
 
-fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
+pub(super) fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
     // HFS+ case folding can ignore non-ASCII characters. Ask the filesystem
     // for the protected identity instead of duplicating its comparison rules.
     match fs::statat(parent, c".git", fs::AtFlags::SYMLINK_NOFOLLOW) {
@@ -246,6 +246,19 @@ fn reject_git_alias(parent: &OwnedFd, candidate: &fs::Stat) -> Result<()> {
         Ok(_) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Open one regular file beneath `parent` for reading, without following a
+/// link at any component. Nonblocking, so a FIFO swapped in after the caller's
+/// check cannot stall the open; anything but a regular file is refused.
+pub(super) fn regular_file(parent: &OwnedFd, name: &CStr) -> Result<OwnedFd> {
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = open_child(parent, name, flags, true, true)?;
+    if fs::FileType::from_raw_mode(fs::fstat(&file)?.st_mode) != fs::FileType::RegularFile {
+        return Err(FsError::UnsafeEntry);
+    }
+    Ok(file)
 }
 
 pub(super) fn readable_self(directory: &OwnedFd, allow_fallback: bool) -> Result<OwnedFd> {
@@ -283,7 +296,7 @@ pub(super) fn check_protected_entry(
 
 #[cfg(target_os = "macos")]
 #[allow(clippy::unnecessary_cast)]
-fn check_protected_stat(stat: &fs::Stat) -> Result<()> {
+pub(super) fn check_protected_stat(stat: &fs::Stat) -> Result<()> {
     // SF_RESTRICTED (0x0008_0000) is defined in Darwin <sys/stat.h>.
     const SF_RESTRICTED: u32 = 0x0008_0000;
     let protected = (libc::UF_IMMUTABLE as u32)

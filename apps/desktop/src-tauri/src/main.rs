@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
 mod clean;
+mod elevated;
+mod projects;
 mod scan;
 
 #[derive(Serialize)]
@@ -271,6 +273,24 @@ async fn open_creator_website() -> Result<(), PreviewError> {
 }
 
 fn main() -> ExitCode {
+    // The all-users Windows installer asks the installed app this question once,
+    // at its end. The app opens no window and changes nothing.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--check-admin-retry")
+    {
+        let status = elevated::admin_retry_trust();
+        let json = serde_json::to_string(&status).unwrap_or_else(|_| {
+            r#"{"retry_enabled":false,"reason":"serialize failed"}"#.to_owned()
+        });
+        println!("{json}");
+        let _ = io::stdout().flush();
+        return if status.retry_enabled {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        };
+    }
     // The no-scroll diagnostic is reachable only inside the Linux gate. It has
     // no effect on live or demo launches, and the harness sets it only for the
     // extra diagnostic run.
@@ -285,6 +305,8 @@ fn main() -> ExitCode {
         .manage(scan::ScanRuns::default())
         .manage(clean::SealedScans::default())
         .manage(clean::CleanRuns::default())
+        .manage(elevated::AppHelper::at_start(mode))
+        .manage(elevated::LeftBehind::default())
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {
                 window.state::<scan::ScanRuns>().cancel_active();
@@ -297,9 +319,13 @@ fn main() -> ExitCode {
             scan::start_scan,
             scan::cancel_scan,
             scan::ack_scan_batch,
+            projects::list_project_folders,
+            projects::start_project_scan,
             clean::clean_plan,
             clean::clean,
             clean::cancel_clean,
+            elevated::elevated_plan,
+            elevated::remove_elevated,
             mark_linux_gate_phase,
             finish_linux_gate,
             open_creator_website

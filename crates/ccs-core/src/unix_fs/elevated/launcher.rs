@@ -13,6 +13,7 @@ use std::process::{Child, Command, ExitStatus};
 
 use rustix::fs::{self, FileType};
 
+use super::desktop;
 use crate::elevated_delete::{HelperError, HelperResult};
 use crate::unix_fs::{FsError, component, link_count, sys};
 
@@ -27,7 +28,7 @@ const NOT_PLAIN: &str = "the executable is not in a root-controlled location: it
 
 /// The launch tool gets no inherited environment. Only a fixed `PATH` remains,
 /// so no loader or interpreter variable of the user can reach a root process.
-const SCRUBBED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+pub(super) const SCRUBBED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Whether a hosted fixture has run the helper end to end through `pkexec`.
 /// Until it has, the route returns a typed refusal even when `pkexec` exists.
@@ -40,8 +41,8 @@ pub enum Launcher {
     Sudo,
     /// `pkexec`, for a Linux desktop session with a polkit agent.
     Pkexec,
-    /// The native macOS administrator prompt. It stays closed: the prompt
-    /// gives the helper no verified way to learn the original user.
+    /// The native macOS administrator prompt, for the desktop app. Only
+    /// [`super::launch_desktop`] uses it, because it needs a staged helper.
     MacAdministratorPrompt,
 }
 
@@ -56,8 +57,8 @@ pub(super) enum Prompt {
 
 impl Launcher {
     /// `Ok` only when this route is fully qualified on this machine: the
-    /// platform offers it and its launch tool is a setuid program that only
-    /// root can replace. Anything else is a typed refusal and nothing starts.
+    /// platform offers it and its launch tool is a program that only root can
+    /// replace, and setuid where it has to be. Anything else is a typed refusal and nothing starts.
     pub fn availability(self) -> HelperResult<()> {
         match self {
             Self::Sudo => qualify_tool(
@@ -74,22 +75,41 @@ impl Launcher {
             Self::Pkexec => Err(HelperError::LauncherUnavailable(
                 "pkexec is only offered on Linux",
             )),
+            Self::MacAdministratorPrompt if cfg!(target_os = "macos") => {
+                verify_root_controlled_inner(Path::new(desktop::PROMPT_TOOL), Program::System)
+                    .map_err(|_| {
+                        HelperError::LauncherUnavailable(
+                            "osascript is missing or is not a root-controlled program",
+                        )
+                    })
+            }
             Self::MacAdministratorPrompt => Err(HelperError::LauncherUnavailable(
-                "the macOS administrator prompt cannot tell the helper which user asked, so it stays closed",
+                "the macOS administrator prompt is only offered on macOS",
             )),
         }
     }
 
-    /// Absolute path of the launch tool on this platform.
+    /// Absolute path of the launch tool that starts an installed helper.
     pub(super) fn tool(self) -> HelperResult<&'static Path> {
         match self {
             Self::Sudo => Ok(Path::new("/usr/bin/sudo")),
             Self::Pkexec if cfg!(target_os = "linux") => Ok(Path::new("/usr/bin/pkexec")),
             Self::Pkexec | Self::MacAdministratorPrompt => Err(HelperError::LauncherUnavailable(
-                "this launcher is not offered on this platform",
+                "this launcher cannot start an installed helper",
             )),
         }
     }
+}
+
+/// What a program in a root-controlled chain is for.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Program {
+    /// The helper itself.
+    Helper,
+    /// `sudo` or `pkexec`.
+    Setuid,
+    /// A program of the system that needs no special mode.
+    System,
 }
 
 fn qualify_tool(path: &Path, reason: &'static str) -> HelperResult<()> {
@@ -104,16 +124,16 @@ pub(super) fn verify_root_controlled_helper(path: &Path) -> HelperResult<()> {
             "the helper executable must be named cleancodeshit",
         ));
     }
-    verify_root_controlled_inner(path, false)
+    verify_root_controlled_inner(path, Program::Helper)
 }
 
 /// Require a root-controlled setuid launch tool (`sudo` or `pkexec`).
 pub(super) fn verify_root_controlled_tool(path: &Path) -> HelperResult<()> {
-    verify_root_controlled_inner(path, true)
+    verify_root_controlled_inner(path, Program::Setuid)
 }
 
 #[allow(clippy::useless_conversion)] // Linux and Darwin typedefs differ.
-fn verify_root_controlled_inner(path: &Path, tool: bool) -> HelperResult<()> {
+fn verify_root_controlled_inner(path: &Path, program: Program) -> HelperResult<()> {
     let relative = path
         .as_os_str()
         .as_bytes()
@@ -131,7 +151,7 @@ fn verify_root_controlled_inner(path: &Path, tool: bool) -> HelperResult<()> {
         require_root_directory(&directory)?;
     }
     let leaf = component(OsStr::from_bytes(leaf))?;
-    let (stat, leaf_fd) = sys::inspect_root_binary(&directory, &leaf, !tool)?;
+    let (stat, leaf_fd) = sys::inspect_root_binary(&directory, &leaf, program == Program::Helper)?;
     let mode = stat.st_mode;
     if FileType::from_raw_mode(mode.into()) != FileType::RegularFile
         || stat.st_uid != 0
@@ -140,12 +160,13 @@ fn verify_root_controlled_inner(path: &Path, tool: bool) -> HelperResult<()> {
     {
         return Err(HelperError::Refused(NOT_ROOT_FILE));
     }
-    if tool {
+    match program {
         // sudo and pkexec are setuid root. Anything else is an unknown setup.
-        if mode & 0o4000 == 0 {
+        Program::Setuid if mode & 0o4000 == 0 => {
             return Err(HelperError::Refused(NOT_SETUID));
         }
-        return Ok(());
+        Program::Setuid | Program::System => return Ok(()),
+        Program::Helper => {}
     }
     if mode & 0o6000 != 0 || link_count(&stat) != 1 {
         return Err(HelperError::Refused(NOT_PLAIN));

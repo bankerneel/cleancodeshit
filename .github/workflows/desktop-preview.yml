@@ -19,6 +19,8 @@ on:
       - 'assets/brand/**'
       - 'site/assets/fonts/**'
       - 'scripts/windows-ci/**'
+      - 'crates/ccs-elevate/**'
+      - 'crates/ccs-core/src/windows_fs/**'
       - '.github/workflows/desktop-preview.yml'
   workflow_dispatch:
 
@@ -122,6 +124,23 @@ jobs:
           set -eu
           npm ci
           npm test
+      - name: Check and picture the project folder panel with a stand-in backend
+        if: runner.os == 'Linux'
+        id: project-folders
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -eu
+          (cd apps/desktop && npm run build)
+          node apps/desktop/scripts/project-folder-pictures.mjs "$RUNNER_TEMP/ccs-project-folders"
+      - name: Upload the project folder pictures
+        if: always() && steps.project-folders.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-preview-project-folders
+          path: ${{ runner.temp }}/ccs-project-folders/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Verify brand asset sizes and packaging config
         shell: bash
         run: node apps/desktop/scripts/verify-package-icons.mjs assets
@@ -147,6 +166,10 @@ jobs:
           expected=x86_64
           if [ "$CCS_TARGET" = aarch64-apple-darwin ]; then expected=arm64; fi
           test "$(lipo -archs "$bundle/Contents/MacOS/cleancodeshit-desktop")" = "$expected"
+          # The administrator helper ships beside the app's program.
+          helper="$bundle/Contents/MacOS/ccs-elevate"
+          codesign --verify --strict "$helper"
+          test "$(lipo -archs "$helper")" = "$expected"
       - name: Verify Windows application and installer icon resources
         if: runner.os == 'Windows'
         shell: bash
@@ -156,6 +179,14 @@ jobs:
           test "${#installers[@]}" -eq 1
           node apps/desktop/scripts/verify-package-icons.mjs windows \
             "target/$CCS_TARGET/release/cleancodeshit-desktop.exe" "${installers[0]}"
+      - name: Verify release ccs-elevate PE imports, flags, and no autoconfirm
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eu
+          elevate="apps/desktop/src-tauri/binaries/ccs-elevate-$CCS_TARGET.exe"
+          test -f "$elevate"
+          node apps/desktop/scripts/verify-elevate-pe.mjs --forbid-ci-autoconfirm "$elevate"
       - name: Verify macOS app icon and DMG background read-only
         if: runner.os == 'macOS'
         shell: bash
@@ -168,6 +199,20 @@ jobs:
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "${dmgs[0]}"
           trap 'hdiutil detach "$mount" -force' EXIT
           node apps/desktop/scripts/verify-package-icons.mjs macos "$mount" "$mount/Clean Code Shit.app"
+      - name: Check and picture the administrator card with a stand-in backend
+        if: runner.os == 'Linux'
+        id: admin-card
+        timeout-minutes: 5
+        shell: bash
+        run: node apps/desktop/scripts/admin-card-pictures.mjs "$RUNNER_TEMP/ccs-admin-card"
+      - name: Upload the administrator card pictures
+        if: always() && steps.admin-card.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-preview-admin-card
+          path: ${{ runner.temp }}/ccs-admin-card/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Verify Linux installer files
         if: runner.os == 'Linux'
         shell: bash
