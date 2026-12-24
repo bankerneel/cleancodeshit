@@ -44,9 +44,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use super::{
-    NO_COMPILE_CACHE, ResolvedBinary, SearchPath, Shebang, TargetError, ToolAction, ToolEnv,
-    can_execute, check_interpreter, is_inside_any, join_components, npm_logs_dir_arg,
-    parse_shebang, path_starts_with, read_program_head, validate_in_home_override,
+    NO_COMPILE_CACHE, ResolvedBinary, SearchPath, Shebang, TargetError, ToolEnv, can_execute,
+    check_interpreter, is_inside_any, join_components, npm_logs_dir_arg, parse_shebang,
+    path_starts_with, read_program_head, validate_in_home_override,
 };
 use crate::process::{
     self, CapturedOutput, MAX_OUTPUT_BYTES, PrivateDir, ProcessExit, ProcessSpec,
@@ -220,8 +220,7 @@ fn npm_node(
         return Err(wrapper());
     }
     // The trust policy for the script and for everything that runs it.
-    check_interpreter(ToolAction::NpmCacheClean, npm, env, search)
-        .map_err(TargetError::Unavailable)?;
+    check_interpreter("npm", npm, env, search).map_err(TargetError::Unavailable)?;
 
     let head = read_program_head(&npm.canonical).map_err(|_| wrapper())?;
     let Ok(Shebang::Script { interpreter, arg }) = parse_shebang(&head) else {

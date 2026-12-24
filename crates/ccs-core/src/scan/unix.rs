@@ -291,7 +291,7 @@ impl Backend {
         let detail = report.problem.or_else(|| {
             (status == ItemStatus::Complete)
                 .then(|| {
-                    if crate::live::removes_links(&candidate.info.id) {
+                    if crate::live::removes_links(id) {
                         links_note(report.skipped)
                     } else {
                         skipped_note(report.skipped)

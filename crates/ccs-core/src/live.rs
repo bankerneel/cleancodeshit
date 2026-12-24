@@ -494,7 +494,8 @@ pub(crate) fn allows_file_root(id: &str) -> bool {
 /// Whether cleanup removes the symbolic links below an item's root. The links
 /// themselves go, and what they point at is never opened or changed. Every tool
 /// that `npx` installs has links in `node_modules/.bin`, so without this its
-/// folders could never be emptied. For other items links stay in place.
+/// folders could never be emptied. Apart from project folders, links of other
+/// items stay in place.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn removes_links(id: &str) -> bool {
     id == "npx"
