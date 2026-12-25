@@ -176,6 +176,9 @@ export class Desktop {
   // What is on screen now, so a move plays only when something moved.
   private drawnPhase: Phase | null = null;
   private drawnLayout: Layout | null = null;
+  // When a control last took the place of another one under the pointer.
+  private swappedAt = Number.NEGATIVE_INFINITY;
+  private zoomedAt = Number.NEGATIVE_INFINITY;
 
   // The project search that this scan holds, and whether this system can
   // search at all.
@@ -241,6 +244,7 @@ export class Desktop {
         if (this.phase === "result" || this.phase === "idle" || this.phase === "empty" || this.phase === "error") return;
         this.focusCategory = categoryId;
         this.hoverKey = null;
+        this.zoomedAt = performance.now();
         this.renderScreen();
       },
       onHover: key => { this.hoverKey = key; },
@@ -315,6 +319,18 @@ export class Desktop {
     byId<HTMLButtonElement>("dial-countdown").addEventListener("click", event => {
       if (this.countdown.active && this.pressGuard.stopActivationFresh(event.detail)) this.stopCountdownToReview();
     });
+    // The second press of a double click belongs to the screen it began on. It
+    // never picks or starts what has just appeared there. Stop always works.
+    byId("review-view").addEventListener("click", event => {
+      const now = performance.now();
+      const early = event.detail > 1
+        ? now - Math.max(this.swappedAt, this.zoomedAt) < 700
+        : event.detail === 1 && now - this.swappedAt < 150;
+      if (!early) return;
+      if (event.target instanceof Element && event.target.closest("#clean-stop, #scan-stop, #dial-countdown")) return;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
     byId<HTMLButtonElement>("clean-stop").addEventListener("click", () => this.stopClean());
     byId<HTMLButtonElement>("ready-back").addEventListener("click", () => this.backToReview());
     const readyFlush = byId<HTMLButtonElement>("ready-flush");
@@ -431,6 +447,10 @@ export class Desktop {
 
   private updateMotion(): void {
     document.body.classList.toggle("simple", this.simple.checked);
+    if (!this.reducedMotion || this.drawnPhase === null) return;
+    // What moves right now jumps to its end.
+    for (const move of byId("review-view").getAnimations?.({ subtree: true }) ?? []) move.finish();
+    this.renderScreen();
   }
 
   private applyTheme(): void {
@@ -466,7 +486,11 @@ export class Desktop {
     if (phase === "ready") byId("ready-title").focus({ preventScroll: true });
     // Never to Stop: a held Enter that started the scan must not stop it.
     if (phase === "scan" || phase === "error" || phase === "result") {
-      byId("stage-title").focus({ preventScroll: true });
+      byId(this.layoutNow() === "split" && phase === "scan" ? "side-heading" : "stage-title").focus({ preventScroll: true });
+    }
+    // Back from the last step, the keyboard goes on where it came from.
+    if (phase === "review" && previous === "ready") {
+      byId(this.scanExpired ? "bin-rescan" : "flush").focus({ preventScroll: true });
     }
   }
 
@@ -1648,6 +1672,7 @@ export class Desktop {
       draw();
       return;
     }
+    if (from !== null) this.swappedAt = performance.now();
     // Whoever followed the scan in the stage goes on at the result.
     const followed = byId("stage-head").contains(document.activeElement)
       || byId("scan-line").contains(document.activeElement);
@@ -1699,6 +1724,7 @@ export class Desktop {
     byId("clean-panel").hidden = phase !== "clean";
     byId("side-foot").hidden = phase !== "stopped";
     const expired = pickPhase && this.scanExpired;
+    if (expired && byId("bin-rescan").hidden) this.swappedAt = performance.now();
     byId("flush").hidden = expired;
     byId("bin-rescan").hidden = !expired;
 
@@ -1713,8 +1739,8 @@ export class Desktop {
       setText(byId("freed-lead"), this.doneData.dryRun ? "would be freed"
         : this.doneData.lead === "Freed at least" ? "or more freed" : this.doneData.lead.toLowerCase());
       setText(byId("freed-figure"), this.doneData.figureText);
-      // The check mark means that nothing is left to do.
-      byId("freed-centre").classList.toggle("is-partial", this.doneData.cancelled || this.doneData.attention.length > 0);
+      // The check mark means a real flush with nothing left to do.
+      byId("freed-centre").classList.toggle("is-partial", this.doneData.dryRun || this.doneData.cancelled || this.doneData.attention.length > 0);
     }
 
     const sameAs = (ids: ReadonlySet<string>) =>

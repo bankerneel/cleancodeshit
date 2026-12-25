@@ -180,9 +180,9 @@ test("the done heading only celebrates a flush that cleaned everything", () => {
   const heading = (rows: DoneRowInput[], freedBytes: number, more: { dryRun?: boolean; cancelled?: boolean } = {}) =>
     doneHeading(buildDoneSummary({ rows, freedBytes, dryRun: false, ...more }));
   assert.deepEqual(heading([row("a"), row("b")], 200 * MB), {
-    title: "Flushed.", text: "All 2 caches you picked are gone.", celebrate: true,
+    title: "Flushed.", text: "All 2 caches you picked are clean.", celebrate: true,
   });
-  assert.equal(heading([row("a")], 100 * MB).text, "The cache you picked is gone.");
+  assert.equal(heading([row("a")], 100 * MB).text, "The cache you picked is clean.");
   const partly = heading([row("a"), row("b", { outcome: "skipped", freedBytes: null })], 100 * MB);
   assert.equal(partly.title, "Mostly flushed.");
   assert.equal(partly.text, "Cleaned 1 of 2 items");

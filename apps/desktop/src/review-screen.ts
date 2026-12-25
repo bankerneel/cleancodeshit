@@ -246,6 +246,7 @@ export class ReviewScreen {
   private readonly tween = new Tween();
   private readonly patterns = new Map<boolean, SVGPatternElement[]>();
   private hatchTheme?: boolean;
+  private litSlice: string | null = null;
   private readonly rowNodes = new Map<string, HTMLElement>();
   private rowSignature = "";
   // Items by id for the groups on screen, rebuilt when the groups change.
@@ -381,6 +382,7 @@ export class ReviewScreen {
         if (item?.danger) path.setAttribute("data-danger", "true");
         else path.removeAttribute("data-danger");
         path.setAttribute("aria-label", this.sliceLabel(segment, state));
+        path.setAttribute("tabindex", state.interactiveList === false ? "-1" : "0");
       }
       if (showIcons && kind === "category" && segment.a1 - segment.a0 > 13) {
         if (!slice.icon) {
@@ -475,7 +477,8 @@ export class ReviewScreen {
     path.addEventListener("keydown", event => {
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
-      this.activate(segment);
+      // A held key picks once and does not flicker.
+      if (!event.repeat) this.activate(segment);
     });
     return path;
   }
@@ -518,7 +521,10 @@ export class ReviewScreen {
     this.hoverKey = key;
     // A folder arc lights its cache's list row: the row is what a click acts on.
     const rowKeyFor = childOwner(key)?.itemId ?? key;
-    for (const [pathKey, { path }] of this.slices) path.classList.toggle("hl", pathKey === key);
+    // Only two slices change, so a sweep over a huge map stays cheap.
+    if (this.litSlice !== key) this.slices.get(this.litSlice ?? "")?.path.classList.remove("hl");
+    this.litSlice = key;
+    this.slices.get(key ?? "")?.path.classList.add("hl");
     for (const [rowKey, node] of this.rowNodes) node.classList.toggle("hl", rowKey === rowKeyFor);
     if (this.state) this.renderCaption({ ...this.state, hoverKey: key });
   }

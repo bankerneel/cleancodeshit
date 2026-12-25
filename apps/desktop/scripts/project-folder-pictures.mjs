@@ -189,6 +189,8 @@ const shows = (id, words) => until(`document.getElementById(${JSON.stringify(id)
 // A real press, because the window ignores a click that no press began.
 async function press(target, what) {
   await until(`(() => { const node = ${target}; return node && !node.disabled && node.getClientRects().length > 0; })()`, what);
+  // The window ignores a press in the first moment after a screen change.
+  await new Promise(done => setTimeout(done, 180));
   const { x, y } = await evaluate(`(() => {
     const node = ${target};
     node.scrollIntoView({ block: "nearest" });

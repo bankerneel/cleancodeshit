@@ -192,6 +192,8 @@ async function until(expression, what) {
 async function press(selector) {
   const target = `document.querySelector(${JSON.stringify(selector)})`;
   await until(`${target} && !${target}.disabled && ${target}.getClientRects().length > 0`, selector);
+  // The window ignores a press in the first moment after a screen change.
+  await new Promise(done => setTimeout(done, 180));
   const { x, y } = await evaluate(`(() => {
     ${target}.scrollIntoView({ block: "nearest" });
     const box = ${target}.getBoundingClientRect();

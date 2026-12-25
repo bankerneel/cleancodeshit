@@ -200,7 +200,7 @@ export function doneHeading(data: Pick<DoneSummary,
   return {
     title: "Flushed.",
     text: data.totalCount === 1
-      ? "The cache you picked is gone." : `All ${data.totalCount} caches you picked are gone.`,
+      ? "The cache you picked is clean." : `All ${data.totalCount} caches you picked are clean.`,
     celebrate: true,
   };
 }

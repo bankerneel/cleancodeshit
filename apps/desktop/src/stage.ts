@@ -244,7 +244,8 @@ export class Stage {
     this.lastRingOffset = this.setAttribute(
       this.els.ring, this.lastRingOffset, "stroke-dashoffset", String(offset),
     );
-    const empty = state.ring === null || progress === 0;
+    // The countdown runs its last second down to nothing in plain sight.
+    const empty = state.ring === null || (progress === 0 && state.face !== "countdown");
     this.lastRingEmpty = this.setClass(this.els.ring, this.lastRingEmpty, "is-empty", empty);
     this.lastNoRing = this.setClass(this.els.dial, this.lastNoRing, "no-ring", state.ring === null);
 

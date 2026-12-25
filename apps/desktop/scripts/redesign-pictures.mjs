@@ -319,7 +319,9 @@ function inspect() {
     for (const rect of rects) {
       // The list can have rows below the fold. Check any line the window shows.
       if (bounds.some(room => room.scrolls && (rect.bottom <= room.top || rect.top >= room.bottom))) continue;
-      if (innerWidth === 900 && element.closest(".rv-cat-line")) continue;
+      // Two lines may be cut: the words under a group in the small window, and
+      // a reason that does not fit, which the caption says in full.
+      if (element.closest(".rv-reason") || (innerWidth === 900 && element.closest(".rv-line"))) continue;
       if (outside(rect, viewport) || (pane && outside(rect, box(pane))) || bounds.some(room => outside(rect, room))) {
         faults.add(`clipped or outside its pane: "${value}"`);
       }
@@ -453,6 +455,7 @@ async function armCountdown() {
   await delay(650);
   await press("#ready-flush");
   await shows("#dial-count", "3");
+  await delay(250);
 }
 
 async function openReady(preset = true) {
@@ -524,7 +527,7 @@ async function replayRisky() {
   await phase("review", "split");
   await shows("#side-sub", "risky");
   await picture("results-only-risky");
-  await press("#review-items input[type=checkbox]");
+  await press("#review-items .rv-item:not([hidden]) input[type=checkbox]");
   await openReady(false);
   await shows("#ready-confirmation", "yes");
   await picture("ready-risky");
@@ -577,7 +580,7 @@ async function replay() {
   await runScenario("risky", replayRisky);
 
   for (const [scenario, name, evidence] of [
-    ["blocked", "results-nothing-cleanable", ["#side-sub", "not yet"]],
+    ["blocked", "results-nothing-cleanable", ["#side-title", "Nothing can be cleaned yet"]],
     ["small", "results-30-small-caches", ["#side-size", "465 MB"]],
     ["expired", "scan-too-old", ["#bin-rescan", "Scan again"]],
   ]) {
