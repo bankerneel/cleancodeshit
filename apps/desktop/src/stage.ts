@@ -211,6 +211,7 @@ export class Stage {
     // number starts over and does not run back from the old one.
     if (state.bytesWord !== this.lastBytesWord) {
       this.lastBytesWord = state.bytesWord;
+      this.bytesTarget = null;
       this.bytesGlide.to(0, false);
     }
     if (state.percent !== this.percentTarget || settle) {

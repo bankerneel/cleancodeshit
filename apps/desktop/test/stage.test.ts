@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { lookOf } from "../src/category-look.ts";
 import { Stage, chipSpot, percentText } from "../src/stage.ts";
 import type { Face, StageElements, StageState } from "../src/stage.ts";
 
@@ -260,7 +261,7 @@ test("chips are built once with names, icons, sides and a 42 percent circle", ()
     const icon = item.querySelector(".stage-chip__icon")!;
     assert.equal(icon.getAttribute("aria-hidden"), "true");
     assert(icon.querySelector("svg"));
-    assert.equal(item.querySelector(".stage-chip__examples")!.textContent, "");
+    assert.equal(item.querySelector(".stage-chip__examples")!.textContent, lookOf(id).examples);
     const spot = chipSpot(index);
     const radians = spot.angle * Math.PI / 180;
     const left = parseFloat(item.style.left);
