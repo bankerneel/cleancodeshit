@@ -37,6 +37,16 @@ function standIn(mode, longName) {
     ["<b>not bold</b>/node_modules", 98, 61], ["archive/2022/first-steps/build", 41, 1290],
     ["archive/2022/first-steps/.parcel-cache", 12, 1290], ["weather-cli/ui/dist", 3, 96],
   ].map(([path, size, age_days]) => ({ path, bytes: size * MB, age_days }));
+  // The largest folders in two caches, one with a name that has to wrap.
+  const inside = {
+    gradle: [["modules-2", 1100], ["build-cache-1-a-generated-folder-name-0123456789abcdef0123456789abcdef", 620], ["jars-9", 260]],
+    npm: [["_cacache", 1500], ["_npx", 210]],
+  };
+  const measure = size => ({ logical_bytes: size * MB, allocated_bytes: size * MB, entries: 10 });
+  const children = (id, bytes) => inside[id] && {
+    top: inside[id].map(([name, size]) => ({ name, ...measure(size) })),
+    other: measure(bytes / MB - inside[id].reduce((sum, [, size]) => sum + size, 0)),
+  };
   const done = run_id => ({ type: "done", run_id, operation: "scan", disk_free_before: null, disk_free_after: null, freed_bytes: null });
   let projects = null;
   let stop = () => {};
@@ -60,7 +70,7 @@ function standIn(mode, longName) {
         ...items.map(({ id, bytes }) => ({
           type: "item_done", run_id, item_id: id, status: bytes ? "complete" : "unavailable",
           detail: bytes ? null : "explicit project scan pending",
-          logical_bytes: bytes, allocated_bytes: bytes || null, entries: 100,
+          logical_bytes: bytes, allocated_bytes: bytes || null, entries: 100, children: children(id, bytes),
         })),
         done(run_id),
       ]);
@@ -219,7 +229,7 @@ const faults = `(() => {
 })()`;
 
 let pictures = 0;
-async function picture(state) {
+async function picture(state, more = "[]") {
   for (const [width, height] of sizes) {
     for (const theme of themes) {
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
@@ -227,7 +237,7 @@ async function picture(state) {
       await until(`document.body.dataset.theme === "${theme}"`, theme);
       await evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))");
       const name = `${state}-${width}x${height}-${theme}`;
-      problems.push(...(await evaluate(faults)).map(fault => `${name}: ${fault}`));
+      problems.push(...[...await evaluate(faults), ...await evaluate(more)].map(fault => `${name}: ${fault}`));
       const { data } = await send("Page.captureScreenshot", { format: "png" });
       await writeFile(join(output, `${name}.png`), Buffer.from(data, "base64"));
       pictures++;
@@ -261,6 +271,24 @@ try {
   await start("live");
   await pressId("safe");
   await picture("review");
+
+  // The outer ring splits a cache into its largest folders and the rest.
+  const arcs = `[...document.querySelectorAll('#space-svg [data-child-of="gradle"]')]`;
+  assert.equal(await evaluate(`${arcs}.length`), 4, "three folders and everything else");
+  const picked = await text("bin-total");
+  await evaluate(`${arcs}[1].dispatchEvent(new MouseEvent("mouseenter"))`);
+  await shows("cap-name", "Gradle caches / build-cache-1-a-generated-folder-name");
+  await picture("folder-ring", `(() => {
+    const [name, legend, map] = [".caption__name", ".chart-legend", "#space-svg"]
+      .map(selector => document.querySelector(selector).getBoundingClientRect());
+    const found = [];
+    if (name.width > map.width + 1 && name.right > document.querySelector(".review-side").getBoundingClientRect().left) found.push("the caption runs into the list");
+    if (name.bottom > legend.top + 1) found.push("the caption overlaps the legend");
+    if (name.top < map.bottom - 1) found.push("the caption overlaps the map");
+    return found;
+  })()`);
+  await evaluate(`${arcs}[1].dispatchEvent(new MouseEvent("mouseleave"))`);
+  assert.equal(await text("bin-total"), picked, "looking at a folder picks nothing");
   assert.equal(await text("projects-open"), "Choose a folder");
   await pressId("projects-open");
   await shows("projects-list", "Documents");
