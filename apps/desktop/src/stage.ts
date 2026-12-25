@@ -7,6 +7,8 @@ export interface StageState {
   layout: "stage" | "split";
   title: string;
   text: string;
+  // What the big figure says: the percent, or the bytes while cleaning.
+  lead: "percent" | "bytes";
   percent: number | null;
   bytes: number | null;
   bytesWord: string;
@@ -17,14 +19,13 @@ export interface StageState {
   chips: boolean;
   stopShown: boolean;
   stopDisabled: boolean;
-  celebrate: boolean;
   reducedMotion: boolean;
 }
 
 export interface StageElements {
-  head: HTMLElement; title: HTMLElement; text: HTMLElement; button: HTMLElement;
+  head: HTMLElement; title: HTMLElement; text: HTMLElement; dial: HTMLElement;
   faces: Record<Face, HTMLElement>; ring: SVGCircleElement;
-  percent: HTMLElement; bytes: HTMLElement; count: HTMLElement; chips: HTMLElement;
+  figure: HTMLElement; word: HTMLElement; count: HTMLElement; chips: HTMLElement;
   scanLine: HTMLElement; checkingName: HTMLElement; checkedText: HTMLElement; stop: HTMLButtonElement;
 }
 
@@ -41,9 +42,11 @@ export class Stage {
   constructor(els: StageElements) { this.els = els; }
   render(state: StageState): void {
     for (const [face, node] of Object.entries(this.els.faces)) node.hidden = face !== state.face;
+    this.els.dial.dataset.face = state.face;
     this.els.title.textContent = state.title;
     this.els.text.textContent = state.text;
-    this.els.percent.textContent = percentText(state.percent);
+    this.els.figure.textContent = percentText(state.percent);
+    this.els.scanLine.hidden = !state.stopShown;
     this.els.stop.hidden = !state.stopShown;
     this.els.chips.hidden = !state.chips;
   }

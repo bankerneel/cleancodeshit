@@ -327,11 +327,10 @@ function makeScreen(groupsOverride?: ReviewGroup[]) {
     sideSub: el("p"),
     listViewport,
     binEl: el("div"),
-    bowl: el("div"),
-    bowlCount: el("div"),
-    binHint: el("p"),
+    binCount: el("p"),
+    binNote: el("p"),
     binTotal: el("span"),
-    chipsEl: el("div"),
+    defs: el("defs"),
     flushBtn: el("button") as any,
     dialSafe: el("button") as any,
     dialAll: el("button") as any,
@@ -420,10 +419,10 @@ function makeScreen(groupsOverride?: ReviewGroup[]) {
   };
 }
 
-test("bin adds by checkbox and removes by chip, with totals that reconcile", () => {
+test("bin adds and removes by checkbox, with totals that reconcile", () => {
   const h = makeScreen();
   h.render();
-  assert.equal(h.elements.bowlCount.textContent, "3", "Safe preset starts in the bin");
+  assert.equal(h.elements.binCount.textContent, "3 caches picked", "Safe preset starts in the bin");
   assert.equal(h.elements.binTotal.textContent, "2.1 GB");
   assert.equal(h.elements.flushBtn.textContent, "Flush 2.1 GB");
 
@@ -432,7 +431,7 @@ test("bin adds by checkbox and removes by chip, with totals that reconcile", () 
   cargoBox.click();
   flushFrames();
   assert.equal(h.selected.has("cargo"), false);
-  assert.equal(h.elements.bowlCount.textContent, "2");
+  assert.equal(h.elements.binCount.textContent, "2 caches picked");
 
   // Space on a focused checkbox toggles it back in.
   const again = h.rowByLabel("Cargo registry cache").querySelector("input")!;
@@ -441,13 +440,10 @@ test("bin adds by checkbox and removes by chip, with totals that reconcile", () 
   again.click();
   flushFrames();
   assert.equal(h.selected.has("cargo"), true);
-  assert.equal(h.elements.bowlCount.textContent, "3");
+  assert.equal(h.elements.binCount.textContent, "3 caches picked");
 
-  // The chip for the bin's largest item takes it back out.
-  const chip = h.elements.chipsEl.querySelectorAll("button")
-    .find(node => node.getAttribute("aria-label")?.includes("OpenCode logs"));
-  assert(chip, "OpenCode logs chip should be in the bin");
-  chip.click();
+  const logs = h.rowByLabel("OpenCode logs").querySelector("input")!;
+  logs.click();
   flushFrames();
   assert.equal(h.selected.has("opencode_logs"), false);
   assert.equal(h.elements.binTotal.textContent, "1.9 GB");
@@ -639,10 +635,11 @@ test("caption override speaks for a stopped scan while a hover still wins", () =
   h.render({
     interactiveList: false,
     captionOverride: { name: "Scan stopped", size: "", detail: "What was found so far is shown." },
-    sideSubOverride: "Scan stopped. What was found so far is shown.",
+    headOverride: { title: "Scan stopped", amount: "", line: "What was found so far is shown." },
   });
   assert.equal(h.elements.capName.textContent, "Scan stopped");
-  assert.equal(h.elements.sideSub.textContent, "Scan stopped. What was found so far is shown.");
+  assert.equal(h.elements.sideTitle.textContent, "Scan stopped");
+  assert.equal(h.elements.sideSub.textContent, "What was found so far is shown.");
   h.sliceByItem("npm").dispatchEvent({ type: "mouseenter" });
   assert.equal(h.elements.capName.textContent, "npm cache");
 });
@@ -680,7 +677,7 @@ test("25 cleanable rows toggle by mouse and keyboard across the recycled list", 
     assert.equal(h.selected.has(item.id), true, `${item.label} toggles back on`);
   }
   assert.equal(h.selected.size, 25);
-  assert.equal(h.elements.bowlCount.textContent, "25");
+  assert.equal(h.elements.binCount.textContent, "25 caches picked");
 });
 
 test("drawing a huge space map reads each item a bounded number of times", () => {
@@ -876,7 +873,7 @@ test("clicking a folder arc toggles its whole cache and nothing else", () => {
   folderArcs(h, "npm").at(-1)!.click();
   flushFrames();
   assert.equal(h.selected.has("npm"), true, "the remainder arc puts it back");
-  assert.equal(h.elements.bowlCount.textContent, "3");
+  assert.equal(h.elements.binCount.textContent, "3 caches picked");
 
   // A blocked cache's folders change nothing, like the cache itself.
   const unchanged = new Set(h.selected);

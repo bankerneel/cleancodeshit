@@ -161,6 +161,9 @@ async function evaluate(expression) {
   return result.value;
 }
 
+// Whether the row for the found project folders is ticked in the list.
+const foldersPicked = () => evaluate(`[...document.querySelectorAll("#review-items .rv-row")]
+  .some(row => row.innerText.includes("Stale project folders") && row.querySelector("input")?.checked === true)`);
 const text = id => evaluate(`document.getElementById(${JSON.stringify(id)}).innerText`);
 const disabled = id => evaluate(`document.getElementById(${JSON.stringify(id)}).disabled`);
 const calls = command => evaluate(`window.standInCalls.filter(([name]) => name === ${JSON.stringify(command)}).map(([, args]) => args)`);
@@ -347,13 +350,13 @@ try {
   await pressId("projects-back");
   assert.equal(await text("bin-total"), before);
   await pressId("all");
-  assert.doesNotMatch(await text("bin-chips"), /Stale/);
+  assert.equal(await foldersPicked(), false);
   await pressId("safe");
   await pressId("projects-open");
   await shows("projects-action", "Add 5.6 GB to the bin");
   await pressId("projects-action");
   await until("document.body.dataset.phase === 'review'");
-  assert.match(await text("bin-chips"), /Stale project folders/);
+  assert.equal(await foldersPicked(), true);
   await shows("projects-row-text", "9 old folders in code, 5.6 GB");
   await picture("in-the-bin");
 
@@ -377,7 +380,8 @@ try {
   await pressId("projects-action");
   await shows("projects-title", "6 old folders in code");
   await pressId("projects-action");
-  await shows("bin-chips", "Stale project folders");
+  await until("document.body.dataset.phase === 'review'");
+  assert.equal(await foldersPicked(), true);
   assert.deepEqual(await calls("start_project_scan"), []);
   assert.deepEqual(await calls("list_project_folders"), []);
   await start("demo", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Sample");

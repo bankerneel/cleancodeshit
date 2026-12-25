@@ -178,6 +178,33 @@ export function buildDoneSummary(input: DoneInput): DoneSummary {
   };
 }
 
+/* ---------- the words over the button ---------- */
+
+export interface DoneHeading {
+  title: string;
+  text: string;
+  /** Only a real clean with nothing left over is celebrated. */
+  celebrate: boolean;
+}
+
+// The heading never says more than the result does: a preview, a stopped
+// run and a run with leftovers each have their own words.
+export function doneHeading(data: Pick<DoneSummary,
+  "dryRun" | "cancelled" | "attention" | "cleanedCount" | "totalCount" | "cleanedLine" | "freedBytes">): DoneHeading {
+  const text = data.cleanedLine;
+  if (data.dryRun) return { title: "Preview done.", text, celebrate: false };
+  if (data.cancelled) return { title: "Stopped.", text, celebrate: false };
+  if (data.attention.length > 0 || data.cleanedCount < data.totalCount) {
+    return { title: data.freedBytes > 0 ? "Mostly flushed." : "Not flushed yet.", text, celebrate: false };
+  }
+  return {
+    title: "Flushed.",
+    text: data.totalCount === 1
+      ? "The cache you picked is gone." : `All ${data.totalCount} caches you picked are gone.`,
+    celebrate: true,
+  };
+}
+
 /* ---------- ready to flush ---------- */
 
 export interface ReadyRow {

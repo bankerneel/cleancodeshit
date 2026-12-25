@@ -207,12 +207,14 @@ const faults = `(() => {
   const found = [];
   const scroll = document.getElementById("done-scroll");
   const pane = scroll.getBoundingClientRect();
+  const stage = document.getElementById("review-main").getBoundingClientRect();
   if (document.documentElement.scrollWidth > innerWidth) found.push("the page scrolls sideways");
   const parts = [...document.querySelectorAll("#done-attention *, .done-actions *")];
   for (const part of parts) {
     const box = part.getBoundingClientRect();
     if (!box.width || part.closest("details:not([open])")) continue;
-    if (box.left < pane.left - 1 || box.right > pane.right + 1) found.push("outside the pane: " + part.className);
+    const room = scroll.contains(part) ? pane : stage;
+    if (box.left < room.left - 1 || box.right > room.right + 1) found.push("outside the pane: " + part.className);
     if (part.scrollWidth > part.clientWidth + 1 && getComputedStyle(part).display !== "inline") found.push("clipped: " + part.className + " " + part.textContent.slice(0, 40));
   }
   const buttons = parts.filter(part => part.tagName === "BUTTON").map(part => part.getBoundingClientRect());

@@ -28,11 +28,11 @@ export interface ReviewElements {
   sideSub: HTMLElement;
   listViewport: HTMLElement;
   binEl: HTMLElement;
-  bowl: HTMLElement;
-  bowlCount: HTMLElement;
-  binHint: HTMLElement;
+  binCount: HTMLElement;
+  binNote: HTMLElement;
   binTotal: HTMLElement;
-  chipsEl: HTMLElement;
+  // Where the hatch patterns live, one per kind of cache.
+  defs: Element;
   flushBtn: HTMLButtonElement;
   dialSafe: HTMLButtonElement;
   dialAll: HTMLButtonElement;
@@ -79,7 +79,12 @@ export interface ReviewRenderState {
   // Caption words for states with no hover meaning of their own. A hover
   // still wins while this is set.
   captionOverride?: { name: string; size: string; detail: string } | null;
-  sideSubOverride?: string | null;
+  // Heading of the right pane for states that are not a result to pick from.
+  headOverride?: { title: string; amount: string; line: string } | null;
+  // False while nothing can be picked yet, so the map shows plain colors.
+  showPicked?: boolean;
+  // Live scans start with nothing picked, the sample starts with Safe.
+  live?: boolean;
   // Keep the list scroll position when new scan rows arrive.
   preserveScroll?: boolean;
 }
@@ -105,29 +110,20 @@ export function buildScreenRows(
 export interface BinSelection {
   count: number;
   bytes: number;
-  chips: { id: string; label: string; bytes: number }[];
-  more: number;
 }
 
 export function binSelection(
-  groups: readonly ReviewGroup[], selectedIds: ReadonlySet<string>, limit = 4,
+  groups: readonly ReviewGroup[], selectedIds: ReadonlySet<string>,
 ): BinSelection {
-  const chosen: BinSelection["chips"] = [];
-  let bytes = 0;
+  const bin: BinSelection = { count: 0, bytes: 0 };
   for (const group of groups) {
     for (const item of group.items) {
       if (!selectedIds.has(item.id)) continue;
-      chosen.push({ id: item.id, label: item.label, bytes: item.bytes });
-      bytes += item.bytes;
+      bin.count++;
+      bin.bytes += item.bytes;
     }
   }
-  chosen.sort((a, b) => b.bytes - a.bytes || a.id.localeCompare(b.id));
-  return {
-    count: chosen.length,
-    bytes,
-    chips: chosen.slice(0, limit),
-    more: Math.max(0, chosen.length - limit),
-  };
+  return bin;
 }
 
 /**
@@ -201,11 +197,11 @@ export class ReviewScreen {
 
   // The chart is the largest square that fits the space left for it,
   // clamped to the sizes the design allows.
-  private fitChart(): void {
+  fitChart(): void {
     const box = this.els.chartBox;
     const fit = Math.min(box.clientWidth, box.clientHeight);
     if (fit <= 0) return;
-    const size = Math.min(760, Math.max(300, fit));
+    const size = Math.min(760, Math.max(220, fit));
     this.els.spaceMap.style.width = `${size}px`;
     this.els.spaceMap.style.height = `${size}px`;
   }
@@ -387,7 +383,12 @@ export class ReviewScreen {
     if (shownRisky > 0) {
       sub += `${sub ? ". " : ""}${formatByteSize(shownRisky)} of it is risky, so pick those yourself.`;
     }
-    this.els.sideSub.textContent = state.sideSubOverride ?? (sub || "Nothing was found");
+    this.els.sideSub.textContent = sub || "Nothing was found";
+    if (state.headOverride) {
+      this.els.sideTitle.textContent = state.headOverride.title;
+      this.els.sideSize.textContent = state.headOverride.amount;
+      this.els.sideSub.textContent = state.headOverride.line;
+    }
     this.els.dialSafe.disabled = state.dialDisabled === true;
     this.els.dialAll.disabled = state.dialDisabled === true;
     this.els.dialSafeSize.textContent = formatByteSize(state.totals.safePreset);
@@ -413,65 +414,12 @@ export class ReviewScreen {
 
   private renderBin(state: ReviewRenderState): void {
     const bin = binSelection(state.groups, state.selectedIds);
-    this.els.bowlCount.textContent = String(bin.count);
-    this.els.bowl.classList.toggle("filled", bin.count > 0);
+    this.els.binCount.textContent = bin.count
+      ? `${bin.count} cache${bin.count === 1 ? "" : "s"} picked`
+      : "Nothing picked";
     this.els.binTotal.textContent = formatByteSize(bin.bytes);
-    this.els.binHint.textContent = state.liveNote
-      || (bin.count
-        ? "Drag more in, or click a chip to take it out"
-        : "Drag caches here, or tick them in the list");
-    const chips: HTMLElement[] = bin.chips.map(chip => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "chip";
-      button.setAttribute("aria-label", `Take ${chip.label} out of the bin`);
-      const name = document.createElement("span");
-      name.textContent = chip.label;
-      const size = document.createElement("span");
-      size.className = "num chip-size";
-      size.textContent = formatByteSize(chip.bytes);
-      const cross = document.createElement("span");
-      cross.setAttribute("aria-hidden", "true");
-      cross.textContent = "×";
-      button.append(name, size, cross);
-      button.addEventListener("click", () => this.callbacks.onToggleItem(chip.id, false));
-      return button;
-    });
-    const more = document.createElement("span");
-    more.className = "chip-more num";
-    chips.push(more);
-    this.els.chipsEl.replaceChildren(...chips);
-    const chipButtons = chips.slice(0, -1);
-    const remaining = bin.count - chipButtons.length;
-    if (remaining > 0) {
-      more.textContent = `+${remaining} more`;
-    } else {
-      more.remove();
-    }
-    // The chip box has room for two rows. With long names the last chip
-    // (or the "+N more" label) could fall into the hidden third row, so
-    // on the next frame drop chips from the end until all shown fits.
-    const fitChips = () => {
-      if (!chipButtons[0]?.isConnected) return;
-      const boxEl = this.els.chipsEl as Element & {
-        getBoundingClientRect?: () => DOMRect;
-      };
-      if (typeof boxEl.getBoundingClientRect !== "function") return;
-      const box = boxEl.getBoundingClientRect();
-      while (chipButtons.length > 1) {
-        const overflow = [...chipButtons, more].some(el => {
-          const rect = (el as Element & { getBoundingClientRect?: () => DOMRect })
-            .getBoundingClientRect?.();
-          return rect !== undefined && rect.bottom > box.bottom + 1;
-        });
-        if (!overflow) break;
-        chipButtons.pop()?.remove();
-      }
-      const left = bin.count - chipButtons.filter(el => el.isConnected).length;
-      if (left > 0) more.textContent = `+${left} more`;
-    };
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(fitChips);
-    else fitChips();
+    this.els.binNote.textContent = state.liveNote;
+    this.els.binNote.hidden = !state.liveNote;
     this.els.flushBtn.disabled = state.flushDisabled;
     this.els.flushBtn.textContent = bin.count
       ? `Flush ${formatByteSize(bin.bytes)}`

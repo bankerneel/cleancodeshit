@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light dark">
     <title>Clean Code Shit</title>
   </head>
-  <body data-theme="dark">
+  <body data-theme="dark" data-layout="stage">
     <header class="top">
       <div class="brand">
         <svg viewBox="0 0 410 64" width="170" height="27" role="img" aria-label="Clean Code Shit">
@@ -41,7 +41,6 @@
           <span id="seg-used" class="seg sys"></span>
           <span id="seg-junk" class="seg junk"></span>
         </div>
-        <div id="scan-progress" class="scan-progress" hidden><span id="scan-progress-fill" class="scan-progress__fill"></span></div>
       </div>
       <div class="top-actions">
         <button type="button" id="log-open" class="ghost" aria-expanded="false" aria-controls="log-drawer">
@@ -70,110 +69,103 @@
     <main id="preview-view" class="shell" data-phase="idle">
       <section id="review-view" class="review-view" aria-label="Clean Code Shit">
         <div class="review-main" id="review-main">
+          <div id="stage-head" class="stage-head">
+            <h1 id="stage-title" class="stage-title" tabindex="-1">Find caches worth flushing</h1>
+            <p id="stage-text" class="stage-text">Your dev tools keep a lot of files they can download again.</p>
+          </div>
           <nav class="crumbs" aria-label="Category">
             <button type="button" id="crumb-all" class="crumb-all" hidden>All caches /</button>
             <span id="crumb-current" class="crumb-current">All caches</span>
           </nav>
           <div class="chart-box" id="chart-box">
             <div class="space-map" id="space-map">
-              <svg class="slice-defs" width="0" height="0" aria-hidden="true">
-                <defs>
-                  <pattern id="ccs-hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-                    <rect width="7" height="7" class="hatch-bg"></rect>
-                    <rect width="2.5" height="7" class="hatch-line"></rect>
-                  </pattern>
-                  <pattern id="ccs-hatch-d" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-                    <rect width="7" height="7" class="hatch-bg"></rect>
-                    <rect width="2.5" height="7" class="hatch-danger-line"></rect>
-                  </pattern>
-                </defs>
-              </svg>
-              <div id="ring-outline" class="ring-outline" aria-hidden="true" hidden>
-                <span class="ring-outline__outer"></span>
-                <span class="ring-outline__middle"></span>
-                <span class="ring-outline__inner"></span>
-              </div>
+              <svg class="slice-defs" width="0" height="0" aria-hidden="true"><defs id="slice-defs"></defs></svg>
               <svg id="space-svg" class="space-svg" viewBox="-300 -300 600 600" role="group" aria-label="Space used by developer caches"></svg>
-              <div class="dual" id="dual">
-                <div class="dual__in">
-                  <button type="button" id="safe" class="half" aria-pressed="false">
-                    <span class="dual__word brand">SAFE</span>
-                    <small id="safe-sub" class="num">0 MB</small>
-                    <span class="pip" aria-hidden="true"></span>
-                  </button>
-                  <span class="dual__divider" aria-hidden="true"></span>
-                  <button type="button" id="all" class="half" aria-pressed="false">
-                    <span class="dual__word brand">ALL</span>
-                    <small id="all-sub" class="num">0 MB</small>
-                    <span class="pip" aria-hidden="true"></span>
-                  </button>
+              <ul id="stage-chips" class="stage-chips" aria-label="Kinds of cache checked"></ul>
+              <svg id="stage-drops" class="stage-drops" viewBox="-300 -300 600 600" aria-hidden="true"></svg>
+              <div id="dial" class="dial">
+                <svg class="dial__ring" viewBox="0 0 100 100" aria-hidden="true">
+                  <circle class="dial__track" cx="50" cy="50" r="48"></circle>
+                  <circle id="dial-ring" class="dial__progress" cx="50" cy="50" r="48" pathLength="1"></circle>
+                </svg>
+                <div class="dial__porcelain" aria-hidden="true"></div>
+                <button type="button" id="scan-action" class="dial__face face-scan" disabled>Scan</button>
+                <div id="face-progress" class="dial__face face-progress" aria-hidden="true" hidden>
+                  <span id="dial-figure" class="dial__figure num"></span>
+                  <span id="dial-word" class="dial__word num"></span>
                 </div>
-              </div>
-              <button type="button" id="freed-centre" class="freed-centre" hidden>
-                <span id="freed-lead" class="freed-lead">Freed</span>
-                <span id="freed-figure" class="freed-figure num">0 MB</span>
-              </button>
-              <div id="centre-bowl" class="centre-bowl" aria-hidden="true" hidden>
-                <div class="centre-bowl__in"></div>
+                <div id="dual" class="dial__face dual" hidden>
+                  <div class="dual__in">
+                    <button type="button" id="safe" class="half" aria-pressed="false">
+                      <span class="dual__word brand">SAFE</span>
+                      <small id="safe-sub" class="num">None</small>
+                      <span class="pip" aria-hidden="true"></span>
+                    </button>
+                    <span class="dual__divider" aria-hidden="true"></span>
+                    <button type="button" id="all" class="half" aria-pressed="false">
+                      <span class="dual__word brand">ALL</span>
+                      <small id="all-sub" class="num">None</small>
+                      <span class="pip" aria-hidden="true"></span>
+                    </button>
+                  </div>
+                </div>
+                <button type="button" id="dial-countdown" class="dial__face face-countdown" tabindex="-1" aria-hidden="true" hidden>
+                  <span id="dial-count" class="dial__figure num"></span>
+                  <span class="dial__word">Click to stop</span>
+                </button>
+                <div id="freed-centre" class="dial__face freed-centre" hidden>
+                  <svg class="dial__check" viewBox="0 0 64 48" aria-hidden="true"><path id="done-check" d="M8 25l16 15 32-34"></path></svg>
+                  <span id="freed-figure" class="dial__figure freed-figure num">0 MB</span>
+                  <span id="freed-lead" class="dial__word freed-lead">Freed</span>
+                </div>
+                <div id="face-clean" class="dial__face face-clean" aria-hidden="true" hidden>
+                  <svg class="dial__check" viewBox="0 0 64 48"><path d="M8 25l16 15 32-34"></path></svg>
+                </div>
+                <div id="face-blank" class="dial__face face-blank" aria-hidden="true" hidden></div>
               </div>
             </div>
           </div>
-          <div class="caption">
-            <p class="caption__name"><span id="cap-name">Click a cache to put it in the flush bin</span> <span id="cap-size" class="num caption__size"></span></p>
+          <div class="caption" id="caption">
+            <p class="caption__name"><span id="cap-name"></span> <span id="cap-size" class="num caption__size"></span></p>
             <p id="cap-detail" class="caption__detail"></p>
           </div>
-          <div class="chart-legend" aria-hidden="true">
-            <span class="chart-legend__item"><span class="sw sw-selected"></span>In the flush bin</span>
-            <span class="chart-legend__item"><span class="sw sw-plain"></span>Not selected</span>
-            <span class="chart-legend__item"><span class="sw sw-hatch"></span>Not cleanable yet</span>
+          <div class="chart-legend" id="chart-legend" aria-hidden="true">
+            <span class="chart-legend__item"><span class="sw sw-picked"></span>Picked</span>
+            <span class="chart-legend__item"><span class="sw sw-plain"></span>Not picked</span>
+            <span class="chart-legend__item"><span class="sw sw-hatch"></span>Can't be cleaned yet</span>
           </div>
-        </div>
-        <aside class="review-side">
-          <div class="side-head" id="side-head">
-            <div class="side-head__row">
-              <h1 id="side-title">All caches</h1>
-              <span id="side-size" class="num side-size">0 MB</span>
+          <div id="stage-foot" class="stage-foot">
+            <p id="preview-label" class="stage-note"></p>
+            <div id="scan-line" class="scan-line" hidden>
+              <p class="scan-line__words"><span id="scan-checking" class="scan-line__item"></span><span id="scan-checked" class="scan-line__count num"></span></p>
+              <button type="button" id="scan-stop" class="ghost">Stop</button>
             </div>
-            <p id="side-sub" class="num side-sub"></p>
-          </div>
-          <section id="idle-panel" class="side-panel">
-            <h1 class="panel-title">Find caches worth flushing</h1>
-            <p class="panel-text">Clean Code Shit looks for developer caches and logs in your home.</p>
-            <ul id="idle-categories" class="idle-categories" aria-label="Places checked"></ul>
-            <p class="panel-text">You choose what goes in the flush bin.</p>
-            <p id="preview-label" class="panel-note"></p>
-          </section>
-          <section id="empty-panel" class="side-panel" hidden>
-            <h1 class="panel-title">Nothing to clean</h1>
-            <p class="panel-text">We checked the usual cache places in your home and found nothing measurable to clean.</p>
-          </section>
-          <section id="error-panel" class="side-panel" hidden>
-            <h1 class="panel-title" id="error-title" tabindex="-1">Something went wrong</h1>
-            <p id="error-sentence" class="panel-text">Something went wrong. Try again.</p>
-          </section>
-          <section id="done-panel" class="done-panel" hidden aria-label="Clean result">
-            <div class="done-head">
-              <p id="done-cleaned-line" class="done-cleaned num">Cleaned 0 of 0 items</p>
+            <button type="button" id="empty-scan" class="flush stage-action" hidden>Scan again</button>
+            <div id="error-actions" class="stage-actions" hidden>
+              <button type="button" id="error-log" class="ghost">Show log</button>
+              <button type="button" id="error-retry" class="flush stage-action">Retry</button>
+            </div>
+            <div id="done-foot" class="done-foot" role="group" aria-label="Clean result" hidden>
               <div id="done-bars" class="done-bars">
-                <p class="done-bars__title">Free space on this disk</p>
-                <div class="done-bars__grid">
-                  <span class="done-bars__label">Before</span>
-                  <span class="done-bars__bar"><span id="done-before-fill" class="done-bars__fill done-bars__fill--before"></span></span>
-                  <span id="done-before-text" class="num done-bars__value">0 MB</span>
-                  <span class="done-bars__label">After</span>
-                  <span class="done-bars__bar"><span id="done-after-fill" class="done-bars__fill done-bars__fill--after"></span></span>
-                  <span id="done-after-text" class="num done-bars__value done-bars__value--after">0 MB</span>
-                </div>
+                <p class="done-bars__row"><span>Free space, was <span id="done-before-text" class="num">0 MB</span></span><span id="done-after-text" class="num done-bars__after">0 MB</span></p>
+                <span class="done-bars__bar" aria-hidden="true"><span id="done-before-fill" class="done-bars__fill done-bars__fill--before"></span><span id="done-gain-fill" class="done-bars__fill done-bars__fill--gain"></span></span>
+              </div>
+              <div class="done-actions">
+                <button type="button" id="done-toggle-list" class="ghost" aria-expanded="false" aria-controls="done-full-list">See what was cleaned</button>
+                <button type="button" id="done-scan" class="flush stage-action">Scan again</button>
               </div>
             </div>
+          </div>
+        </div>
+        <aside class="review-side" id="review-side">
+          <div class="side-head" id="side-head">
+            <h1 class="side-heading" id="side-heading" tabindex="-1"><span id="side-title">All caches</span> <span id="side-size" class="num side-size"></span></h1>
+            <p id="side-sub" class="num side-sub"></p>
+          </div>
+          <section id="done-panel" class="done-panel" hidden aria-label="Clean details">
             <div id="done-scroll" class="done-scroll">
               <div id="done-attention"></div>
-              <p id="done-all-good" class="done-all-good" hidden>Everything selected was cleaned.</p>
               <div id="done-full-list" class="done-full" hidden></div>
-            </div>
-            <div class="done-actions">
-              <button type="button" id="done-toggle-list" class="ghost panel-ghost" aria-expanded="false" aria-controls="done-full-list">See what was cleaned</button>
-              <button type="button" id="done-scan" class="flush done-scan-btn">Scan again</button>
             </div>
           </section>
           <section id="ready-panel" class="ready-panel" hidden aria-label="Ready to flush">
@@ -230,22 +222,15 @@
           </div>
           <div id="bin" class="bin">
             <div class="bin__top">
-              <div class="bowl" id="bin-bowl">
-                <div id="bin-count" class="num bowl-count">0</div>
-              </div>
-              <div class="bin__label">
-                <p class="bin__title">Flush bin</p>
-                <p id="bin-hint" class="bin__hint">Drag caches here, or tick them in the list</p>
-              </div>
-              <span id="bin-total" class="num bin-total">0 MB</span>
+              <p id="bin-count" class="bin__title num">Nothing picked</p>
+              <span id="bin-total" class="num bin-total"></span>
             </div>
-            <div id="bin-chips" class="bin__chips"></div>
+            <p id="bin-note" class="bin__note" hidden></p>
             <button type="button" id="flush" class="flush num" disabled>The bin is empty</button>
+            <button type="button" id="bin-rescan" class="flush" hidden>Scan again</button>
           </div>
-          <div id="pane-footer" class="pane-footer" hidden>
-            <button type="button" id="scan-action" class="flush pane-footer-btn" disabled>Scan</button>
-            <button type="button" id="error-retry" class="flush pane-footer-btn" hidden>Retry</button>
-            <button type="button" id="error-log" class="ghost panel-ghost" hidden>Show log</button>
+          <div id="side-foot" class="pane-footer" hidden>
+            <button type="button" id="scan-again-side" class="flush pane-footer-btn">Scan again</button>
           </div>
         </aside>
       </section>
