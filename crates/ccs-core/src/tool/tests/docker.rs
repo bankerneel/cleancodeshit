@@ -273,7 +273,7 @@ fn a_missing_docker_command_and_a_daemon_that_is_down_leave_nothing_to_select() 
         assert_eq!(scanned(&snapshot, id).status, ItemStatus::Unavailable);
         assert_eq!(
             blocker(&snapshot, id).as_deref(),
-            Some("docker is not installed")
+            Some("docker was not found")
         );
     }
     assert!(fake.commands().is_empty());

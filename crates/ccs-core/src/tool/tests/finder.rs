@@ -1,0 +1,334 @@
+//! Tools in a Mac app opened from Finder: the short `PATH`, the fixed folders
+//! after it, and the same trust rules for both. Every folder is below a
+//! temporary one, and every tool is a fake.
+
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+use super::*;
+use crate::run::ItemStatus;
+use crate::tool::finder::extra_folders;
+
+/// What launchd gives an app that is opened from Finder.
+const FINDER_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// Also only system folders, and none that holds a real tool on a test machine.
+const SHORT_PATH: &str = "/usr/sbin:/sbin";
+
+fn root(setup: &FakeToolSetup) -> PathBuf {
+    setup.home.with_file_name("root")
+}
+
+/// An app opened from Finder, with the shared folders below a temporary root.
+fn finder_env(setup: &FakeToolSetup) -> ToolEnv {
+    setup
+        .env()
+        .with_var("PATH", SHORT_PATH)
+        .with_finder_root(&root(setup))
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn found(env: &ToolEnv, binary: &str) -> Result<PathBuf, String> {
+    resolve_tool_executable(binary, env, &[]).map(|binary| binary.path)
+}
+
+fn extra(env: &ToolEnv, path: &str) -> Vec<PathBuf> {
+    extra_folders(env, &std::env::split_paths(path).collect::<Vec<_>>())
+}
+
+#[test]
+fn only_the_short_path_of_finder_gets_more_folders_in_a_fixed_order() {
+    let setup = FakeToolSetup::new();
+    let (home, root) = (&setup.home, root(&setup));
+    let env = finder_env(&setup);
+    let all = [
+        home.join(".local/bin"),
+        home.join(".cargo/bin"),
+        home.join("Library/pnpm/bin"),
+        home.join("Library/pnpm"),
+        root.join("opt/homebrew/bin"),
+        root.join("usr/local/bin"),
+        root.join("usr/local/go/bin"),
+        root.join("opt/local/bin"),
+    ];
+    assert_eq!(extra(&env, FINDER_PATH), all);
+    assert_eq!(extra(&env, "/usr/bin:/bin"), all);
+
+    // A `PATH` with anything else in it came from a shell or the user.
+    for path in [
+        "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "/usr/bin:/bin:/usr/sbin:/sbin:/Users/someone/bin",
+        "/usr/bin/extra",
+        "/usr/bin:/bin:tools",
+        "/usr/bin:/bin:",
+    ] {
+        assert!(extra(&env, path).is_empty(), "{path}");
+        let given = env.clone().with_var("PATH", path);
+        assert!(path_entries(&given).iter().all(|dir| !all.contains(dir)));
+    }
+    assert!(extra_folders(&env, &[]).is_empty(), "no PATH at all");
+    // Linux, and every test that does not ask for it.
+    assert!(extra(&setup.env(), FINDER_PATH).is_empty());
+}
+
+#[test]
+fn a_real_scan_looks_in_the_finder_folders_only_on_macos() {
+    let setup = FakeToolSetup::new();
+    let home = crate::unix_fs::UnixHome::open(&setup.home).unwrap();
+    let env = ToolEnv::for_unix(&home);
+    let folders = extra(&env, FINDER_PATH);
+    assert_eq!(folders.is_empty(), !cfg!(target_os = "macos"));
+    if cfg!(target_os = "macos") {
+        assert!(folders.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(folders.contains(&PathBuf::from("/usr/local/bin")));
+    }
+}
+
+#[test]
+fn a_tool_in_any_of_the_folders_is_found_from_finder_and_the_first_one_wins() {
+    let setup = FakeToolSetup::new();
+    let env = finder_env(&setup);
+    assert_eq!(found(&env, "uv").unwrap_err(), "uv was not found");
+
+    // From the last folder to the first, so each new one takes over.
+    for folder in extra(&env, FINDER_PATH).into_iter().rev() {
+        let tool = setup.install_fake_in(&folder, "uv", &[]);
+        assert_eq!(found(&env, "uv").unwrap(), tool);
+    }
+
+    // The same tools stay unknown when the user's own `PATH` does not name them.
+    let shell = env.with_var("PATH", setup.bin.as_os_str());
+    assert_eq!(found(&shell, "uv").unwrap_err(), "uv was not found");
+}
+
+#[test]
+fn the_system_folders_stay_before_the_added_ones() {
+    let setup = FakeToolSetup::new();
+    setup.install_fake_in(&setup.home.join(".local/bin"), "sh", &[]);
+    let env = finder_env(&setup).with_var("PATH", FINDER_PATH);
+    let shell = found(&env, "sh").unwrap();
+    assert!(!shell.starts_with(&setup.home), "{shell:?}");
+}
+
+#[test]
+fn an_added_folder_that_others_can_change_is_refused() {
+    let setup = FakeToolSetup::new();
+    let env = finder_env(&setup);
+    let homebrew = root(&setup).join("opt/homebrew/bin");
+    setup.install_fake_in(&homebrew, "uv", &[]);
+    assert!(found(&env, "uv").is_ok());
+
+    // As for `PATH`: open to everyone, sticky or not, or below such a folder.
+    let refused = "uv was refused: it is only in a folder that failed a check: a folder above the program is writable by";
+    let above = homebrew.parent().unwrap();
+    for (folder, mode) in [(&*homebrew, 0o777), (&*homebrew, 0o1777), (above, 0o777)] {
+        set_mode(folder, mode);
+        let reason = found(&env, "uv").unwrap_err();
+        assert!(reason.starts_with(refused), "{folder:?}: {reason}");
+        assert!(!SearchPath::new(&env, &[]).dirs.contains(&homebrew));
+        set_mode(folder, 0o755);
+    }
+    // Homebrew's own default on a Mac: writable by the `admin` group. Linux
+    // allows a private group, so only a Mac refuses this group here.
+    #[cfg(target_os = "macos")]
+    {
+        set_mode(&homebrew, 0o775);
+        let reason = found(&env, "uv").unwrap_err();
+        assert!(reason.starts_with(refused), "{reason}");
+        set_mode(&homebrew, 0o755);
+    }
+
+    // A program that fails the policy is refused, not passed over for a later
+    // one, exactly as on `PATH`.
+    set_mode(&homebrew.join("uv"), 0o777);
+    setup.install_fake_in(&root(&setup).join("usr/local/bin"), "uv", &[]);
+    let reason = found(&env, "uv").unwrap_err();
+    assert!(reason.contains("the program file is writable"), "{reason}");
+}
+
+#[test]
+fn a_link_from_an_added_folder_into_an_open_one_is_refused() {
+    let setup = FakeToolSetup::new();
+    let open = setup.home.with_file_name("open");
+    make_untrusted_dir(&open);
+    let tool = setup.install_fake_in(&open, "uv", &[]);
+    let bin = setup.home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink(tool, bin.join("uv")).unwrap();
+    let reason = found(&finder_env(&setup), "uv").unwrap_err();
+    assert!(reason.starts_with("uv was refused:"), "{reason}");
+}
+
+#[test]
+fn a_tool_inside_the_cache_is_refused_from_finder_too() {
+    let setup = FakeToolSetup::new();
+    let bin = setup.home.join(".local/bin");
+    setup.install_fake_in(&bin, "uv", &[]);
+    let reason = resolve_tool_executable("uv", &finder_env(&setup), &[bin.as_path()]).unwrap_err();
+    assert_eq!(
+        reason,
+        "uv was refused: it is inside the cache being cleaned"
+    );
+}
+
+#[test]
+fn nvm_is_searched_only_when_it_has_one_version() {
+    let setup = FakeToolSetup::new();
+    let env = finder_env(&setup);
+    let versions = setup.home.join(".nvm/versions/node");
+    let first = versions.join("v22.1.0/bin");
+    let npm = setup.install_fake_in(&first, "npm", &[]);
+    fs::write(versions.join(".DS_Store"), "").unwrap();
+    assert_eq!(found(&env, "npm").unwrap(), npm);
+
+    let second = versions.join("v24.0.0");
+    setup.install_fake_in(&second.join("bin"), "npm", &[]);
+    assert_eq!(found(&env, "npm").unwrap_err(), "npm was not found");
+
+    // A version that cannot be read, or is linked to a disk that is not there,
+    // is still a second version.
+    set_mode(&second, 0o000);
+    assert_eq!(found(&env, "npm").unwrap_err(), "npm was not found");
+    set_mode(&second, 0o755);
+    fs::remove_dir_all(&second).unwrap();
+    symlink("/nonexistent/v24.0.0", &second).unwrap();
+    assert_eq!(found(&env, "npm").unwrap_err(), "npm was not found");
+    fs::remove_file(&second).unwrap();
+    assert_eq!(found(&env, "npm").unwrap(), npm);
+}
+
+#[test]
+fn a_version_added_after_the_scan_stops_the_clean() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache/uv");
+    fs::create_dir_all(&cache).unwrap();
+    let versions = setup.home.join(".nvm/versions/node");
+    setup.install_fake_in(&versions.join("v22.1.0/bin"), "uv", &[]);
+    let env = finder_env(&setup).with_var("UV_CACHE_DIR", cache.as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::UvCachePrune,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+    let spec = evidence(target, ToolAction::UvCachePrune, "uv");
+
+    fs::create_dir_all(versions.join("v24.0.0/bin")).unwrap();
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(4096, 1)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
+    assert!(!setup.log.exists(), "uv must not be started");
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_in_a_path_is_left_out() {
+    let setup = FakeToolSetup::new();
+    let versions = setup.home.join(".nvm/versions/node");
+    setup.install_fake_in(&versions.join("v22:1/bin"), "uv", &[]);
+    let local = setup.home.join(".local/bin");
+    fs::create_dir_all(&local).unwrap();
+    let env = finder_env(&setup);
+    // One name with `:` would take the whole `PATH` away from the child.
+    assert_eq!(found(&env, "uv").unwrap_err(), "uv was not found");
+    let given = SearchPath::new(&env, &[]).path_var().unwrap();
+    assert!(std::env::split_paths(&given).any(|dir| dir == local));
+}
+
+#[test]
+fn docker_stays_unavailable_from_finder_and_is_not_started() {
+    let setup = FakeToolSetup::new();
+    setup.install_fake_in(&root(&setup).join("usr/local/bin"), "docker", &[]);
+    let env = finder_env(&setup);
+    assert!(found(&env, "docker").is_ok());
+    let (snapshot, _) = e2e_scan(
+        &setup.home,
+        &["dk_build", "dk_net"],
+        &env,
+        &CancellationToken::default(),
+    );
+    for item in snapshot.items() {
+        assert_eq!(item.status, ItemStatus::Unavailable, "{item:?}");
+        assert_eq!(
+            item.detail.as_deref(),
+            Some("the Docker endpoint is unknown: PATH holds only the system folders")
+        );
+    }
+    assert!(!setup.log.exists(), "docker must not be started");
+}
+
+#[test]
+fn the_child_gets_the_folders_the_resolver_searched() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache/go-build");
+    fs::create_dir_all(&cache).unwrap();
+    let local = root(&setup).join("usr/local/bin");
+    // Go is a script here, so the child's own lookup of `node` counts as well.
+    let bin = setup.home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("go"), "#!/usr/bin/env node\n").unwrap();
+    set_mode(&bin.join("go"), 0o755);
+    setup.install_fake_in(&local, "node", &[]);
+    let open = setup.home.join(".cargo/bin");
+    make_untrusted_dir(&open);
+
+    let env = finder_env(&setup).with_var("GOCACHE", cache.as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::GoCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(target.resolved_tool.as_ref().unwrap().path, bin.join("go"));
+    let searched = launch_search(&evidence(target, ToolAction::GoCacheClean, "go"), &env).dirs;
+
+    let target = resolve_tool_target(
+        ToolAction::GoCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let report = run_with(
+        &evidence(target, ToolAction::GoCacheClean, "go"),
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(0, 0)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    let log = fs::read_to_string(&setup.log).unwrap();
+    let path = log
+        .lines()
+        .find_map(|line| line.strip_prefix("ENV:PATH="))
+        .unwrap();
+    let given: Vec<PathBuf> = std::env::split_paths(path).collect();
+    assert_eq!(given, searched);
+    assert!(given.ends_with(&[bin, local]), "{given:?}");
+    assert!(!given.contains(&open), "{given:?}");
+}
+
+#[test]
+fn npx_stays_unavailable_from_finder_and_npm_is_not_asked() {
+    let setup = FakeToolSetup::new();
+    let bin = root(&setup).join("usr/local/bin");
+    let npm = setup.install_fake_in(&bin, "npm", &[("mode", "npm")]);
+    let env = finder_env(&setup);
+    assert_eq!(found(&env, "npm").unwrap(), npm);
+
+    fs::create_dir_all(setup.home.join(".npm/_npx/0a1b2c")).unwrap();
+    let (snapshot, _) = e2e_scan(&setup.home, &["npx"], &env, &CancellationToken::default());
+    let item = &snapshot.items()[0];
+    assert_eq!(item.status, ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some("npx cache location is unknown: PATH holds only the system folders")
+    );
+    assert!(!setup.log.exists(), "npm must not be started");
+}

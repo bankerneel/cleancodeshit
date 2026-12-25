@@ -24,6 +24,11 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 - On Windows, **Copy list** on the Done card for entries that need administrator rights. It copies their full paths, one on each line, so you can remove them by hand. The app checks the list again before it copies, leaves out a path with invisible or misleading characters, and says when some entries are not in the list.
 - Old project folders on macOS and Linux: Choose a folder on the review screen, pick how long nothing changed in a project, and see every old `node_modules`, `target`, `.venv` and similar folder with its size and how long its project did not change, and how many were left alone and why. Nothing found is selected by itself, no preset selects it, and the last step before a flush names every folder again.
 
+### Fixed
+
+- On a Mac, uv, pnpm, npm and Go are found when the app is opened from Finder or the Dock, in the folders their own installers use. Tools in Homebrew's default folders are found but still refused, because every administrator account can change them. The npx cache and Docker can still only be checked when the app is started from Terminal.
+- When a tool is not found, the app says so. It no longer says that the tool is not installed.
+
 ### Security and first-open instructions
 
 - Preview builds are not notarized: macOS is ad-hoc signed; Windows and Linux are unsigned. The Desktop preview workflow's artifacts have no published `SHA256SUMS` or attestations. Tagged desktop prerelease assets ship with `SHA256SUMS` and `manifest.json` and carry build provenance attestations; verify them with `sha256sum -c SHA256SUMS` and `gh attestation verify <file> --repo bankerneel/cleancodeshit`.
