@@ -2117,17 +2117,17 @@ mod tests {
         assert_eq!(blockers.get("vscode"), Some(&None));
         assert_eq!(blockers.get("windsurf"), Some(&None));
         // npm is cleaned through its own command. The fixture has no `PATH`,
-        // so it is blocked because npm is not installed, never deleted
+        // so it is blocked because npm was not found, never deleted
         // directly.
         assert_eq!(
             blockers.get("npm"),
-            Some(&Some("npm is not installed".to_owned()))
+            Some(&Some("npm was not found".to_owned()))
         );
         // Only npm can say where the `npx` folder is, so without npm nothing
         // is bound, not even the default folder.
         assert_eq!(
             blockers.get("npx"),
-            Some(&Some("npm is not installed".to_owned()))
+            Some(&Some("npm was not found".to_owned()))
         );
         let npx_item = snapshot
             .items()
@@ -2135,7 +2135,7 @@ mod tests {
             .find(|item| item.info.id == "npx")
             .unwrap();
         assert_eq!(npx_item.status, ItemStatus::Unavailable);
-        assert_eq!(npx_item.detail.as_deref(), Some("npm is not installed"));
+        assert_eq!(npx_item.detail.as_deref(), Some("npm was not found"));
 
         let selection = Selection::Ids(clean_ids.iter().map(|id| (*id).to_owned()).collect());
         let (result, events) = f.clean(&snapshot, selection);

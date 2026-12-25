@@ -298,7 +298,7 @@ fn npx_is_refused_whenever_npm_may_mean_another_folder() {
 
     // Which npm and node would run.
     let nothing = good.clone().with_var("PATH", root.as_os_str());
-    refused("no npm", &nothing, "npm is not installed", 0);
+    refused("no npm", &nothing, "npm was not found", 0);
     let open = root.join("open");
     make_untrusted_dir(&open);
     for name in ["npm", "node"] {

@@ -20,6 +20,7 @@ All notable changes to Clean Code Shit are recorded here. The format follows [Ke
 
 ### Fixed
 
+- The 2.0 core (and so the desktop app) finds uv, pnpm, npm and Go when the Mac app is opened from Finder or the Dock. It looks in the folders their installers use, after the system folders, and every program still has to pass the same checks. Tools in Homebrew's default folders stay refused, because every administrator account can change them. A tool it does not find is reported as not found, no longer as not installed.
 - The progress animation of the Bash cleaner no longer freezes while a step takes seconds. It keeps moving and names the step while it scans, asks Docker for its figures, measures the results, and removes files with admin rights.
 
 ## [1.4.1] - 2026-12-10

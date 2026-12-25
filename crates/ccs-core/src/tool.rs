@@ -31,7 +31,9 @@
 //!   file capabilities, a link owned by someone else) the tool is refused with
 //!   a reason; a later candidate is never used in its place. The policy is
 //!   re-checked immediately before every spawn, including the `uv` help and
-//!   `--force` launches.
+//!   `--force` launches. In a Mac app opened from Finder a short fixed list of
+//!   folders follows the system's `PATH` and goes through the same filter, see
+//!   [`finder`].
 //! - **Private working directory.** Every child starts in a fresh, empty
 //!   directory made under a verified private base, `cleancodeshit/tmp` below
 //!   `$XDG_CACHE_HOME` or `~/.cache` on Unix and `%LOCALAPPDATA%` on Windows,
@@ -116,6 +118,8 @@ use crate::run::{CancellationToken, CleanOutcome, Totals};
 use crate::{ActionId, Platform};
 
 pub(crate) mod docker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod finder;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -209,6 +213,10 @@ pub(crate) struct ToolEnv {
     roaming_app_data: Option<PathBuf>,
     #[cfg(windows)]
     temp_dir: Option<PathBuf>,
+    /// Where the shared folders of [`finder`] start: `/` on macOS. Without it
+    /// `PATH` alone is searched, as on Linux and in tests.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    finder_root: Option<PathBuf>,
     default_timeout: Duration,
     discovery_timeout: Duration,
 }
@@ -237,6 +245,7 @@ impl ToolEnv {
         Self {
             home: home.path().to_path_buf(),
             source: EnvSource::Process,
+            finder_root: cfg!(target_os = "macos").then(|| PathBuf::from("/")),
             default_timeout: DEFAULT_TOOL_TIMEOUT,
             discovery_timeout: DISCOVERY_TIMEOUT,
         }
@@ -261,6 +270,8 @@ impl ToolEnv {
             roaming_app_data: Some(PathBuf::from("AppData/Roaming")),
             #[cfg(windows)]
             temp_dir: Some(PathBuf::from("AppData/Local/Temp")),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            finder_root: None,
             default_timeout: DEFAULT_TOOL_TIMEOUT,
             discovery_timeout: DISCOVERY_TIMEOUT,
         }
@@ -271,6 +282,14 @@ impl ToolEnv {
         if let EnvSource::Map(ref mut map) = self.source {
             map.insert(normalize_env_key(key), value.into());
         }
+        self
+    }
+
+    /// Searches the folders of [`finder`] too, with the shared ones below
+    /// `root`, as a Mac app does.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn with_finder_root(mut self, root: &Path) -> Self {
+        self.finder_root = Some(root.to_path_buf());
         self
     }
 
@@ -691,7 +710,10 @@ fn resolve_pnpm_target(
                 }
                 let abs_measured = join_components(env.home(), &store_rel);
                 if is_inside_any(&binary.path, &binary.canonical, &[abs_measured.as_path()]) {
-                    (store_rel, Err("pnpm is not installed".to_owned()))
+                    (
+                        store_rel,
+                        Err("pnpm was refused: it is inside the cache being cleaned".to_owned()),
+                    )
                 } else {
                     (store_rel, Ok(binary))
                 }
@@ -1233,18 +1255,28 @@ fn acceptable_path_entry(dir: &Path) -> bool {
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
 }
 
+/// The folders to search before any filter: the acceptable entries of `PATH`
+/// in the user's order, then, in a Mac app opened from Finder, those of
+/// [`finder`].
 fn path_entries(env: &ToolEnv) -> Vec<PathBuf> {
     let Some(path_var) = env.nonempty_var("PATH") else {
         return Vec::new();
     };
-    std::env::split_paths(&path_var)
+    let given: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let extra = finder::extra_folders(env, &given);
+    #[cfg(windows)]
+    let extra = Vec::new();
+    given
+        .into_iter()
         .filter(|dir| acceptable_path_entry(dir))
+        .chain(extra)
         .collect()
 }
 
-/// The one search path of a launch: the filtered `PATH`, which is absolute,
+/// The one search path of a launch: what [`path_entries`] gives, cut down to
 /// existing folders that pass the trust policy and are not inside the cache
-/// being cleaned, in the user's original order.
+/// being cleaned, in the same order.
 ///
 /// It is built once and used for everything that depends on lookup: the
 /// resolver, the interpreter checks, and the `PATH` the child receives. The
@@ -1316,7 +1348,7 @@ impl SearchPath {
     ///   out
     fn resolve(&self, binary: &str, env: &ToolEnv) -> Result<ResolvedBinary, String> {
         if binary.is_empty() || binary.contains(['/', '\\', '\0']) || matches!(binary, "." | "..") {
-            return Err(format!("{binary} is not installed"));
+            return Err(not_found(binary));
         }
         for dir in &self.dirs {
             match find_in_dir(dir, binary, self) {
@@ -1326,16 +1358,20 @@ impl SearchPath {
             }
         }
         // Not in any folder the child will search. Say so when a folder that
-        // the filter removed holds it, so the reason is not a bare "not
-        // installed".
+        // the filter removed holds it. Otherwise all that is known is that it
+        // was not found: it can be installed in a folder that is not searched.
         for dir in path_entries(env) {
             if !self.dirs.contains(&dir) && candidate_exists(&dir, binary, self) {
-                return Err(format!(
-                    "{binary} was refused: it is only in a folder that other accounts can change or that is inside the cache being cleaned"
-                ));
+                return Err(if trust::check_directory(&dir).is_err() {
+                    format!(
+                        "{binary} was refused: it is only in a folder that other accounts can change"
+                    )
+                } else {
+                    format!("{binary} was refused: it is inside the cache being cleaned")
+                });
             }
         }
-        Err(format!("{binary} is not installed"))
+        Err(not_found(binary))
     }
 
     fn inside_forbidden(&self, candidate: &Path, canonical: &Path) -> bool {
@@ -1361,6 +1397,11 @@ pub(crate) fn resolve_tool_executable(
     forbidden_roots: &[&Path],
 ) -> Result<ResolvedBinary, String> {
     SearchPath::new(env, forbidden_roots).resolve(binary, env)
+}
+
+/// The reason for a program that is in none of the searched folders.
+fn not_found(binary: &str) -> String {
+    format!("{binary} was not found")
 }
 
 fn refusal(binary: &str, reason: &str) -> Lookup {
@@ -2359,8 +2400,8 @@ const NO_COMPILE_CACHE: (&str, &str) = ("NODE_DISABLE_COMPILE_CACHE", "1");
 /// keeps its files in the shared temp folder.
 const NO_V8_COMPILE_CACHE: (&str, &str) = ("DISABLE_V8_COMPILE_CACHE", "1");
 
-/// The `PATH` a child gets: the trusted entries of the user's `PATH` in their
-/// original order, with the folder of a Windows shim's own interpreter first.
+/// The `PATH` a child gets: the folders of the launch's [`SearchPath`] in their
+/// order, with the folder of a Windows shim's own interpreter first.
 fn minimal_child_env(
     env: &ToolEnv,
     tool_binding: Option<(ToolAction, &Path)>,
@@ -2574,7 +2615,7 @@ pub(crate) fn run_tool_cleanup(
                 .as_ref()
                 .err()
                 .cloned()
-                .unwrap_or_else(|| "tool is not installed".to_owned()),
+                .unwrap_or_else(|| "tool was not found".to_owned()),
         );
     };
 

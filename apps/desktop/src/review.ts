@@ -110,20 +110,29 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
   const exact = exactReasons.get(lower);
   if (exact) return { text: exact(opts), hidden: false, known: true };
   if (lower.startsWith("the scan was incomplete")) return { text: INCOMPLETE_TEXT, hidden: false, known: true };
+  if (lower === "npx cache location is unknown: the app was not started from a terminal") {
+    return { text: "Start the app from Terminal to check the npx cache", hidden: false, known: true };
+  }
   if (lower.startsWith("npx cache location is unknown")) {
     return { text: "npm did not clearly say where its cache is", hidden: false, known: true };
   }
   if (lower.startsWith("scanned item is not in the catalog")) return { text: generic, hidden: false, known: true };
   if (lower.startsWith("scanned risk does not match")) return { text: SCAN_AGAIN_TEXT, hidden: false, known: true };
   if (lower.startsWith("this scan carries no verified target evidence")) return { text: SCAN_AGAIN_TEXT, hidden: false, known: true };
-  const notInstalled = /^([a-z0-9][a-z0-9.+\-_]*) is not installed$/i.exec(text);
-  if (notInstalled) {
-    const tool = notInstalled[1];
+  // The core looks in a known set of folders. A tool can be installed in
+  // another one, so the text says only that it was not found.
+  const notFound = /^([a-z0-9][a-z0-9.+\-_]*) was not found$/i.exec(text);
+  if (notFound) {
+    const tool = notFound[1];
     return {
-      text: tool.toLowerCase() === "tool" ? "The tool for this item is not installed" : `${tool} is not installed`,
+      text: tool.toLowerCase() === "tool" ? "Could not find the tool for this item" : `Could not find ${tool}`,
       hidden: false,
       known: true,
     };
+  }
+  const needs = /^([a-z0-9][a-z0-9.+\-_]*) needs ([a-z0-9][a-z0-9.+\-_]*), but \2 was not found$/i.exec(text);
+  if (needs) {
+    return { text: `${needs[1]} needs ${needs[2]}, which could not be found`, hidden: false, known: true };
   }
   // The core could not check whether the editor is open. Only catalog app
   // names can reach this branch, and it must come before the open branch
@@ -138,6 +147,10 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
   const appOpen = /^([A-Za-z0-9][A-Za-z0-9 .+\-]{0,39}) is open\. Close it, then scan again\.$/.exec(text);
   if (appOpen) {
     return { text: `${appOpen[1]} is open. Close it, then scan again.`, hidden: false, known: true };
+  }
+  const openFolder = /^([a-z0-9][a-z0-9.+\-_]*) was refused: it is only in a folder that other accounts can change$/i.exec(text);
+  if (openFolder) {
+    return { text: `${openFolder[1]} is in a folder that other accounts can change`, hidden: false, known: true };
   }
   const refused = /^([a-z0-9][a-z0-9.+\-_]*) was refused\b/i.exec(text);
   if (refused) return { text: `${refused[1]} could not be verified`, hidden: false, known: true };

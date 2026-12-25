@@ -25,13 +25,25 @@ test("backend reasons map to the plain words the owner was promised", () => {
   assert.equal(mapReason("Docker containers, images and volumes are not cleaned yet").text, DOCKER_TEXT);
   assert.equal(mapReason("tool discovery pending", { id: "dk_volumes" }).text, DOCKER_TEXT);
   assert.equal(mapReason("Docker is not running or cannot be reached").text, "Start Docker, then scan again");
-  assert.equal(mapReason("docker is not installed").text, "docker is not installed");
+  assert.equal(mapReason("docker was not found").text, "Could not find docker");
   assert.equal(mapReason("explicit project scan pending").text, STALE_TEXT);
   assert.equal(mapReason("project folder cleanup is not supported on Windows yet").text, NOT_SUPPORTED_TEXT);
-  assert.equal(mapReason("npm is not installed").text, "npm is not installed");
-  assert.equal(mapReason("pnpm is not installed").text, "pnpm is not installed");
-  assert.equal(mapReason("go is not installed").text, "go is not installed");
-  assert.equal(mapReason("tool is not installed").text, "The tool for this item is not installed");
+  for (const tool of ["npm", "pnpm", "uv", "go"]) {
+    assert.equal(mapReason(`${tool} was not found`).text, `Could not find ${tool}`);
+  }
+  assert.equal(mapReason("tool was not found").text, "Could not find the tool for this item");
+  assert.equal(
+    mapReason("pnpm needs node, but node was not found").text,
+    "pnpm needs node, which could not be found",
+  );
+  assert.equal(
+    mapReason("uv was refused: it is only in a folder that other accounts can change").text,
+    "uv is in a folder that other accounts can change",
+  );
+  assert.equal(
+    mapReason("npx cache location is unknown: the app was not started from a terminal").text,
+    "Start the app from Terminal to check the npx cache",
+  );
   assert.equal(mapReason("uv was refused: it is inside the cache being cleaned").text, "uv could not be verified");
   assert.deepEqual(mapReason("VS Code is open. Close it, then scan again."), {
     text: "VS Code is open. Close it, then scan again.",
@@ -184,9 +196,9 @@ test("classification separates cleanable rows, explained rows and hidden rows", 
   assert.equal(classifyReviewItem(missing, opts).hidden, true);
   const noTool = item("npm-cache", {
     info: { id: "npm-cache", group: "Packages", label: "npm", risk: "safe", selectable: false },
-    reason: "npm is not installed",
+    reason: "npm was not found",
   });
-  assert.equal(classifyReviewItem(noTool, opts).reasonText, "npm is not installed");
+  assert.equal(classifyReviewItem(noTool, opts).reasonText, "Could not find npm");
   const stale = item("stale", { kind: "stale" });
   // Stale folders are not offered for selection yet, in plain words.
   assert.equal(classifyReviewItem(stale, opts).reasonText, STALE_TEXT);

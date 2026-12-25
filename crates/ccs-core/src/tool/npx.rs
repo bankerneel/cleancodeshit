@@ -31,11 +31,14 @@
 //! # Accepted residue
 //!
 //! The environment is the one this program was started with. An app started
-//! from a desktop does not see what a shell profile exports. Often it finds no
-//! npm on its short `PATH`, and otherwise it can ask without those settings. A
-//! relative cache setting that climbs out of the private folder with `..` names
-//! a folder in the home that no other working folder would give. In both cases
-//! the answer is a folder npm would use, and only `_npx` inside it is offered.
+//! from a desktop does not see what a shell profile exports. A Mac app opened
+//! from Finder does not know which npm the terminal starts either, so the item
+//! is unavailable there ([`super::finder`] finds an npm, but it does not say
+//! that it is the terminal's). Elsewhere npm can be asked without those
+//! settings. A relative cache setting that climbs out of the private folder
+//! with `..` names a folder in the home that no other working folder would
+//! give. In both cases the answer is a folder npm would use, and only `_npx`
+//! inside it is offered.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -78,6 +81,9 @@ pub(crate) fn npx_cache_rel(
     let npm = search
         .resolve("npm", env)
         .map_err(TargetError::Unavailable)?;
+    if !on_users_path(env, &npm.path) {
+        return Err(unknown("the app was not started from a terminal"));
+    }
     let node = npm_node(&npm, env, &search)?;
 
     let cache = ask_npm(&npm, env, &search, cancel)?;
@@ -188,6 +194,14 @@ fn child_env(env: &ToolEnv, search: &SearchPath) -> Vec<(OsString, OsString)> {
         env.home().as_os_str().to_os_string(),
     ));
     vars
+}
+
+/// Whether `program` is in a folder of the `PATH` this program was given, and
+/// not in one that [`super::finder`] added.
+fn on_users_path(env: &ToolEnv, program: &Path) -> bool {
+    env.nonempty_var("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|folder| program.parent() == Some(folder.as_path()))
+    })
 }
 
 /// Whether a shell in an empty folder would start `found` for `name`. The
