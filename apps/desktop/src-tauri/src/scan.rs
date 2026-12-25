@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ccs_core::run::{CancellationToken, Event, EventSink, ScanRequest, scan};
+use ccs_core::run::{
+    CancellationToken, Event, EventSink, ScanOptions, ScanRequest, scan_with_options,
+};
 use serde::Serialize;
 use tauri::{State, ipc::Channel};
 
@@ -166,7 +168,10 @@ pub(crate) async fn start_scan(
         let streamed = stream_scan(
             &lease,
             |events, cancel| {
-                sealed = scan(request, events, cancel).ok();
+                // Child folder names only ever reach this window's space
+                // map. The desktop does not log scan events.
+                let options = ScanOptions { child_sizes: true };
+                sealed = scan_with_options(request, options, events, cancel).ok();
             },
             |batch| events.send(batch).map_err(|_| ScanError::ReceiverClosed),
         );

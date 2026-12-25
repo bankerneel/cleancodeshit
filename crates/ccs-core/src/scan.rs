@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use crate::live;
 use crate::run::{
-    CancellationToken, Event, EventSink, ItemInfo, ItemStatus, Operation, RunError, ScanRequest,
-    ScanSnapshot, ScannedItem, Totals, complete_run,
+    CancellationToken, ChildSizes, Event, EventSink, ItemInfo, ItemStatus, Operation, RunError,
+    ScanOptions, ScanRequest, ScanSnapshot, ScannedItem, Totals, complete_run,
 };
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use crate::tool::docker::{self, DockerAction, DockerBinding, DockerProbe};
@@ -24,7 +24,9 @@ pub(crate) use unix::{bind_directory, project_folders, scan_projects};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), test))]
 pub(crate) use unix::{scan_in_fixture, scan_projects_with, scan_unix_fixture};
 #[cfg(all(windows, test))]
-pub(crate) use windows::{assert_native_fixture, scan_in_fixture, scan_in_fixture_with_env};
+pub(crate) use windows::{
+    assert_child_sizes, assert_native_fixture, scan_in_fixture, scan_in_fixture_with_env,
+};
 
 #[cfg(windows)]
 type ToolBound = live::windows::ToolBinding;
@@ -78,6 +80,8 @@ struct Probe {
     totals: Totals,
     status: ItemStatus,
     detail: Option<String>,
+    /// The largest direct children of the roots, when the scan tallies them.
+    children: Option<ChildSizes>,
     /// Identities of the resolved roots, kept only for direct-deletion items
     /// whose scan was complete.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -96,6 +100,7 @@ impl Probe {
             totals: Totals::default(),
             status: ItemStatus::Unavailable,
             detail: Some(reason.into()),
+            children: None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             evidence: None,
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -122,6 +127,7 @@ impl Probe {
                 totals,
                 status: ItemStatus::Complete,
                 detail: note,
+                children: None,
                 evidence: None,
                 tool_evidence: None,
                 docker_evidence: Some(binding),
@@ -130,6 +136,7 @@ impl Probe {
                 totals: Totals::default(),
                 status: ItemStatus::Missing,
                 detail: Some("nothing was found at scan time".to_owned()),
+                children: None,
                 evidence: None,
                 tool_evidence: None,
                 docker_evidence: None,
@@ -141,10 +148,11 @@ impl Probe {
 
 pub(crate) fn scan(
     request: ScanRequest,
+    options: ScanOptions,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
-    let result = scan_items(&request, events, cancel);
+    let result = scan_items(&request, options, events, cancel);
     complete_run(request.run_id, Operation::Scan, events, result)
 }
 
@@ -170,6 +178,7 @@ pub(crate) fn project_folders(
 
 fn scan_items(
     request: &ScanRequest,
+    options: ScanOptions,
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
@@ -177,6 +186,7 @@ fn scan_items(
     {
         scan_with(request, events, cancel, || {
             windows::Backend::open(request.workers)
+                .map(|backend| backend.with_child_sizes(options.child_sizes))
         })
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -184,10 +194,12 @@ fn scan_items(
         scan_unix(request, events, cancel, || {
             let platform = current_platform()?;
             unix::Backend::open(platform, request.workers)
+                .map(|backend| backend.with_child_sizes(options.child_sizes))
         })
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
+        let _ = options;
         cancel.check()?;
         let catalog = load_catalog()?;
         let (_, candidates) = select(request, &catalog)?;
@@ -338,6 +350,7 @@ fn collect(
             totals: probe.totals,
             status: probe.status,
             detail: probe.detail.clone(),
+            children: probe.children.take(),
         });
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if let Some(found) = probe.evidence.take() {

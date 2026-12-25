@@ -490,6 +490,7 @@ fn a_clean_without_denials_offers_nothing_and_asks_for_nothing() {
         disk_free_before: None,
         disk_free_after: None,
         elevated: None,
+        denied: crate::run::DeniedPaths::default(),
     };
     assert!(matches!(
         preview_desktop(&clean, &["bun"]),

@@ -424,7 +424,7 @@ scenario_prefix=()
 
 run_scenario() {
     local scenario=$1 user=$2 uid=$3 home=$4
-    local log="$space/scenario-$scenario.log" status=0
+    local log="$space/scenario-$scenario.log" err_log="$space/scenario-$scenario.err.log" status=0
     echo "== scenario $scenario as $user"
     ${scenario_prefix[@]+"${scenario_prefix[@]}"} sudo -n -u "$user" env -i \
         PATH=/nonexistent:/usr/bin:/bin \
@@ -442,11 +442,16 @@ run_scenario() {
         CCS_UNIX_ADMIN_USER="$admin_user" \
         CCS_UNIX_ADMIN_PASSWORD="$admin_password" \
         "$staged_test" --ignored --exact --show-output unix_fs::elevated::tests::hosted_scenario \
-        > "$log" 2>&1 || status=$?
+        > "$log" 2> "$err_log" || status=$?
     cat "$log"
+    cat "$err_log"
+    # Success comes from the exit status and the summary line, which is always
+    # on its own line. A stderr fragment without a trailing newline can glue
+    # onto the per-test "ok" line when the streams are merged, so the per-test
+    # line is not a reliable signal.
     if [[ $status -ne 0 ]]; then
         fail "scenario $scenario exited with status $status"
-    elif ! grep -Fx 'test unix_fs::elevated::tests::hosted_scenario ... ok' "$log" > /dev/null; then
+    elif ! grep -F 'test result: ok. 1 passed; 0 failed' "$log" > /dev/null; then
         fail "scenario $scenario did not report success"
     fi
 }

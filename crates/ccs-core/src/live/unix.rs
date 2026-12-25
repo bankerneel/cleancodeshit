@@ -3291,7 +3291,7 @@ mod tool_tests {
 
     use super::*;
     use crate::live::run;
-    use crate::process::tests::{fake_binary, temp_dir};
+    use crate::process::tests::{copy_fake_binary, temp_dir};
     use crate::run::{CleanOutcome, CleanRequest, Confirmation, Event, Selection, complete_run};
     use crate::scan::scan_unix_fixture;
 
@@ -3311,7 +3311,7 @@ mod tool_tests {
         fs::write(&file, vec![0xAB; 8192]).unwrap();
 
         let npm_exe = bin.join("npm");
-        fs::copy(fake_binary(), &npm_exe).unwrap();
+        copy_fake_binary(&npm_exe);
         fs::set_permissions(&npm_exe, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
             npm_exe.with_extension("cfg"),

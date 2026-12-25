@@ -14,6 +14,7 @@ use tauri::{AppHandle, Manager, State, WindowEvent};
 
 mod clean;
 mod elevated;
+mod manual_list;
 mod projects;
 mod scan;
 
@@ -307,6 +308,7 @@ fn main() -> ExitCode {
         .manage(clean::CleanRuns::default())
         .manage(elevated::AppHelper::at_start(mode))
         .manage(elevated::LeftBehind::default())
+        .manage(manual_list::ManualLists::default())
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::Destroyed) {
                 window.state::<scan::ScanRuns>().cancel_active();
@@ -326,6 +328,7 @@ fn main() -> ExitCode {
             clean::cancel_clean,
             elevated::elevated_plan,
             elevated::remove_elevated,
+            manual_list::manual_elevated_list,
             mark_linux_gate_phase,
             finish_linux_gate,
             open_creator_website

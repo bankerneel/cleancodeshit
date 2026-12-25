@@ -798,3 +798,110 @@ test("a tick in the frame before the rows redraw still follows the newest facts"
   assert.equal(box.checked, false, "the refused tick is taken back");
   flushFrames();
 });
+
+function groupsWithFolders(): ReviewGroup[] {
+  const groups = makeGroups();
+  const npm = groups[1].items.find(item => item.id === "npm")!;
+  npm.children = [{ name: "_cacache", bytes: 900 * MB }, { name: "_logs", bytes: 150 * MB }];
+  const gradle = groups[0].items.find(item => item.id === "gradle")!;
+  gradle.children = [{ name: "modules-2", bytes: 1500 * MB }];
+  const pnpm = groups[1].items.find(item => item.id === "pnpm")!;
+  pnpm.children = [
+    { name: "v10-files-index-with-a-very-long-hashed-name-0123456789abcdef", bytes: 2000 * MB },
+  ];
+  return groups;
+}
+
+const folderArcs = (h: ReturnType<typeof makeScreen>, id: string) =>
+  h.elements.svg.querySelectorAll("path").filter(node => node.getAttribute("data-child-of") === id);
+
+test("folder arcs sit outside their cache, are not tab stops, and screen readers hear them on the cache", () => {
+  const h = makeScreen(groupsWithFolders());
+  h.render();
+  const npmFolders = folderArcs(h, "npm");
+  assert.equal(npmFolders.length, 3, "two named folders and the remainder");
+  for (const arc of npmFolders) {
+    assert.equal(arc.getAttribute("tabindex"), null, "folder arcs are not tab stops");
+    assert.equal(arc.getAttribute("role"), null);
+    assert.equal(arc.getAttribute("aria-hidden"), "true");
+    assert.equal(arc.getAttribute("data-item-id"), null, "the cache slice stays the one item slice");
+    assert.match(arc.getAttribute("class") ?? "", /slice-child/);
+  }
+  const npm = h.sliceByItem("npm");
+  assert.equal(npm.getAttribute("tabindex"), "0");
+  assert.match(npm.getAttribute("aria-label") ?? "",
+    /npm cache, 1\.1 GB, in the flush bin\. Click to take it out\. Largest folders: _cacache, 900 MB; _logs, 150 MB\.$/);
+  const pnpm = h.sliceByItem("pnpm").getAttribute("aria-label") ?? "";
+  assert.match(pnpm, /Largest folders: v10-files-inde\u2026/, "long names are shortened for the description");
+  assert.doesNotMatch(pnpm, /0123456789abcdef0/);
+  assert.match(h.sliceByItem("gradle").getAttribute("aria-label") ?? "", /not cleanable yet.*Largest folders: modules-2/);
+});
+
+test("hovering a folder arc writes its full name and size in the caption and lights its cache's row", () => {
+  const h = makeScreen(groupsWithFolders());
+  h.render();
+  const [cacache] = folderArcs(h, "npm");
+  cacache.dispatchEvent({ type: "mouseenter" });
+  assert.equal(h.elements.capName.textContent, "npm cache / _cacache");
+  assert.equal(h.elements.capSize.textContent, "900 MB");
+  assert.match(h.elements.capDetail.textContent, /take the whole cache out/);
+  assert(cacache._classes.has("hl"), "the hovered folder is outlined");
+  assert(h.rowByLabel("npm cache")._classes.has("hl"), "the cache row lights up");
+  assert(!h.sliceByItem("npm")._classes.has("hl"));
+
+  const [long] = folderArcs(h, "pnpm");
+  long.dispatchEvent({ type: "mouseenter" });
+  assert.equal(h.elements.capName.textContent,
+    "pnpm store, unused packages / v10-files-index-with-a-very-long-hashed-name-0123456789abcdef");
+  assert.equal(h.elements.capSize.textContent, "2.0 GB");
+
+  const rest = folderArcs(h, "npm").at(-1)!;
+  rest.dispatchEvent({ type: "mouseenter" });
+  assert.equal(h.elements.capName.textContent, "npm cache / Everything else");
+  assert.equal(h.elements.capSize.textContent, "50 MB");
+  rest.dispatchEvent({ type: "mouseleave" });
+  assert.equal(h.elements.capName.textContent, "Click a cache to put it in the flush bin");
+  assert(!h.rowByLabel("npm cache")._classes.has("hl"));
+});
+
+test("clicking a folder arc toggles its whole cache and nothing else", () => {
+  const h = makeScreen(groupsWithFolders());
+  h.render();
+  assert.equal(h.selected.has("npm"), true, "npm starts in the Safe preset");
+  const before = new Set(h.selected);
+  folderArcs(h, "npm")[1].click();
+  flushFrames();
+  assert.equal(h.selected.has("npm"), false, "a folder click takes the whole cache out");
+  assert.deepEqual(new Set([...h.selected, "npm"]), before, "no other cache changed");
+  folderArcs(h, "npm").at(-1)!.click();
+  flushFrames();
+  assert.equal(h.selected.has("npm"), true, "the remainder arc puts it back");
+  assert.equal(h.elements.bowlCount.textContent, "3");
+
+  // A blocked cache's folders change nothing, like the cache itself.
+  const unchanged = new Set(h.selected);
+  folderArcs(h, "gradle")[0].click();
+  flushFrames();
+  assert.deepEqual(h.selected, unchanged);
+
+  // While cleaning, folder arcs inform only.
+  h.render({ interactiveList: false });
+  folderArcs(h, "npm")[0].click();
+  flushFrames();
+  assert.deepEqual(h.selected, unchanged);
+});
+
+test("zoomed into a category, the folder ring still splits each cache and drains with it", () => {
+  const h = makeScreen(groupsWithFolders());
+  h.render();
+  const category = h.elements.svg.querySelectorAll("path")
+    .find(node => node.getAttribute("data-slice-key") === "c:packages");
+  assert(category, "category slice should exist");
+  category.click();
+  flushFrames();
+  assert.equal(h.focus, "packages");
+  assert.equal(folderArcs(h, "npm").length, 3);
+  assert.equal(folderArcs(h, "cargo").length, 0, "other categories are out of the zoom");
+  h.render({ drainingIds: new Set(["npm"]) });
+  for (const arc of folderArcs(h, "npm")) assert.match(arc.getAttribute("class") ?? "", /draining/);
+});

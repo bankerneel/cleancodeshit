@@ -566,6 +566,26 @@ pub(crate) fn fake_binary() -> &'static Path {
     .exe
 }
 
+/// Puts a copy of the fake binary at `target` for a test that runs it.
+///
+/// On Linux a separate `cp` process writes the copy. If this process wrote it,
+/// a child that another test thread forks at that moment would inherit the
+/// open handle until it calls exec, and starting the new file while such a
+/// child still holds it fails with "Text file busy". Other test threads cannot
+/// inherit a handle that only `cp` has.
+pub(crate) fn copy_fake_binary(target: &Path) {
+    if cfg!(target_os = "linux") {
+        let status = std::process::Command::new("cp")
+            .arg("--")
+            .args([fake_binary(), target])
+            .status()
+            .expect("run cp for the fake binary");
+        assert!(status.success(), "cp of the fake binary failed: {status}");
+    } else {
+        fs::copy(fake_binary(), target).expect("copy the fake binary");
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn assert_unix_peer_closed(mut conn: std::os::unix::net::UnixStream) {
     use std::io::{ErrorKind, Read};

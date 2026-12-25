@@ -40,6 +40,8 @@ pub(crate) struct Backend {
     platform: Platform,
     workers: usize,
     tool_env: ToolEnv,
+    /// Whether walks also tally the largest direct children of each root.
+    child_sizes: bool,
     /// Fixtures ignore ambient tool overrides so results do not depend on the
     /// machine running them. Production builds have no such switch.
     #[cfg(test)]
@@ -60,10 +62,43 @@ impl Backend {
             platform,
             workers,
             tool_env,
+            child_sizes: false,
             #[cfg(test)]
             hermetic: false,
             elevation: Mutex::default(),
         })
+    }
+
+    /// Tally the largest direct children of each root during the walks.
+    pub(crate) fn with_child_sizes(mut self, on: bool) -> Self {
+        self.child_sizes = on;
+        self
+    }
+
+    /// Walk one verified directory, tallying its direct children when asked.
+    fn walk(
+        &self,
+        dir: Directory,
+        cancel: &CancellationToken,
+        progress: impl FnMut(Totals),
+    ) -> walker::Report {
+        if self.child_sizes {
+            walker::walk_tallied(dir, self.workers, cancel, progress)
+        } else {
+            walker::walk(dir, self.workers, cancel, progress)
+        }
+    }
+
+    /// Tally one entry that a filter selected. The entry itself is the child to
+    /// name, such as one model repository, not the folders inside it.
+    fn tally_entry(&self, report: &mut Report, entry: &filter::Selected, totals: Totals) {
+        if self.child_sizes
+            && let Some(name) = entry.names.last()
+        {
+            report
+                .children
+                .note(name, entry.kind == EntryKind::Directory, totals);
+        }
     }
 
     #[cfg(test)]
@@ -93,6 +128,7 @@ impl Backend {
             platform,
             workers,
             tool_env,
+            child_sizes: false,
             hermetic: true,
             elevation: Mutex::default(),
         })
@@ -232,11 +268,12 @@ impl Backend {
                     bindings.push(binding);
                     match target {
                         Target::Directory(dir) => {
-                            let walked = walker::walk(dir, self.workers, cancel, |current| {
+                            let walked = self.walk(dir, cancel, |current| {
                                 progress(walker::sum(report.totals, current));
                             });
                             report.add(walked.totals);
                             report.skip(walked.skipped);
+                            report.children.merge(walked.children);
                             if let Some(problem) = walked.problem {
                                 report.note(problem);
                             }
@@ -299,10 +336,12 @@ impl Backend {
                 })
                 .flatten()
         });
+        let children = report.children.finish(report.totals);
         Probe {
             totals: report.totals,
             status,
             detail,
+            children,
             evidence,
             tool_evidence: None,
             docker_evidence: None,
@@ -395,6 +434,7 @@ impl Backend {
                         });
                         report.add(walked.totals);
                         report.skip(walked.skipped);
+                        self.tally_entry(&mut report, &entry, walked.totals);
                         if let Some(problem) = walked.problem {
                             report.note(problem);
                         }
@@ -403,6 +443,7 @@ impl Backend {
                         found = true;
                         bindings.push(binding);
                         report.add(totals);
+                        self.tally_entry(&mut report, &entry, totals);
                     }
                     Ok(_) => report.note(FsError::Changed),
                     Err(error) => report.note(error),
@@ -441,6 +482,7 @@ impl Backend {
                     totals: Totals::default(),
                     status: ItemStatus::Missing,
                     detail: Some("cache folder not found".to_owned()),
+                    children: None,
                     evidence: None,
                     tool_evidence: None,
                     docker_evidence: None,
@@ -455,13 +497,15 @@ impl Backend {
             },
             None => None,
         };
-        let walked = walker::walk(dir, self.workers, cancel, &mut *progress);
+        let walked = self.walk(dir, cancel, &mut *progress);
         progress(walked.totals);
+        let children = walked.children.finish(walked.totals);
         if walked.problem.is_some() {
             return Probe {
                 totals: walked.totals,
                 status: ItemStatus::Incomplete,
                 detail: walked.problem,
+                children,
                 evidence: None,
                 tool_evidence: None,
                 docker_evidence: None,
@@ -480,6 +524,7 @@ impl Backend {
             totals: walked.totals,
             status: ItemStatus::Complete,
             detail,
+            children,
             evidence: None,
             tool_evidence: Some(UnixToolBinding {
                 spec,
@@ -780,6 +825,7 @@ pub(crate) fn scan_projects_with(
         totals: found.totals,
         status,
         detail: None,
+        children: None,
     });
     cancel.check()?;
     let item = ScannedItem {
@@ -839,6 +885,10 @@ impl WalkEntries for WalkListing<'_> {
                 allocated_bytes: entry.metadata.allocated_bytes,
             },
         }
+    }
+
+    fn name(entry: &Self::Entry) -> Option<&std::ffi::OsStr> {
+        Some(&entry.name)
     }
 
     fn open_dir(&self, entry: &Self::Entry) -> Result<Self::Directory, Self::Error> {

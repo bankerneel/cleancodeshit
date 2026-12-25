@@ -7,7 +7,15 @@ param(
 # Regenerates the committed cmd-shim fixtures with the real generators at
 # pinned versions and fails when the output differs from the fixtures under
 # crates/ccs-core/tests/fixtures/cmd-shim/. The pnpm generator is published
-# as @zkochan/cmd-shim (the package in github.com/pnpm/cmd-shim).
+# as @zkochan/cmd-shim (the package in github.com/pnpm/cmd-shim). The
+# shipped npm fixture (npm-shipped-11.6.0.cmd) is not generated output: it
+# is the bin/npm.cmd file npm ships, copied from the npm/cli v11.6.0 tag
+# with the CRLF line endings it carries on Windows (the fixtures'
+# .gitattributes rule keeps git from normalising any .cmd bytes). The
+# current generators (cmd-shim 9.0.2 and @zkochan/cmd-shim 7.0.0/9.0.8)
+# install from the committed lockfiles under cmd-shim/lockfiles with
+# `npm ci`, so their transitive dependencies are pinned too; the older
+# refused-form generators still install by version spec.
 # cmd-shim 2.0.0 has no NODE_PATH shebang support, so it has no NODE_PATH
 # case.
 
@@ -35,20 +43,33 @@ if (-not (Get-Command $npm -ErrorAction SilentlyContinue)) {
 }
 
 $cases = @(
-    @{ Prefix = 'g9'; Package = 'cmd-shim@9.0.2'; Kind = 'npm'; GeneratorDir = 'g9\node_modules\cmd-shim'; NodePath = $false; File = 'cmd-shim-9.0.2.cmd' },
-    @{ Prefix = 'g9'; Package = 'cmd-shim@9.0.2'; Kind = 'npm'; GeneratorDir = 'g9\node_modules\cmd-shim'; NodePath = $true; File = 'cmd-shim-9.0.2-node-path.cmd' },
+    @{ Prefix = 'g9'; Package = 'cmd-shim@9.0.2'; Kind = 'npm'; GeneratorDir = 'g9\node_modules\cmd-shim'; NodePath = $false; File = 'cmd-shim-9.0.2.cmd'; LockDir = 'cmd-shim-9.0.2' },
+    @{ Prefix = 'g9'; Package = 'cmd-shim@9.0.2'; Kind = 'npm'; GeneratorDir = 'g9\node_modules\cmd-shim'; NodePath = $true; File = 'cmd-shim-9.0.2-node-path.cmd'; LockDir = 'cmd-shim-9.0.2' },
     @{ Prefix = 'g4'; Package = 'cmd-shim@4.1.0'; Kind = 'npm'; GeneratorDir = 'g4\node_modules\cmd-shim'; NodePath = $false; File = 'cmd-shim-4.1.0.cmd' },
     @{ Prefix = 'g4'; Package = 'cmd-shim@4.1.0'; Kind = 'npm'; GeneratorDir = 'g4\node_modules\cmd-shim'; NodePath = $true; File = 'cmd-shim-4.1.0-node-path.cmd' },
     @{ Prefix = 'g2'; Package = 'cmd-shim@2.0.0'; Kind = 'npm'; GeneratorDir = 'g2\node_modules\cmd-shim'; NodePath = $false; File = 'cmd-shim-2.0.0.cmd' },
-    @{ Prefix = 'gp'; Package = '@zkochan/cmd-shim@9.0.8'; Kind = 'pnpm'; GeneratorDir = 'gp\node_modules\@zkochan\cmd-shim'; NodePath = $false; File = 'pnpm-cmd-shim-9.0.8.cmd' },
-    @{ Prefix = 'gp'; Package = '@zkochan/cmd-shim@9.0.8'; Kind = 'pnpm'; GeneratorDir = 'gp\node_modules\@zkochan\cmd-shim'; NodePath = $true; File = 'pnpm-cmd-shim-9.0.8-node-path.cmd' }
+    @{ Prefix = 'gp'; Package = '@zkochan/cmd-shim@9.0.8'; Kind = 'pnpm'; GeneratorDir = 'gp\node_modules\@zkochan\cmd-shim'; NodePath = $false; File = 'pnpm-cmd-shim-9.0.8.cmd'; LockDir = 'zkochan-cmd-shim-9.0.8' },
+    @{ Prefix = 'gp'; Package = '@zkochan/cmd-shim@9.0.8'; Kind = 'pnpm'; GeneratorDir = 'gp\node_modules\@zkochan\cmd-shim'; NodePath = $true; File = 'pnpm-cmd-shim-9.0.8-node-path.cmd'; LockDir = 'zkochan-cmd-shim-9.0.8' },
+    @{ Prefix = 'gp7'; Package = '@zkochan/cmd-shim@7.0.0'; Kind = 'pnpm'; GeneratorDir = 'gp7\node_modules\@zkochan\cmd-shim'; NodePath = $false; File = 'pnpm-cmd-shim-7.0.0.cmd'; LockDir = 'zkochan-cmd-shim-7.0.0' },
+    @{ Prefix = 'gp7'; Package = '@zkochan/cmd-shim@7.0.0'; Kind = 'pnpm'; GeneratorDir = 'gp7\node_modules\@zkochan\cmd-shim'; NodePath = $true; File = 'pnpm-cmd-shim-7.0.0-node-path.cmd'; LockDir = 'zkochan-cmd-shim-7.0.0' }
 )
 
 $installed = @{}
 foreach ($case in $cases) {
     if (-not $installed.ContainsKey($case.Prefix)) {
         $prefix = Join-Path $WorkRoot $case.Prefix
-        & $npm install --no-save --ignore-scripts --prefix $prefix $case.Package
+        if ($case.ContainsKey('LockDir') -and $case.LockDir) {
+            # Locked installs (the current generators) come from the
+            # committed lockfiles under cmd-shim/lockfiles, so every
+            # transitive dependency is pinned, not just the generator.
+            $lockDir = Join-Path $PSScriptRoot "cmd-shim\lockfiles\$($case.LockDir)"
+            New-Item -ItemType Directory -Path $prefix -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $lockDir 'package.json') -Destination $prefix
+            Copy-Item -LiteralPath (Join-Path $lockDir 'package-lock.json') -Destination $prefix
+            & $npm ci --ignore-scripts --prefix $prefix
+        } else {
+            & $npm install --no-save --ignore-scripts --prefix $prefix $case.Package
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "Installing $($case.Package) failed with exit code $LASTEXITCODE."
         }
