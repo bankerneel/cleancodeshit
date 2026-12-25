@@ -1,5 +1,10 @@
 // The stage: the one round button, what stands around it, and its words.
 // It only draws the state it is given.
+import { categoryName } from "./categories.ts";
+import { categoryIcon, lookOf } from "./category-look.ts";
+import { NumberGlide, arrive } from "./motion.ts";
+import { formatByteSize } from "./totals.ts";
+
 export type Face = "scan" | "progress" | "presets" | "countdown" | "freed" | "clean" | "blank";
 
 export interface StageState {
@@ -33,21 +38,192 @@ export function percentText(percent: number | null): string {
   return percent === null ? "Starting" : `${percent}%`;
 }
 
-export function chipSpot(_index: number): { angle: number; side: "left" | "right" | "bottom" } {
-  return { angle: 0, side: "right" };
+export function chipSpot(index: number): { angle: number; side: "left" | "right" | "bottom" } {
+  const angles = [55, 90, 125, 180, 235, 270, 305];
+  const angle = angles[index] ?? 0;
+  const side = angle === 180 ? "bottom" : angle <= 125 ? "right" : "left";
+  return { angle, side };
 }
 
 export class Stage {
   private readonly els: StageElements;
-  constructor(els: StageElements) { this.els = els; }
+  private readonly percentGlide: NumberGlide;
+  private readonly bytesGlide: NumberGlide;
+  private state: StageState | null = null;
+  private lastFace: Face | undefined;
+  private lastCounting: boolean | undefined;
+  private lastTitle: string | undefined;
+  private lastText: string | undefined;
+  private lastTextHidden: boolean | undefined;
+  private lastFigure: string | undefined;
+  private lastFigureWord: boolean | undefined;
+  private lastWord: string | undefined;
+  private lastCount: string | undefined;
+  private lastRingOffset: string | undefined;
+  private lastRingEmpty: boolean | undefined;
+  private lastNoRing: boolean | undefined;
+  private lastChipsHidden: boolean | undefined;
+  private lastScanLineHidden: boolean | undefined;
+  private lastStopHidden: boolean | undefined;
+  private lastStopDisabled: boolean | undefined;
+  private lastCheckingName: string | undefined;
+  private lastCheckedText: string | undefined;
+  private percentTarget: number | null | undefined;
+  private bytesTarget: number | null | undefined;
+  private lastBytesWord = "";
+  private lastReducedMotion = false;
+
+  constructor(els: StageElements) {
+    this.els = els;
+    this.percentGlide = new NumberGlide(() => this.paint());
+    this.bytesGlide = new NumberGlide(() => this.paint());
+    els.ring.setAttribute("pathLength", "1");
+    this.buildChips();
+  }
+
+  private setText(node: HTMLElement, last: string | undefined, next: string): string | undefined {
+    if (last === next) return last;
+    node.textContent = next;
+    return next;
+  }
+
+  private setHidden(node: HTMLElement, last: boolean | undefined, next: boolean): boolean | undefined {
+    if (last === next) return last;
+    node.hidden = next;
+    return next;
+  }
+
+  private setDisabled(node: HTMLButtonElement, last: boolean | undefined, next: boolean): boolean | undefined {
+    if (last === next) return last;
+    node.disabled = next;
+    return next;
+  }
+
+  private setClass(node: Element, last: boolean | undefined, name: string, next: boolean): boolean | undefined {
+    if (last === next) return last;
+    node.classList.toggle(name, next);
+    return next;
+  }
+
+  private setAttribute(node: Element, last: string | undefined, name: string, next: string): string | undefined {
+    if (last === next) return last;
+    node.setAttribute(name, next);
+    return next;
+  }
+
+  private buildChips(): void {
+    const ids = ["build", "packages", "containers", "agents", "models", "browsers", "editors"];
+    for (let index = 0; index < ids.length; index++) {
+      const id = ids[index];
+      const spot = chipSpot(index);
+      const radians = spot.angle * Math.PI / 180;
+      const left = 50 + 42 * Math.sin(radians);
+      const top = 50 - 42 * Math.cos(radians);
+      const item = document.createElement("li");
+      item.className = `stage-chip cat-${id}`;
+      item.setAttribute("data-side", spot.side);
+      item.style.left = `${left}%`;
+      item.style.top = `${top}%`;
+      const icon = document.createElement("span");
+      icon.className = "stage-chip__icon";
+      icon.setAttribute("aria-hidden", "true");
+      icon.append(categoryIcon(id));
+      const words = document.createElement("span");
+      words.className = "stage-chip__words";
+      const name = document.createElement("span");
+      name.className = "stage-chip__name";
+      name.textContent = categoryName(id);
+      const examples = document.createElement("span");
+      examples.className = "stage-chip__examples";
+      examples.textContent = lookOf(id).examples;
+      words.append(name, examples);
+      item.append(icon, words);
+      this.els.chips.append(item);
+    }
+  }
+
+  private paint(): void {
+    const state = this.state;
+    if (!state) return;
+    let figureText: string;
+    let wordText: string;
+    if (state.lead === "percent") {
+      figureText = state.percent === null
+        ? percentText(null)
+        : percentText(Math.round(this.percentGlide.shown));
+      if (state.bytes === null) {
+        wordText = "";
+      } else {
+        const size = formatByteSize(this.bytesGlide.shown);
+        wordText = state.bytesWord ? `${size} ${state.bytesWord}` : size;
+      }
+    } else {
+      figureText = formatByteSize(state.bytes === null ? null : this.bytesGlide.shown);
+      wordText = state.bytesWord;
+    }
+    this.lastFigure = this.setText(this.els.figure, this.lastFigure, figureText);
+    const isWord = !/^\d/.test(figureText);
+    this.lastFigureWord = this.setClass(this.els.figure, this.lastFigureWord, "is-word", isWord);
+    this.lastWord = this.setText(this.els.word, this.lastWord, wordText);
+  }
+
   render(state: StageState): void {
-    for (const [face, node] of Object.entries(this.els.faces)) node.hidden = face !== state.face;
-    this.els.dial.dataset.face = state.face;
-    this.els.title.textContent = state.title;
-    this.els.text.textContent = state.text;
-    this.els.figure.textContent = percentText(state.percent);
-    this.els.scanLine.hidden = !state.stopShown;
-    this.els.stop.hidden = !state.stopShown;
-    this.els.chips.hidden = !state.chips;
+    this.state = state;
+    const previousFace = this.lastFace;
+    if (previousFace !== state.face) {
+      for (const [face, node] of Object.entries(this.els.faces)) {
+        node.hidden = face !== state.face;
+      }
+      this.lastFace = state.face;
+      this.els.dial.dataset.face = state.face;
+      this.lastCounting = this.setClass(
+        this.els.dial, this.lastCounting, "is-counting", state.face === "countdown",
+      );
+      if (previousFace !== undefined && !state.reducedMotion) {
+        arrive(this.els.faces[state.face], [{ opacity: 0 }, { opacity: 1 }], 180);
+      }
+    }
+
+    this.lastTitle = this.setText(this.els.title, this.lastTitle, state.title);
+    this.lastText = this.setText(this.els.text, this.lastText, state.text);
+    this.lastTextHidden = this.setHidden(this.els.text, this.lastTextHidden, state.text === "");
+    const countText = state.count === null ? "" : String(state.count);
+    this.lastCount = this.setText(this.els.count, this.lastCount, countText);
+    this.lastScanLineHidden = this.setHidden(this.els.scanLine, this.lastScanLineHidden, !state.stopShown);
+    this.lastStopHidden = this.setHidden(this.els.stop, this.lastStopHidden, !state.stopShown);
+    this.lastStopDisabled = this.setDisabled(this.els.stop, this.lastStopDisabled, state.stopDisabled);
+    this.lastCheckingName = this.setText(this.els.checkingName, this.lastCheckingName, state.checkingName);
+    this.lastCheckedText = this.setText(this.els.checkedText, this.lastCheckedText, state.checkedText);
+    this.lastChipsHidden = this.setHidden(this.els.chips, this.lastChipsHidden, !state.chips);
+
+    const progress = state.ring === null ? 0 : Math.min(1, Math.max(0, state.ring));
+    const offset = 1 - progress;
+    this.lastRingOffset = this.setAttribute(
+      this.els.ring, this.lastRingOffset, "stroke-dashoffset", String(offset),
+    );
+    const empty = state.ring === null || progress === 0;
+    this.lastRingEmpty = this.setClass(this.els.ring, this.lastRingEmpty, "is-empty", empty);
+    this.lastNoRing = this.setClass(this.els.dial, this.lastNoRing, "no-ring", state.ring === null);
+
+    const animate = !state.reducedMotion;
+    const settle = this.lastReducedMotion !== state.reducedMotion && !animate;
+    // Another word means another count, "found" and then "freed", so the
+    // number starts over and does not run back from the old one.
+    if (state.bytesWord !== this.lastBytesWord) {
+      this.lastBytesWord = state.bytesWord;
+      this.bytesGlide.to(0, false);
+    }
+    if (state.percent !== this.percentTarget || settle) {
+      this.percentTarget = state.percent;
+      if (state.percent === null) this.percentGlide.to(0, false);
+      else this.percentGlide.to(state.percent, animate);
+    }
+    if (state.bytes !== this.bytesTarget || settle) {
+      this.bytesTarget = state.bytes;
+      if (state.bytes === null) this.bytesGlide.to(0, false);
+      else this.bytesGlide.to(state.bytes, animate);
+    }
+    this.lastReducedMotion = state.reducedMotion;
+    this.paint();
   }
 }

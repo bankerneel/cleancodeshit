@@ -69,6 +69,7 @@
   background: radial-gradient(circle at 40% 30%, #ffffff 0%, #e2e5ea 100%);
 }
 .dial__figure { font-family: var(--display); font-size: clamp(22px, 7.6cqw, 58px); line-height: 1; white-space: nowrap; }
+.dial__figure.is-word { font-size: clamp(17px, 4.6cqw, 34px); }
 .dial__word { font-size: clamp(12px, 2.3cqw, 17px); font-weight: 600; line-height: 1.2; color: #3b3e46; white-space: nowrap; }
 .face-scan {
   font-family: var(--display);
@@ -114,11 +115,11 @@
   stroke: var(--yellow);
   stroke-linecap: round;
   stroke-dasharray: 1;
-  stroke-dashoffset: 1;
   transition: stroke-dashoffset .2s ease-out;
 }
 body[data-theme="light"] .dial__progress { stroke: #c98a00; }
 .dial__progress.is-empty { visibility: hidden; }
+.dial.no-ring .dial__ring { display: none; }
 .dial.is-counting .dial__progress { transition: stroke-dashoffset 1s linear; }
 
 /* SAFE and ALL, the two halves of the button. */
@@ -220,6 +221,25 @@ body[data-phase="stopped"] .chart-legend, body[data-phase="projects"] .chart-leg
 body[data-phase="scan"] .chart-legend { visibility: hidden; }
 body[data-phase="scan"] .crumbs, body[data-phase="stopped"] .crumbs { visibility: hidden; }
 
+/* One color per kind of cache, the same as in category-look.ts. A test
+   compares the two lists. */
+.cat-build { color: #338ced; }
+.cat-packages { color: #00a888; }
+.cat-containers { color: #e76624; }
+.cat-agents { color: #6d6bdc; }
+.cat-models { color: #e24d8b; }
+.cat-browsers { color: #2a9cbf; }
+.cat-editors { color: #0aa521; }
+.cat-other { color: #83879a; }
+body[data-theme="light"] .cat-build { color: #257de0; }
+body[data-theme="light"] .cat-packages { color: #00977a; }
+body[data-theme="light"] .cat-containers { color: #e0591a; }
+body[data-theme="light"] .cat-agents { color: #5a56d6; }
+body[data-theme="light"] .cat-models { color: #d83a7c; }
+body[data-theme="light"] .cat-browsers { color: #1888ac; }
+body[data-theme="light"] .cat-editors { color: #008a17; }
+body[data-theme="light"] .cat-other { color: #6d7280; }
+
 /* The kinds of cache around the Scan button. */
 .stage-chips { position: absolute; inset: 0; margin: 0; padding: 0; list-style: none; pointer-events: none; }
 .stage-chips::before, .stage-chips::after {
@@ -250,7 +270,7 @@ body[data-phase="scan"] .crumbs, body[data-phase="stopped"] .crumbs { visibility
 .stage-chip[data-side="right"] .stage-chip__words { left: 40px; }
 .stage-chip[data-side="left"] .stage-chip__words { right: 40px; text-align: right; }
 .stage-chip[data-side="bottom"] .stage-chip__words { top: 32px; left: 0; transform: translateX(-50%); flex-direction: row; gap: 8px; align-items: baseline; }
-.stage-chip__name { font-size: 14px; font-weight: 600; }
+.stage-chip__name { color: var(--text); font-size: 14px; font-weight: 600; }
 .stage-chip__examples { font-size: 12.5px; color: var(--muted); }
 .cat-icon { display: block; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .stage-drops { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
