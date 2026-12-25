@@ -626,6 +626,9 @@ body[data-theme="light"] .hatch-line { fill: #b9bdc6; }
 .elevated-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 6px; }
 .elevated-actions .panel-ghost { height: 46px; }
 .elevated-primary { flex: 1; padding: 0 14px; font-size: 14px; }
+.done-copy { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 8px; }
+.done-copy-btn { flex: none; }
+.done-copy-status { font-size: 13px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
 .done-all-good { font-size: 14px; color: var(--muted); }
 .done-full { display: flex; flex-direction: column; }
 .done-actions {

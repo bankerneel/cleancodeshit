@@ -849,6 +849,9 @@ fn acl_denied_entries_are_reported_as_needing_admin_and_never_counted_as_freed()
 
     // The denied file is sealed for the administrator retry, with its identity.
     let clean_result = run.result.unwrap();
+    let denied = clean_result.denied_paths();
+    assert_eq!(denied.paths, paths);
+    assert!(!denied.omitted, "every denied entry has its exact path");
     let sealed = clean_result
         .elevated_evidence()
         .expect("the denied entry is sealed");

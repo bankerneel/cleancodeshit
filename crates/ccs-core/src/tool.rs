@@ -2639,6 +2639,8 @@ pub(crate) fn run_tool_cleanup(
                 paths,
                 bytes: held_bytes,
                 bytes_exact: post.blocked_exact,
+                #[cfg(windows)]
+                denied: 1,
             }),
             #[cfg(windows)]
             elevated_targets: Vec::new(),

@@ -383,6 +383,9 @@ pub(crate) struct Elevation {
     /// False when a denied directory could not be listed, so `bytes` is a
     /// lower bound and zero means the size is unknown.
     pub bytes_exact: bool,
+    /// How many entries were denied. `paths` names only the first few.
+    #[cfg(windows)]
+    pub denied: u64,
 }
 
 fn refused(message: &str) -> RunError {
@@ -828,6 +831,8 @@ fn execute<B: LiveBackend>(
     let mut elevated_targets = Vec::new();
     #[cfg(windows)]
     let mut elevated_too_many = false;
+    #[cfg(windows)]
+    let mut denied = crate::run::DeniedPaths::default();
     let mut steps = steps.into_iter();
     while let Some(step) = steps.next() {
         if cancel.is_cancelled() {
@@ -872,6 +877,10 @@ fn execute<B: LiveBackend>(
                 elevated_too_many: item_too_many,
         } = report;
         #[cfg(windows)]
+        if let Some(elevation) = &elevation {
+            denied.add(&item_targets, item_too_many, elevation.denied);
+        }
+        #[cfg(windows)]
         {
             // Only these items can go to the administrator helper. What another
             // item was denied must not use up the room for them.
@@ -889,6 +898,7 @@ fn execute<B: LiveBackend>(
             paths,
             bytes,
             bytes_exact,
+            ..
         }) = elevation
         {
             events(Event::NeedsElevation {
@@ -935,6 +945,8 @@ fn execute<B: LiveBackend>(
         disk_free_after: None,
         #[cfg(windows)]
         elevated,
+        #[cfg(windows)]
+        denied,
     })
 }
 
@@ -1823,6 +1835,8 @@ mod tests {
                     paths: vec!["AppData\\x".to_owned()],
                     bytes: 4096,
                     bytes_exact: false,
+                    #[cfg(windows)]
+                    denied: 1,
                 }),
                 #[cfg(windows)]
                 elevated_targets: Vec::new(),

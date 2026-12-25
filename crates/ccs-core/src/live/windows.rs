@@ -1398,6 +1398,7 @@ impl ItemState {
                 paths: self.denied_paths,
                 bytes: self.denied_bytes,
                 bytes_exact: !self.denied_unmeasured,
+                denied: self.tally.denied,
             }),
             elevated_targets: self.denied_targets,
             elevated_too_many: self.denied_too_many,
@@ -1514,6 +1515,10 @@ mod tests {
         let elevation = report.elevation.expect("held bytes are reported");
         assert_eq!(elevation.bytes, 100 * (MAX_DISPLAY_PATHS as u64 + 4));
         assert!(elevation.bytes_exact, "every denied file was measured");
+        assert_eq!(elevation.denied, MAX_DISPLAY_PATHS as u64 + 4);
+        let mut listed = crate::run::DeniedPaths::default();
+        listed.add(&[], false, elevation.denied);
+        assert!(listed.omitted, "an entry without an exact path is counted");
         let detail = report.detail.unwrap();
         assert!(detail.starts_with("partial: removed 1 entry"), "{detail}");
         assert!(

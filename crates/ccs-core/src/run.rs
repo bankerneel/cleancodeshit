@@ -388,9 +388,45 @@ pub struct CleanResult {
     pub disk_free_after: Option<u64>,
     #[cfg(windows)]
     pub(crate) elevated: Option<crate::windows_fs::helper::SealedElevation>,
+    #[cfg(windows)]
+    pub(crate) denied: DeniedPaths,
+}
+
+/// Where the entries are that Windows denied during one clean, for a list that
+/// a person works through by hand. Text only: nothing in the core reads it.
+#[cfg(windows)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeniedPaths {
+    /// Exact paths from the profile folder, never shortened.
+    pub paths: Vec<String>,
+    /// True when some denied entry is known to be missing from `paths`.
+    pub omitted: bool,
+}
+
+#[cfg(windows)]
+impl DeniedPaths {
+    /// Add what one item was denied. `denied` counts every denied entry, also
+    /// those without an exact path. The folder of a tool's cache is one of them:
+    /// deleting it by hand could remove more than the tool would.
+    pub(crate) fn add(
+        &mut self,
+        exact: &[crate::windows_fs::helper::SelectedEntry],
+        too_many: bool,
+        denied: u64,
+    ) {
+        self.paths
+            .extend(exact.iter().map(|entry| entry.components.join("\\")));
+        self.omitted |= too_many || denied > exact.len() as u64;
+    }
 }
 
 impl CleanResult {
+    /// The entries that Windows denied during this clean, with exact paths.
+    #[cfg(windows)]
+    pub fn denied_paths(&self) -> &DeniedPaths {
+        &self.denied
+    }
+
     /// The entries that Windows denied during this clean, sealed for the
     /// administrator retry, or `None` when nothing needs administrator rights.
     #[cfg(windows)]
@@ -532,6 +568,8 @@ fn preview_clean(
         disk_free_after: None,
         #[cfg(windows)]
         elevated: None,
+        #[cfg(windows)]
+        denied: DeniedPaths::default(),
     })
 }
 
