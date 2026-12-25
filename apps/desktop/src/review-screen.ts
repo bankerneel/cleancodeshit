@@ -122,6 +122,8 @@ export function resultHeading(input: HeadingInput): { title: string; amount: str
   } else {
     line = "Nothing here is plainly safe, so nothing is picked yet.";
   }
+  // The amount counts items that ALL never picks, so say what makes the difference.
+  if (allPreset > 0 && risky > 0) line += ` ALL leaves out ${formatByteSize(risky)} that you pick by hand.`;
   return { title, amount, line };
 }
 

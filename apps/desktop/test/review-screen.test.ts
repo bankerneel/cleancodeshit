@@ -532,7 +532,7 @@ test("the heading uses the cleanable amount and the safe selection", () => {
   assert.equal(h.elements.sideSize.textContent, "5.7 GB");
   assert.equal(
     h.elements.sideSub.textContent,
-    "The 2.1 GB that is safe to clear is already picked.",
+    "The 2.1 GB that is safe to clear is already picked. ALL leaves out 1.2 GB that you pick by hand.",
   );
 });
 
@@ -930,22 +930,24 @@ test("result heading covers safe, custom, live, caution, risky, blocked and focu
     found: 90 * MB, canBeFreed: 80 * MB, safePreset: 30 * MB, allPreset: 70 * MB,
     risky: 10 * MB, picked: 0, safeOn: false, live: false, focusedName: null,
   };
+  const more = " ALL leaves out 10 MB that you pick by hand.";
   const check = (changes: Partial<Parameters<typeof resultHeading>[0]>, line: string,
     title = "You can free", amount = "80 MB") => {
     assert.deepEqual(resultHeading({ ...base, ...changes }), { title, amount, line });
   };
-  check({ safeOn: true, picked: 30 * MB }, "The 30 MB that is safe to clear is already picked.");
-  check({ live: true, picked: 12 * MB }, "12 MB picked.");
-  check({ live: true }, "30 MB of it is safe. Press SAFE to pick it.");
-  check({}, "Nothing is picked.");
-  check({ safePreset: 0 }, "Nothing here is plainly safe, so nothing is picked yet.");
+  check({ safeOn: true, picked: 30 * MB }, "The 30 MB that is safe to clear is already picked." + more);
+  check({ live: true, picked: 12 * MB }, "12 MB picked." + more);
+  check({ live: true }, "30 MB of it is safe. Press SAFE to pick it." + more);
+  check({}, "Nothing is picked." + more);
+  check({ risky: 0 }, "Nothing is picked.");
+  check({ safePreset: 0 }, "Nothing here is plainly safe, so nothing is picked yet." + more);
   const risky = { allPreset: 0, safePreset: 0, risky: 80 * MB };
   check(risky, "All of it is risky, so nothing is picked. Tick what you want gone.");
   check({ ...risky, picked: 10 * MB }, "10 MB picked.");
   const blocked = { ...risky, risky: 0, canBeFreed: 0 };
   check(blocked, "90 MB was found. Each row says why.", "Nothing can be cleaned yet", "");
   check({ ...blocked, focusedName: "Build" }, "90 MB was found. Each row says why.", "Build", "90 MB");
-  check({ focusedName: "Build", live: true }, "30 MB of it is safe. Press SAFE to pick it.", "Build", "90 MB");
+  check({ focusedName: "Build", live: true }, "30 MB of it is safe. Press SAFE to pick it." + more, "Build", "90 MB");
 });
 
 test("empty halves show None and stay disabled and unpressed even with matching sets", () => {
