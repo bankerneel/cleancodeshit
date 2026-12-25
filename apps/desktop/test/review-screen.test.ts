@@ -711,12 +711,12 @@ test("slices act on the newest groups, not on the ones drawn before", () => {
   const next = makeGroups().map(group => ({
     ...group,
     items: group.items.filter(item => item.id !== "pnpm").map(item => item.id === "npm"
-      ? { ...item, cleanable: false, reasonText: "npm is not installed" } : item),
+      ? { ...item, cleanable: false, reasonText: "Could not find npm" } : item),
   }));
   h.render({ groups: next });
   const slice = h.sliceByItem("npm");
   assert.equal(slice.getAttribute("data-cleanable"), "false");
-  assert(slice.getAttribute("aria-label")!.includes("npm is not installed"));
+  assert(slice.getAttribute("aria-label")!.includes("Could not find npm"));
   const before = new Set(h.selected);
   slice.click();
   flushFrames();
@@ -745,7 +745,7 @@ test("rows with unchanged ids take over new facts and keep scroll, focus and nod
     found: group.categoryId === "packages" ? 3300 * MB : group.found,
     items: group.items.map(item => {
       if (item.id === "npm") {
-        return { ...item, bytes: 900 * MB, cleanable: false, reasonText: "npm is not installed" };
+        return { ...item, bytes: 900 * MB, cleanable: false, reasonText: "Could not find npm" };
       }
       if (item.id === "gradle") return { ...item, cleanable: true, reasonText: null };
       return item;
@@ -765,7 +765,7 @@ test("rows with unchanged ids take over new facts and keep scroll, focus and nod
   assert.equal(npmRow.getAttribute("draggable"), "false");
   assert.equal(h.rowByLabel("Package managers").querySelector(".rv-cat-size")!.textContent, "3.3 GB");
   npmRow.dispatchEvent({ type: "mouseenter" });
-  assert.equal(h.elements.capDetail.textContent, "npm is not installed");
+  assert.equal(h.elements.capDetail.textContent, "Could not find npm");
   npmBox.click();
   assert.equal(h.selected.has("npm"), false, "npm cannot be selected from the list");
   assert.equal(npmBox.checked, false);
@@ -789,7 +789,7 @@ test("a tick in the frame before the rows redraw still follows the newest facts"
   const next = makeGroups().map(group => ({
     ...group,
     items: group.items.map(item => item.id === "npm"
-      ? { ...item, cleanable: false, reasonText: "npm is not installed" } : item),
+      ? { ...item, cleanable: false, reasonText: "Could not find npm" } : item),
   }));
   // The list draws on the next frame, so the old checkbox is still there.
   h.render({ groups: next }, false);

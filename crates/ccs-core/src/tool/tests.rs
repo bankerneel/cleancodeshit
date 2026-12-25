@@ -12,6 +12,8 @@ use crate::run::{CancellationToken, CleanOutcome, Totals};
 
 mod docker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod finder;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod npx;
 
 const TAB: char = '\t';
@@ -126,7 +128,7 @@ fn resolves_tool_from_path_ignoring_relative_and_cache_entries() {
     let no_path = ToolEnv::for_test(setup.home.clone());
     assert_eq!(
         resolve_tool_executable("uv", &no_path, &[cache.as_path()]).unwrap_err(),
-        "uv is not installed"
+        "uv was not found"
     );
 
     // Relative PATH entry and cache directory entry are both ignored.
@@ -1097,7 +1099,7 @@ fn e2e_missing_cache_missing_tool_and_changed_binary_blockers() {
         Some("cache folder not found")
     );
 
-    // 2. Existing cache + missing binary -> Complete, blocker "go is not installed".
+    // 2. Existing cache + missing binary -> Complete, blocker "go was not found".
     let go_cache = if cfg!(windows) {
         sub(&setup.home, &["AppData", "Local", "go-build"])
     } else if cfg!(target_os = "macos") {
@@ -1113,10 +1115,7 @@ fn e2e_missing_cache_missing_tool_and_changed_binary_blockers() {
     );
     let blockers_no_tool: HashMap<String, Option<String>> =
         crate::live::blockers(&snap_no_tool).into_iter().collect();
-    assert_eq!(
-        blockers_no_tool["go"].as_deref(),
-        Some("go is not installed")
-    );
+    assert_eq!(blockers_no_tool["go"].as_deref(), Some("go was not found"));
     let (res_no_tool, _) = e2e_clean(
         &setup.home,
         &snap_no_tool,

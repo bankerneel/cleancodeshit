@@ -31,11 +31,14 @@
 //! # Accepted residue
 //!
 //! The environment is the one this program was started with. An app started
-//! from a desktop does not see what a shell profile exports. Often it finds no
-//! npm on its short `PATH`, and otherwise it can ask without those settings. A
-//! relative cache setting that climbs out of the private folder with `..` names
-//! a folder in the home that no other working folder would give. In both cases
-//! the answer is a folder npm would use, and only `_npx` inside it is offered.
+//! from a desktop does not see what a shell profile exports. A Mac app opened
+//! from Finder does not know which npm the terminal starts either, so the item
+//! is unavailable there ([`super::finder`] finds an npm, but it does not say
+//! that it is the terminal's). Elsewhere npm can be asked without those
+//! settings. A relative cache setting that climbs out of the private folder
+//! with `..` names a folder in the home that no other working folder would
+//! give. In both cases the answer is a folder npm would use, and only `_npx`
+//! inside it is offered.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -45,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     NO_COMPILE_CACHE, ResolvedBinary, SearchPath, Shebang, TargetError, ToolEnv, can_execute,
-    check_interpreter, is_inside_any, join_components, npm_logs_dir_arg, parse_shebang,
+    check_interpreter, finder, is_inside_any, join_components, npm_logs_dir_arg, parse_shebang,
     path_starts_with, read_program_head, validate_in_home_override,
 };
 use crate::process::{
@@ -78,6 +81,9 @@ pub(crate) fn npx_cache_rel(
     let npm = search
         .resolve("npm", env)
         .map_err(TargetError::Unavailable)?;
+    if !finder::is_on_path(env, &npm.path) {
+        return Err(unknown("PATH holds only the system folders"));
+    }
     let node = npm_node(&npm, env, &search)?;
 
     let cache = ask_npm(&npm, env, &search, cancel)?;
