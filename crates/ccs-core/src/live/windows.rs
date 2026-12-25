@@ -1722,7 +1722,9 @@ mod tests {
             assert!(shown.contains("Evidence"), "{shown}");
             assert!(!shown.contains("profile-marker"), "{shown}");
             assert!(!shown.contains("fixture-home"), "{shown}");
-            assert!(!shown.contains("171"), "{shown}");
+            // The account bytes would print as a list; a bare "171" can also
+            // appear by chance inside the Instant shown for the seal time.
+            assert!(!shown.contains("171, 172, 173"), "{shown}");
         }
         assert_eq!(
             format!("{:?}", Principal::test_value(&[1, 2, 3])),

@@ -7,7 +7,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 use super::*;
-use crate::process::tests::{fake_binary, temp_dir};
+use crate::process::tests::{copy_fake_binary, fake_binary, temp_dir};
 use crate::run::{CancellationToken, CleanOutcome, Totals};
 
 mod docker;
@@ -78,7 +78,7 @@ impl FakeToolSetup {
             name.to_owned()
         };
         let target = dir.join(exe_name);
-        fs::copy(fake_binary(), &target).unwrap();
+        copy_fake_binary(&target);
 
         #[cfg(unix)]
         {
