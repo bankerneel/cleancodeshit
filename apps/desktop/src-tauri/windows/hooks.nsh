@@ -3,7 +3,7 @@
 ;
 ; Fail-closed uninstall policy:
 ;
-;   Tauri 2.13.0's bundled NSIS template guards `RmDir /r "$APPDATA\${BUNDLEID}"`
+;   Tauri 2.13.1's bundled NSIS template guards `RmDir /r "$APPDATA\${BUNDLEID}"`
 ;   and `RmDir /r "$LOCALAPPDATA\${BUNDLEID}"` behind `$DeleteAppDataCheckboxState`
 ;   and `$UpdateMode <> 1` (set by the interactive "Delete the application data"
 ;   checkbox or `/DELETEAPPDATA`). Both paths are path-recursive: `RmDir /r` can
