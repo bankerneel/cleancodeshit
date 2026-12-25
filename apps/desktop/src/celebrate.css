@@ -1,0 +1,11 @@
+/* Leave room for the round caps while the check is hidden. */
+#done-check {
+  stroke-dasharray: 1 2;
+}
+
+.celebrate-ring {
+  fill: none;
+  stroke: var(--yellow);
+  stroke-width: 2;
+  opacity: 0;
+}
