@@ -6,7 +6,7 @@ import type { FlowState } from "./clean-flow.ts";
 import { listLive, liveRunId, scanLive, searchLive } from "./live.ts";
 import { categoryIndex, categoryOf } from "./categories.ts";
 import { Celebration } from "./celebrate.ts";
-import { MOVE, glide } from "./motion.ts";
+import { MOVE, arrive, glide } from "./motion.ts";
 import { gateCatalog, isPresetItem, replayClean, replayScan, sampleDiskFree, sampleDiskTotal } from "./mock.ts";
 import type { SampleItem } from "./mock.ts";
 import { ProjectPanel, projectRows } from "./project-panel.ts";
@@ -1657,6 +1657,12 @@ export class Desktop {
     if (from !== null && from !== layout) {
       slidePane(byId("review-side"), layout === "split", animate ? stageMove : 0);
     }
+    if (animate) {
+      const words = [{ opacity: 0, transform: "translateY(8px)" }, { opacity: 1, transform: "none" }];
+      arrive(byId("stage-head"), words, 320, phase === "result" ? 160 : 40);
+      arrive(byId("stage-foot"), words, 320, phase === "result" ? 240 : 80);
+      if (phase === "result") arrive(byId("done-gain-fill"), [{ transform: "scaleX(0)" }, { transform: "none" }], 500, 420);
+    }
   }
 
   private drawFrame(phase: Phase, layout: Layout): void {
@@ -1954,9 +1960,13 @@ export class Desktop {
 function slidePane(pane: HTMLElement, show: boolean, ms: number): void {
   for (const running of pane.getAnimations?.() ?? []) running.cancel();
   if (ms <= 0 || typeof pane.animate !== "function") return;
-  const away = { transform: "translateX(100%)", visibility: "visible" };
-  const here = { transform: "none", visibility: "visible" };
-  pane.animate(show ? [away, here] : [here, away], { duration: ms, easing: MOVE });
+  const here = { transform: "none", opacity: 1, visibility: "visible" };
+  if (show) {
+    pane.animate([{ transform: "translateX(100%)", opacity: 1, visibility: "visible" }, here], { duration: ms, easing: MOVE });
+  } else {
+    // It leaves faster than the button moves, so it does not cover new words.
+    pane.animate([here, { transform: "translateX(30%)", opacity: 0, visibility: "visible" }], { duration: ms / 3 });
+  }
 }
 
 function showAbout(show: boolean): void {

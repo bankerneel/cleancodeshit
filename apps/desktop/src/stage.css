@@ -72,6 +72,7 @@ body[data-theme="light"] .dial__porcelain { box-shadow: 0 8px 22px rgb(17 18 22 
   background: radial-gradient(circle at 40% 30%, #ffffff 0%, #e2e5ea 100%);
 }
 .dial__figure { font-family: var(--display); font-size: clamp(22px, 7.6cqw, 58px); line-height: 1; white-space: nowrap; }
+.face-progress .dial__figure.is-size { font-size: clamp(19px, 5.8cqw, 44px); }
 .dial__figure.is-word { font-size: clamp(17px, 4.6cqw, 34px); }
 .dial__word { font-size: clamp(12px, 2.3cqw, 17px); font-weight: 600; line-height: 1.2; color: #3b3e46; white-space: nowrap; }
 .face-scan {
@@ -210,7 +211,7 @@ body[data-theme="light"] .sw-picked { background: #c98a00; }
 .done-bars__bar { display: flex; height: 10px; border-radius: 5px; background: var(--track); overflow: hidden; }
 .done-bars__fill { height: 100%; width: 0; flex: none; }
 .done-bars__fill--before { background: var(--used); }
-.done-bars__fill--gain { background: var(--yellow); }
+.done-bars__fill--gain { background: var(--yellow); transform-origin: 0 50%; }
 .done-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
 
 /* What shows in which state. */

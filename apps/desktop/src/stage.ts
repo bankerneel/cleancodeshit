@@ -57,6 +57,7 @@ export class Stage {
   private lastTextHidden: boolean | undefined;
   private lastFigure: string | undefined;
   private lastFigureWord: boolean | undefined;
+  private lastFigureSize: boolean | undefined;
   private lastWord: string | undefined;
   private lastCount: string | undefined;
   private lastRingOffset: string | undefined;
@@ -205,6 +206,7 @@ export class Stage {
     this.lastFigure = this.setText(this.els.figure, this.lastFigure, figureText);
     const isWord = !/^\d/.test(figureText);
     this.lastFigureWord = this.setClass(this.els.figure, this.lastFigureWord, "is-word", isWord);
+    this.lastFigureSize = this.setClass(this.els.figure, this.lastFigureSize, "is-size", state.lead === "bytes");
     this.lastWord = this.setText(this.els.word, this.lastWord, wordText);
   }
 
