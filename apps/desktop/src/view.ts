@@ -1,11 +1,28 @@
 // Pure view helpers shared by the two-pane screens. Nothing here touches
 // the DOM, so Node can test them. Size words themselves live in totals.ts.
-import type { ItemInfo, Risk, Totals } from "./events.ts";
+import type { ChildSizes, ItemInfo, Risk, Totals } from "./events.ts";
+import type { ReviewChild } from "./space-map.ts";
 
 export type Kind = Risk | "stale";
 
 export function measured(totals: Totals): number {
   return totals.allocated_bytes ?? totals.logical_bytes;
+}
+
+/**
+ * An item's largest children in the same measure as the item, so they
+ * never add up to more than it. When the item's bytes on disk are unknown,
+ * its children count logical bytes too.
+ */
+export function measuredChildren(
+  totals: Totals, sizes: ChildSizes | null | undefined,
+): ReviewChild[] | undefined {
+  if (!sizes?.top.length) return undefined;
+  const onDisk = totals.allocated_bytes != null;
+  return sizes.top.map(child => ({
+    name: child.name,
+    bytes: onDisk ? child.allocated_bytes ?? child.logical_bytes : child.logical_bytes,
+  }));
 }
 
 export function isStale(id: string): boolean {

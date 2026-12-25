@@ -175,6 +175,7 @@ $standardTests = @(
     'windows_fs::tests_clean::editor_closed_clean_removes_only_the_editor_roots'
     'windows_fs::tests_clean::failed_process_check_at_scan_is_unavailable_and_binds_nothing'
     'windows_fs::tests_clean::failed_process_check_before_clean_skips_and_deletes_nothing'
+    'windows_fs::tests_clean::child_sizes_rank_real_folders_and_never_follow_a_junction'
     'windows_fs::tests_removal::file_removal_sizes_the_disposed_handle_and_confirms_the_name_is_gone'
     'windows_fs::tests_removal::removing_a_hard_link_frees_nothing_and_keeps_the_other_name'
     'windows_fs::tests_removal::a_replaced_file_is_refused_by_identity_and_never_deleted'

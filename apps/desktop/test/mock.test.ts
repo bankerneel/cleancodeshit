@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { RunEvent } from "../src/events.ts";
-import { gateCatalog, isPresetItem, replayClean, replayScan, sampleNeedsAdminPaths } from "../src/mock.ts";
+import {
+  gateCatalog, isPresetItem, replayClean, replayScan, sampleChildren, sampleNeedsAdminPaths,
+} from "../src/mock.ts";
 import type { SampleItem, ScannedItem } from "../src/mock.ts";
 
 const sample: SampleItem[] = [
@@ -65,4 +67,29 @@ test("cancellation emits one terminal event and prevents late scan updates", asy
     if (batch[0].type === "scan_started") controller.abort();
   }, controller.signal);
   assert.deepEqual(events.map(event => event.type), ["scan_started", "cancelled"]);
+});
+
+test("sample scans report plausible folders inside caches, shaped like the core's report", async () => {
+  const events: RunEvent[] = [];
+  await replayScan("scan-folders", sample, batch => events.push(...batch), new AbortController().signal);
+  const done = (id: string) => events.find(event => event.type === "item_done" && event.item_id === id);
+  const cargo = done("cargo");
+  assert(cargo?.type === "item_done" && cargo.children, "cargo reports its folders");
+  const { top, other } = cargo.children;
+  assert(top.length > 0 && top.length <= 8);
+  assert(top.every(child => !child.name.includes("/") && !child.name.includes("\\")), "names, never paths");
+  for (let index = 1; index < top.length; index++) {
+    assert(top[index - 1].allocated_bytes! >= top[index].allocated_bytes!, "largest first");
+  }
+  const named = top.reduce((sum, child) => sum + child.allocated_bytes!, 0);
+  assert.equal(named + other.allocated_bytes!, cargo.allocated_bytes, "named folders and remainder add up");
+  const npm = done("npm");
+  assert(npm?.type === "item_done" && npm.children === undefined, "unavailable items report no folders");
+  assert.equal(sampleChildren("stale", { logical_bytes: 1, allocated_bytes: 4096, entries: 1 }), undefined);
+  assert.equal(sampleChildren("xcode", { logical_bytes: 0, allocated_bytes: null, entries: 0 }), undefined);
+
+  const gate: RunEvent[] = [];
+  const controller = new AbortController();
+  await replayScan("scan-gate", gateCatalog(sample).slice(0, 101), batch => gate.push(...batch), controller.signal);
+  assert(!gate.some(event => event.type === "item_done" && event.children), "large sample runs stay lean");
 });

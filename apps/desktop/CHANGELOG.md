@@ -6,6 +6,7 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 
 ### Added
 
+- A third ring on the review screen's space map shows the largest folders inside each cache, such as one Xcode DerivedData project or one Hugging Face model, plus the rest of the cache as one arc. Hovering a folder names it in full with its size in the caption. Clicking it puts the whole cache in the flush bin or takes it out: cleaning, selection and confirmation stay per cache. Folder names come from the local scan and stay in the window; they are never written to the log drawer or a report.
 - Desktop preview builds for Windows x64 (NSIS `.exe`), macOS arm64 and x64 (`.dmg`), and Linux x64 (`.AppImage` and `.deb`, experimental).
 - Gradle caches can be cleaned on macOS and Linux. The whole `~/.gradle/caches` folder goes, as with the Bash cleaner, and nothing else in the Gradle user home. While a Gradle build, daemon or worker process runs, or when that check cannot run, the item is unavailable and the clean skips it, which is stricter than the Bash cleaner. The item stays disabled when `GRADLE_USER_HOME` is set, and on Windows.
 - The pip download cache can be cleaned on macOS and Linux. The `http`, `http-v2`, `wheels` and `selfcheck` folders inside the pip cache go, as with the Bash cleaner, and anything else in that folder stays. The item stays disabled when `PIP_CACHE_DIR` (or `XDG_CACHE_HOME` on Linux) is set, and on Windows.

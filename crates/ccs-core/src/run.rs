@@ -100,6 +100,10 @@ pub enum Event {
         totals: Totals,
         status: ItemStatus,
         detail: Option<String>,
+        /// The largest direct children of the item's roots. Present only
+        /// when the caller asked for them with [`ScanOptions::child_sizes`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        children: Option<ChildSizes>,
     },
     CleanProgress {
         run_id: String,
@@ -159,6 +163,44 @@ pub struct ScanRequest {
     /// The core caps the worker count. Null uses the platform default.
     #[serde(default)]
     pub workers: Option<u8>,
+}
+
+/// How one scan reports what it measured, beyond the item totals every
+/// caller gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// Also measure the largest direct children of each item's roots and
+    /// report them in `ItemDone`. The walk is the same one that measures the
+    /// item: no second pass, no links followed.
+    ///
+    /// Child names are local display text from the user's home. A caller
+    /// that asks for them must keep them on screen only: never in a log, a
+    /// run log or a report that leaves the app.
+    pub child_sizes: bool,
+}
+
+/// How many of an item's direct children [`ChildSizes`] names.
+pub const TOP_CHILDREN: usize = 8;
+
+/// The largest direct children of an item's roots by measured bytes, and
+/// everything else in the item as one remainder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildSizes {
+    /// At most [`TOP_CHILDREN`] entries, largest first. Ties go to the
+    /// name that sorts first. Children that measured zero bytes are left out.
+    pub top: Vec<ChildSize>,
+    /// The item's totals minus the named children: smaller children, files
+    /// directly in a root, and roots that are files.
+    pub other: Totals,
+}
+
+/// One direct child of a scanned root. `name` is the entry's own name, never
+/// a path, and is only for display on this machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildSize {
+    pub name: String,
+    #[serde(flatten)]
+    pub totals: Totals,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,7 +505,17 @@ pub fn scan(
     events: &mut EventSink<'_>,
     cancel: &CancellationToken,
 ) -> Result<ScanSnapshot, RunError> {
-    crate::scan::scan(request, events, cancel)
+    crate::scan::scan(request, ScanOptions::default(), events, cancel)
+}
+
+/// [`scan`] with options. The default options scan exactly like [`scan`].
+pub fn scan_with_options(
+    request: ScanRequest,
+    options: ScanOptions,
+    events: &mut EventSink<'_>,
+    cancel: &CancellationToken,
+) -> Result<ScanSnapshot, RunError> {
+    crate::scan::scan(request, options, events, cancel)
 }
 
 /// Whether this system can search project folders and clean them.
@@ -630,6 +682,75 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<Event>(json).unwrap(), event);
+    }
+
+    #[test]
+    fn item_done_json_omits_children_unless_a_scan_asked_for_them() {
+        let totals = Totals {
+            logical_bytes: 300,
+            allocated_bytes: Some(4096),
+            entries: 3,
+        };
+        let plain = Event::ItemDone {
+            run_id: "scan-1".to_owned(),
+            item_id: "xcode".to_owned(),
+            totals,
+            status: ItemStatus::Complete,
+            detail: None,
+            children: None,
+        };
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "item_done",
+                "run_id": "scan-1",
+                "item_id": "xcode",
+                "logical_bytes": 300,
+                "allocated_bytes": 4096,
+                "entries": 3,
+                "status": "complete",
+                "detail": null
+            })
+        );
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), plain);
+
+        let detailed = Event::ItemDone {
+            run_id: "scan-1".to_owned(),
+            item_id: "xcode".to_owned(),
+            totals,
+            status: ItemStatus::Complete,
+            detail: None,
+            children: Some(ChildSizes {
+                top: vec![ChildSize {
+                    name: "MyApp-abc123".to_owned(),
+                    totals: Totals {
+                        logical_bytes: 200,
+                        allocated_bytes: Some(4096),
+                        entries: 2,
+                    },
+                }],
+                other: Totals {
+                    logical_bytes: 100,
+                    allocated_bytes: Some(0),
+                    entries: 1,
+                },
+            }),
+        };
+        let json = serde_json::to_value(&detailed).unwrap();
+        assert_eq!(
+            json["children"],
+            serde_json::json!({
+                "top": [{
+                    "name": "MyApp-abc123",
+                    "logical_bytes": 200,
+                    "allocated_bytes": 4096,
+                    "entries": 2
+                }],
+                "other": { "logical_bytes": 100, "allocated_bytes": 0, "entries": 1 }
+            })
+        );
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), detailed);
     }
 
     #[test]

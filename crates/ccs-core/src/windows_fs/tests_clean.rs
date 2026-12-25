@@ -1589,3 +1589,8 @@ fn failed_process_check_before_clean_skips_and_deletes_nothing() {
         f.assert_sentinel();
     }
 }
+
+#[test]
+fn child_sizes_rank_real_folders_and_never_follow_a_junction() {
+    crate::scan::assert_child_sizes();
+}

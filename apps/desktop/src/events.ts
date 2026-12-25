@@ -18,10 +18,22 @@ export interface Totals {
   entries: number;
 }
 
+/** One of the largest direct children of an item's roots. The name is the
+ * entry's own name, shown only in this window. */
+export interface ChildSize extends Totals {
+  name: string;
+}
+
+/** Present on item_done only when the scan was asked to measure children. */
+export interface ChildSizes {
+  top: ChildSize[];
+  other: Totals;
+}
+
 type RunEvent = { run_id: string } & (
   | { type: "scan_started"; items: ItemInfo[] }
   | { type: "item_progress"; item_id: string } & Totals
-  | { type: "item_done"; item_id: string; status: ItemStatus; detail: string | null } & Totals
+  | { type: "item_done"; item_id: string; status: ItemStatus; detail: string | null; children?: ChildSizes } & Totals
   | { type: "clean_progress"; item_id: string; entries_done: number; entries_total: number | null }
   | { type: "item_cleaned"; item_id: string; freed_bytes: number | null; freed_estimated?: boolean; outcome: CleanOutcome; detail: string | null }
   | { type: "needs_elevation"; item_id: string; paths: string[]; bytes: number; bytes_exact: boolean }

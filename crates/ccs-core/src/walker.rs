@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -8,6 +9,9 @@ use crate::run::{CancellationToken, Totals};
 
 #[cfg(all(test, windows))]
 mod benchmark;
+mod children;
+
+pub(crate) use children::ChildTally;
 
 const MAX_DEPTH: u8 = 48;
 const POLL: Duration = Duration::from_millis(25);
@@ -27,6 +31,13 @@ pub(crate) trait WalkEntries: Iterator<Item = Result<Self::Entry, Self::Error>> 
     type Error: std::fmt::Display;
 
     fn kind(entry: &Self::Entry) -> Kind;
+
+    /// The entry's own name, read only to label the largest direct children
+    /// of a root when the walk tallies them. Listings without names keep the
+    /// default, and their children fold into the remainder.
+    fn name(_entry: &Self::Entry) -> Option<&OsStr> {
+        None
+    }
 
     fn open_dir(&self, entry: &Self::Entry) -> Result<Self::Directory, Self::Error>;
 
@@ -52,6 +63,8 @@ pub(crate) struct Report {
     pub problem: Option<String>,
     /// Entries the listings left out on purpose. They are not in `totals`.
     pub skipped: u64,
+    /// Direct children of the root, filled only by [`walk_tallied`].
+    pub children: ChildTally,
 }
 
 impl Default for Report {
@@ -63,6 +76,7 @@ impl Default for Report {
             },
             problem: None,
             skipped: 0,
+            children: ChildTally::default(),
         }
     }
 }
@@ -97,6 +111,9 @@ pub(crate) fn sum(a: Totals, b: Totals) -> Totals {
 struct Work<D> {
     dir: D,
     depth: u8,
+    /// The direct child of the root this directory lies in, as a slot in the
+    /// report's child tally. `None` for the root, or when not tallying.
+    child: Option<usize>,
 }
 
 struct Walker<'a, D> {
@@ -105,6 +122,7 @@ struct Walker<'a, D> {
     report: Mutex<Report>,
     cancel: &'a CancellationToken,
     finished: Sender<()>,
+    tally: bool,
 }
 
 /// Inspect one rooted tree. A bounded queue shares open handles between
@@ -113,7 +131,29 @@ pub(crate) fn walk<D: WalkDirectory>(
     root: D,
     workers: usize,
     cancel: &CancellationToken,
+    progress: impl FnMut(Totals),
+) -> Report {
+    walk_with(root, workers, cancel, progress, false)
+}
+
+/// [`walk`], also tallying the sizes of the root's direct children in
+/// `Report::children`. The same single traversal measures both, under the
+/// same depth limit, link rules and cancellation.
+pub(crate) fn walk_tallied<D: WalkDirectory>(
+    root: D,
+    workers: usize,
+    cancel: &CancellationToken,
+    progress: impl FnMut(Totals),
+) -> Report {
+    walk_with(root, workers, cancel, progress, true)
+}
+
+fn walk_with<D: WalkDirectory>(
+    root: D,
+    workers: usize,
+    cancel: &CancellationToken,
     mut progress: impl FnMut(Totals),
+    tally: bool,
 ) -> Report {
     let workers = workers.clamp(1, 8);
     let (send, receive) = bounded(workers * 2);
@@ -124,12 +164,14 @@ pub(crate) fn walk<D: WalkDirectory>(
         report: Mutex::new(Report::default()),
         cancel,
         finished,
+        tally,
     };
     if walker
         .queue
         .try_send(Work {
             dir: root,
             depth: 0,
+            child: None,
         })
         .is_err()
     {
@@ -198,7 +240,11 @@ impl<D: WalkDirectory> Walker<'_, D> {
     }
 
     fn visit(&self, work: Work<D>) {
-        let Work { mut dir, depth } = work;
+        let Work {
+            mut dir,
+            depth,
+            child,
+        } = work;
         if self.cancel.is_cancelled() {
             return;
         }
@@ -228,11 +274,18 @@ impl<D: WalkDirectory> Walker<'_, D> {
                     allocated_bytes,
                 } => (logical_bytes, allocated_bytes),
             };
-            self.report().add(Totals {
+            let totals = Totals {
                 logical_bytes,
                 allocated_bytes,
                 entries: 1,
-            });
+            };
+            let owner = {
+                let mut report = self.report();
+                report.add(totals);
+                self.tally_child(&mut report, &kind, depth, child, totals, || {
+                    <D::Entries<'_> as WalkEntries>::name(&entry)
+                })
+            };
             if let Kind::Directory = kind {
                 if depth == MAX_DEPTH {
                     self.report().note("directory depth limit reached");
@@ -242,12 +295,44 @@ impl<D: WalkDirectory> Walker<'_, D> {
                     Ok(dir) => self.dispatch(Work {
                         dir,
                         depth: depth + 1,
+                        child: owner,
                     }),
                     Err(error) => self.report().note(error),
                 }
             }
         }
         self.report().skip(entries.skipped());
+    }
+
+    /// Count an entry toward the direct child of the root it lies in, and
+    /// return the slot its subdirectories count toward. A direct file of the
+    /// root is final when seen. A direct subdirectory opens a slot.
+    fn tally_child<'e>(
+        &self,
+        report: &mut Report,
+        kind: &Kind,
+        depth: u8,
+        child: Option<usize>,
+        totals: Totals,
+        name: impl FnOnce() -> Option<&'e OsStr>,
+    ) -> Option<usize> {
+        if !self.tally {
+            return None;
+        }
+        if depth > 0 {
+            if let Some(slot) = child {
+                report.children.add(slot, totals);
+            }
+            return child;
+        }
+        let name = name()?;
+        match kind {
+            Kind::Directory => report.children.open_directory(name, totals),
+            Kind::File { .. } => {
+                report.children.offer_file(name, totals);
+                None
+            }
+        }
     }
 
     fn dispatch(&self, work: Work<D>) {
@@ -404,5 +489,267 @@ mod tests {
         });
         assert!(cancel.is_cancelled());
         assert!((1..10_000).contains(&report.totals.entries));
+    }
+
+    /// A named in-memory tree. Links are listed but left out, as the real
+    /// listings leave out links and junctions, and counted as skipped.
+    #[derive(Clone)]
+    enum Node {
+        File(&'static str, u64),
+        Dir(&'static str, Vec<Node>),
+        Link(&'static str),
+    }
+
+    struct Tree {
+        nodes: std::sync::Arc<Vec<Node>>,
+        delay: Duration,
+    }
+
+    struct TreeEntries {
+        nodes: std::sync::Arc<Vec<Node>>,
+        index: usize,
+        skipped: u64,
+        delay: Duration,
+    }
+
+    fn tree(nodes: Vec<Node>) -> Tree {
+        Tree {
+            nodes: std::sync::Arc::new(nodes),
+            delay: Duration::ZERO,
+        }
+    }
+
+    impl WalkDirectory for Tree {
+        type Error = &'static str;
+        type Entries<'a> = TreeEntries;
+
+        fn entries(&mut self) -> Result<Self::Entries<'_>, Self::Error> {
+            Ok(TreeEntries {
+                nodes: self.nodes.clone(),
+                index: 0,
+                skipped: 0,
+                delay: self.delay,
+            })
+        }
+    }
+
+    impl Iterator for TreeEntries {
+        type Item = Result<Node, &'static str>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            loop {
+                let node = self.nodes.get(self.index)?.clone();
+                self.index += 1;
+                if let Node::Link(_) = node {
+                    self.skipped += 1;
+                    continue;
+                }
+                if !self.delay.is_zero() {
+                    std::thread::sleep(self.delay);
+                }
+                return Some(Ok(node));
+            }
+        }
+    }
+
+    impl WalkEntries for TreeEntries {
+        type Directory = Tree;
+        type Entry = Node;
+        type Error = &'static str;
+
+        fn kind(entry: &Self::Entry) -> Kind {
+            match entry {
+                Node::File(_, bytes) => Kind::File {
+                    logical_bytes: *bytes,
+                    allocated_bytes: Some(*bytes),
+                },
+                Node::Dir(..) | Node::Link(_) => Kind::Directory,
+            }
+        }
+
+        fn name(entry: &Self::Entry) -> Option<&OsStr> {
+            match entry {
+                Node::File(name, _) | Node::Dir(name, _) | Node::Link(name) => {
+                    Some(OsStr::new(name))
+                }
+            }
+        }
+
+        fn open_dir(&self, entry: &Self::Entry) -> Result<Self::Directory, Self::Error> {
+            match entry {
+                Node::Dir(_, children) => Ok(Tree {
+                    nodes: std::sync::Arc::new(children.clone()),
+                    delay: self.delay,
+                }),
+                _ => Err("not a directory"),
+            }
+        }
+
+        fn skipped(&self) -> u64 {
+            self.skipped
+        }
+    }
+
+    fn named(sizes: &crate::run::ChildSizes) -> Vec<(&str, u64)> {
+        sizes
+            .top
+            .iter()
+            .map(|child| (child.name.as_str(), child.totals.logical_bytes))
+            .collect()
+    }
+
+    fn assert_adds_up(report: &Report, sizes: &crate::run::ChildSizes) {
+        let named: u64 = sizes.top.iter().map(|c| c.totals.logical_bytes).sum();
+        let entries: u64 = sizes.top.iter().map(|c| c.totals.entries).sum();
+        assert_eq!(
+            named + sizes.other.logical_bytes,
+            report.totals.logical_bytes
+        );
+        assert_eq!(entries + sizes.other.entries, report.totals.entries);
+    }
+
+    fn project(name: &'static str, files: u64, bytes: u64) -> Node {
+        Node::Dir(
+            name,
+            vec![Node::Dir(
+                "Build",
+                vec![Node::Dir(
+                    "Intermediates",
+                    (0..files).map(|_| Node::File("o", bytes)).collect(),
+                )],
+            )],
+        )
+    }
+
+    #[test]
+    fn tallied_walk_sizes_each_direct_child_by_everything_beneath_it() {
+        const APPS: [&str; 10] = [
+            "App-00", "App-01", "App-02", "App-03", "App-04", "App-05", "App-06", "App-07",
+            "App-08", "App-09",
+        ];
+        let mut nodes: Vec<Node> = (0..10u64)
+            .zip(APPS)
+            .map(|(index, name)| project(name, 4, 1000 * (index + 1)))
+            .collect();
+        nodes.push(Node::File("info.plist", 13_000));
+        for workers in [1, 4] {
+            let report = walk_tallied(
+                tree(nodes.clone()),
+                workers,
+                &CancellationToken::default(),
+                |_| {},
+            );
+            assert_eq!(report.problem, None);
+            let sizes = report.children.clone().finish(report.totals).unwrap();
+            assert_eq!(
+                named(&sizes),
+                [
+                    ("App-09", 40_000),
+                    ("App-08", 36_000),
+                    ("App-07", 32_000),
+                    ("App-06", 28_000),
+                    ("App-05", 24_000),
+                    ("App-04", 20_000),
+                    ("App-03", 16_000),
+                    ("info.plist", 13_000),
+                ]
+            );
+            assert_eq!(sizes.top[0].totals.entries, 1 + 1 + 1 + 4);
+            assert_eq!(sizes.other.logical_bytes, 12_000 + 8_000 + 4_000);
+            assert_adds_up(&report, &sizes);
+        }
+    }
+
+    #[test]
+    fn tallied_walk_breaks_ties_by_name_with_any_worker_count() {
+        let nodes = vec![
+            project("zeta", 2, 500),
+            project("alpha", 2, 500),
+            Node::File("mid", 1_000),
+            project("beta", 2, 500),
+        ];
+        for workers in [1, 3, 8] {
+            let report = walk_tallied(
+                tree(nodes.clone()),
+                workers,
+                &CancellationToken::default(),
+                |_| {},
+            );
+            let sizes = report.children.finish(report.totals).unwrap();
+            assert_eq!(
+                named(&sizes),
+                [
+                    ("alpha", 1_000),
+                    ("beta", 1_000),
+                    ("mid", 1_000),
+                    ("zeta", 1_000)
+                ]
+            );
+            assert_eq!(sizes.other.logical_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn tallied_walk_does_not_follow_or_name_links() {
+        let nodes = vec![
+            Node::Link("huge-link"),
+            Node::Dir("real", vec![Node::File("a", 300), Node::Link("inner-link")]),
+            Node::File("b", 100),
+        ];
+        let report = walk_tallied(tree(nodes), 2, &CancellationToken::default(), |_| {});
+        assert_eq!(report.skipped, 2);
+        let sizes = report.children.clone().finish(report.totals).unwrap();
+        assert_eq!(named(&sizes), [("real", 300), ("b", 100)]);
+        assert_adds_up(&report, &sizes);
+    }
+
+    #[test]
+    fn empty_roots_and_untallied_walks_report_no_children() {
+        let empty = walk_tallied(tree(Vec::new()), 2, &CancellationToken::default(), |_| {});
+        assert_eq!(empty.totals.entries, 0);
+        assert_eq!(empty.children.finish(empty.totals), None);
+        let hollow = walk_tallied(
+            tree(vec![Node::Dir("empty", Vec::new()), Node::File("zero", 0)]),
+            2,
+            &CancellationToken::default(),
+            |_| {},
+        );
+        assert_eq!(hollow.totals.entries, 2);
+        assert_eq!(hollow.children.finish(hollow.totals), None);
+        let plain = walk(
+            tree(vec![project("App", 3, 10)]),
+            2,
+            &CancellationToken::default(),
+            |_| {},
+        );
+        assert_eq!(plain.totals.logical_bytes, 30);
+        assert_eq!(plain.children.finish(plain.totals), None);
+    }
+
+    #[test]
+    fn cancelled_tallied_walk_stops_and_its_children_stay_within_the_totals() {
+        let cancel = CancellationToken::default();
+        cancel.cancel();
+        let report = walk_tallied(tree(vec![project("App", 3, 10)]), 2, &cancel, |_| {});
+        assert_eq!(report.totals.entries, 0);
+        assert_eq!(report.children.finish(report.totals), None);
+
+        let nodes: Vec<Node> = ["one", "two", "three", "four"]
+            .into_iter()
+            .map(|name| project(name, 2_000, 64))
+            .collect();
+        let cancel = CancellationToken::default();
+        let mut slow = tree(nodes);
+        slow.delay = Duration::from_micros(200);
+        let report = walk_tallied(slow, 4, &cancel, |totals| {
+            if totals.entries > 16 {
+                cancel.cancel();
+            }
+        });
+        assert!(cancel.is_cancelled());
+        assert!(report.totals.entries < 4 * 2_003);
+        if let Some(sizes) = report.children.clone().finish(report.totals) {
+            assert_adds_up(&report, &sizes);
+        }
     }
 }

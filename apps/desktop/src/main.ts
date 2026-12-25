@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { RunEvent } from "./events.ts";
+import type { ChildSizes, RunEvent } from "./events.ts";
 import { LiveClean } from "./clean.ts";
 import type { LoadedPlan } from "./clean.ts";
 import type { FlowState } from "./clean-flow.ts";
@@ -36,7 +36,9 @@ import {
 import type { ReasonPlatform, ReviewItemLike } from "./review.ts";
 import { Terminal } from "./terminal.ts";
 import type { LineClass } from "./terminal.ts";
-import { diskShares, kindOf, measured, scanProgressAnnouncement, summarizePlan } from "./view.ts";
+import {
+  diskShares, kindOf, measured, measuredChildren, scanProgressAnnouncement, summarizePlan,
+} from "./view.ts";
 import "./styles.css";
 
 type Phase = "idle" | "scan" | "stopped" | "review" | "projects" | "ready" | "clean" | "result" | "empty" | "error";
@@ -44,7 +46,11 @@ type TerminalEvent = Extract<RunEvent, { type: "done" | "cancelled" | "error" }>
 type Run = { id: string; control: AbortController; terminal?: TerminalEvent };
 type Preset = "safe" | "all" | "clear";
 
-type Item = ReviewItemLike & { reason: string | null; heldExact?: boolean; heldPaths?: string[] };
+// Children are the largest folders inside a cache. Their names stay in this
+// window: they are never written to the log drawer or any report.
+type Item = ReviewItemLike & {
+  reason: string | null; heldExact?: boolean; heldPaths?: string[]; children?: ChildSizes | null;
+};
 
 const shown = new WeakMap<Node, string>();
 const recountDelay = 350;
@@ -689,6 +695,7 @@ export class Desktop {
             this.groupsVersion++;
             item.status = event.status;
             item.detail = event.detail;
+            item.children = event.children ?? null;
             this.logItem(item);
           } else {
             item.status = "scanning";
@@ -1105,6 +1112,7 @@ export class Desktop {
         caution: item.kind === "caution",
         danger: item.kind === "danger",
         reasonText: row.reasonText,
+        children: measuredChildren(item.totals, item.children),
       });
       group.found += bytes;
       if (row.cleanable) group.canBeFreed += bytes;
