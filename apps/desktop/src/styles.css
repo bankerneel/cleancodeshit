@@ -442,6 +442,8 @@ body[data-layout="stage"] .review-side {
   color: #111216;
   white-space: nowrap;
 }
+.ready-tag:not(.ready-tag--danger) { background: rgb(255 200 61 / 18%); color: #ffd873; }
+body[data-theme="light"] .ready-tag:not(.ready-tag--danger) { background: #fbe6b0; color: #664400; }
 .ready-tag--danger { background: var(--red); color: #111216; }
 .ready-row__note { font-size: 12px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
 .ready-controls {

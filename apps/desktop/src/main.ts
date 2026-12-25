@@ -1713,6 +1713,8 @@ export class Desktop {
       setText(byId("freed-lead"), this.doneData.dryRun ? "would be freed"
         : this.doneData.lead === "Freed at least" ? "or more freed" : this.doneData.lead.toLowerCase());
       setText(byId("freed-figure"), this.doneData.figureText);
+      // The check mark means that nothing is left to do.
+      byId("freed-centre").classList.toggle("is-partial", this.doneData.cancelled || this.doneData.attention.length > 0);
     }
 
     const sameAs = (ids: ReadonlySet<string>) =>
