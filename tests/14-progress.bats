@@ -34,21 +34,6 @@ slow_tool() {
   chmod +x "$CASE_ROOT/bin/$tool"
 }
 
-# Runs the cleaner as if stdout were a color terminal, with the output in a file.
-ccs_terminal() {
-  assert_fake_home || return 1
-  # The Bash child expands these arguments and parameters.
-  # shellcheck disable=SC2016
-  exec "${BASH_UNDER_TEST:-bash}" -c '
-    function [ {
-      if [[ "${1:-}" = -t && "${2:-}" = 1 ]]; then return 0; fi
-      builtin [ "$@"
-    }
-    product=$1; shift
-    . "$product"
-  ' "$PRODUCT" "$PRODUCT" "$@" >"$CONSOLE" 2>&1
-}
-
 # Counts the frames naming LABEL that were drawn during slow call NUMBER.
 moved_during() {
   local number="$1" label="$2" minimum="$3" before after lines frames shapes
@@ -60,9 +45,6 @@ moved_during() {
   printf 'slow call %s: %s frame(s) named "%s", %s shape(s)\n' "$number" "$frames" "$label" "$shapes"
   [ "$frames" -ge "$minimum" ] && [ "$shapes" -ge 4 ]
 }
-
-# Prints what stays on screen: the text after the last carriage return of each line.
-final_lines() { sed $'s/.*\r//; s/\033\\[[0-9;?]*[A-Za-z]//g' "$CONSOLE"; }
 
 # A bare "! command" does not fail a Bats test, so these return the result.
 nothing_left() { if final_lines | grep -E -- "$1"; then return 1; fi; }
