@@ -1470,12 +1470,15 @@ struct ShimLaunch {
 const MAX_SHIM_BYTES: usize = 16 * 1024;
 
 /// Parses only the exact `.cmd` templates current npm and pnpm generate
-/// for a no-argument `node` shebang: npm's `cmd-shim` in its current form
-/// and pnpm's `@pnpm/cmd-shim` (published as `@zkochan/cmd-shim`), each
-/// with and without a configured `NODE_PATH` where the generator supports
-/// one. Older generator forms are refused, as is any variant that uses
-/// `%dp0%` without the template defining it. Anything else is refused
-/// as "unrecognised command shim".
+/// or ship: npm's `cmd-shim` in its current form, the `bin/npm.cmd` npm
+/// itself ships, and pnpm's `@pnpm/cmd-shim` (published as
+/// `@zkochan/cmd-shim`), each generated form with and without a
+/// configured `NODE_PATH` where the generator supports one. Older
+/// generator forms are refused, as is any variant that uses `%dp0%`
+/// without the template defining it. Anything else is refused as
+/// "unrecognised command shim". For the shipped npm form only the
+/// template-default script path is derived (see `NPM_SHIPPED` inside);
+/// its runtime prefix branch is not executed or modelled.
 ///
 /// The comparison is line by line against the templates below, after
 /// normalising only line endings, and the whole text must match except
@@ -1539,6 +1542,45 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         "",
         "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & \"%_prog%\"  {SCRIPT} %*",
     ];
+    // The `bin/npm.cmd` npm itself ships in current npm (10.9.x and 11.x
+    // ship this exact text): `NODE_EXE` is the sibling `node.exe` when it
+    // exists and bare `node` otherwise, and the default CLI path is the
+    // one `NPM_CLI_JS` line (the `{SCRIPT}` capture). The template also
+    // runs `npm-prefix.js` through node at `cmd.exe` runtime to relocate
+    // the CLI under a computed prefix; that branch is never executed or
+    // modelled here, because the shim is never executed at all. Only the
+    // template-default script path is derived (pinned to the one stock
+    // remainder in `TEMPLATES` below), and it is pin-checked like every
+    // other script, so a relocated install whose default script is
+    // missing is refused rather than guessed at. Where the user has
+    // updated npm globally (for example `npm i -g npm@11` into
+    // `%APPDATA%\npm`) the terminal runs that npm while the cleaner runs
+    // the bundled `npm-cli.js` beside the verified `node.exe`; the
+    // bundled folder is admin-owned, which is less exposed than a
+    // per-user folder, both read the same config files, and the cache
+    // path is pinned in argv, so the folder cleaned is the same.
+    const NPM_SHIPPED: &[&str] = &[
+        ":: Created by npm, please don't edit manually.",
+        "@ECHO OFF",
+        "",
+        "SETLOCAL",
+        "",
+        "SET \"NODE_EXE=%~dp0\\node.exe\"",
+        "IF NOT EXIST \"%NODE_EXE%\" (",
+        "  SET \"NODE_EXE=node\"",
+        ")",
+        "",
+        "SET \"NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js\"",
+        "SET \"NPM_CLI_JS={SCRIPT}\"",
+        "FOR /F \"delims=\" %%F IN ('CALL \"%NODE_EXE%\" \"%NPM_PREFIX_JS%\"') DO (",
+        "  SET \"NPM_PREFIX_NPM_CLI_JS=%%F\\node_modules\\npm\\bin\\npm-cli.js\"",
+        ")",
+        "IF EXIST \"%NPM_PREFIX_NPM_CLI_JS%\" (",
+        "  SET \"NPM_CLI_JS=%NPM_PREFIX_NPM_CLI_JS%\"",
+        ")",
+        "",
+        "\"%NODE_EXE%\" \"%NPM_CLI_JS%\" %*",
+    ];
     // @pnpm/cmd-shim form without a configured NODE_PATH: both branches
     // launch the same target directly.
     const PNPM_PLAIN: &[&str] = &[
@@ -1567,17 +1609,32 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
         "  node  {SCRIPT} %*",
         ")",
     ];
-    // Only the exact templates current npm and pnpm generate, each with
-    // the script prefix its own text defines: npm's current form sets
-    // `dp0` to `%~dp0` and then uses `%dp0%\`; pnpm's uses the `%~dp0\`
-    // builtin `cmd.exe` supplies for every script. Older generator forms
-    // are refused as unrecognised, including any variant that uses
-    // `%dp0%` without defining it.
-    const TEMPLATES: &[(&[&str], &str)] = &[
-        (NPM_CURRENT, "%dp0%\\"),
-        (NPM_CURRENT_NODE_PATH, "%dp0%\\"),
-        (PNPM_PLAIN, "%~dp0\\"),
-        (PNPM_NODE_PATH, "%~dp0\\"),
+    // Only the exact templates current npm and pnpm generate or ship,
+    // each with the script prefix its own text defines: the generated
+    // npm form sets `dp0` to `%~dp0` and then uses `%dp0%\`; the shipped
+    // npm form and pnpm's form use the `%~dp0\` builtin `cmd.exe`
+    // supplies for every script. Older generator forms are refused as
+    // unrecognised, including any variant that uses `%dp0%` without
+    // defining it.
+    // The third element is whether this template's script argument is a
+    // quoted argument (the generated forms) or the bare value inside a
+    // `SET "..."` assignment (the shipped npm form). The fourth element,
+    // where present, pins the captured remainder to one exact stock
+    // path: the shipped npm form's default script is always
+    // `node_modules\npm\bin\npm-cli.js`, so any other remainder there
+    // (a quoted assignment, a `%dp0%` prefix, expansion characters, a
+    // `..` run, or any other path) is refused whole.
+    const TEMPLATES: &[(&[&str], &str, bool, Option<&str>)] = &[
+        (NPM_CURRENT, "%dp0%\\", true, None),
+        (NPM_CURRENT_NODE_PATH, "%dp0%\\", true, None),
+        (
+            NPM_SHIPPED,
+            "%~dp0\\",
+            false,
+            Some(r"node_modules\npm\bin\npm-cli.js"),
+        ),
+        (PNPM_PLAIN, "%~dp0\\", true, None),
+        (PNPM_NODE_PATH, "%~dp0\\", true, None),
     ];
 
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1600,8 +1657,14 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
     // package root. Returning the remainder as written matters: joining
     // it with `Path::join` would read a leading separator as
     // drive-rooted, which is not the file the template names.
-    fn script_rest<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-        let inner = value.strip_prefix('"')?.strip_suffix('"')?;
+    fn script_rest<'a>(value: &'a str, prefix: &str, quoted: bool) -> Option<&'a str> {
+        let inner = if quoted {
+            value.strip_prefix('"')?.strip_suffix('"')?
+        } else if value.starts_with('"') {
+            return None;
+        } else {
+            value
+        };
         let rest = inner.strip_prefix(prefix)?;
         if rest.is_empty()
             || rest.starts_with(['\\', '/'])
@@ -1631,7 +1694,7 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
             && !value.contains(['"', '&', '|', '<', '>', '^', '!'])
     };
 
-    for (template, script_prefix) in TEMPLATES {
+    for (template, script_prefix, script_quoted, exact_rest) in TEMPLATES {
         if template.len() != lines.len() {
             continue;
         }
@@ -1664,7 +1727,7 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
                 break;
             };
             if is_script {
-                let Some(rest) = script_rest(value, script_prefix) else {
+                let Some(rest) = script_rest(value, script_prefix, *script_quoted) else {
                     matched = false;
                     break;
                 };
@@ -1686,7 +1749,10 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
                 node_path = Some(value);
             }
         }
-        if matched && let Some(rest) = script_rest_value {
+        if matched
+            && let Some(rest) = script_rest_value
+            && exact_rest.is_none_or(|exact| rest == exact)
+        {
             // Every stock template tests for the sibling `node.exe` first
             // and falls back to `node` on `PATH`, and every launch branch
             // names the same target script.
@@ -2639,6 +2705,8 @@ pub(crate) fn run_tool_cleanup(
                 paths,
                 bytes: held_bytes,
                 bytes_exact: post.blocked_exact,
+                #[cfg(windows)]
+                denied: 1,
             }),
             #[cfg(windows)]
             elevated_targets: Vec::new(),

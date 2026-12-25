@@ -151,7 +151,7 @@ jobs:
         timeout-minutes: 20
         env:
           DEBIAN_FRONTEND: noninteractive
-        uses: awalsh128/cache-apt-pkgs-action@9b0ebd2696a96af6cadc7d8863f1facc97353a82 # v2.0.4
+        uses: awalsh128/cache-apt-pkgs-action@e2386ded6683564b40299d8b8e2ecd74275cd899 # v2.1.0
         with:
           packages: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2t64
           version: 1.0-libwebkit2gtk-4.1-dev-libayatana-appindicator3-dev-librsvg2-dev-patchelf-libfuse2t64
@@ -283,7 +283,7 @@ jobs:
           retention-days: 14
       - name: Sign the installer with SignPath
         if: runner.os == 'Windows' && vars.SIGNPATH_ENABLED == 'true'
-        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}

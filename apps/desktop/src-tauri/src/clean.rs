@@ -20,6 +20,7 @@ use tauri::{State, ipc::Channel};
 
 use crate::PreviewMode;
 use crate::elevated::LeftBehind;
+use crate::manual_list::{self, ManualLists};
 
 /// The core refuses a scan older than 30 minutes. This build refuses a little
 /// earlier, because it starts counting after the scan returns, so a scan the
@@ -867,6 +868,7 @@ pub(crate) async fn clean(
     scans: State<'_, SealedScans>,
     runs: State<'_, CleanRuns>,
     left: State<'_, LeftBehind>,
+    lists: State<'_, ManualLists>,
     request: CleanRequest,
     events: Channel<CleanBatch>,
 ) -> Result<CleanReport, CleanError> {
@@ -879,12 +881,18 @@ pub(crate) async fn clean(
     )?;
     let left = left.inner().clone();
     left.clear();
+    // A new clean replaces the paths that the last one left for Copy list.
+    let lists = lists.inner().clone();
+    lists.clear();
     tauri::async_runtime::spawn_blocking(move || {
         let scan_id = request.scan_id.clone();
+        let clean_run_id = request.run_id.clone();
         let (report, sealed) = execute_sealed(&*snapshot, &lease, request, |batch| {
             events.send(batch).map_err(|_| CleanError::ReceiverClosed)
         })?;
         if let Some(sealed) = sealed {
+            let (paths, omitted) = manual_list::denied_paths(&sealed);
+            lists.store_held_entries(&clean_run_id, &scan_id, paths, omitted);
             left.keep(scan_id, sealed);
         }
         Ok(report)

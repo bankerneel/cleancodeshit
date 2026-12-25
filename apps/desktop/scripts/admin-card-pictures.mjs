@@ -29,6 +29,7 @@ const macStates = [
 // Only where Windows reads differently.
 const windowsStates = [
   ["hint", [], "Install Clean Code Shit for all users"],
+  ["copied", ["copy"], "Copied 26 paths. Some entries are not in the list."],
   ["offer", [], "Remove with administrator rights"],
   ["confirm", ["review"], "Windows asks for permission"],
   ["waiting", ["review", "confirm"], "Waiting for Windows"],
@@ -86,14 +87,19 @@ function standIn(state, system) {
       const rows = items.filter(({ id }) => request.item_ids.includes(id)).map(({ id, group, label, risk, bytes }) => ({
         id, group, label, risk, scanned_bytes: bytes, freed_bytes: bytes - (held[id] ?? 0), detail: null,
         outcome: held[id] ? "needs_elevation" : "cleaned",
-        held: held[id] ? { bytes: held[id], bytes_exact: true, paths: [], paths_omitted: 0 } : null,
+        held: held[id] ? { bytes: held[id], bytes_exact: true, paths: windows ? own(id).slice(0, 8).map(({ path }) => path) : [], paths_omitted: 0 } : null,
       }));
       const freed = rows.reduce((total, row) => total + row.freed_bytes, 0);
       return {
         status: "complete", freed_bytes: freed, freed_exact: true, held_bytes: 0, held_exact: true, items: rows,
       };
     },
-    elevated_plan: () => state === "hint" ? {
+    // The Go build cache is held too and has no exact path to copy.
+    manual_elevated_list: ({ cleanRunId }) => ({
+      clean_run_id: cleanRunId, complete: false, remaining_secs: 1700,
+      paths: entries.map(({ path }) => `C:\\Users\\sample\\${path}`),
+    }),
+    elevated_plan: () => ["hint", "copied"].includes(state) ? {
       list_id: "", bytes: 0, entries: [], items: [],
       hint: "Install Clean Code Shit for all users to remove these files from here.",
     } : ({
@@ -126,6 +132,9 @@ function standIn(state, system) {
       return new Promise(() => {});
     },
   };
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: async text => { window.standInCopied = text; } },
+  });
   const callbacks = new Map();
   let serial = 0;
   function send(channel, events) {
@@ -239,7 +248,7 @@ try {
     await new Promise(done => setTimeout(done, 1200));
     await press("#ready-flush");
     await until("document.body.dataset.phase === 'result'", "the done screen");
-    for (const action of path) await press(`[data-elevated=${action}]`);
+    for (const action of path) await press(action === "copy" ? "[data-copy-list]" : `[data-elevated=${action}]`);
     await until(`document.getElementById("done-attention").innerText.includes(${JSON.stringify(expected)})`, expected);
     for (const [width, height] of sizes) {
       for (const theme of themes) {
@@ -257,6 +266,14 @@ try {
         await writeFile(join(output, `${name}.png`), Buffer.from(data, "base64"));
       }
     }
+    if (state === "copied") {
+      const lines = (await evaluate("window.standInCopied")).split("\n");
+      assert.equal(lines.length, 26);
+      assert(lines.every(line => line.startsWith("C:\\Users\\sample\\.")), lines[0]);
+    }
+    // Copy list belongs to the rows. It goes once the administrator step fills the card.
+    assert.equal(await evaluate("Boolean(document.querySelector('[data-copy-list]'))"),
+      system === "windows" && ["hint", "copied", "offer", "declined"].includes(state));
     // Scan again waits while macOS asks.
     assert.equal(await evaluate("document.getElementById('done-scan').disabled"), ["waiting", "stopping"].includes(state));
   }

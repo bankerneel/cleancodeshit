@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { RunEvent } from "./events.ts";
+import type { ChildSizes, RunEvent } from "./events.ts";
 import { LiveClean } from "./clean.ts";
 import type { LoadedPlan } from "./clean.ts";
 import type { FlowState } from "./clean-flow.ts";
@@ -22,6 +22,8 @@ import {
 } from "./flush-countdown.ts";
 import type { CountdownBinding } from "./flush-countdown.ts";
 import { cleanRunId } from "./clean-api.ts";
+import { AMBIGUOUS_PATH_NOTE, copyListLabel, copyManualList, manualPathNeedsNote } from "./copy-list.ts";
+import type { ManualElevatedList } from "./copy-list.ts";
 import { buildDoneSummary, failureScreenText, readyFlushLabel, readyRowsFor } from "./done.ts";
 import type { DoneRowInput, DoneSummary, ReadyPlan } from "./done.ts";
 import { tauriElevatedApi } from "./elevated-api.ts";
@@ -34,7 +36,9 @@ import {
 import type { ReasonPlatform, ReviewItemLike } from "./review.ts";
 import { Terminal } from "./terminal.ts";
 import type { LineClass } from "./terminal.ts";
-import { diskShares, kindOf, measured, scanProgressAnnouncement, summarizePlan } from "./view.ts";
+import {
+  diskShares, kindOf, measured, measuredChildren, scanProgressAnnouncement, summarizePlan,
+} from "./view.ts";
 import "./styles.css";
 
 type Phase = "idle" | "scan" | "stopped" | "review" | "projects" | "ready" | "clean" | "result" | "empty" | "error";
@@ -42,7 +46,11 @@ type TerminalEvent = Extract<RunEvent, { type: "done" | "cancelled" | "error" }>
 type Run = { id: string; control: AbortController; terminal?: TerminalEvent };
 type Preset = "safe" | "all" | "clear";
 
-type Item = ReviewItemLike & { reason: string | null; heldExact?: boolean };
+// Children are the largest folders inside a cache. Their names stay in this
+// window: they are never written to the log drawer or any report.
+type Item = ReviewItemLike & {
+  reason: string | null; heldExact?: boolean; heldPaths?: string[]; children?: ChildSizes | null;
+};
 
 const shown = new WeakMap<Node, string>();
 const recountDelay = 350;
@@ -138,6 +146,9 @@ export class Desktop {
   private doneDiskAfter: number | null = null;
   private doneShowDial = false;
   private doneListOpen = false;
+  private liveCleanRunId = "";
+  private doneCopyBusy = false;
+  private doneCopyStatus = "";
   private errorText = "Something went wrong. Try again.";
   private updatingSelection = false;
   // Huge scans (the gate fixture) reuse one grouping across progress
@@ -684,6 +695,7 @@ export class Desktop {
             this.groupsVersion++;
             item.status = event.status;
             item.detail = event.detail;
+            item.children = event.children ?? null;
             this.logItem(item);
           } else {
             item.status = "scanning";
@@ -698,6 +710,8 @@ export class Desktop {
           if (item) {
             item.held = event.bytes;
             item.heldExact = event.bytes_exact;
+            // Only the Windows card has a list to copy, so only it shows sample paths.
+            if (this.platform === "windows") item.heldPaths = [...event.paths];
             this.line(this.format("!", item.info.label, `needs admin, ${formatByteSize(event.bytes)} held`), "red");
           }
           break;
@@ -1098,6 +1112,7 @@ export class Desktop {
         caution: item.kind === "caution",
         danger: item.kind === "danger",
         reasonText: row.reasonText,
+        children: measuredChildren(item.totals, item.children),
       });
       group.found += bytes;
       if (row.cleanable) group.canBeFreed += bytes;
@@ -1242,6 +1257,7 @@ export class Desktop {
     if (state.phase === "idle") return;
     if (state.phase === "running") {
       this.liveRunStarted = true;
+      this.liveCleanRunId = state.runId;
       this.liveCurrentId = state.current;
       const drainedNow: string[] = [];
       let doneCount = 0;
@@ -1326,6 +1342,8 @@ export class Desktop {
       if (this.doneDiskAfter !== null) this.diskFree = this.doneDiskAfter;
       this.doneShowDial = false;
       this.doneListOpen = false;
+      this.doneCopyBusy = false;
+      this.doneCopyStatus = "";
       this.terminal.write(`clean done, ${this.doneData.headline}`, "tot");
       this.recount();
       this.setPhase("result");
@@ -1384,6 +1402,7 @@ export class Desktop {
       scannedBytes: measured(item.totals),
       heldBytes: item.held,
       heldExact: item.heldExact,
+      paths: item.heldPaths,
     }));
     this.doneData = buildDoneSummary({
       rows,
@@ -1396,6 +1415,9 @@ export class Desktop {
     this.doneDiskAfter = this.diskFree;
     this.doneShowDial = false;
     this.doneListOpen = false;
+    this.doneCopyBusy = false;
+    this.doneCopyStatus = "";
+    this.liveCleanRunId = "";
     this.recount();
     this.setPhase("result");
   }
@@ -1452,6 +1474,41 @@ export class Desktop {
       return;
     }
     this.lastAction = this.scan();
+  }
+
+  // Copy the held paths of the administrator card. A real clean asks the
+  // backend now, so the list is checked against the sealed scan again. The
+  // sample has no backend list, so it copies the sample paths on the card.
+  private async copyDoneList(): Promise<void> {
+    const data = this.doneData;
+    if (this.doneCopyBusy || !data) return;
+    const rows = data.attention.filter(row => row.kind === "admin");
+    const cleanRunId = this.liveCleanRunId;
+    this.showCopyState(true, "");
+    const outcome = await copyManualList({
+      fetchList: async () => this.catalog === null && cleanRunId
+        ? invoke<ManualElevatedList>("manual_elevated_list", { cleanRunId })
+        : { clean_run_id: cleanRunId, paths: rows.flatMap(row => [...row.paths]), complete: true, remaining_secs: 0 },
+      writeText: text => navigator.clipboard.writeText(text),
+    });
+    // Another scan or clean replaced this card while the list was read.
+    if (this.phase !== "result" || this.doneData !== data) return;
+    this.showCopyState(false, outcome.message);
+    setText(byId("announcer"), outcome.message);
+  }
+
+  // The attention cards are not redrawn for this, so the button keeps focus and
+  // an open list of entries stays open.
+  private showCopyState(busy: boolean, status: string): void {
+    this.doneCopyBusy = busy;
+    this.doneCopyStatus = status;
+    const button = document.querySelector<HTMLElement>("[data-copy-list]");
+    const text = document.querySelector<HTMLElement>("[data-copy-status]");
+    if (button) setText(button, copyListLabel(busy));
+    if (text) {
+      setText(text, status);
+      text.hidden = !status;
+    }
   }
 
   /* ---------- the one render path for every state ---------- */
@@ -1728,6 +1785,9 @@ export class Desktop {
         if (kind !== "admin") {
           list.append(el("p", "done-attention__reason", row.reasonText));
         }
+        if (kind === "admin" && row.paths.some(path => manualPathNeedsNote(path))) {
+          list.append(el("p", "done-attention__reason", AMBIGUOUS_PATH_NOTE));
+        }
         if (row.paths.length) {
           const paths = el("details", "done-paths");
           paths.append(el("summary", "", `Show entries${row.pathsOmitted ? ` (first ${row.paths.length})` : ""}`));
@@ -1749,6 +1809,20 @@ export class Desktop {
         }
       }
       card.append(list);
+      // Windows only. The list is gone once the administrator step has started,
+      // because the entries that are left are different then.
+      if (kind === "admin" && this.platform === "windows" && rows.some(row => row.paths.length)) {
+        const copyRow = el("div", "done-copy");
+        const button = el("button", "ghost panel-ghost done-copy-btn", copyListLabel(this.doneCopyBusy));
+        button.type = "button";
+        button.dataset.copyList = "";
+        button.addEventListener("click", () => void this.copyDoneList());
+        const status = el("p", "done-copy-status", this.doneCopyStatus);
+        status.dataset.copyStatus = "";
+        status.hidden = !this.doneCopyStatus;
+        copyRow.append(button, status);
+        card.append(copyRow);
+      }
       attentionHost.append(card);
     }
     byId("done-all-good").hidden = data.attention.length > 0 || data.dryRun;
