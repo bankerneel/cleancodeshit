@@ -282,8 +282,10 @@ try {
     const [name, legend, map] = [".caption__name", ".chart-legend", "#space-svg"]
       .map(selector => document.querySelector(selector).getBoundingClientRect());
     const found = [];
-    if (name.width > map.width + 1 && name.right > document.querySelector(".review-side").getBoundingClientRect().left) found.push("the caption runs into the list");
-    if (name.bottom > legend.top + 1) found.push("the caption overlaps the legend");
+    const side = document.querySelector(".review-side").getBoundingClientRect();
+    if (name.right > side.left + 1) found.push("the caption runs into the list");
+    // Short windows hide the legend. The caption then ends the pane.
+    if (name.bottom > (legend.height ? legend.top : side.bottom) + 1) found.push("the caption does not fit");
     if (name.top < map.bottom - 1) found.push("the caption overlaps the map");
     return found;
   })()`);
