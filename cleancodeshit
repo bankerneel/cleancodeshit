@@ -1896,9 +1896,9 @@ print_summary() {
       print_choice "$C_SAFE_BADGE" ALL "nothing here is marked caution"
     fi
     sum_items stale
-    [ "$SUM_COUNT" = 0 ] || print_choice "$C_BOLD" PROJECTS "only picked by number or name"
+    [ "$SUM_COUNT" = 0 ] || print_choice "$C_BOLD" PROJECTS "pick by number or name"
     sum_items danger
-    [ "$SUM_COUNT" = 0 ] || print_choice "$C_BOLD$C_RED" DANGER "can lose data; only picked by number or name"
+    [ "$SUM_COUNT" = 0 ] || print_choice "$C_BOLD$C_RED" DANGER "can lose data; pick by number or name"
     echo
   fi
   free=$(disk_free_bytes); disk=$(disk_total_bytes)
