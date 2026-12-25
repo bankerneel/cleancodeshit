@@ -64,6 +64,10 @@ use crate::run::{CancellationToken, CleanOutcome, Totals};
 const BINARY: &str = "docker";
 const MAX_ENDPOINT_LEN: usize = 256;
 
+/// The docker command is only in a folder of [`super::finder`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SHORT_PATH: &str = "the Docker endpoint is unknown: PATH holds only the system folders";
+
 const NOT_IDENTIFIED: &str = "could not identify the Docker endpoint";
 const NOT_LOCAL: &str = "the Docker endpoint is not a local socket";
 const NOT_RUNNING: &str = "Docker is not running or cannot be reached";
@@ -214,6 +218,12 @@ fn try_probe(
     let binary = SearchPath::new(env, &[])
         .resolve(BINARY, env)
         .map_err(Stop::Refused)?;
+    // `DOCKER_HOST` or `DOCKER_CONTEXT` of a shell profile picks the daemon in
+    // the terminal. Without them this could clean another one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !super::finder::is_on_path(env, &binary.path) {
+        return Err(SHORT_PATH.into());
+    }
     let docker = Docker {
         binary: &binary,
         env,

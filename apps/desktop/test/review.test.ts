@@ -36,12 +36,33 @@ test("backend reasons map to the plain words the owner was promised", () => {
     mapReason("pnpm needs node, but node was not found").text,
     "pnpm needs node, which could not be found",
   );
+  const failed = "was refused: it is only in a folder that failed a check:";
+  for (const reason of [
+    "a folder above the program is writable by a shared group",
+    "a folder above the program is owned by another account",
+    "a folder above the program: an access control entry lets another principal change it",
+    "a folder above the program has an access list that lets a group write",
+    "the folder can be changed by every account",
+  ]) {
+    assert.equal(mapReason(`uv ${failed} ${reason}`).text, "uv is in a folder that other accounts can change");
+    assert.equal(
+      mapReason(`pnpm needs node, but node ${failed} ${reason}`).text,
+      "pnpm needs node, which is in a folder that other accounts can change",
+    );
+  }
+  for (const reason of ["a parent folder cannot be inspected", "its access control list could not be read"]) {
+    assert.equal(mapReason(`uv ${failed} ${reason}`).text, "uv could not be verified");
+  }
   assert.equal(
-    mapReason("uv was refused: it is only in a folder that other accounts can change").text,
-    "uv is in a folder that other accounts can change",
+    mapReason("pnpm needs node, but node was refused: the program file is marked setuid or setgid").text,
+    "pnpm needs node, which could not be verified",
   );
   assert.equal(
-    mapReason("npx cache location is unknown: the app was not started from a terminal").text,
+    mapReason("the Docker endpoint is unknown: PATH holds only the system folders").text,
+    "Start the app from Terminal to check Docker",
+  );
+  assert.equal(
+    mapReason("npx cache location is unknown: PATH holds only the system folders").text,
     "Start the app from Terminal to check the npx cache",
   );
   assert.equal(mapReason("uv was refused: it is inside the cache being cleaned").text, "uv could not be verified");

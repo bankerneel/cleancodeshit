@@ -22,7 +22,7 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 
 ### Fixed
 
-- On a Mac, uv, pnpm, npm and Go are found when the app is opened from Finder or the Dock, in the folders their own installers use. Tools in Homebrew's default folders are found but still refused, because every administrator account can change them. The npx cache can still only be checked when the app is started from Terminal.
+- On a Mac, uv, pnpm, npm and Go are found when the app is opened from Finder or the Dock, in the folders their own installers use. Tools in Homebrew's default folders are found but still refused, because every administrator account can change them. The npx cache and Docker can still only be checked when the app is started from Terminal.
 - When a tool is not found, the app says so. It no longer says that the tool is not installed.
 
 ### Security and first-open instructions

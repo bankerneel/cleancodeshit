@@ -1358,17 +1358,23 @@ impl SearchPath {
             }
         }
         // Not in any folder the child will search. Say so when a folder that
-        // the filter removed holds it. Otherwise all that is known is that it
-        // was not found: it can be installed in a folder that is not searched.
+        // the filter removed holds it, and which check failed. Otherwise all
+        // that is known is that it was not found: it can be installed in a
+        // folder that is not searched.
         for dir in path_entries(env) {
-            if !self.dirs.contains(&dir) && candidate_exists(&dir, binary, self) {
-                return Err(if trust::check_directory(&dir).is_err() {
-                    format!(
-                        "{binary} was refused: it is only in a folder that other accounts can change"
-                    )
-                } else {
-                    format!("{binary} was refused: it is inside the cache being cleaned")
-                });
+            if self.dirs.contains(&dir) || !candidate_exists(&dir, binary, self) {
+                continue;
+            }
+            if let Err(reason) = trust::check_directory(&dir) {
+                return Err(format!(
+                    "{binary} was refused: it is only in a folder that failed a check: {reason}"
+                ));
+            }
+            if fs::canonicalize(&dir).is_ok_and(|canonical| self.inside_forbidden(&dir, &canonical))
+            {
+                return Err(format!(
+                    "{binary} was refused: it is inside the cache being cleaned"
+                ));
             }
         }
         Err(not_found(binary))

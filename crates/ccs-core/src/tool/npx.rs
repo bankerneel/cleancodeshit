@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     NO_COMPILE_CACHE, ResolvedBinary, SearchPath, Shebang, TargetError, ToolEnv, can_execute,
-    check_interpreter, is_inside_any, join_components, npm_logs_dir_arg, parse_shebang,
+    check_interpreter, finder, is_inside_any, join_components, npm_logs_dir_arg, parse_shebang,
     path_starts_with, read_program_head, validate_in_home_override,
 };
 use crate::process::{
@@ -81,8 +81,8 @@ pub(crate) fn npx_cache_rel(
     let npm = search
         .resolve("npm", env)
         .map_err(TargetError::Unavailable)?;
-    if !on_users_path(env, &npm.path) {
-        return Err(unknown("the app was not started from a terminal"));
+    if !finder::is_on_path(env, &npm.path) {
+        return Err(unknown("PATH holds only the system folders"));
     }
     let node = npm_node(&npm, env, &search)?;
 
@@ -194,14 +194,6 @@ fn child_env(env: &ToolEnv, search: &SearchPath) -> Vec<(OsString, OsString)> {
         env.home().as_os_str().to_os_string(),
     ));
     vars
-}
-
-/// Whether `program` is in a folder of the `PATH` this program was given, and
-/// not in one that [`super::finder`] added.
-fn on_users_path(env: &ToolEnv, program: &Path) -> bool {
-    env.nonempty_var("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|folder| program.parent() == Some(folder.as_path()))
-    })
 }
 
 /// Whether a shell in an empty folder would start `found` for `name`. The

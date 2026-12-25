@@ -120,11 +120,12 @@ fn an_added_folder_that_others_can_change_is_refused() {
     assert!(found(&env, "uv").is_ok());
 
     // As for `PATH`: open to everyone, sticky or not, or below such a folder.
-    let refused = "uv was refused: it is only in a folder that other accounts can change";
+    let refused = "uv was refused: it is only in a folder that failed a check: a folder above the program is writable by";
     let above = homebrew.parent().unwrap();
     for (folder, mode) in [(&*homebrew, 0o777), (&*homebrew, 0o1777), (above, 0o777)] {
         set_mode(folder, mode);
-        assert_eq!(found(&env, "uv").unwrap_err(), refused, "{folder:?}");
+        let reason = found(&env, "uv").unwrap_err();
+        assert!(reason.starts_with(refused), "{folder:?}: {reason}");
         assert!(!SearchPath::new(&env, &[]).dirs.contains(&homebrew));
         set_mode(folder, 0o755);
     }
@@ -133,7 +134,8 @@ fn an_added_folder_that_others_can_change_is_refused() {
     #[cfg(target_os = "macos")]
     {
         set_mode(&homebrew, 0o775);
-        assert_eq!(found(&env, "uv").unwrap_err(), refused);
+        let reason = found(&env, "uv").unwrap_err();
+        assert!(reason.starts_with(refused), "{reason}");
         set_mode(&homebrew, 0o755);
     }
 
@@ -180,8 +182,85 @@ fn nvm_is_searched_only_when_it_has_one_version() {
     fs::write(versions.join(".DS_Store"), "").unwrap();
     assert_eq!(found(&env, "npm").unwrap(), npm);
 
-    setup.install_fake_in(&versions.join("v24.0.0/bin"), "npm", &[]);
+    let second = versions.join("v24.0.0");
+    setup.install_fake_in(&second.join("bin"), "npm", &[]);
     assert_eq!(found(&env, "npm").unwrap_err(), "npm was not found");
+
+    // A version that cannot be read, or is linked to a disk that is not there,
+    // is still a second version.
+    set_mode(&second, 0o000);
+    assert_eq!(found(&env, "npm").unwrap_err(), "npm was not found");
+    set_mode(&second, 0o755);
+    fs::remove_dir_all(&second).unwrap();
+    symlink("/nonexistent/v24.0.0", &second).unwrap();
+    assert_eq!(found(&env, "npm").unwrap_err(), "npm was not found");
+    fs::remove_file(&second).unwrap();
+    assert_eq!(found(&env, "npm").unwrap(), npm);
+}
+
+#[test]
+fn a_version_added_after_the_scan_stops_the_clean() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache/uv");
+    fs::create_dir_all(&cache).unwrap();
+    let versions = setup.home.join(".nvm/versions/node");
+    setup.install_fake_in(&versions.join("v22.1.0/bin"), "uv", &[]);
+    let env = finder_env(&setup).with_var("UV_CACHE_DIR", cache.as_os_str());
+    let target = resolve_tool_target(
+        ToolAction::UvCachePrune,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+    let spec = evidence(target, ToolAction::UvCachePrune, "uv");
+
+    fs::create_dir_all(versions.join("v24.0.0/bin")).unwrap();
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(4096, 1)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
+    assert!(!setup.log.exists(), "uv must not be started");
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_in_a_path_is_left_out() {
+    let setup = FakeToolSetup::new();
+    let versions = setup.home.join(".nvm/versions/node");
+    setup.install_fake_in(&versions.join("v22:1/bin"), "uv", &[]);
+    let local = setup.home.join(".local/bin");
+    fs::create_dir_all(&local).unwrap();
+    let env = finder_env(&setup);
+    // One name with `:` would take the whole `PATH` away from the child.
+    assert_eq!(found(&env, "uv").unwrap_err(), "uv was not found");
+    let given = SearchPath::new(&env, &[]).path_var().unwrap();
+    assert!(std::env::split_paths(&given).any(|dir| dir == local));
+}
+
+#[test]
+fn docker_stays_unavailable_from_finder_and_is_not_started() {
+    let setup = FakeToolSetup::new();
+    setup.install_fake_in(&root(&setup).join("usr/local/bin"), "docker", &[]);
+    let env = finder_env(&setup);
+    assert!(found(&env, "docker").is_ok());
+    let (snapshot, _) = e2e_scan(
+        &setup.home,
+        &["dk_build", "dk_net"],
+        &env,
+        &CancellationToken::default(),
+    );
+    for item in snapshot.items() {
+        assert_eq!(item.status, ItemStatus::Unavailable, "{item:?}");
+        assert_eq!(
+            item.detail.as_deref(),
+            Some("the Docker endpoint is unknown: PATH holds only the system folders")
+        );
+    }
+    assert!(!setup.log.exists(), "docker must not be started");
 }
 
 #[test]
@@ -249,7 +328,7 @@ fn npx_stays_unavailable_from_finder_and_npm_is_not_asked() {
     assert_eq!(item.status, ItemStatus::Unavailable, "{item:?}");
     assert_eq!(
         item.detail.as_deref(),
-        Some("npx cache location is unknown: the app was not started from a terminal")
+        Some("npx cache location is unknown: PATH holds only the system folders")
     );
     assert!(!setup.log.exists(), "npm must not be started");
 }

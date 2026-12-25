@@ -73,6 +73,7 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["the docker endpoint is not a docker engine", () => "Only Docker itself can be cleaned"],
   ["the docker endpoint is not a local socket", () => "Docker runs on another computer or over the network"],
   ["the docker endpoint changed since the scan; scan again", () => SCAN_AGAIN_TEXT],
+  ["the docker endpoint is unknown: path holds only the system folders", () => "Start the app from Terminal to check Docker"],
   ["docker changed since the scan; scan again", () => SCAN_AGAIN_TEXT],
   ["project folder cleanup is not supported on windows yet", () => NOT_SUPPORTED_TEXT],
   ["inventory only", () => NOT_SUPPORTED_TEXT],
@@ -99,6 +100,11 @@ export const KNOWN_RAW_REASONS: readonly string[] = [
   ...exactReasons.keys(),
 ];
 
+// A tool that is only in a folder that another account owns or can write to, in
+// the words of the core's trust policy. Folders that could not be read stay
+// with the general sentence.
+const OPEN_FOLDER = /^([a-z0-9][a-z0-9.+\-_]*) was refused: it is only in a folder that failed a check: .*\b(?:owned by|writable by|changed by|lets another|lets a group)\b/i;
+
 // Translate one backend reason into row text. Unknown reasons fall back to a
 // platform sentence; the raw text is never passed through.
 export function mapReason(raw: string | null | undefined, opts: ReasonOptions = {}): MappedReason {
@@ -110,7 +116,7 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
   const exact = exactReasons.get(lower);
   if (exact) return { text: exact(opts), hidden: false, known: true };
   if (lower.startsWith("the scan was incomplete")) return { text: INCOMPLETE_TEXT, hidden: false, known: true };
-  if (lower === "npx cache location is unknown: the app was not started from a terminal") {
+  if (lower === "npx cache location is unknown: path holds only the system folders") {
     return { text: "Start the app from Terminal to check the npx cache", hidden: false, known: true };
   }
   if (lower.startsWith("npx cache location is unknown")) {
@@ -130,9 +136,12 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
       known: true,
     };
   }
-  const needs = /^([a-z0-9][a-z0-9.+\-_]*) needs ([a-z0-9][a-z0-9.+\-_]*), but \2 was not found$/i.exec(text);
+  const needs = /^([a-z0-9][a-z0-9.+\-_]*) needs ([a-z0-9][a-z0-9.+\-_]*), but (\2 was (?:not found$|refused\b).*)$/i.exec(text);
   if (needs) {
-    return { text: `${needs[1]} needs ${needs[2]}, which could not be found`, hidden: false, known: true };
+    const why = / was not found$/i.test(needs[3]) ? "could not be found"
+      : OPEN_FOLDER.test(needs[3]) ? "is in a folder that other accounts can change"
+      : "could not be verified";
+    return { text: `${needs[1]} needs ${needs[2]}, which ${why}`, hidden: false, known: true };
   }
   // The core could not check whether the editor is open. Only catalog app
   // names can reach this branch, and it must come before the open branch
@@ -148,7 +157,7 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
   if (appOpen) {
     return { text: `${appOpen[1]} is open. Close it, then scan again.`, hidden: false, known: true };
   }
-  const openFolder = /^([a-z0-9][a-z0-9.+\-_]*) was refused: it is only in a folder that other accounts can change$/i.exec(text);
+  const openFolder = OPEN_FOLDER.exec(text);
   if (openFolder) {
     return { text: `${openFolder[1]} is in a folder that other accounts can change`, hidden: false, known: true };
   }
