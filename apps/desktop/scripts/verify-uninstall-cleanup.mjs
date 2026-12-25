@@ -1219,10 +1219,16 @@ function verifyFixture(installer) {
     // Only an uninstall deletes the registration key, so a stray value in it
     // that is gone afterwards proves the previous uninstaller really ran.
     const perUserUninstallKey = `HKU\\${perUserSid}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit`;
-    const strayAdded = withPerUserHiveLoaded(() =>
-      spawnSync("reg.exe", ["add", perUserUninstallKey, "/v", "CcsFixtureStray", "/t", "REG_SZ", "/d", "1", "/f"], { encoding: "utf8", windowsHide: true }).status === 0,
-    );
-    need(strayAdded === true, "custom folder: could not seed the stray registration value");
+    // Windows may still be unloading the profile hive after the last run, so
+    // the add is retried like the reads.
+    let strayAdded = false;
+    for (let attempt = 0; attempt < 60 && !strayAdded; attempt++) {
+      if (attempt > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      strayAdded = withPerUserHiveLoaded(() =>
+        spawnSync("reg.exe", ["add", perUserUninstallKey, "/v", "CcsFixtureStray", "/t", "REG_SZ", "/d", "1", "/f"], { encoding: "utf8", windowsHide: true }).status === 0,
+      ) === true;
+    }
+    need(strayAdded, "custom folder: could not seed the stray registration value");
     runAsPerUser(installer, ["/P", "/NS", "/CurrentUser"], "custom folder: passive reinstall");
     backInCustomFolder("custom folder: passive reinstall");
     let registration = "";
