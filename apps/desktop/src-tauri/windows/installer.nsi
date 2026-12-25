@@ -824,9 +824,20 @@ Function RestorePreviousInstallLocation
     Return
   ${EndIf}
 
-  ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
+  Call GetPreviousInstallLocation
   StrCmp $PreviousInstallDir "" +2 0
     StrCpy $INSTDIR $PreviousInstallDir
+FunctionEnd
+
+; The reinstall page of Tauri 2.13.1 calls this by name before it runs the
+; previous uninstaller. Tauri's own version takes the folder from the registered
+; UninstallString. This one keeps reading the location this installer stores,
+; which is the value CCS_VALIDATE_EXISTING_INSTALL checks for all users, and
+; which survives an uninstall so a custom folder is offered again.
+; The key holds the publisher name: if bundle.publisher ever changes, read the old
+; key here as well, or the reinstall page cannot run the previous uninstaller.
+Function GetPreviousInstallLocation
+  ReadRegStr $PreviousInstallDir SHCTX "${MANUPRODUCTKEY}" ""
 FunctionEnd
 
 Function Skip

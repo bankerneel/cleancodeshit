@@ -128,6 +128,10 @@ function verifyStatic() {
     templateCode.includes("!insertmacro NSIS_HOOK_PREMAINTENANCE"),
     "installer.nsi must invoke NSIS_HOOK_PREMAINTENANCE before PageReinstall and PageLeaveReinstall",
   );
+  need(
+    /Function GetPreviousInstallLocation\s+ReadRegStr \$PreviousInstallDir SHCTX "\$\{MANUPRODUCTKEY\}" ""\s+FunctionEnd/.test(templateCode),
+    "installer.nsi must define GetPreviousInstallLocation for Tauri's reinstall page, reading the location that maintenance validates",
+  );
   const preInstallMacroCallIdx = templateCode.indexOf("!insertmacro NSIS_HOOK_PREINSTALL");
   const setOutPathIdx = templateCode.indexOf("SetOutPath $INSTDIR");
   need(
@@ -1202,6 +1206,47 @@ function verifyFixture(installer) {
       perUserQuiet.includes('uninstall.exe" /S') && !perUserQuiet.includes("_?="),
       `quiet: unexpected per-user quiet uninstall command: ${perUserQuiet}`,
     );
+    // Without /D= the installer returns to the custom folder it stored: on a
+    // passive reinstall, where the reinstall page runs the previous uninstaller
+    // from that folder first, and after an uninstall that kept the setting.
+    const customExe = join(installDir, "cleancodeshit-desktop.exe");
+    const defaultDirs = [["Clean Code Shit"], ["Programs", "Clean Code Shit"]].map((parts) =>
+      join(perUserProfile, "AppData", "Local", ...parts));
+    const backInCustomFolder = (label) => {
+      need(existsSync(customExe) && existsSync(join(installDir, "uninstall.exe")), `${label}: did not return to ${installDir}`);
+      need(!defaultDirs.some((path) => probe(path)), `${label}: installed into the default folder`);
+    };
+    // Only an uninstall deletes the registration key, so a stray value in it
+    // that is gone afterwards proves the previous uninstaller really ran.
+    const perUserUninstallKey = `HKU\\${perUserSid}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clean Code Shit`;
+    // Windows may still be unloading the profile hive after the last run, so
+    // the add is retried like the reads.
+    let strayAdded = false;
+    for (let attempt = 0; attempt < 60 && !strayAdded; attempt++) {
+      if (attempt > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      strayAdded = withPerUserHiveLoaded(() =>
+        spawnSync("reg.exe", ["add", perUserUninstallKey, "/v", "CcsFixtureStray", "/t", "REG_SZ", "/d", "1", "/f"], { encoding: "utf8", windowsHide: true }).status === 0,
+      ) === true;
+    }
+    need(strayAdded, "custom folder: could not seed the stray registration value");
+    runAsPerUser(installer, ["/P", "/NS", "/CurrentUser"], "custom folder: passive reinstall");
+    backInCustomFolder("custom folder: passive reinstall");
+    let registration = "";
+    for (let attempt = 0; attempt < 60 && !registration.includes("QuietUninstallString"); attempt++) {
+      if (attempt > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+      registration = withPerUserHiveLoaded(() =>
+        spawnSync("reg.exe", ["query", perUserUninstallKey], { encoding: "utf8", windowsHide: true }).stdout ?? "",
+      ) ?? "";
+    }
+    need(
+      registration.includes("QuietUninstallString") && !registration.includes("CcsFixtureStray"),
+      `custom folder: the passive reinstall did not run the previous uninstaller: ${registration}`,
+    );
+    runAsPerUser(join(installDir, "uninstall.exe"), ["/S", "/CurrentUser", `_?=${installDir}`], "custom folder: silent uninstall");
+    need(!existsSync(customExe), "custom folder: uninstaller did not run to its end");
+    runAsPerUser(installer, ["/S", "/NS", "/CurrentUser"], "custom folder: install after uninstall");
+    backInCustomFolder("custom folder: install after uninstall");
+    console.log("ok reinstall-returns-to-custom-folder (/P and /S without /D=)");
     runAsPerUser(join(installDir, "uninstall.exe"), ["/S"], "quiet: per-user uninstall");
     for (let attempt = 0; attempt < 120 && existsSync(installDir); attempt++) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
