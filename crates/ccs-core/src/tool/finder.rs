@@ -37,8 +37,8 @@
 //! With the same tool in two of these folders, the terminal may start the other
 //! one. Both are the user's own or the system's, and both pass the trust policy.
 //!
-//! - `uv`, `go` and `pnpm` get the folder to clean as an argument, so the choice
-//!   does not change it.
+//! - `uv`, `go` and `pnpm` are told which folder to clean, so the choice does not
+//!   change it.
 //! - `npm` is asked for its cache folder first, and another npm with settings of
 //!   its own can name another folder. It must be in the home, and only npm's own
 //!   `_cacache` in it is measured and cleaned, by npm. An app opened from a Linux

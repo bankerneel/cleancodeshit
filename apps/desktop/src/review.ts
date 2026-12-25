@@ -103,7 +103,7 @@ export const KNOWN_RAW_REASONS: readonly string[] = [
 // A tool that is only in a folder that another account owns or can write to, in
 // the words of the core's trust policy. Folders that could not be read stay
 // with the general sentence.
-const OPEN_FOLDER = /^([a-z0-9][a-z0-9.+\-_]*) was refused: it is only in a folder that failed a check: .*\b(?:owned by|writable by|changed by|lets another|lets a group)\b/i;
+const OPEN_FOLDER = /^([a-z0-9][a-z0-9.+\-_]*) was refused: it is only in a folder that failed a check: .*\b(?:owned by(?! no one)|writable by|changed by|lets another|lets a group)\b/i;
 
 // Translate one backend reason into row text. Unknown reasons fall back to a
 // platform sentence; the raw text is never passed through.

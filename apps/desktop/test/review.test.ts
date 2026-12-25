@@ -50,7 +50,7 @@ test("backend reasons map to the plain words the owner was promised", () => {
       "pnpm needs node, which is in a folder that other accounts can change",
     );
   }
-  for (const reason of ["a parent folder cannot be inspected", "its access control list could not be read"]) {
+  for (const reason of ["a parent folder cannot be inspected", "the folder is owned by no one", "its access control list could not be read"]) {
     assert.equal(mapReason(`uv ${failed} ${reason}`).text, "uv could not be verified");
   }
   assert.equal(

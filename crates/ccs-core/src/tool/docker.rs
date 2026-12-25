@@ -219,7 +219,9 @@ fn try_probe(
         .resolve(BINARY, env)
         .map_err(Stop::Refused)?;
     // `DOCKER_HOST` or `DOCKER_CONTEXT` of a shell profile picks the daemon in
-    // the terminal. Without them this could clean another one.
+    // the terminal. Without them this could clean another one. A longer `PATH`
+    // set for all apps, as on a Linux desktop, does not show that they are
+    // missing.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !super::finder::is_on_path(env, &binary.path) {
         return Err(SHORT_PATH.into());
