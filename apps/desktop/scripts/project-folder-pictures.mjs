@@ -161,9 +161,17 @@ async function evaluate(expression) {
   return result.value;
 }
 
-// Whether the row for the found project folders is ticked in the list.
-const foldersPicked = () => evaluate(`[...document.querySelectorAll("#review-items .rv-row")]
-  .some(row => row.innerText.includes("Stale project folders") && row.querySelector("input")?.checked === true)`);
+// Whether the row for the found project folders is ticked in the list. It is
+// the last row, and the list only holds the rows on screen, so scroll there.
+const foldersPicked = () => evaluate(`(async () => {
+  const list = document.getElementById("review-items");
+  list.scrollTop = list.scrollHeight;
+  await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+  const picked = [...list.querySelectorAll(".rv-row")]
+    .some(row => row.innerText.includes("Stale project folders") && row.querySelector("input")?.checked === true);
+  list.scrollTop = 0;
+  return picked;
+})()`);
 const text = id => evaluate(`document.getElementById(${JSON.stringify(id)}).innerText`);
 const disabled = id => evaluate(`document.getElementById(${JSON.stringify(id)}).disabled`);
 const calls = command => evaluate(`window.standInCalls.filter(([name]) => name === ${JSON.stringify(command)}).map(([, args]) => args)`);

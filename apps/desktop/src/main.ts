@@ -1361,7 +1361,7 @@ export class Desktop {
         ? this.cleanBaseFree + summary.freedBytes
         : null;
       if (this.doneDiskAfter !== null) this.diskFree = this.doneDiskAfter;
-        this.doneListOpen = false;
+      this.doneListOpen = false;
       this.doneCopyBusy = false;
       this.doneCopyStatus = "";
       this.terminal.write(`clean done, ${this.doneData.headline}`, "tot");

@@ -174,7 +174,7 @@ export class Stage {
         { transform: "none", opacity: 1 },
         { transform: `translate(${x * .55 + y * .35}cqw, ${y * .55 - x * .35}cqw) scale(.7)`, opacity: .9, offset: .55 },
         { transform: `translate(${x}cqw, ${y}cqw) scale(.15)`, opacity: 0 },
-      ], { duration: 480, easing: MOVE, fill: "forwards" });
+      ], { duration: 600, easing: MOVE, fill: "forwards" });
     });
     const last = this.chipMoves[this.chipMoves.length - 1];
     last.onfinish = () => {
