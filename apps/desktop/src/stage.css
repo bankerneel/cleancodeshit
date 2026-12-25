@@ -1,5 +1,7 @@
 /* The map, the round button and the words around it. */
 .chart-box { flex: 1; min-height: 0; width: 100%; display: grid; place-items: center; }
+/* Room for the words of the lowest chip. */
+body[data-phase="idle"] .chart-box { margin-bottom: 26px; }
 .space-map { position: relative; flex: none; container-type: inline-size; transform-origin: 0 0; }
 .slice-defs { position: absolute; }
 .space-svg { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -52,6 +54,7 @@
   background: radial-gradient(circle at 32% 28%, #ffffff 0%, #d5d8de 45%, #8e929c 100%);
   box-shadow: 0 10px 28px rgb(0 0 0 / 40%);
 }
+body[data-theme="light"] .dial__porcelain { box-shadow: 0 8px 22px rgb(17 18 22 / 18%); }
 .dial__face {
   position: absolute;
   inset: 4.2%;

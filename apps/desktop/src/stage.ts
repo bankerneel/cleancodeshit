@@ -2,7 +2,7 @@
 // It only draws the state it is given.
 import { categoryName } from "./categories.ts";
 import { categoryIcon, lookOf } from "./category-look.ts";
-import { NumberGlide, arrive } from "./motion.ts";
+import { MOVE, NumberGlide, arrive } from "./motion.ts";
 import { formatByteSize } from "./totals.ts";
 
 export type Face = "scan" | "progress" | "presets" | "countdown" | "freed" | "clean" | "blank";
@@ -72,6 +72,8 @@ export class Stage {
   private bytesTarget: number | null | undefined;
   private lastBytesWord = "";
   private lastReducedMotion = false;
+  private readonly spots: { node: HTMLElement; left: number; top: number }[] = [];
+  private chipMoves: Animation[] = [];
 
   constructor(els: StageElements) {
     this.els = els;
@@ -139,7 +141,46 @@ export class Stage {
       words.append(name, examples);
       item.append(icon, words);
       this.els.chips.append(item);
+      this.spots.push({ node: item, left, top });
     }
+  }
+
+  // The chips come in one after another when the window opens. When a scan
+  // starts they turn into the button, which is where the work now happens.
+  private renderChips(state: StageState): void {
+    const before = this.lastChipsHidden;
+    this.lastChipsHidden = !state.chips;
+    if (before === this.lastChipsHidden) return;
+    for (const move of this.chipMoves) move.cancel();
+    this.chipMoves = [];
+    if (state.chips) {
+      this.els.chips.hidden = false;
+      if (state.reducedMotion) return;
+      this.spots.forEach(({ node }, index) => {
+        arrive(node, [{ opacity: 0, transform: "scale(.7)" }, { opacity: 1, transform: "none" }], 420, 80 + index * 40);
+      });
+      return;
+    }
+    if (before === undefined || state.reducedMotion || typeof this.els.chips.animate !== "function") {
+      this.els.chips.hidden = true;
+      return;
+    }
+    // Lengths are in cqw, a hundredth of the map's width.
+    this.chipMoves = this.spots.map(({ node, left, top }) => {
+      const x = 50 - left;
+      const y = 50 - top;
+      return node.animate([
+        { transform: "none", opacity: 1 },
+        { transform: `translate(${x * .55 + y * .35}cqw, ${y * .55 - x * .35}cqw) scale(.7)`, opacity: .9, offset: .55 },
+        { transform: `translate(${x}cqw, ${y}cqw) scale(.15)`, opacity: 0 },
+      ], { duration: 480, easing: MOVE, fill: "forwards" });
+    });
+    const last = this.chipMoves[this.chipMoves.length - 1];
+    last.onfinish = () => {
+      if (this.lastChipsHidden) this.els.chips.hidden = true;
+      for (const move of this.chipMoves) move.cancel();
+      this.chipMoves = [];
+    };
   }
 
   private paint(): void {
@@ -194,7 +235,7 @@ export class Stage {
     this.lastStopDisabled = this.setDisabled(this.els.stop, this.lastStopDisabled, state.stopDisabled);
     this.lastCheckingName = this.setText(this.els.checkingName, this.lastCheckingName, state.checkingName);
     this.lastCheckedText = this.setText(this.els.checkedText, this.lastCheckedText, state.checkedText);
-    this.lastChipsHidden = this.setHidden(this.els.chips, this.lastChipsHidden, !state.chips);
+    this.renderChips(state);
 
     const progress = state.ring === null ? 0 : Math.min(1, Math.max(0, state.ring));
     const offset = 1 - progress;
