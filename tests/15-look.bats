@@ -17,6 +17,11 @@ setup_look() {
   chmod +x "$CASE_ROOT/bin/df" "$CASE_ROOT/bin/du"
 }
 
+teardown() {
+  local dir="$HOME/.cargo/registry/cache/private"
+  [ ! -d "$dir" ] || chmod u+rwx "$dir"
+}
+
 # Two safe items, one caution item and one danger item, in three groups.
 sample_items() {
   fixture "$HOME/.npm/_cacache/fixture"
@@ -71,18 +76,61 @@ screen_lacks() { if final_lines | grep -E -- "$1"; then return 1; fi; }
   screen_matches '^   DANGER +1 item'
 }
 
-@test "the color summary counts stopped containers once and handles items without a size" {
+@test "the color summary counts Docker bytes once and handles items without a size" {
   setup_look
   export CCS_DOCKER_ENABLED=1
   run ccs_terminal --list
   [ "$status" -eq 0 ]
   # 10 MB for all containers, 40 MB of images, 4 MB of build cache and 5 MB of volumes.
   screen_has 'You can free up to  56.3 MiB'
+  screen_matches 'Unused networks +-  '
+  # 8 MB of the unused images match the configuration, so the total stays the same.
+  CLEANCODESHIT_DOCKER_IMAGES='ccs-test/alpha,ccs-test/beta' run ccs_terminal --list
+  [ "$status" -eq 0 ]
+  screen_matches 'Images matching your configuration +7\.6 MiB'
+  screen_has 'You can free up to  56.3 MiB'
   printf '#!/usr/bin/env bash\nexit 1\n' > "$CASE_ROOT/bin/df"
   run ccs_terminal --list
   [ "$status" -eq 0 ]
   screen_matches '^  Disk  .*free of'
-  lacks 'syntax error'
+  screen_lacks 'error'
+}
+
+@test "the color summary lists old project folders apart from the presets" {
+  setup_look
+  make_project demo
+  run ccs_terminal --list --in "$HOME/work"
+  [ "$status" -eq 0 ]
+  screen_matches '^   ALL +none'
+  screen_matches '^   PROJECTS +1 item +1\.0 MiB'
+}
+
+@test "the color summary makes no promise when a folder could not be measured in full" {
+  setup_look
+  rm -- "$CASE_ROOT/bin/du"
+  fixture "$HOME/.cargo/registry/cache/open/package"
+  fixture "$HOME/.cargo/registry/cache/private/package"
+  chmod 000 "$HOME/.cargo/registry/cache/private"
+  [ ! -r "$HOME/.cargo/registry/cache/private" ] || skip "fixture filesystem does not enforce Unix permissions"
+  run ccs_terminal --list
+  [ "$status" -eq 0 ]
+  screen_has 'Found at least '
+  screen_lacks 'You can free'
+}
+
+@test "the cleaning line never wraps, so it stays on one line" {
+  setup_look
+  mkdir -p "$HOME/.npm/_cacache"
+  # The shim expands these arguments.
+  # shellcheck disable=SC2016
+  printf '#!/usr/bin/env bash\ncase " $* " in *" config get cache "*) echo "$HOME/.npm" ;; *" cache clean "*) sleep 1 ;; esac\n' > "$CASE_ROOT/bin/npm"
+  chmod +x "$CASE_ROOT/bin/npm"
+  fixture "$HOME/.npm/_npx/demo/fixture"
+  run ccs_terminal --select npm,npx --yes
+  tr '\r' '\n' <"$CONSOLE" | grep -a '1 of 2.*npm cache.*(' > "$CASE_ROOT/frames"
+  [ -s "$CASE_ROOT/frames" ]
+  if grep -avF $'\033[?7l' "$CASE_ROOT/frames"; then return 1; fi
+  if grep -avF $'\033[?7h' "$CASE_ROOT/frames"; then return 1; fi
 }
 
 @test "the color screen finds nothing without a map or presets" {
@@ -131,7 +179,7 @@ screen_lacks() { if final_lines | grep -E -- "$1"; then return 1; fi; }
   run ccs_terminal --select npx,cargo --yes
   [ "$status" -eq 0 ]
   screen_matches 'OK Flushed\.  2\.0 MiB  freed'
-  tr '\r' '\n' <"$CONSOLE" | sed $'s/\033\\[[0-9;?]*[A-Za-z]//g' | grep -F '2 of 2  Cargo crate downloads'
+  tr '\r' '\n' <"$CONSOLE" | sed $'s/\033\\[[0-9;?]*[A-Za-z]//g' | grep -F '2 of 2  Measuring Cargo crate downloads'
   screen_lacks 'Looking only'
   # The npm shim fails, so its cache stays.
   fixture "$HOME/.npm/_cacache/fixture"

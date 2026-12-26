@@ -1601,15 +1601,24 @@ probe_item() {
   BYTES[i]=-1; NOTE[i]=""; return 1
 }
 
-# False for an item without a size, and for stopped containers: they are part of
-# "ALL containers", so a sum that has both would count them twice.
-counts_once() { [ "${BYTES[$1]}" -gt 0 ] && [ "${IDS[$1]}" != dk_stopped ]; }
+# Sets COUNTED to what an item adds to a sum, so that no Docker bytes count twice.
+# Stopped containers are part of "ALL containers". Images that match the
+# configuration are mostly unused images too, so only what they have on top counts.
+COUNTED=0
+count_item() {
+  COUNTED=${BYTES[$1]}
+  case "${IDS[$1]}" in
+    dk_stopped) COUNTED=0 ;;
+    dk_custom) COUNTED=$((COUNTED - D_IMG)) ;;
+  esac
+  [ "$COUNTED" -gt 0 ] || COUNTED=0
+}
 
 # Sets PROGRESS_LEAD to how far the scan is: DONE items checked and BYTES found.
 scan_lead() {
   [ -n "$C_RESET" ] || return 0
   PROGRESS_LEAD=""
-  [ "$COLS" -lt 72 ] || PROGRESS_LEAD="$(bar "$1" "$N" 20)  "
+  [ "$COLS" -lt 72 ] || PROGRESS_LEAD="$(bar $(($1 * 20 / N)) 20 20)  "
   PROGRESS_LEAD="$PROGRESS_LEAD$C_BOLD$(printf '%3d' $(($1 * 100 / N)))%$C_RESET  "
   [ "$2" -le 0 ] || PROGRESS_LEAD="$PROGRESS_LEAD$(printf '%9s' "$(human "$2")") found  "
 }
@@ -1618,7 +1627,7 @@ scan_lead() {
 step_lead() {
   PROGRESS_LEAD=""
   [ -n "$C_RESET" ] && [ "$2" -gt 1 ] || return 0
-  [ "$COLS" -lt 72 ] || PROGRESS_LEAD="$(bar $(($1 - 1)) "$2" 20)  "
+  [ "$COLS" -lt 72 ] || PROGRESS_LEAD="$(bar $((($1 - 1) * 20 / $2)) 20 20)  "
   PROGRESS_LEAD="$PROGRESS_LEAD$C_BOLD$1 of $2$C_RESET  "
 }
 
@@ -1637,7 +1646,7 @@ scan() {
     scan_lead "$i" "$found"
     progress "Scanning ${LABEL[i]}"
     if probe_item "$i"; then
-      if counts_once "$i"; then found=$((found + BYTES[i])); fi
+      count_item "$i"; found=$((found + COUNTED))
       AVAIL_IDX[${#AVAIL_IDX[@]}]=$i
       BEFORE_PARTIAL[i]=$PROBE_PARTIAL
       for j in "${!PROBE_TARGETS[@]}"; do
@@ -1792,7 +1801,7 @@ sum_items() {
       *) [ "${GROUP[i]}" = "$kind" ] || continue ;;
     esac
     SUM_COUNT=$((SUM_COUNT + 1))
-    if counts_once "$i"; then SUM_BYTES=$((SUM_BYTES + BYTES[i])); fi
+    count_item "$i"; SUM_BYTES=$((SUM_BYTES + COUNTED))
     [ "${BEFORE_PARTIAL[i]}" = 0 ] || SUM_PARTIAL=1
   done
 }
@@ -1871,7 +1880,7 @@ print_disk() {
 print_summary() {
   local i bytes=0 partial=0 free disk safe_count
   for i in "${AVAIL_IDX[@]}"; do
-    if counts_once "$i"; then bytes=$((bytes + BYTES[i])); fi
+    count_item "$i"; bytes=$((bytes + COUNTED))
     [ "${BEFORE_PARTIAL[i]}" = 0 ] || partial=1
   done
   if [ "${#AVAIL_IDX[@]}" -gt 0 ]; then
@@ -1880,7 +1889,7 @@ print_summary() {
     if [ "$bytes" -eq 0 ]; then
       info "${C_BOLD}You can clean ${#AVAIL_IDX[@]} item(s).$C_RESET Their size is not known."
     elif [ "$partial" = 1 ]; then
-      info "${C_BOLD}You can free$C_RESET $C_CAUTION_BADGE $(human "$bytes") $C_RESET$C_BOLD or more.$C_RESET Some paths could only be partially measured."
+      info "${C_BOLD}Found at least$C_RESET $C_CAUTION_BADGE $(human "$bytes") $C_RESET Some paths could only be partially measured."
     else
       info "${C_BOLD}You can free up to$C_RESET $C_CAUTION_BADGE $(human "$bytes") $C_RESET"
     fi
@@ -2116,7 +2125,7 @@ run_item_attempt() {
         break
       fi
       if [ -n "$C_RESET" ]; then
-        printf '\r\033[K   %s%s%s %s%s %s(%ss)%s' "$C_YELLOW" "${FRAMES[frame]}" "$C_RESET" "$PROGRESS_LEAD" "$label" "$C_DIM" "$(( $(date +%s) - start ))" "$C_RESET"
+        printf '\r\033[K\033[?7l   %s%s%s %s%s %s(%ss)%s\033[?7h' "$C_YELLOW" "${FRAMES[frame]}" "$C_RESET" "$PROGRESS_LEAD" "$label" "$C_DIM" "$(( $(date +%s) - start ))" "$C_RESET"
         frame=$(( (frame + 1) % ${#FRAMES[@]} ))
       fi
       sleep 0.1
@@ -2381,8 +2390,12 @@ print_done() {
     mark="$C_YELLOW!$C_RESET"; word="Mostly flushed."
     [ "$total" -gt 0 ] || word="Not flushed yet."
   fi
-  [ "$unsure" = 0 ] || word="$word At least"
-  info "$mark $C_BOLD$word$C_RESET $C_CAUTION_BADGE $(human "$total") $C_RESET$C_BOLD freed$C_RESET"
+  if [ "$unsure" = 1 ] && [ "$total" -eq 0 ]; then
+    info "$mark $C_BOLD$word$C_RESET The freed space could not be measured."
+  else
+    [ "$unsure" = 0 ] || word="$word At least"
+    info "$mark $C_BOLD$word$C_RESET $C_CAUTION_BADGE $(human "$total") $C_RESET$C_BOLD freed$C_RESET"
+  fi
   echo
   free=$(disk_free_bytes); disk=$(disk_total_bytes)
   # The yellow part is the space that was used before and is free now.
