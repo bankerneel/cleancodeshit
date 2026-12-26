@@ -126,10 +126,16 @@
      One button, many jobs, as in the desktop app: Scan, the progress, Safe and
      All, the countdown, then what was freed. Every size here is made up. The
      names and risks come from CLI_ITEMS, so the presets follow the real rules. */
-  var KINDS = [
-    ['build', '#338ced'], ['packages', '#00a888'], ['containers', '#e76624'], ['agents', '#6d6bdc'],
-    ['models', '#e24d8b'], ['browsers', '#2a9cbf'], ['editors', '#0aa521']
-  ];
+  var KINDS = ['build', 'packages', 'containers', 'agents', 'models', 'browsers', 'editors'];
+  // The page's own colors, read again whenever the theme changes.
+  function colorOf(name) {
+    var probe = document.createElement('i');
+    probe.style.color = 'var(--' + name + ')';
+    document.body.appendChild(probe);
+    var parts = getComputedStyle(probe).color.match(/[\d.]+/g).slice(0, 3);
+    probe.remove();
+    return '#' + parts.map(function (part) { return Math.round(part).toString(16).padStart(2, '0'); }).join('');
+  }
   // id, kind, size in tenths of a GB, and the share of its biggest folders.
   var SAMPLE = [
     ['xcode', 'build', 84, [.45, .3]], ['gradle', 'build', 26, [.6]], ['cargo', 'build', 21, [.7]], ['go', 'build', 13, []],
@@ -195,14 +201,13 @@
   }
 
   var defs = make('defs', {}, map);
-  var kinds = KINDS.map(function (entry) {
-    var kind = { id: entry[0], color: entry[1], items: items.filter(function (item) { return item.kind === entry[0]; }) };
+  var kinds = KINDS.map(function (id) {
+    var kind = { id: id, items: items.filter(function (item) { return item.kind === id; }) };
     var pattern = make('pattern', { id: 'hatch-' + kind.id, width: 7, height: 7, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' }, defs);
-    make('rect', { width: 7, height: 7, fill: '#1b1c21' }, pattern);
-    make('rect', { width: 2.4, height: 7, fill: mix(kind.color, '#1b1c21', .4) }, pattern);
-    kind.arc = make('path', { fill: kind.color, 'class': 'map__kind' }, map);
-    kind.items.forEach(function (item, index) {
-      item.color = mix(kind.color, '#ffffff', index % 2 ? .13 : .02);
+    kind.back = make('rect', { width: 7, height: 7 }, pattern);
+    kind.stripe = make('rect', { width: 2.4, height: 7 }, pattern);
+    kind.arc = make('path', { 'class': 'map__kind' }, map);
+    kind.items.forEach(function (item) {
       item.group = make('g', {
         'class': 'slice', role: 'checkbox', tabindex: '-1', 'aria-checked': 'false', 'data-id': item.id,
         'aria-label': item.label + ', ' + gb(item.size) + (item.risk === 'danger' ? ', needs a typed yes' : '')
@@ -220,6 +225,20 @@
     kind.icon = make('g', { 'class': 'map__icon' }, map);
     document.querySelectorAll('#i-' + kind.id + ' path').forEach(function (path) { kind.icon.appendChild(path.cloneNode()); });
   });
+
+  var backdrop = '';
+  function readColors() {
+    backdrop = colorOf('bg');
+    var surface = colorOf('surface');
+    kinds.forEach(function (kind) {
+      kind.color = colorOf(kind.id);
+      kind.arc.setAttribute('fill', kind.color);
+      kind.back.setAttribute('fill', surface);
+      kind.stripe.setAttribute('fill', mix(kind.color, surface, .4));
+      kind.items.forEach(function (item, index) { item.color = mix(kind.color, '#ffffff', index % 2 ? .13 : .02); });
+    });
+  }
+  readColors();
 
   function draw() {
     var total = items.reduce(function (all, item) { return all + item.now; }, 0) || 1;
@@ -262,11 +281,11 @@
     var plain = state === 'scan';
     items.forEach(function (item) {
       var on = picked.has(item.id);
-      var fill = item.risk === 'danger' && !plain ? 'url(#hatch-' + item.kind + ')' : on || plain ? item.color : mix(item.color, '#111216', .62);
+      var fill = item.risk === 'danger' && !plain ? 'url(#hatch-' + item.kind + ')' : on || plain ? item.color : mix(item.color, backdrop, .62);
       item.body.setAttribute('fill', fill);
       item.folders.forEach(function (folder, index) {
         var leftover = index === item.folders.length - 1;
-        folder.path.setAttribute('fill', fill[0] === 'u' ? fill : leftover ? mix(fill, '#111216', .45) : mix(fill, '#ffffff', index % 2 ? 0 : .18));
+        folder.path.setAttribute('fill', fill[0] === 'u' ? fill : leftover ? mix(fill, backdrop, .45) : mix(fill, '#ffffff', index % 2 ? 0 : .18));
       });
       item.group.classList.toggle('is-picked', on && !plain);
       item.group.setAttribute('aria-checked', String(on));
@@ -432,7 +451,7 @@
     for (var i = 0; i < 26; i++) {
       var turn = i * 360 / 26 + (i * 47) % 11, reach = 182 + (i * 37) % 84, size = (5 + (i * 13) % 5) / 6;
       make('path', {
-        d: 'M0 -8C3.5 -2 5 0 5 3a5 5 0 0 1-10 0c0-3 1.5-5 5-11z', fill: KINDS[(i * 3) % 7][1],
+        d: 'M0 -8C3.5 -2 5 0 5 3a5 5 0 0 1-10 0c0-3 1.5-5 5-11z', fill: kinds[(i * 3) % 7].color,
         transform: 'rotate(' + turn + ') translate(0 -' + reach + ') scale(' + size + ')'
       }, host).animate([
         { transform: 'rotate(' + turn + 'deg) translateY(-110px) scale(' + size + ')' },
@@ -440,6 +459,8 @@
       ], { duration: 950, easing: arrive });
     }
   }
+
+  window.addEventListener('themechange', function () { readColors(); paint(); });
 
   /* what the visitor can press */
   byId('scan').addEventListener('click', scan);
