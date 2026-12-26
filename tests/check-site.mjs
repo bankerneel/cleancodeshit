@@ -228,7 +228,7 @@ async function smoke(origin, items) {
       const { result, exceptionDetails } = await send('Runtime.evaluate', {
         expression: 'document.fonts.ready.then(() => ({ heading: document.querySelector("h1")?.textContent.trim(), home: document.querySelector("main a")?.getAttribute("href"), items: Array.from(document.querySelectorAll("#bins li[data-item-id]"), el => [el.dataset.itemId, el.children[0].textContent, el.children[1].textContent]), violations: siteViolations }))',
         awaitPromise: true, returnByValue: true,
-      });
+      }, 20000);
       assert(!exceptionDetails, JSON.stringify(exceptionDetails));
       assert.deepEqual(result.value.violations, [], 'CSP violation on ' + file);
       if (file === '/index.html') {
@@ -268,7 +268,7 @@ async function checkThemes(origin) {
     await Promise.all([ready, send('Page.navigate', { url })]);
   }
   async function run(expression) {
-    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, 20000);
     assert(!exceptionDetails, JSON.stringify(exceptionDetails));
     return result.value;
   }
@@ -574,7 +574,7 @@ async function checkPage(origin, version, items) {
   }
 
   async function run(expression) {
-    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, 20000);
     assert(!exceptionDetails, JSON.stringify(exceptionDetails));
     return result.value;
   }
