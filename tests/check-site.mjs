@@ -405,6 +405,150 @@ async function checkThemes(origin) {
   }
 }
 
+// The seven effects: they work, they get out of the way, and they never hide the words.
+async function checkEffects(origin) {
+  const problems = [];
+  let pageLoaded;
+  const { send, close } = await openChrome({
+    onEvent(message) {
+      if (message.method === 'Page.loadEventFired') pageLoaded?.();
+      if (message.method === 'Runtime.exceptionThrown') {
+        problems.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
+      }
+    },
+  });
+  async function navigate(url) {
+    const ready = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Page load timed out for ' + url)), 8000);
+      pageLoaded = () => { clearTimeout(timeout); resolve(); };
+    });
+    await Promise.all([ready, send('Page.navigate', { url })]);
+  }
+  async function run(expression) {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, 35000);
+    assert(!exceptionDetails, JSON.stringify(exceptionDetails));
+    return result.value;
+  }
+  const view = async (width, height, motion) => {
+    await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: width < 1024 });
+    await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: motion }] });
+  };
+  const wait = (ms) => run(`new Promise((resolve) => setTimeout(resolve, ${ms}))`);
+  const until = (test, what) => run(`new Promise((resolve, reject) => {
+    const end = performance.now() + 30000;
+    (function look() {
+      if (${test}) resolve();
+      else if (performance.now() > end) reject(new Error(${JSON.stringify(what)}));
+      else setTimeout(look, 30);
+    })();
+  })`);
+  const show = (name, block = 'center') => run(`document.querySelector('${name}').scrollIntoView({ block: '${block}', behavior: 'instant' })`);
+  // Down the whole page in steps, so that everything that waits for its turn has had it.
+  const walk = `(async () => {
+    const wide = [];
+    for (let y = 0; y < document.documentElement.scrollHeight; y += innerHeight * .8) {
+      scrollTo({ top: y, behavior: 'instant' });
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const over = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      if (over > 0) wide.push(Math.round(y) + ': ' + over);
+    }
+    return wide;
+  })()`;
+
+  try {
+    for (const domain of ['Page', 'Runtime']) await send(domain + '.enable');
+    // Small, because a test machine draws this without a graphics card.
+    await view(480, 700, 'no-preference');
+    await navigate(origin + '/index.html?3d=on');
+
+    // The 3D button. A browser without WebGL keeps the flat one.
+    if (await run(`Boolean(document.createElement('canvas').getContext('webgl2'))`)) {
+      assert(await run(`document.getElementById('demo').classList.contains('enamel')`), 'The 3D button must run');
+      await run(`document.getElementById('scan').click()`);
+      await until(`document.getElementById('demo').dataset.state === 'review'`, 'The 3D sample never showed its results');
+      await run(`document.getElementById('action').click()`);
+      await until(`document.getElementById('demo').dataset.state === 'done'`, 'The 3D sample never finished');
+      assert.equal(await run(`document.getElementById('demo-title').textContent`), 'Flushed.');
+    }
+    await view(1440, 900, 'no-preference');
+    await navigate(origin + '/index.html');
+
+    // The terminal comes apart and goes back together, and its text stays the same.
+    const words = `document.querySelector('.term > pre').textContent`;
+    const before = await run(words);
+    await show('.term');
+    await wait(300);
+    const taken = `document.querySelector('.term').classList.contains('tg-open')`;
+    if (await run(taken)) {
+      await run(`document.querySelector('.tg-toggle').click()`);
+      await until('!' + taken, 'The terminal never closed');
+    }
+    await run(`document.querySelector('.tg-toggle').click()`);
+    await until(taken, 'The terminal never opened');
+    await run(`document.querySelector('.tg-toggle').click()`);
+    await until('!' + taken, 'The terminal never closed again');
+    assert.equal(await run(words), before);
+
+    // The heap sorts itself into the bins and pours out again.
+    await show('.pile');
+    await wait(400);
+    const sorter = `document.querySelector('.pile__button')`;
+    assert.equal(await run(sorter + '.textContent'), 'Sort it');
+    await run(sorter + '.click()');
+    await until(sorter + `.textContent === 'Tip it out'`, 'The heap never sorted');
+    await run(sorter + '.click()');
+    await until(sorter + `.textContent === 'Sort it'`, 'The bins never tipped out');
+
+    // The danger switch opens for yes and for nothing else.
+    await show('.rules');
+    const type = (text) => run(`(async () => {
+      const field = document.querySelector('#safety input');
+      field.value = '';
+      for (const letter of ${JSON.stringify(text)}) {
+        field.value += letter;
+        field.dispatchEvent(new InputEvent('input', { bubbles: true, data: letter }));
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+    })()`);
+    const open = `Boolean(document.querySelector('#safety .sw-open'))`;
+    for (const text of ['', 'y', 'ye', 'no', 'sey']) {
+      await type(text);
+      await run(`document.querySelector('.sw-danger').click()`);
+      assert(!await run(open), `The cover opened for "${text}"`);
+    }
+    await type('yes');
+    await until(open, 'The cover never opened for yes');
+
+    // The steam is gone in time, and never meets someone who came by the link.
+    const steam = `Boolean(document.querySelector('.steam'))`;
+    await run(`scrollTo({ top: document.getElementById('install').offsetTop - innerHeight - 200, behavior: 'instant' })`);
+    await until(steam, 'No steam before the install section');
+    await show('#install', 'start');
+    await wait(2600);
+    assert(!await run(steam), 'The commands must be clear within 2.6 seconds');
+    await navigate(origin + '/index.html?again#install');
+    await wait(400);
+    assert(!await run(steam), 'No steam for a link to the commands');
+
+    // No size scrolls sideways once every effect has started.
+    for (const [width, height] of [[320, 640], [390, 844], [768, 1024], [1024, 768], [1440, 900]]) {
+      await view(width, height, 'no-preference');
+      await navigate(origin + '/index.html');
+      assert.deepEqual(await run(walk), [], `${width}x${height} scrolls sideways`);
+    }
+
+    // With reduced motion the page stands still from top to bottom.
+    await view(1440, 900, 'reduce');
+    await navigate(origin + '/index.html');
+    assert.deepEqual(await run(walk), []);
+    assert.equal(await run('document.getAnimations().length'), 0, 'Reduced motion must not animate anything');
+    assert(!await run(steam), 'Reduced motion gets no steam');
+    assert.deepEqual(problems, []);
+  } finally {
+    await close();
+  }
+}
+
 // The page at four sizes, then the sample cleanup from Scan to Flushed.
 async function checkPage(origin, version, items) {
   const problems = [];
@@ -481,7 +625,9 @@ async function checkPage(origin, version, items) {
     const parts = ['.demo__words', '.stage', '.demo__side', '.demo__note'].map((name) => document.querySelector(name)).filter(seen).map(box);
     const clash = parts.some((a, i) => parts.slice(i + 1).some((b) =>
       a.right > b.left + 1 && a.left < b.right - 1 && a.bottom > b.top + 1 && a.top < b.bottom - 1));
-    const inner = box(document.querySelector('.dial__rim'));
+    // In 3D the rim is drawn, and the words are tilted with the button.
+    const inner = box(document.querySelector(document.querySelector('.enamel') ? '.dial' : '.dial__rim'));
+    const dial = document.querySelector('.dial');
     const words = Array.from(document.querySelectorAll('.face b, .face > span, .dual span, .face-scan')).filter(seen).map((node) => {
       const range = document.createRange();
       range.selectNodeContents(node);
@@ -491,9 +637,9 @@ async function checkPage(origin, version, items) {
     return {
       overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       clash,
-      round: Math.abs(inner.w - inner.h),
+      round: Math.abs(dial.offsetWidth - dial.offsetHeight),
       words,
-      halves: [box(document.getElementById('safe')), box(document.getElementById('all'))],
+      halves: [document.getElementById('safe').offsetWidth, document.getElementById('all').offsetWidth],
       targets: Array.from(document.querySelectorAll('.top nav a, .theme, .face-scan, .dual button, .face-count, #action, .copy, .fold summary, .foot nav a'))
         .filter(seen).map((node) => ({ text: node.textContent.trim(), ...box(node) })),
       chips: Array.from(document.querySelectorAll('.chip .icon, .chip__words b')).filter(seen).map(box)
@@ -505,7 +651,7 @@ async function checkPage(origin, version, items) {
     assert(!report.clash, `${tag} parts of the sample overlap`);
     assert(report.round <= 1, `${tag} button is not round: ${report.round}px off`);
     for (const word of report.words) assert(word.fits, `${tag} "${word.text}" does not fit in the button`);
-    assert(Math.abs(report.halves[0].w - report.halves[1].w) <= 1, `${tag} Safe and All are not the same width`);
+    assert(Math.abs(report.halves[0] - report.halves[1]) <= 1, `${tag} Safe and All are not the same width`);
     for (const t of report.targets) assert(t.w >= 44 && t.h >= 44, `${tag} "${t.text}" is too small to press: ${t.w}x${t.h}`);
     assert.equal(report.chips, 0, `${tag} a kind of cache runs off the page`);
   }
@@ -678,8 +824,8 @@ if (process.argv[2] === '--serve') {
     await checkHeaders(origin);
     await smoke(origin, items);
     await checkThemes(origin);
-    await checkPage(origin, version, items);
-    console.log('Site checks passed. ' + items.length + ' CLI registrations. All pages loaded without console errors, CSP violations, or layout problems, both themes are readable, and the sample cleanup ran to the end.');
+    await Promise.all([checkPage(origin, version, items), checkEffects(origin)]);
+    console.log('Site checks passed. ' + items.length + ' CLI registrations. All pages loaded without console errors, CSP violations, or layout problems, both themes are readable, every effect works, and the sample cleanup ran to the end.');
   } finally {
     server.close();
     server.closeAllConnections();
