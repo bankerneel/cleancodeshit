@@ -47,6 +47,10 @@
 @media (min-width:821px) {
   .enamel .chip__words {left:50px}
   .enamel .chips .cat-models .chip__words,.enamel .chips .cat-browsers .chip__words,.enamel .chips .cat-editors .chip__words {left:auto;right:50px}
-  .enamel .chips .cat-agents .chip__words {left:0;top:50px}
+  .enamel .chips .cat-agents .chip__words {left:0;top:46px}
+  .enamel + .demo__note {margin-top:32px}
 }
 .hero:has(.enamel) {overflow-x:clip}
+@media (min-width:1101px) {
+  .demo.enamel {--s:clamp(330px,calc(100svh - 342px),620px)}
+}
