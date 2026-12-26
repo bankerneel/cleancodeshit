@@ -1822,9 +1822,9 @@ stop_attempt() {
 exec 3>&1
 on_interrupt() {
   trap '' INT TERM
-  exec >&3
   [ -z "$CURRENT_PID" ] || stop_attempt
   stop_ticker
+  exec >&3
   [ -n "$C_RESET" ] && { tput cnorm 2>/dev/null; printf '\r\033[K'; }
   echo
   warn "Interrupted. Items already cleaned stay cleaned."
@@ -1884,7 +1884,7 @@ run_item_attempt() {
       exit 1
     fi
     "$@"
-  ) >>"$LOG" 2>&1 3>&- &
+  ) </dev/null >>"$LOG" 2>&1 3>&- &
   CURRENT_PID=$!
   set +m
   trap on_interrupt INT TERM
@@ -2079,6 +2079,9 @@ retry_admin() {
       admin_remove "$parent" "${path##*/}" "${TARGET_PARENTS[j]}" "${TARGET_IDENTITIES[j]}" "$OS" >>"$LOG" 2>&1
       rc=$?
       printf 'admin retry exit %s for %q\n' "$rc" "$path" >>"$LOG"
+      # sudo can run the removal in its own terminal. Ctrl+C then ends the removal
+      # without reaching this shell, and only the exit code tells.
+      case "$rc" in 130|143) on_interrupt ;; esac
       case "$rc" in
         64) reason="invalid target" ;;
         65) reason="parent directory changed or could not be opened" ;;

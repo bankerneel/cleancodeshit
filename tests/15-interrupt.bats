@@ -170,6 +170,18 @@ both_caches_kept() {
   [ "$(grep -acE 'Terminated|Killed|ITEM_INDEX' "$CONSOLE")" -eq 0 ]
 }
 
+@test "a cleaning step that reads the terminal gets no input and ends" {
+  setup_interrupt
+  unset CCS_INTERRUPT_PIDS
+  slow_step npm "*' cache clean '*" 0
+  sed '2s/^/[[ " $* " != *" cache clean "* ]] || cat; /' "$CASE_ROOT/bin/npm" > "$CASE_ROOT/npm"
+  cat "$CASE_ROOT/npm" > "$CASE_ROOT/bin/npm"
+  run terminal_run -- --select npm --yes
+  printf '%s\n' "$output"
+  [ "$output" = 'exit 0' ]
+  [ "$(step_calls 'cache.clean')" -eq 1 ]
+}
+
 @test "Ctrl+C and TERM stop the cleaner at each prompt with nothing changed" {
   setup_interrupt
   color_terminal
@@ -279,5 +291,26 @@ blocked_caches() {
   # This user cannot signal a process that runs as root, so the removal that was
   # already running ends by itself and the next one never starts.
   [ ! -e "$HOME/.npm/_cacache" ]
+  [ -f "$NODE_GYP/private/package" ]
+}
+
+@test "an administrator removal ended by Ctrl+C alone starts no further removal" {
+  setup_interrupt
+  color_terminal
+  blocked_caches
+  # sudo can run the removal in its own terminal, so the cleaner gets no signal.
+  # The wrapper ends the way sudo then does.
+  for code in 130 143; do
+    printf '#!/usr/bin/env bash\n[ "$1" = -v ] || { echo call >>"$CCS_STEP_PIDS.calls"; exit %s; }\n' "$code" \
+      > "$CASE_ROOT/bin/sudo"
+    chmod +x "$CASE_ROOT/bin/sudo"
+    : > "$PIDS.calls"
+    run terminal_run --text 'Proceed?' --keys y^M --text 'Remove them with admin rights?' --keys y^M \
+      -- --select npm,nodegyp
+    stopped_cleanly '[y/N]'
+    terminal_restored
+    [ "$(grep -c call "$PIDS.calls")" -eq 1 ]
+  done
+  [ -f "$HOME/.npm/_cacache/private/package" ]
   [ -f "$NODE_GYP/private/package" ]
 }
