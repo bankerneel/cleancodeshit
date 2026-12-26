@@ -2,6 +2,7 @@
 // functions. The centre dial is an HTML overlay; these segments are the
 // rings around it. Angles are degrees, starting at the top, sweeping
 // clockwise, exactly as the approved mockup draws them.
+import { colorOf, hatchId } from "./category-look.ts";
 import { formatByteSize } from "./totals.ts";
 
 /** One of the largest direct folders (or files) inside a cache. */
@@ -29,7 +30,7 @@ export interface ReviewGroupItem {
 export interface ReviewGroup {
   categoryId: string;
   name: string;
-  /** Position in the fixed category order, used for the ring colours. */
+  /** Position in the fixed category order. */
   index: number;
   items: ReviewGroupItem[];
   found: number;
@@ -40,7 +41,7 @@ export type SliceFill = "category" | "selected" | "plain" | "hatch" | "hatch-dan
 
 export interface SliceSegment {
   key: string;
-  kind: "category" | "item" | "child";
+  kind: "category" | "item" | "child" | "rim";
   categoryId: string;
   categoryIndex: number;
   /** The cache. A child arc names the cache it lies in. */
@@ -60,12 +61,14 @@ export const RINGS = {
   category: [122, 170],
   item: [174, 244],
   child: [248, 290],
+  rim: [293.5, 298.5],
   /** Zoomed into one category: its caches take the category ring too. */
   zoomedItem: [122, 244],
 } as const;
 
-/** Children narrower than this are drawn as part of the remainder arc. */
-export const MIN_CHILD_DEGREES = 0.6;
+/** Thin and excess folders are drawn as part of the remainder arc. */
+export const MIN_CHILD_DEGREES = 4;
+export const MAX_CHILDREN = 4;
 
 /** Slice key of a child arc. */
 export function childKey(itemId: string, child: number | "other"): string {
@@ -79,17 +82,9 @@ export function childOwner(key: string | null): { itemId: string; child: number 
   return { itemId: match[2], child: match[1] === "other" ? "other" : Number(match[1]) };
 }
 
-export const DARK_GREYS: readonly string[] = [
-  "#3B3E48", "#474B56", "#535764", "#5F6371", "#6B6F7D", "#777B89", "#83879A", "#8F939F",
-];
-export const LIGHT_GREYS: readonly string[] = [
-  "#C4C8D0", "#B9BDC6", "#AEB2BC", "#A3A8B2", "#989DA8", "#8E939E", "#84899A", "#7B808D",
-];
-export const YELLOWS: readonly string[] = [
-  "#FFC83D", "#FFD35E", "#F4BA2B", "#FFDB7C", "#ECB025", "#FFE39B",
-];
+export const BACKGROUND = { dark: "#111216", light: "#f3f5f8" };
 
-function mixHex(from: string, to: string, amount: number): string {
+export function mixHex(from: string, to: string, amount: number): string {
   const parse = (hex: string) => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16));
   const a = parse(from);
   const b = parse(to);
@@ -97,15 +92,11 @@ function mixHex(from: string, to: string, amount: number): string {
     .toString(16).padStart(2, "0")).join("").toUpperCase()}`;
 }
 
-/**
- * A folder arc's fill: a step of its cache's fill, so a cache and its
- * folders read as one family. Named folders alternate a lighter and a
- * darker step; the remainder keeps the cache's own fill. Hatched caches
- * keep their hatch.
- */
-export function childFill(parentFill: string, child: number | "other"): string {
-  if (!parentFill.startsWith("#") || child === "other") return parentFill;
-  return child % 2 === 0 ? mixHex(parentFill, "#FFFFFF", 0.16) : mixHex(parentFill, "#000000", 0.12);
+/** Step from the cache's fill so its folders read as one family. */
+export function childFill(parentFill: string, child: number | "other", picked: boolean, background: string): string {
+  if (!parentFill.startsWith("#")) return parentFill;
+  if (child === "other") return mixHex(parentFill, background, 0.45);
+  return child % 2 === 0 ? mixHex(parentFill, "#FFFFFF", picked ? 0.20 : 0.07) : parentFill;
 }
 
 /** A long name with its middle cut out, for places with little room. */
@@ -137,90 +128,121 @@ function itemTone(item: ReviewGroupItem, selected: boolean): SliceFill {
   return selected ? "selected" : "plain";
 }
 
-function toneFill(tone: SliceFill, categoryIndex: number, greys: readonly string[]): string {
-  switch (tone) {
-    case "selected": return YELLOWS[categoryIndex % YELLOWS.length];
-    case "plain": return greys[(categoryIndex + 1) % greys.length];
-    case "hatch": return "url(#ccs-hatch)";
-    case "hatch-danger": return "url(#ccs-hatch-d)";
-    case "category": return greys[categoryIndex % greys.length];
+// Thin slices are drawn a little wider than they are. The words carry the true size.
+export function itemSpans(bytes: readonly number[], total: number, circle = 360): number[] {
+  const spans = bytes.map(() => 0);
+  if (total <= 0 || circle <= 0) return spans;
+  const positive = bytes.filter(size => size > 0);
+  const count = positive.length;
+  if (count === 0) return spans;
+  // Use integer steps at the circle's precision so rounding never steals from a floor.
+  let step = Math.max(Number.MIN_VALUE, 2 ** (Math.floor(Math.log2(circle)) - 52));
+  if (!Number.isInteger(circle / step)) step /= 2;
+  const steps = circle / step;
+  const minimum = count <= 200
+    ? Math.min(Math.ceil(Math.min(2, 90 / count) / step), Math.floor(steps / count))
+    : 0;
+  let remaining = steps;
+  let remainingBytes = total;
+  if (minimum > 0) {
+    // Once a slice takes the minimum, the remaining slices share what is left.
+    positive.sort((a, b) => a - b);
+    for (const size of positive.slice(0, -1)) {
+      if (size / remainingBytes * remaining >= minimum) break;
+      remaining -= minimum;
+      remainingBytes -= size;
+    }
   }
+  let largest = 0;
+  let sum = 0;
+  bytes.forEach((size, index) => {
+    if (size <= 0) return;
+    spans[index] = Math.max(minimum, Math.round(size / remainingBytes * remaining));
+    if (size > bytes[largest]) largest = index;
+    sum += spans[index];
+  });
+  spans[largest] += steps - sum;
+  return spans.map(span => span * step);
 }
 
-// Ring layout. Unfocused: categories on the inner ring, items on the outer
-// ring, each sized by its share of everything found. Focused on one
-// category: that category's items span the full ring. Zero-size items
-// have no slice; they still appear in the list.
+function spansForGroups(groups: readonly ReviewGroup[]): number[] {
+  const bytes = groups.flatMap(group => group.items.map(item => item.bytes));
+  const total = groups.reduce((sum, group) => sum + group.found, 0);
+  return itemSpans(bytes, total);
+}
+
+// Categories span their caches. Zoom gives one category the full circle.
 export function buildSegments(
   groups: readonly ReviewGroup[],
-  selectedIds: ReadonlySet<string>,
+  selectedIds: ReadonlySet<string> | null,
   focusCategory: string | null,
   dark: boolean,
 ): SliceSegment[] {
-  const greys = dark ? DARK_GREYS : LIGHT_GREYS;
+  const background = dark ? BACKGROUND.dark : BACKGROUND.light;
   const segments: SliceSegment[] = [];
   const push = (
     key: string, kind: SliceSegment["kind"], group: ReviewGroup,
-    item: ReviewGroupItem | null, a0: number, a1: number,
+    itemId: string | null, a0: number, a1: number, fill: string, tone: SliceFill,
     [r0, r1]: readonly [number, number], child: SliceSegment["child"] = null,
   ) => {
-    const tone = item ? itemTone(item, selectedIds.has(item.id)) : "category";
-    const fill = toneFill(tone, group.index, greys);
     segments.push({
       key,
       kind,
       categoryId: group.categoryId,
       categoryIndex: group.index,
-      itemId: item?.id ?? null,
+      itemId,
       child,
       d: arcPath(a0, a1, r0, r1),
-      fill: child === null ? fill : childFill(fill, child),
+      fill,
       tone,
       a0,
       a1,
     });
   };
-  // A cache's folders split the cache's own arc on the outer ring, so they
-  // always add up to it. Slivers too thin to see or point at join the
-  // remainder arc.
-  const pushChildren = (group: ReviewGroup, item: ReviewGroupItem, a0: number, a1: number) => {
-    const { drawn, other } = childArcs(item, a1 - a0);
-    let angle = a0;
-    for (const arc of drawn) {
-      push(childKey(item.id, arc.index), "child", group, item, angle, angle + arc.span, RINGS.child, arc.index);
-      angle += arc.span;
-    }
-    if (other > 1e-9) push(childKey(item.id, "other"), "child", group, item, angle, a1, RINGS.child, "other");
-  };
-  if (focusCategory) {
-    const group = groups.find(entry => entry.categoryId === focusCategory);
-    if (!group || group.found <= 0) return segments;
-    let angle = 0;
-    for (const item of group.items) {
-      if (item.bytes <= 0) continue;
-      const span = item.bytes / group.found * 360;
-      push(item.id, "item", group, item, angle, angle + span, RINGS.zoomedItem);
-      pushChildren(group, item, angle, angle + span);
-      angle += span;
-    }
-    return segments;
-  }
-  const total = groups.reduce((sum, group) => sum + group.found, 0);
-  if (total <= 0) return segments;
+  const visible = focusCategory ? groups.filter(group => group.categoryId === focusCategory) : groups;
+  const spans = spansForGroups(visible);
+  const itemRing = focusCategory ? RINGS.zoomedItem : RINGS.item;
+  let offset = 0;
   let angle = 0;
-  for (const group of groups) {
-    if (group.found <= 0) continue;
-    const span = group.found / total * 360;
-    push(`c:${group.categoryId}`, "category", group, null, angle, angle + span, RINGS.category);
-    let inner = angle;
-    for (const item of group.items) {
-      if (item.bytes <= 0) continue;
-      const itemSpan = item.bytes / total * 360;
-      push(item.id, "item", group, item, inner, inner + itemSpan, RINGS.item);
-      pushChildren(group, item, inner, inner + itemSpan);
-      inner += itemSpan;
+  for (const group of visible) {
+    const groupSpans = spans.slice(offset, offset + group.items.length);
+    offset += group.items.length;
+    const color = colorOf(group.categoryId, dark);
+    const end = groupSpans.reduce((sum, span) => sum + span, angle);
+    if (!focusCategory && end > angle) {
+      push(`c:${group.categoryId}`, "category", group, null, angle, end, color, "category", RINGS.category);
     }
-    angle += span;
+    group.items.forEach((item, index) => {
+      const span = groupSpans[index];
+      if (span <= 0) return;
+      const a0 = angle;
+      const a1 = a0 + span;
+      const picked = selectedIds?.has(item.id) ?? false;
+      // Before a scan is done nobody knows what can be cleaned, so no hatch yet.
+      const known = selectedIds !== null;
+      const tone = known ? itemTone(item, picked) : "plain";
+      const baseFill = index % 2 === 0 ? color : mixHex(color, "#FFFFFF", 0.12);
+      const fill = known && !item.cleanable ? `url(#${hatchId(group.categoryId, item.danger)})`
+        : picked ? baseFill : mixHex(baseFill, background, known ? 0.62 : 0.12);
+      push(item.id, "item", group, item.id, a0, a1, fill, tone, itemRing);
+
+      const { drawn, other } = childArcs(item, span);
+      let childAngle = a0;
+      for (const arc of drawn) {
+        push(childKey(item.id, arc.index), "child", group, item.id, childAngle, childAngle + arc.span,
+          childFill(fill, arc.index, picked, background), tone, RINGS.child, arc.index);
+        childAngle += arc.span;
+      }
+      if (other > 1e-9) {
+        push(childKey(item.id, "other"), "child", group, item.id, childAngle, a1,
+          childFill(fill, "other", picked, background), tone, RINGS.child, "other");
+      }
+      if (picked && span >= 1.5) {
+        push(`r:${item.id}`, "rim", group, item.id, a0 + 0.5, a1 - 0.5,
+          dark ? "#FFC83D" : "#C98A00", "selected", RINGS.rim);
+      }
+      angle = a1;
+    });
   }
   return segments;
 }
@@ -235,7 +257,7 @@ export interface ChildArcs {
 
 /**
  * How a cache spanning `span` degrees splits among its children on the
- * outer ring. The drawn spans plus `other` always equal `span`.
+ * outer ring. When it has folder arcs, they tile the cache's span.
  */
 export function childArcs(item: ReviewGroupItem, span: number): ChildArcs {
   const drawn: ChildArcs["drawn"] = [];
@@ -245,24 +267,25 @@ export function childArcs(item: ReviewGroupItem, span: number): ChildArcs {
   }
   let used = 0;
   let usedBytes = 0;
-  item.children.forEach((child, index) => {
+  for (const [index, child] of item.children.entries()) {
+    if (drawn.length === MAX_CHILDREN) break;
     const bytes = Math.min(Math.max(0, child.bytes), item.bytes - usedBytes);
     const childSpan = bytes / item.bytes * span;
-    if (bytes <= 0 || childSpan < MIN_CHILD_DEGREES) return;
+    if (bytes <= 0 || childSpan < MIN_CHILD_DEGREES) continue;
     drawn.push({ index, span: childSpan, bytes });
     used += childSpan;
     usedBytes += bytes;
-  });
+  }
   return { drawn, other: Math.max(0, span - used), otherBytes: Math.max(0, item.bytes - usedBytes) };
 }
 
 /** Degrees a cache spans in the current view. */
 function itemSpan(
-  groups: readonly ReviewGroup[], group: ReviewGroup, item: ReviewGroupItem, focusCategory: string | null,
+  groups: readonly ReviewGroup[], item: ReviewGroupItem, focusCategory: string | null,
 ): number {
-  if (focusCategory) return group.found > 0 ? item.bytes / group.found * 360 : 0;
-  const total = groups.reduce((sum, entry) => sum + entry.found, 0);
-  return total > 0 ? item.bytes / total * 360 : 0;
+  const visible = focusCategory ? groups.filter(entry => entry.categoryId === focusCategory) : groups;
+  const index = visible.flatMap(entry => entry.items).indexOf(item);
+  return spansForGroups(visible)[index] ?? 0;
 }
 
 export interface Caption {
@@ -276,15 +299,13 @@ export interface Caption {
 export function captionFor(
   hoverKey: string | null,
   groups: readonly ReviewGroup[],
-  selectedIds: ReadonlySet<string>,
+  selectedIds: ReadonlySet<string> | null,
   focusCategory: string | null,
 ): Caption {
   const idle: Caption = {
-    name: "Click a cache to put it in the flush bin",
+    name: "Click a slice to pick it or leave it",
     size: "",
-    detail: focusCategory
-      ? "Hatched slices cannot be cleaned yet."
-      : "Or drag a list row into the bin. Click the inner ring to zoom in.",
+    detail: focusCategory ? "Hatched slices cannot be cleaned yet." : "",
   };
   if (!hoverKey) return idle;
   if (hoverKey.startsWith("c:")) {
@@ -297,15 +318,14 @@ export function captionFor(
     };
   }
   const owner = childOwner(hoverKey);
-  const itemId = owner?.itemId ?? hoverKey;
+  const itemId = owner?.itemId ?? (hoverKey.startsWith("r:") ? hoverKey.slice(2) : hoverKey);
   for (const group of groups) {
     const item = group.items.find(entry => entry.id === itemId);
     if (!item) continue;
+    const picked = selectedIds?.has(item.id) ?? false;
     const detail = !item.cleanable
       ? (item.reasonText ?? "Not cleanable yet")
-      : (selectedIds.has(item.id)
-        ? "In the flush bin. Click to take it out."
-        : "Click to put it in the flush bin.")
+      : (picked ? "Picked. Click to leave it." : "Click to pick it.")
         + (item.caution ? " Downloads again when needed." : "");
     if (!owner) return { name: item.label, size: formatByteSize(item.bytes), detail };
     // A folder inside a cache: its full name and size. Cleaning stays per
@@ -314,15 +334,13 @@ export function captionFor(
     if (owner.child !== "other" && !child) return idle;
     const bytes = child
       ? child.bytes
-      : childArcs(item, itemSpan(groups, group, item, focusCategory)).otherBytes;
+      : childArcs(item, itemSpan(groups, item, focusCategory)).otherBytes;
     return {
       name: `${item.label} / ${child ? child.name : OTHER_CHILD_NAME}`,
       size: formatByteSize(bytes),
       detail: !item.cleanable
         ? detail
-        : (selectedIds.has(item.id)
-          ? "Its cache is in the flush bin. Click to take the whole cache out."
-          : "Click to put the whole cache in the flush bin.")
+        : (picked ? "Picked. Click to leave the whole cache." : "Click to pick the whole cache.")
           + (item.caution ? " Downloads again when needed." : ""),
     };
   }

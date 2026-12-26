@@ -161,6 +161,17 @@ async function evaluate(expression) {
   return result.value;
 }
 
+// Whether the row for the found project folders is ticked in the list. It is
+// the last row, and the list only holds the rows on screen, so scroll there.
+const foldersPicked = () => evaluate(`(async () => {
+  const list = document.getElementById("review-items");
+  list.scrollTop = list.scrollHeight;
+  await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+  const picked = [...list.querySelectorAll(".rv-row")]
+    .some(row => row.innerText.includes("Stale project folders") && row.querySelector("input")?.checked === true);
+  list.scrollTop = 0;
+  return picked;
+})()`);
 const text = id => evaluate(`document.getElementById(${JSON.stringify(id)}).innerText`);
 const disabled = id => evaluate(`document.getElementById(${JSON.stringify(id)}).disabled`);
 const calls = command => evaluate(`window.standInCalls.filter(([name]) => name === ${JSON.stringify(command)}).map(([, args]) => args)`);
@@ -178,6 +189,8 @@ const shows = (id, words) => until(`document.getElementById(${JSON.stringify(id)
 // A real press, because the window ignores a click that no press began.
 async function press(target, what) {
   await until(`(() => { const node = ${target}; return node && !node.disabled && node.getClientRects().length > 0; })()`, what);
+  // The window ignores a press in the first moment after a screen change.
+  await new Promise(done => setTimeout(done, 180));
   const { x, y } = await evaluate(`(() => {
     const node = ${target};
     node.scrollIntoView({ block: "nearest" });
@@ -347,13 +360,13 @@ try {
   await pressId("projects-back");
   assert.equal(await text("bin-total"), before);
   await pressId("all");
-  assert.doesNotMatch(await text("bin-chips"), /Stale/);
+  assert.equal(await foldersPicked(), false);
   await pressId("safe");
   await pressId("projects-open");
   await shows("projects-action", "Add 5.6 GB to the bin");
   await pressId("projects-action");
   await until("document.body.dataset.phase === 'review'");
-  assert.match(await text("bin-chips"), /Stale project folders/);
+  assert.equal(await foldersPicked(), true);
   await shows("projects-row-text", "9 old folders in code, 5.6 GB");
   await picture("in-the-bin");
 
@@ -377,7 +390,8 @@ try {
   await pressId("projects-action");
   await shows("projects-title", "6 old folders in code");
   await pressId("projects-action");
-  await shows("bin-chips", "Stale project folders");
+  await until("document.body.dataset.phase === 'review'");
+  assert.equal(await foldersPicked(), true);
   assert.deepEqual(await calls("start_project_scan"), []);
   assert.deepEqual(await calls("list_project_folders"), []);
   await start("demo", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Sample");

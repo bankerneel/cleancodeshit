@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildDoneSummary, failureScreenText, readyRowsFor } from "../src/done.ts";
+import { buildDoneSummary, doneHeading, failureScreenText, readyRowsFor } from "../src/done.ts";
 import type { DoneRowInput } from "../src/done.ts";
 
 const MB = 1_000_000;
@@ -174,4 +174,33 @@ test("an inexact freed figure reads Freed at least", () => {
   });
   assert.equal(summary.lead, "Freed at least");
   assert.equal(summary.headline, "Freed at least 100 MB");
+});
+
+test("the done heading only celebrates a flush that cleaned everything", () => {
+  const heading = (rows: DoneRowInput[], freedBytes: number, more: { dryRun?: boolean; cancelled?: boolean } = {}) =>
+    doneHeading(buildDoneSummary({ rows, freedBytes, dryRun: false, ...more }));
+  assert.deepEqual(heading([row("a"), row("b")], 200 * MB), {
+    title: "Flushed.", text: "All 2 caches you picked are clean.", celebrate: true,
+  });
+  assert.equal(heading([row("a")], 100 * MB).text, "The cache you picked is clean.");
+  const partly = heading([row("a"), row("b", { outcome: "skipped", freedBytes: null })], 100 * MB);
+  assert.equal(partly.title, "Mostly flushed.");
+  assert.equal(partly.text, "Cleaned 1 of 2 items");
+  assert.equal(partly.celebrate, false);
+  const nothing = heading([row("a", { outcome: "failed", freedBytes: 0 })], 0);
+  assert.equal(nothing.title, "Not flushed yet.");
+  assert.equal(nothing.celebrate, false);
+});
+
+test("a preview or a stopped flush never celebrates", () => {
+  const dry = doneHeading(buildDoneSummary({
+    rows: [row("a", { outcome: "dry_run", freedBytes: 0 })], freedBytes: 0, dryRun: true,
+  }));
+  assert.equal(dry.title, "Preview done.");
+  assert.equal(dry.celebrate, false);
+  const stopped = doneHeading(buildDoneSummary({
+    rows: [row("a")], freedBytes: 100 * MB, dryRun: false, cancelled: true,
+  }));
+  assert.equal(stopped.title, "Stopped.");
+  assert.equal(stopped.celebrate, false);
 });

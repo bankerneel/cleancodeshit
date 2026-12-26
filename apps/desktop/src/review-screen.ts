@@ -3,11 +3,13 @@
 // callbacks keyed by item id, so the Desktop class stays the one owner of
 // scan data and selection. Rendering is split so a hover only restyles
 // strokes, captions and row highlights, while a selection or zoom change
-// rebuilds the slices and refreshes the recycled list rows.
+// updates the slices and refreshes the recycled list rows.
+import { HATCH_IDS, categoryIcon, colorOf, hatchId, lookOf } from "./category-look.ts";
+import { Tween } from "./motion.ts";
 import { VirtualList } from "./virtual-list.ts";
 import type { RowView } from "./virtual-list.ts";
 import {
-  DARK_GREYS, LIGHT_GREYS, buildSegments, captionFor, childOwner, shortenMiddle,
+  BACKGROUND, RINGS, arcPath, mixHex, polar, buildSegments, captionFor, childOwner, shortenMiddle,
 } from "./space-map.ts";
 import type { ReviewGroup, ReviewGroupItem, SliceSegment } from "./space-map.ts";
 import { formatByteSize } from "./totals.ts";
@@ -28,11 +30,11 @@ export interface ReviewElements {
   sideSub: HTMLElement;
   listViewport: HTMLElement;
   binEl: HTMLElement;
-  bowl: HTMLElement;
-  bowlCount: HTMLElement;
-  binHint: HTMLElement;
+  binCount: HTMLElement;
+  binNote: HTMLElement;
   binTotal: HTMLElement;
-  chipsEl: HTMLElement;
+  // Where the hatch patterns live, one per kind of cache.
+  defs: Element;
   flushBtn: HTMLButtonElement;
   dialSafe: HTMLButtonElement;
   dialAll: HTMLButtonElement;
@@ -79,9 +81,50 @@ export interface ReviewRenderState {
   // Caption words for states with no hover meaning of their own. A hover
   // still wins while this is set.
   captionOverride?: { name: string; size: string; detail: string } | null;
-  sideSubOverride?: string | null;
+  // Heading of the right pane for states that are not a result to pick from.
+  headOverride?: { title: string; amount: string; line: string } | null;
+  // False while nothing can be picked yet, so the map shows plain colors.
+  showPicked?: boolean;
+  // Live scans start with nothing picked, the sample starts with Safe.
+  live?: boolean;
   // Keep the list scroll position when new scan rows arrive.
   preserveScroll?: boolean;
+}
+
+interface HeadingInput {
+  found: number;
+  canBeFreed: number;
+  safePreset: number;
+  allPreset: number;
+  risky: number;
+  picked: number;
+  safeOn: boolean;
+  live: boolean;
+  focusedName: string | null;
+}
+
+export function resultHeading(input: HeadingInput): { title: string; amount: string; line: string } {
+  const { found, canBeFreed, safePreset, allPreset, risky, picked, safeOn, live, focusedName } = input;
+  const blocked = canBeFreed === 0;
+  const title = focusedName ?? (blocked ? "Nothing can be cleaned yet" : "You can free");
+  const amount = focusedName !== null ? formatByteSize(found) : blocked ? "" : formatByteSize(canBeFreed);
+  let line: string;
+  if (blocked) {
+    line = `${formatByteSize(found)} was found. Each row says why.`;
+  } else if (safePreset > 0 && safeOn) {
+    line = `The ${formatByteSize(safePreset)} that is safe to clear is already picked.`;
+  } else if (picked > 0) {
+    line = `${formatByteSize(picked)} picked.`;
+  } else if (safePreset > 0) {
+    line = live ? `${formatByteSize(safePreset)} of it is safe. Press SAFE to pick it.` : "Nothing is picked.";
+  } else if (allPreset === 0 && risky > 0) {
+    line = "All of it is risky, so nothing is picked. Tick what you want gone.";
+  } else {
+    line = "Nothing here is plainly safe, so nothing is picked yet.";
+  }
+  // The amount counts items that ALL never picks, so say what makes the difference.
+  if (allPreset > 0 && risky > 0) line += ` ALL leaves out ${formatByteSize(risky)} that you pick by hand.`;
+  return { title, amount, line };
 }
 
 export type ReviewScreenRow =
@@ -105,29 +148,20 @@ export function buildScreenRows(
 export interface BinSelection {
   count: number;
   bytes: number;
-  chips: { id: string; label: string; bytes: number }[];
-  more: number;
 }
 
 export function binSelection(
-  groups: readonly ReviewGroup[], selectedIds: ReadonlySet<string>, limit = 4,
+  groups: readonly ReviewGroup[], selectedIds: ReadonlySet<string>,
 ): BinSelection {
-  const chosen: BinSelection["chips"] = [];
-  let bytes = 0;
+  const bin: BinSelection = { count: 0, bytes: 0 };
   for (const group of groups) {
     for (const item of group.items) {
       if (!selectedIds.has(item.id)) continue;
-      chosen.push({ id: item.id, label: item.label, bytes: item.bytes });
-      bytes += item.bytes;
+      bin.count++;
+      bin.bytes += item.bytes;
     }
   }
-  chosen.sort((a, b) => b.bytes - a.bytes || a.id.localeCompare(b.id));
-  return {
-    count: chosen.length,
-    bytes,
-    chips: chosen.slice(0, limit),
-    more: Math.max(0, chosen.length - limit),
-  };
+  return bin;
 }
 
 /**
@@ -147,11 +181,72 @@ function focusNode(node: Element | undefined): void {
   focusable?.focus?.({ preventScroll: true });
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function hatchPatterns(dark: boolean): SVGPatternElement[] {
+  const background = dark ? BACKGROUND.dark : BACKGROUND.light;
+  const rect = (width: string, fill: string) => {
+    const node = document.createElementNS(SVG_NS, "rect");
+    node.setAttribute("width", width);
+    node.setAttribute("height", "9");
+    node.setAttribute("fill", fill);
+    return node;
+  };
+  return HATCH_IDS.flatMap(id => [false, true].map(danger => {
+    const color = colorOf(id, dark);
+    const pattern = document.createElementNS(SVG_NS, "pattern");
+    pattern.setAttribute("id", hatchId(id, danger));
+    pattern.setAttribute("width", "9");
+    pattern.setAttribute("height", "9");
+    pattern.setAttribute("patternUnits", "userSpaceOnUse");
+    pattern.setAttribute("patternTransform", "rotate(45)");
+    pattern.append(rect("9", mixHex(color, background, 0.82)),
+      rect("4", danger ? "#c62828" : mixHex(color, background, 0.45)));
+    return pattern;
+  }));
+}
+
+type Angles = Pick<SliceSegment, "a0" | "a1">;
+
+interface DrawnSlice {
+  path: SVGPathElement;
+  icon?: SVGSVGElement;
+  segment: SliceSegment;
+  draining: boolean;
+  from: Angles;
+  shown: Angles;
+}
+
+function positionIcon(icon: SVGSVGElement, { a0, a1 }: Angles): void {
+  const radius = (RINGS.category[0] + RINGS.category[1]) / 2;
+  icon.setAttribute("visibility", a1 - a0 > 13 ? "visible" : "hidden");
+  icon.setAttribute("transform", `translate(${polar(radius, (a0 + a1) / 2)})`);
+}
+
+function drawSlice(slice: DrawnSlice, x: number, zoomed: boolean): void {
+  const { segment, from, path, icon } = slice;
+  if (x === 1) {
+    slice.shown = segment;
+    path.setAttribute("d", segment.d);
+  } else {
+    const a0 = from.a0 + (segment.a0 - from.a0) * x;
+    const a1 = from.a1 + (segment.a1 - from.a1) * x;
+    const ring = zoomed && segment.kind === "item" ? RINGS.zoomedItem : RINGS[segment.kind];
+    slice.shown = { a0, a1 };
+    path.setAttribute("d", arcPath(a0, a1, ring[0], ring[1]));
+  }
+  if (icon) positionIcon(icon, slice.shown);
+}
+
 export class ReviewScreen {
   readonly list: VirtualList<ReviewScreenRow>;
   private state: ReviewRenderState | null = null;
   private hoverKey: string | null = null;
-  private readonly pathRefs = new Map<string, Element>();
+  private readonly slices = new Map<string, DrawnSlice>();
+  private readonly tween = new Tween();
+  private readonly patterns = new Map<boolean, SVGPatternElement[]>();
+  private hatchTheme?: boolean;
+  private litSlice: string | null = null;
   private readonly rowNodes = new Map<string, HTMLElement>();
   private rowSignature = "";
   // Items by id for the groups on screen, rebuilt when the groups change.
@@ -164,7 +259,7 @@ export class ReviewScreen {
   constructor(els: ReviewElements, callbacks: ReviewCallbacks) {
     this.els = els;
     this.callbacks = callbacks;
-    this.list = new VirtualList<ReviewScreenRow>(els.listViewport, () => this.createRow(), 34);
+    this.list = new VirtualList<ReviewScreenRow>(els.listViewport, () => this.createRow(), 38);
     els.dialSafe.addEventListener("click", () => callbacks.onPreset("safe"));
     els.dialAll.addEventListener("click", () => callbacks.onPreset("all"));
     els.flushBtn.addEventListener("click", event => callbacks.onFlush(event));
@@ -191,7 +286,7 @@ export class ReviewScreen {
       if (!this.state?.focusCategory) return;
       const previous = this.state.focusCategory;
       callbacks.onZoom(null);
-      focusNode(this.pathRefs.get(`c:${previous}`));
+      focusNode(this.slices.get(`c:${previous}`)?.path);
     });
     if (typeof ResizeObserver !== "undefined") {
       new ResizeObserver(() => this.fitChart()).observe(els.chartBox);
@@ -201,11 +296,11 @@ export class ReviewScreen {
 
   // The chart is the largest square that fits the space left for it,
   // clamped to the sizes the design allows.
-  private fitChart(): void {
+  fitChart(): void {
     const box = this.els.chartBox;
     const fit = Math.min(box.clientWidth, box.clientHeight);
     if (fit <= 0) return;
-    const size = Math.min(760, Math.max(300, fit));
+    const size = Math.min(760, Math.max(220, fit));
     this.els.spaceMap.style.width = `${size}px`;
     this.els.spaceMap.style.height = `${size}px`;
   }
@@ -236,66 +331,156 @@ export class ReviewScreen {
   }
 
   private renderChart(state: ReviewRenderState): void {
-    const active = document.activeElement;
-    const activeKey = active instanceof Element
-      ? active.getAttribute("data-slice-key")
-      : null;
-    const chartGroups = state.chartGroups ?? state.groups;
-    const segments = buildSegments(chartGroups, state.selectedIds, state.focusCategory, state.dark);
-    this.pathRefs.clear();
-    const paths: Element[] = [];
-    for (const segment of segments) {
-      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      path.setAttribute("d", segment.d);
-      path.setAttribute("fill", segment.fill);
-      const draining = segment.itemId !== null && (state.drainingIds?.has(segment.itemId) ?? false);
-      const kindClass = segment.kind === "child" ? "slice-path slice-child" : "slice-path";
-      path.setAttribute("class", draining
-        ? `${kindClass} draining${state.reducedMotion ? " fading" : ""}`
-        : kindClass);
-      if (segment.kind === "child") {
-        // A folder arc is part of its cache: hover names it, a click acts on
-        // the whole cache. It is not a tab stop and screen readers skip it;
-        // the cache slice describes its largest folders instead.
-        path.setAttribute("aria-hidden", "true");
-        path.setAttribute("data-slice-key", segment.key);
-        path.setAttribute("data-category-id", segment.categoryId);
-        path.setAttribute("data-child-of", segment.itemId ?? "");
-        path.addEventListener("click", () => this.activate(segment));
-        path.addEventListener("mouseenter", () => this.hover(segment.key));
-        path.addEventListener("mouseleave", () => this.hover(null));
-        this.pathRefs.set(segment.key, path);
-        paths.push(path);
-        continue;
-      }
-      path.setAttribute("tabindex", "0");
-      path.setAttribute("role", "button");
-      path.setAttribute("data-slice-key", segment.key);
-      path.setAttribute("data-category-id", segment.categoryId);
-      if (segment.itemId) path.setAttribute("data-item-id", segment.itemId);
-      const item = segment.itemId ? this.findItem(segment.itemId) : undefined;
-      if (item) {
-        path.setAttribute("data-cleanable", String(item.cleanable));
-        if (item.danger) path.setAttribute("data-danger", "true");
-      }
-      path.setAttribute("aria-label", this.sliceLabel(segment, state));
-      path.addEventListener("click", () => this.activate(segment));
-      path.addEventListener("mouseenter", () => this.hover(segment.key));
-      path.addEventListener("mouseleave", () => this.hover(null));
-      path.addEventListener("focus", () => this.hover(segment.key));
-      path.addEventListener("blur", () => {
-        if (this.hoverKey === segment.key) this.hover(null);
-      });
-      path.addEventListener("keydown", event => {
-        if (event.key !== "Enter" && event.key !== " ") return;
-        event.preventDefault();
-        this.activate(segment);
-      });
-      this.pathRefs.set(segment.key, path);
-      paths.push(path);
+    if (this.hatchTheme !== state.dark) {
+      const patterns = this.patterns.get(state.dark) ?? hatchPatterns(state.dark);
+      this.patterns.set(state.dark, patterns);
+      this.els.defs.replaceChildren(...patterns);
+      this.hatchTheme = state.dark;
     }
-    this.els.svg.replaceChildren(...paths);
-    if (activeKey) focusNode(this.pathRefs.get(activeKey));
+    const groups = state.chartGroups ?? state.groups;
+    const selected = state.showPicked === false ? null : state.selectedIds;
+    const segments = buildSegments(groups, selected, state.focusCategory, state.dark);
+    const showIcons = groups.reduce((sum, group) => sum + group.items.length, 0) <= 200;
+    const animate = !state.reducedMotion && segments.length <= 600;
+    const keys = new Set(segments.map(segment => segment.key));
+    let changed = false;
+    // Where the last slice of each kind ends on screen right now.
+    const ends: Partial<Record<SliceSegment["kind"], number>> = {};
+    for (const [key, slice] of this.slices) {
+      if (keys.has(key)) continue;
+      slice.path.remove();
+      slice.icon?.remove();
+      this.slices.delete(key);
+      changed = true;
+    }
+    for (const segment of segments) {
+      const { key, kind, categoryId, itemId } = segment;
+      const draining = itemId !== null && !!state.drainingIds?.has(itemId);
+      let slice = this.slices.get(key);
+      if (!slice) {
+        const path = this.createPath(segment);
+        const start = this.startAngles(segment, ends[kind] ?? 0);
+        slice = { path, segment, draining, from: start, shown: start };
+        this.slices.set(key, slice);
+        changed = true;
+      }
+      ends[kind] = slice.shown.a1;
+      const previous = slice.segment;
+      if (previous.a0 !== segment.a0 || previous.a1 !== segment.a1
+        || previous.d !== segment.d || slice.draining !== draining) changed = true;
+      slice.segment = segment;
+      slice.draining = draining;
+      const { path } = slice;
+      path.setAttribute("fill", segment.fill);
+      const extra = kind === "child" || kind === "rim" ? ` slice-${kind}` : "";
+      const drain = draining ? ` draining${state.reducedMotion ? " fading" : ""}` : "";
+      path.setAttribute("class", `slice-path${extra}${drain}`);
+      path.setAttribute("data-category-id", categoryId);
+      if (kind === "item" || kind === "category") {
+        const item = itemId ? this.findItem(itemId) : undefined;
+        if (item) path.setAttribute("data-cleanable", String(item.cleanable));
+        if (item?.danger) path.setAttribute("data-danger", "true");
+        else path.removeAttribute("data-danger");
+        path.setAttribute("aria-label", this.sliceLabel(segment, state));
+        path.setAttribute("tabindex", state.interactiveList === false ? "-1" : "0");
+      }
+      if (showIcons && kind === "category" && segment.a1 - segment.a0 > 13) {
+        if (!slice.icon) {
+          const icon = categoryIcon(categoryId);
+          icon.setAttribute("class", "slice-icon");
+          icon.setAttribute("width", "22");
+          icon.setAttribute("height", "22");
+          icon.setAttribute("x", "-11");
+          icon.setAttribute("y", "-11");
+          slice.icon = icon;
+          positionIcon(icon, slice.shown);
+        }
+      } else if (slice.icon) {
+        slice.icon.remove();
+        slice.icon = undefined;
+      }
+    }
+
+    this.placeSlices(segments);
+
+    // A label or fill update must not restart a glide already in flight.
+    if (!changed && animate) return;
+    const moving: DrawnSlice[] = [];
+    for (const slice of this.slices.values()) {
+      const { shown, segment } = slice;
+      if (animate && !slice.draining && (shown.a0 !== segment.a0 || shown.a1 !== segment.a1)) {
+        slice.from = shown;
+        moving.push(slice);
+      } else {
+        drawSlice(slice, 1, !!state.focusCategory);
+      }
+    }
+    const draw = (x: number) => {
+      for (const slice of moving) drawSlice(slice, x, !!state.focusCategory);
+    };
+    if (moving.length && typeof requestAnimationFrame === "function") draw(0);
+    this.tween.run(moving.length ? 320 : 0, draw);
+  }
+
+  // A new cache opens between its neighbours, where it had no width before.
+  // Its folders and its edge line fill the part that the cache shows. So the
+  // rings stay closed in every frame of a glide.
+  private startAngles(segment: SliceSegment, end: number): Angles {
+    const owner = segment.kind === "child" || segment.kind === "rim"
+      ? this.slices.get(segment.itemId ?? "") : undefined;
+    if (!owner) return { a0: end, a1: end };
+    const { shown, segment: target } = owner;
+    const scale = (shown.a1 - shown.a0) / (target.a1 - target.a0 || 1);
+    return {
+      a0: shown.a0 + (segment.a0 - target.a0) * scale,
+      a1: shown.a0 + (segment.a1 - target.a0) * scale,
+    };
+  }
+
+  // Tab goes around the map in the order of the slices, also when a scan found
+  // them in another order. Only a node in the wrong place moves, because a
+  // move takes the focus away. Icons lie above every slice.
+  private placeSlices(segments: readonly SliceSegment[]): void {
+    const { svg } = this.els;
+    const slices = segments.map(({ key }) => this.slices.get(key)!);
+    const wanted: Element[] = slices.map(({ path }) => path);
+    for (const { icon } of slices) if (icon) wanted.push(icon);
+    const active = document.activeElement;
+    let next = svg.firstElementChild;
+    for (const node of wanted) {
+      if (node === next) next = node.nextElementSibling;
+      else svg.insertBefore(node, next);
+    }
+    if (active instanceof Element && active !== document.activeElement && wanted.includes(active)) focusNode(active);
+  }
+
+  private createPath(segment: SliceSegment): SVGPathElement {
+    const path = document.createElementNS(SVG_NS, "path");
+    const { key, kind, itemId } = segment;
+    path.setAttribute("data-slice-key", key);
+    if (kind === "child" || kind === "rim") path.setAttribute("aria-hidden", "true");
+    if (kind === "rim") return path;
+    path.addEventListener("click", () => this.activate(segment));
+    path.addEventListener("mouseenter", () => this.hover(key));
+    path.addEventListener("mouseleave", () => this.hover(null));
+    if (kind === "child") {
+      path.setAttribute("data-child-of", itemId ?? "");
+      return path;
+    }
+    path.setAttribute("tabindex", "0");
+    path.setAttribute("role", "button");
+    if (itemId) path.setAttribute("data-item-id", itemId);
+    path.addEventListener("focus", () => this.hover(key));
+    path.addEventListener("blur", () => {
+      if (this.hoverKey === key) this.hover(null);
+    });
+    path.addEventListener("keydown", event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      // A held key picks once and does not flicker.
+      if (!event.repeat) this.activate(segment);
+    });
+    return path;
   }
 
   private sliceLabel(segment: SliceSegment, state: ReviewRenderState): string {
@@ -312,8 +497,8 @@ export class ReviewScreen {
       return `${item.label}, ${formatByteSize(item.bytes)}, not cleanable yet. ${item.reasonText ?? ""}${folders}`;
     }
     return state.selectedIds.has(item.id)
-      ? `${item.label}, ${formatByteSize(item.bytes)}, in the flush bin. Click to take it out.${folders}`
-      : `${item.label}, ${formatByteSize(item.bytes)}, not selected. Click to put it in the flush bin.${folders}`;
+      ? `${item.label}, ${formatByteSize(item.bytes)}, picked. Click to leave it.${folders}`
+      : `${item.label}, ${formatByteSize(item.bytes)}, not picked. Click to pick it.${folders}`;
   }
 
   private activate(segment: SliceSegment): void {
@@ -336,7 +521,10 @@ export class ReviewScreen {
     this.hoverKey = key;
     // A folder arc lights its cache's list row: the row is what a click acts on.
     const rowKeyFor = childOwner(key)?.itemId ?? key;
-    for (const [pathKey, path] of this.pathRefs) path.classList.toggle("hl", pathKey === key);
+    // Only two slices change, so a sweep over a huge map stays cheap.
+    if (this.litSlice !== key) this.slices.get(this.litSlice ?? "")?.path.classList.remove("hl");
+    this.litSlice = key;
+    this.slices.get(key ?? "")?.path.classList.add("hl");
     for (const [rowKey, node] of this.rowNodes) node.classList.toggle("hl", rowKey === rowKeyFor);
     if (this.state) this.renderCaption({ ...this.state, hoverKey: key });
   }
@@ -371,31 +559,31 @@ export class ReviewScreen {
       : undefined;
     this.els.crumbAll.hidden = !focused;
     this.els.crumbCurrent.textContent = focused ? focused.name : "All caches";
-    this.els.sideTitle.textContent = focused ? focused.name : "All caches";
-    const shownFound = focused ? focused.found : state.totals.found;
-    const shownCleanable = focused ? focused.canBeFreed : state.totals.canBeFreed;
-    const shownRisky = focused
-      ? state.totals.byCategory.find(part => part.category === focused.categoryId)?.risky ?? 0
-      : state.totals.risky;
-    this.els.sideSize.textContent = formatByteSize(shownFound);
-    const parts: string[] = [];
-    if (shownCleanable > 0) parts.push(`${formatByteSize(shownCleanable)} can be cleaned`);
-    if (shownFound - shownCleanable > 0) {
-      parts.push(`${formatByteSize(shownFound - shownCleanable)} not yet`);
-    }
-    let sub = parts.join(", ");
-    if (shownRisky > 0) {
-      sub += `${sub ? ". " : ""}${formatByteSize(shownRisky)} of it is risky, so pick those yourself.`;
-    }
-    this.els.sideSub.textContent = state.sideSubOverride ?? (sub || "Nothing was found");
-    this.els.dialSafe.disabled = state.dialDisabled === true;
-    this.els.dialAll.disabled = state.dialDisabled === true;
-    this.els.dialSafeSize.textContent = formatByteSize(state.totals.safePreset);
-    this.els.dialAllSize.textContent = formatByteSize(state.totals.allPreset);
-    this.els.dialSafe.setAttribute("aria-pressed", String(state.safeOn));
-    this.els.dialAll.setAttribute("aria-pressed", String(state.allOn));
-    this.els.dialSafe.classList.toggle("on", state.safeOn);
-    this.els.dialAll.classList.toggle("on", state.allOn);
+    const totals = focused
+      ? state.totals.byCategory.find(part => part.category === focused.categoryId) ?? state.totals
+      : state.totals;
+    const heading = state.headOverride ?? resultHeading({
+      ...totals,
+      found: focused?.found ?? totals.found,
+      canBeFreed: focused?.canBeFreed ?? totals.canBeFreed,
+      picked: totals.inBin,
+      safeOn: state.safeOn,
+      live: !!state.live,
+      focusedName: focused?.name ?? null,
+    });
+    this.els.sideTitle.textContent = heading.title;
+    this.els.sideSize.textContent = heading.amount;
+    this.els.sideSub.textContent = heading.line;
+
+    const half = (button: HTMLButtonElement, size: HTMLElement, bytes: number, on: boolean) => {
+      const pressed = bytes > 0 && on;
+      button.disabled = !!state.dialDisabled || bytes === 0;
+      size.textContent = bytes ? formatByteSize(bytes) : "None";
+      button.setAttribute("aria-pressed", String(pressed));
+      button.classList.toggle("on", pressed);
+    };
+    half(this.els.dialSafe, this.els.dialSafeSize, state.totals.safePreset, state.safeOn);
+    half(this.els.dialAll, this.els.dialAllSize, state.totals.allPreset, state.allOn);
   }
 
   private renderRows(state: ReviewRenderState): void {
@@ -413,65 +601,12 @@ export class ReviewScreen {
 
   private renderBin(state: ReviewRenderState): void {
     const bin = binSelection(state.groups, state.selectedIds);
-    this.els.bowlCount.textContent = String(bin.count);
-    this.els.bowl.classList.toggle("filled", bin.count > 0);
+    this.els.binCount.textContent = bin.count
+      ? `${bin.count} cache${bin.count === 1 ? "" : "s"} picked`
+      : "Nothing picked";
     this.els.binTotal.textContent = formatByteSize(bin.bytes);
-    this.els.binHint.textContent = state.liveNote
-      || (bin.count
-        ? "Drag more in, or click a chip to take it out"
-        : "Drag caches here, or tick them in the list");
-    const chips: HTMLElement[] = bin.chips.map(chip => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "chip";
-      button.setAttribute("aria-label", `Take ${chip.label} out of the bin`);
-      const name = document.createElement("span");
-      name.textContent = chip.label;
-      const size = document.createElement("span");
-      size.className = "num chip-size";
-      size.textContent = formatByteSize(chip.bytes);
-      const cross = document.createElement("span");
-      cross.setAttribute("aria-hidden", "true");
-      cross.textContent = "×";
-      button.append(name, size, cross);
-      button.addEventListener("click", () => this.callbacks.onToggleItem(chip.id, false));
-      return button;
-    });
-    const more = document.createElement("span");
-    more.className = "chip-more num";
-    chips.push(more);
-    this.els.chipsEl.replaceChildren(...chips);
-    const chipButtons = chips.slice(0, -1);
-    const remaining = bin.count - chipButtons.length;
-    if (remaining > 0) {
-      more.textContent = `+${remaining} more`;
-    } else {
-      more.remove();
-    }
-    // The chip box has room for two rows. With long names the last chip
-    // (or the "+N more" label) could fall into the hidden third row, so
-    // on the next frame drop chips from the end until all shown fits.
-    const fitChips = () => {
-      if (!chipButtons[0]?.isConnected) return;
-      const boxEl = this.els.chipsEl as Element & {
-        getBoundingClientRect?: () => DOMRect;
-      };
-      if (typeof boxEl.getBoundingClientRect !== "function") return;
-      const box = boxEl.getBoundingClientRect();
-      while (chipButtons.length > 1) {
-        const overflow = [...chipButtons, more].some(el => {
-          const rect = (el as Element & { getBoundingClientRect?: () => DOMRect })
-            .getBoundingClientRect?.();
-          return rect !== undefined && rect.bottom > box.bottom + 1;
-        });
-        if (!overflow) break;
-        chipButtons.pop()?.remove();
-      }
-      const left = bin.count - chipButtons.filter(el => el.isConnected).length;
-      if (left > 0) more.textContent = `+${left} more`;
-    };
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(fitChips);
-    else fitChips();
+    this.els.binNote.textContent = state.liveNote;
+    this.els.binNote.hidden = !state.liveNote;
     this.els.flushBtn.disabled = state.flushDisabled;
     this.els.flushBtn.textContent = bin.count
       ? `Flush ${formatByteSize(bin.bytes)}`
@@ -486,13 +621,17 @@ export class ReviewScreen {
     const header = document.createElement("button");
     header.type = "button";
     header.className = "rv-cat";
-    const dot = document.createElement("span");
-    dot.className = "rv-dot";
+    const tile = document.createElement("span");
+    const words = document.createElement("span");
+    words.className = "rv-words";
+    const line = document.createElement("span");
+    line.className = "rv-line";
     const catName = document.createElement("span");
     catName.className = "rv-cat-name";
     const catSize = document.createElement("span");
     catSize.className = "num rv-cat-size";
-    header.append(dot, catName, catSize);
+    words.append(catName, line);
+    header.append(tile, words, catSize);
 
     const itemWrap = document.createElement("div");
     itemWrap.className = "rv-item";
@@ -503,9 +642,11 @@ export class ReviewScreen {
     const itemName = document.createElement("span");
     itemName.className = "rv-name";
     checkLabel.append(box, itemName);
-    const caution = document.createElement("span");
-    caution.className = "rv-caution";
-    caution.textContent = "Caution";
+    const tag = document.createElement("span");
+    const blocked = document.createElement("span");
+    blocked.className = "rv-blocked";
+    const reason = document.createElement("span");
+    reason.className = "rv-reason";
     const hatch = document.createElement("span");
     hatch.className = "rv-hatch";
     const blockedName = document.createElement("span");
@@ -515,7 +656,8 @@ export class ReviewScreen {
     status.hidden = true;
     const size = document.createElement("span");
     size.className = "num rv-size";
-    itemWrap.append(checkLabel, caution, hatch, blockedName, status, size);
+    blocked.append(blockedName, reason);
+    itemWrap.append(checkLabel, hatch, blocked, tag, status, size);
     node.append(header, itemWrap);
 
     let current: ReviewScreenRow | undefined;
@@ -564,8 +706,10 @@ export class ReviewScreen {
           node.classList.toggle("is-blocked", false);
           header.hidden = false;
           itemWrap.hidden = true;
-          const greys = state?.dark ? DARK_GREYS : LIGHT_GREYS;
-          dot.style.background = greys[row.group.index % greys.length];
+          const look = lookOf(row.group.categoryId);
+          tile.className = `rv-tile cat-${look.id}`;
+          tile.replaceChildren(categoryIcon(look.id));
+          line.textContent = look.line;
           catName.textContent = row.group.name;
           catSize.textContent = formatByteSize(row.group.found);
           node.removeAttribute("draggable");
@@ -589,7 +733,11 @@ export class ReviewScreen {
         checkLabel.hidden = !item.cleanable || !!statusText;
         box.hidden = !interactive;
         box.disabled = !interactive;
-        caution.hidden = !(item.cleanable && item.caution) || !!statusText;
+        tag.hidden = !!statusText || !(item.danger || (item.cleanable && item.caution));
+        tag.className = item.danger ? "rv-risky" : "rv-caution";
+        tag.textContent = tag.hidden ? "" : item.danger ? "Risky" : "Caution";
+        blocked.hidden = item.cleanable && !statusText;
+        reason.textContent = !item.cleanable && !statusText ? item.reasonText ?? "" : "";
         hatch.hidden = item.cleanable || !!statusText;
         blockedName.hidden = item.cleanable && !statusText;
         status.hidden = !statusText;

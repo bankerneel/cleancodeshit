@@ -190,19 +190,38 @@ function checkLayoutAndBrand(): void {
   assert(document.querySelector(".credit")?.textContent?.includes(credit), "Credit line is missing.");
   assert(byId("about").textContent?.includes(credit), "About credit line is missing.");
 
-  // The pile band and the three-column stage are gone. The two panes
-  // carry every state and sit side by side without overlapping.
+  // The pile band and the three-column stage are gone.
   assert(!document.querySelector("#band"), "The old pile band is still in the app.");
   assert(!document.querySelector("#legacy-wrap"), "The old stage is still in the app.");
   assert(!document.querySelector("#pile"), "The pile canvas is still in the app.");
-  const main = document.querySelector(".review-main")?.getBoundingClientRect();
-  const side = document.querySelector(".review-side")?.getBoundingClientRect();
-  assert(main && side && main.width > 0 && side.width > 0, "The two panes have no visible area.");
-  assert(main.right <= side.left + 0.5, "The left pane overlaps the right pane.");
-  // Before the first scan only these controls are on screen.
-  for (const id of ["log-open", "more-open", "safe", "all", "scan-action"]) {
+  // Before the first scan the stage fills the window with the one button.
+  const view = byId("review-view").getBoundingClientRect();
+  const main = byId("review-main").getBoundingClientRect();
+  assert(main.width > 0 && main.height > 0, "The start screen has no visible area.");
+  assert(Math.abs(main.width - view.width) <= 1, "The start screen does not fill the window.");
+  for (const id of ["log-open", "more-open", "scan-action"]) {
     const box = byId(id).getBoundingClientRect();
     assert(box.width > 0 && box.height > 0, `The ${id} control is not visible before the first scan.`);
+  }
+  checkRoundButton();
+}
+
+// The button is a circle in every state. The web view on a Mac once drew it
+// as an oval, so its two sides are compared.
+function checkRoundButton(): void {
+  const dial = byId("dial").getBoundingClientRect();
+  assert(dial.width > 0 && Math.abs(dial.width - dial.height) < 1, "The round button is not round.");
+}
+
+// Both panes are on screen after a scan, side by side.
+function checkTwoPanes(): void {
+  const main = byId("review-main").getBoundingClientRect();
+  const side = byId("review-side").getBoundingClientRect();
+  assert(main.width > 0 && side.width > 0, "The two panes have no visible area.");
+  assert(main.right <= side.left + 0.5, "The left pane overlaps the right pane.");
+  for (const id of ["safe", "all"]) {
+    const box = byId(id).getBoundingClientRect();
+    assert(box.width > 0 && box.height > 0, `The ${id} control is not visible after the scan.`);
   }
 }
 
@@ -216,6 +235,8 @@ async function waitFor(predicate: () => boolean, message: string, timeoutMs = 20
 
 function checkPostScanUi(desktop: Desktop): number {
   assert(document.querySelectorAll("#space-svg path").length > 0, "The space map did not draw slices after the scan.");
+  checkTwoPanes();
+  checkRoundButton();
   assert(byId("disk-used").textContent?.startsWith("Sample disk:"), "Disk meter did not label sample data.");
   assert(byId("disk-reclaim").textContent !== "", "Reclaimable disk share was not reported.");
   const junkWidth = parseFloat(byId("seg-junk").style.width || "0");

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ReviewScreen } from "../src/review-screen.ts";
+import { HATCH_IDS, hatchId, lookOf } from "../src/category-look.ts";
+import { arcPath, buildSegments, RINGS } from "../src/space-map.ts";
+import { ReviewScreen, resultHeading } from "../src/review-screen.ts";
 import type { ReviewElements, ReviewRenderState } from "../src/review-screen.ts";
 import type { ReviewGroup } from "../src/space-map.ts";
 import { computeTotals } from "../src/totals.ts";
@@ -73,6 +75,7 @@ class ShimElement {
   readonly tagName: string;
   children: AnyElement[] = [];
   parentNode: AnyElement | null = null;
+  pathWrites = 0;
   _text = "";
   _attrs = new Map<string, string>();
   _classes = new Set<string>();
@@ -126,6 +129,12 @@ class ShimElement {
     this._text = String(value);
     for (const child of this.children) child.parentNode = null;
     this.children = [];
+  }
+
+  get firstElementChild(): AnyElement | null { return this.children[0] ?? null; }
+  get nextElementSibling(): AnyElement | null {
+    const siblings = this.parentNode?.children ?? [];
+    return siblings[siblings.indexOf(this) + 1] ?? null;
   }
 
   append(...nodes: AnyElement[]): void {
@@ -188,6 +197,8 @@ class ShimElement {
   }
 
   setAttribute(name: string, value: string): void {
+    if (name === "class") this.className = value;
+    if (name === "d") this.pathWrites++;
     this._attrs.set(name, String(value));
     if (name === "id") this._id = value;
     if (name === "hidden") this.hidden = true;
@@ -254,12 +265,16 @@ const shimDocument: any = {
   },
 };
 
-let rafQueue: ((time: number) => void)[] = [];
-function flushFrames(): void {
-  while (rafQueue.length) {
-    const cb = rafQueue.shift()!;
-    cb(performance.now());
+let nextFrame = 0;
+const rafQueue = new Map<number, (time: number) => void>();
+function stepFrame(at: number): void {
+  for (const [id, callback] of [...rafQueue]) {
+    if (rafQueue.delete(id)) callback(at);
   }
+}
+
+function flushFrames(): void {
+  while (rafQueue.size) stepFrame(performance.now() + 1000);
 }
 
 const globals = globalThis as any;
@@ -272,10 +287,10 @@ globals.ResizeObserver = class {
   disconnect(): void {}
 };
 globals.requestAnimationFrame = (cb: (time: number) => void) => {
-  rafQueue.push(cb);
-  return rafQueue.length;
+  rafQueue.set(++nextFrame, cb);
+  return nextFrame;
 };
-globals.cancelAnimationFrame = (id: number) => { rafQueue[id - 1] = undefined as any; };
+globals.cancelAnimationFrame = (id: number) => rafQueue.delete(id);
 
 const MB = 1_000_000;
 
@@ -310,7 +325,7 @@ function makeScreen(groupsOverride?: ReviewGroup[]) {
   const root = el("section");
   const svg = el("svg");
   const listViewport = el("div");
-  listViewport.clientHeight = 34 * 20;
+  listViewport.clientHeight = 38 * 20;
   listViewport.clientWidth = 470;
   const elements: ReviewElements = {
     root,
@@ -327,11 +342,10 @@ function makeScreen(groupsOverride?: ReviewGroup[]) {
     sideSub: el("p"),
     listViewport,
     binEl: el("div"),
-    bowl: el("div"),
-    bowlCount: el("div"),
-    binHint: el("p"),
+    binCount: el("p"),
+    binNote: el("p"),
     binTotal: el("span"),
-    chipsEl: el("div"),
+    defs: el("defs"),
     flushBtn: el("button") as any,
     dialSafe: el("button") as any,
     dialAll: el("button") as any,
@@ -420,10 +434,10 @@ function makeScreen(groupsOverride?: ReviewGroup[]) {
   };
 }
 
-test("bin adds by checkbox and removes by chip, with totals that reconcile", () => {
+test("bin adds and removes by checkbox, with totals that reconcile", () => {
   const h = makeScreen();
   h.render();
-  assert.equal(h.elements.bowlCount.textContent, "3", "Safe preset starts in the bin");
+  assert.equal(h.elements.binCount.textContent, "3 caches picked", "Safe preset starts in the bin");
   assert.equal(h.elements.binTotal.textContent, "2.1 GB");
   assert.equal(h.elements.flushBtn.textContent, "Flush 2.1 GB");
 
@@ -432,7 +446,7 @@ test("bin adds by checkbox and removes by chip, with totals that reconcile", () 
   cargoBox.click();
   flushFrames();
   assert.equal(h.selected.has("cargo"), false);
-  assert.equal(h.elements.bowlCount.textContent, "2");
+  assert.equal(h.elements.binCount.textContent, "2 caches picked");
 
   // Space on a focused checkbox toggles it back in.
   const again = h.rowByLabel("Cargo registry cache").querySelector("input")!;
@@ -441,13 +455,10 @@ test("bin adds by checkbox and removes by chip, with totals that reconcile", () 
   again.click();
   flushFrames();
   assert.equal(h.selected.has("cargo"), true);
-  assert.equal(h.elements.bowlCount.textContent, "3");
+  assert.equal(h.elements.binCount.textContent, "3 caches picked");
 
-  // The chip for the bin's largest item takes it back out.
-  const chip = h.elements.chipsEl.querySelectorAll("button")
-    .find(node => node.getAttribute("aria-label")?.includes("OpenCode logs"));
-  assert(chip, "OpenCode logs chip should be in the bin");
-  chip.click();
+  const logs = h.rowByLabel("OpenCode logs").querySelector("input")!;
+  logs.click();
   flushFrames();
   assert.equal(h.selected.has("opencode_logs"), false);
   assert.equal(h.elements.binTotal.textContent, "1.9 GB");
@@ -502,8 +513,9 @@ test("slices toggle by click and by keyboard, categories zoom, Escape goes back"
   assert.equal(
     h.elements.listViewport.querySelectorAll(".rv-cat").filter(node => !node.hidden).length, 0,
     "zoomed list hides the redundant category header row");
-  assert.equal(h.elements.sideSub.textContent, "3.5 GB can be cleaned",
-    "subtitle drops zero parts when zoomed");
+  assert.equal(h.elements.sideTitle.textContent, "Package managers");
+  assert.equal(h.elements.sideSize.textContent, "3.5 GB");
+  assert.equal(h.elements.sideSub.textContent, "The 1.1 GB that is safe to clear is already picked.");
 
   h.elements.root.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
   flushFrames();
@@ -513,12 +525,14 @@ test("slices toggle by click and by keyboard, categories zoom, Escape goes back"
     "category headers return when zoom is cleared");
 });
 
-test("list subtitle says why ALL is smaller when risky items exist", () => {
+test("the heading uses the cleanable amount and the safe selection", () => {
   const h = makeScreen();
   h.render();
+  assert.equal(h.elements.sideTitle.textContent, "You can free");
+  assert.equal(h.elements.sideSize.textContent, "5.7 GB");
   assert.equal(
     h.elements.sideSub.textContent,
-    "5.7 GB can be cleaned, 2.1 GB not yet. 1.2 GB of it is risky, so pick those yourself.",
+    "The 2.1 GB that is safe to clear is already picked. ALL leaves out 1.2 GB that you pick by hand.",
   );
 });
 
@@ -568,7 +582,7 @@ test("hovering a slice and a row writes the caption and clears on leave", () => 
   assert.equal(h.elements.capDetail.textContent, "Not supported in this version yet");
 
   h.sliceByItem("gradle").dispatchEvent({ type: "mouseleave" });
-  assert.equal(h.elements.capName.textContent, "Click a cache to put it in the flush bin");
+  assert.equal(h.elements.capName.textContent, "Click a slice to pick it or leave it");
 });
 
 test("the bin flush button asks once per click and shows the bin total", () => {
@@ -639,10 +653,11 @@ test("caption override speaks for a stopped scan while a hover still wins", () =
   h.render({
     interactiveList: false,
     captionOverride: { name: "Scan stopped", size: "", detail: "What was found so far is shown." },
-    sideSubOverride: "Scan stopped. What was found so far is shown.",
+    headOverride: { title: "Scan stopped", amount: "", line: "What was found so far is shown." },
   });
   assert.equal(h.elements.capName.textContent, "Scan stopped");
-  assert.equal(h.elements.sideSub.textContent, "Scan stopped. What was found so far is shown.");
+  assert.equal(h.elements.sideTitle.textContent, "Scan stopped");
+  assert.equal(h.elements.sideSub.textContent, "What was found so far is shown.");
   h.sliceByItem("npm").dispatchEvent({ type: "mouseenter" });
   assert.equal(h.elements.capName.textContent, "npm cache");
 });
@@ -680,7 +695,7 @@ test("25 cleanable rows toggle by mouse and keyboard across the recycled list", 
     assert.equal(h.selected.has(item.id), true, `${item.label} toggles back on`);
   }
   assert.equal(h.selected.size, 25);
-  assert.equal(h.elements.bowlCount.textContent, "25");
+  assert.equal(h.elements.binCount.textContent, "25 caches picked");
 });
 
 test("drawing a huge space map reads each item a bounded number of times", () => {
@@ -697,7 +712,11 @@ test("drawing a huge space map reads each item a bounded number of times", () =>
   const found = items.reduce((sum, item) => sum + item.bytes, 0);
   const h = makeScreen([{ categoryId: "build", name: "Build caches", index: 0, items, found, canBeFreed: found }]);
   reads = 0;
-  h.render();
+  h.render({}, false);
+  assert.equal(rafQueue.size, 1, "only the virtual list requests a frame");
+  assert.equal(h.sliceByItem("cache-0").pathWrites, 1);
+  flushFrames();
+  assert.equal(h.sliceByItem("cache-0").pathWrites, 1);
   assert.equal(h.elements.svg.children.length, total + 1, "one slice per item and one for the category");
   assert(reads < total * 60, `${reads} id reads for ${total} items`);
 });
@@ -737,7 +756,7 @@ test("rows with unchanged ids take over new facts and keep scroll, focus and nod
   const gradleRow = h.rowByLabel("Gradle caches");
   const cargoBox = h.rowByLabel("Cargo registry cache").querySelector("input")!;
   cargoBox.focus();
-  h.elements.listViewport.scrollTop = 34;
+  h.elements.listViewport.scrollTop = 38;
 
   // The plan arrives after the scan: same items, same order, new facts.
   const next = makeGroups().map(group => ({
@@ -754,7 +773,7 @@ test("rows with unchanged ids take over new facts and keep scroll, focus and nod
   h.selected.delete("npm");
   h.render({ groups: next });
 
-  assert.equal(h.elements.listViewport.scrollTop, 34, "the list did not jump");
+  assert.equal(h.elements.listViewport.scrollTop, 38, "the list did not jump");
   assert.equal(shimDocument.activeElement, cargoBox, "focus stays on the same checkbox");
   assert.equal(h.rowByLabel("Cargo registry cache").querySelector("input"), cargoBox);
   assert.equal(h.rowByLabel("npm cache"), npmRow, "the mounted row is reused");
@@ -830,7 +849,7 @@ test("folder arcs sit outside their cache, are not tab stops, and screen readers
   const npm = h.sliceByItem("npm");
   assert.equal(npm.getAttribute("tabindex"), "0");
   assert.match(npm.getAttribute("aria-label") ?? "",
-    /npm cache, 1\.1 GB, in the flush bin\. Click to take it out\. Largest folders: _cacache, 900 MB; _logs, 150 MB\.$/);
+    /npm cache, 1\.1 GB, picked\. Click to leave it\. Largest folders: _cacache, 900 MB; _logs, 150 MB\.$/);
   const pnpm = h.sliceByItem("pnpm").getAttribute("aria-label") ?? "";
   assert.match(pnpm, /Largest folders: v10-files-inde\u2026/, "long names are shortened for the description");
   assert.doesNotMatch(pnpm, /0123456789abcdef0/);
@@ -844,7 +863,7 @@ test("hovering a folder arc writes its full name and size in the caption and lig
   cacache.dispatchEvent({ type: "mouseenter" });
   assert.equal(h.elements.capName.textContent, "npm cache / _cacache");
   assert.equal(h.elements.capSize.textContent, "900 MB");
-  assert.match(h.elements.capDetail.textContent, /take the whole cache out/);
+  assert.match(h.elements.capDetail.textContent, /leave the whole cache/);
   assert(cacache._classes.has("hl"), "the hovered folder is outlined");
   assert(h.rowByLabel("npm cache")._classes.has("hl"), "the cache row lights up");
   assert(!h.sliceByItem("npm")._classes.has("hl"));
@@ -860,7 +879,7 @@ test("hovering a folder arc writes its full name and size in the caption and lig
   assert.equal(h.elements.capName.textContent, "npm cache / Everything else");
   assert.equal(h.elements.capSize.textContent, "50 MB");
   rest.dispatchEvent({ type: "mouseleave" });
-  assert.equal(h.elements.capName.textContent, "Click a cache to put it in the flush bin");
+  assert.equal(h.elements.capName.textContent, "Click a slice to pick it or leave it");
   assert(!h.rowByLabel("npm cache")._classes.has("hl"));
 });
 
@@ -876,7 +895,7 @@ test("clicking a folder arc toggles its whole cache and nothing else", () => {
   folderArcs(h, "npm").at(-1)!.click();
   flushFrames();
   assert.equal(h.selected.has("npm"), true, "the remainder arc puts it back");
-  assert.equal(h.elements.bowlCount.textContent, "3");
+  assert.equal(h.elements.binCount.textContent, "3 caches picked");
 
   // A blocked cache's folders change nothing, like the cache itself.
   const unchanged = new Set(h.selected);
@@ -904,4 +923,136 @@ test("zoomed into a category, the folder ring still splits each cache and drains
   assert.equal(folderArcs(h, "cargo").length, 0, "other categories are out of the zoom");
   h.render({ drainingIds: new Set(["npm"]) });
   for (const arc of folderArcs(h, "npm")) assert.match(arc.getAttribute("class") ?? "", /draining/);
+});
+
+test("result heading covers safe, custom, live, caution, risky, blocked and focused results", () => {
+  const base = {
+    found: 90 * MB, canBeFreed: 80 * MB, safePreset: 30 * MB, allPreset: 70 * MB,
+    risky: 10 * MB, picked: 0, safeOn: false, live: false, focusedName: null,
+  };
+  const more = " ALL leaves out 10 MB that you pick by hand.";
+  const check = (changes: Partial<Parameters<typeof resultHeading>[0]>, line: string,
+    title = "You can free", amount = "80 MB") => {
+    assert.deepEqual(resultHeading({ ...base, ...changes }), { title, amount, line });
+  };
+  check({ safeOn: true, picked: 30 * MB }, "The 30 MB that is safe to clear is already picked." + more);
+  check({ live: true, picked: 12 * MB }, "12 MB picked." + more);
+  check({ live: true }, "30 MB of it is safe. Press SAFE to pick it." + more);
+  check({}, "Nothing is picked." + more);
+  check({ risky: 0 }, "Nothing is picked.");
+  check({ safePreset: 0 }, "Nothing here is plainly safe, so nothing is picked yet." + more);
+  const risky = { allPreset: 0, safePreset: 0, risky: 80 * MB };
+  check(risky, "All of it is risky, so nothing is picked. Tick what you want gone.");
+  check({ ...risky, picked: 10 * MB }, "10 MB picked.");
+  const blocked = { ...risky, risky: 0, canBeFreed: 0 };
+  check(blocked, "90 MB was found. Each row says why.", "Nothing can be cleaned yet", "");
+  check({ ...blocked, focusedName: "Build" }, "90 MB was found. Each row says why.", "Build", "90 MB");
+  check({ focusedName: "Build", live: true }, "30 MB of it is safe. Press SAFE to pick it." + more, "Build", "90 MB");
+});
+
+test("empty halves show None and stay disabled and unpressed even with matching sets", () => {
+  const agents = makeGroups()[2];
+  const h = makeScreen([{ ...agents, items: agents.items.filter(item => item.danger) }]);
+  h.render({ safeOn: true, allOn: true });
+  const { dialSafe, dialAll, dialSafeSize, dialAllSize } = h.elements;
+  for (const [button, size] of [[dialSafe, dialSafeSize], [dialAll, dialAllSize]]) {
+    assert.equal(size.textContent, "None");
+    assert.equal(button.disabled, true);
+    assert.equal(button.getAttribute("aria-pressed"), "false");
+    assert.equal(button.classList.contains("on"), false);
+  }
+});
+
+test("group tiles zoom and rows show tags and blocked reasons", () => {
+  const h = makeScreen();
+  h.render();
+  const row = h.rowByLabel("Build caches");
+  assert(row.querySelector(".cat-build .cat-icon"));
+  assert.equal(row.querySelector(".rv-line")!.textContent, lookOf("build").line);
+  assert.equal(h.rowByLabel("Gradle caches").querySelector(".rv-reason")!.textContent,
+    "Not supported in this version yet");
+  assert.equal(h.rowByLabel("pnpm store").querySelector(".rv-caution")!.textContent, "Caution");
+  assert.equal(h.rowByLabel("Claude Code").querySelector(".rv-risky")!.textContent, "Risky");
+  row.querySelector(".rv-cat")!.click();
+  flushFrames();
+  assert.equal(h.focus, "build");
+  assert.equal(h.elements.sideSize.textContent, "2.9 GB");
+  assert.equal(h.elements.sideSub.textContent, "The 776 MB that is safe to clear is already picked.");
+});
+
+test("hatches follow the theme, icons and rims are decorative, scanning uses plain colors", () => {
+  const h = makeScreen();
+  h.render();
+  const { defs, svg } = h.elements;
+  assert.deepEqual(defs.children.map(node => node.id),
+    HATCH_IDS.flatMap(id => [hatchId(id, false), hatchId(id, true)]));
+  const first = defs.children[0];
+  assert.equal(first.getAttribute("patternTransform"), "rotate(45)");
+  assert.equal(defs.children[1].children[1].getAttribute("fill"), "#c62828");
+  assert.equal(svg.querySelectorAll(".slice-icon").length, 3);
+  const rim = svg.querySelector(".slice-rim")!;
+  assert.equal(rim.getAttribute("aria-hidden"), "true");
+  assert.equal(rim.getAttribute("tabindex"), null);
+  assert.equal(rim.listeners.size, 0);
+  h.render({ showPicked: false });
+  assert.equal(defs.children[0], first);
+  assert.equal(svg.querySelector(".slice-rim"), null);
+  const npm = buildSegments(h.groups, null, null, true).find(segment => segment.key === "npm")!;
+  assert.equal(h.sliceByItem("npm").getAttribute("fill"), npm.fill);
+  h.render({ dark: false });
+  assert.notEqual(defs.children[0].children[0].getAttribute("fill"), first.children[0].getAttribute("fill"));
+  h.render({ dark: true });
+  assert.equal(defs.children[0], first);
+});
+
+test("one glide preserves nodes and resumes from the drawn angles to exact final paths", () => {
+  const h = makeScreen(groupsWithFolders());
+  h.render({}, false);
+  const path = h.sliceByItem("npm");
+  path.focus();
+  const initial = buildSegments(h.groups, h.selected, null, true).find(segment => segment.key === "npm")!;
+  assert.equal(path.getAttribute("d"), arcPath(0, 0, ...RINGS.item));
+  stepFrame(performance.now() + 150);
+  assert.equal(rafQueue.size, 1);
+  const midway = path.getAttribute("d");
+  assert.notEqual(midway, initial.d);
+  const groups = h.groups.slice(1);
+  h.render({ groups }, false);
+  assert.equal(h.sliceByItem("npm"), path);
+  assert.equal(shimDocument.activeElement, path);
+  assert.equal(path.getAttribute("d"), midway);
+  assert.equal(h.elements.svg.querySelector('[data-item-id="cargo"]'), null);
+  stepFrame(performance.now() + 320);
+  assert.equal(rafQueue.size, 0);
+  for (const segment of buildSegments(groups, h.selected, null, true)) {
+    const node = h.elements.svg.querySelector(`[data-slice-key="${segment.key}"]`)!;
+    assert.equal(node.getAttribute("d"), segment.d);
+  }
+});
+
+test("slices found late still sit in map order, so Tab goes around the map", () => {
+  const h = makeScreen(groupsWithFolders());
+  const all = h.groups;
+  h.render({ groups: all.slice(1) });
+  const late = h.sliceByItem("npm");
+  late.focus();
+  h.render({ groups: all });
+  const order = h.elements.svg.children.map(node => node.getAttribute("data-slice-key")).filter(Boolean);
+  assert.deepEqual(order, buildSegments(all, h.selected, null, true).map(segment => segment.key));
+  assert.equal(h.sliceByItem("npm"), late);
+  assert.equal(shimDocument.activeElement, late);
+  assert.equal(h.elements.svg.children.at(-1)!.getAttribute("class"), "slice-icon");
+});
+
+test("reduced motion draws the final path once and draining slices skip the glide", () => {
+  const h = makeScreen();
+  h.render({ reducedMotion: true });
+  const path = h.sliceByItem("npm");
+  assert.equal(path.pathWrites, 1);
+  const groups = h.groups.slice(1);
+  h.render({ groups, drainingIds: new Set(["npm"]) }, false);
+  const target = buildSegments(groups, h.selected, null, true).find(segment => segment.key === "npm")!;
+  assert.equal(path.getAttribute("d"), target.d);
+  flushFrames();
+  assert.equal(path.pathWrites, 2);
 });

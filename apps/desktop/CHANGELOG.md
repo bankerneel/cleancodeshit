@@ -4,6 +4,10 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 
 ## [Unreleased]
 
+### Changed
+
+- One round button takes you from SCAN through progress, SAFE and ALL, the countdown and the amount freed. Scan progress counts places checked. The space map uses cache colors, a yellow edge for picked slices and hatching for caches that can't be cleaned yet. Thin slices are easier to see.
+
 ### Added
 
 - A third ring on the review screen's space map shows the largest folders inside each cache, such as one Xcode DerivedData project or one Hugging Face model, plus the rest of the cache as one arc. Hovering a folder names it in full with its size in the caption. Clicking it puts the whole cache in the flush bin or takes it out: cleaning, selection and confirmation stay per cache. Folder names come from the local scan and stay in the window; they are never written to the log drawer or a report.

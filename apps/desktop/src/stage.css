@@ -1,0 +1,300 @@
+/* The map, the round button and the words around it. */
+.chart-box { flex: 1; min-height: 0; width: 100%; display: grid; place-items: center; }
+/* Room for the words of the lowest chip. */
+body[data-phase="idle"] .chart-box { margin-bottom: 26px; }
+.space-map { position: relative; flex: none; container-type: inline-size; transform-origin: 0 0; }
+.slice-defs { position: absolute; }
+.space-svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.slice-path { stroke: var(--bg); stroke-width: 1.5; cursor: pointer; transition: fill .15s ease-out; }
+.slice-path.hl, .slice-path:focus-visible { stroke: var(--edge); stroke-width: 2.5; }
+.slice-path:focus { outline: none; }
+.slice-path:focus-visible { outline: 2px solid var(--yellow); outline-offset: -2px; }
+
+/* A slice spirals in toward the centre dial and shrinks away over about
+   600 ms as its item finishes cleaning. */
+@keyframes slice-drain {
+  from { transform: rotate(0deg) scale(1); opacity: 1; }
+  to { transform: rotate(150deg) scale(.28); opacity: 0; }
+}
+@keyframes slice-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+.slice-path.draining {
+  animation: slice-drain .6s ease-in forwards;
+  transform-box: view-box;
+  transform-origin: center;
+  pointer-events: none;
+}
+.slice-path.draining.fading { animation: slice-fade .3s ease-out forwards; }
+
+.slice-rim { pointer-events: none; stroke: none; }
+.slice-icon { pointer-events: none; fill: none; stroke: #ffffff; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+
+/* The round porcelain button at the centre of the map. It never leaves the
+   screen: it is Scan, then the progress, then SAFE and ALL, then what was
+   freed. Width and height are both set, because the web view on a Mac adds
+   a percent padding to the height that an aspect ratio gives. */
+.dial {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 37.5%;
+  height: 37.5%;
+  transform: translate(-50%, -50%);
+}
+.dial[data-face="scan"], .dial[data-face="freed"], .dial[data-face="clean"], .dial[data-face="blank"] {
+  width: 44%;
+  height: 44%;
+}
+.dial__porcelain {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle at 32% 28%, #ffffff 0%, #d5d8de 45%, #8e929c 100%);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 40%);
+}
+body[data-theme="light"] .dial__porcelain { box-shadow: 0 8px 22px rgb(17 18 22 / 18%); }
+.dial__face {
+  position: absolute;
+  inset: 4.2%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1.1cqw;
+  color: #111216;
+  background: radial-gradient(circle at 40% 30%, #ffffff 0%, #e2e5ea 100%);
+}
+.dial__figure { font-family: var(--display); font-size: clamp(22px, 7.6cqw, 58px); line-height: 1; white-space: nowrap; }
+.face-progress .dial__figure.is-size { font-size: clamp(19px, 5.8cqw, 44px); }
+.dial__figure.is-word { font-size: clamp(17px, 4.6cqw, 34px); }
+.dial__word { font-size: clamp(12px, 2.3cqw, 17px); font-weight: 600; line-height: 1.2; color: #3b3e46; white-space: nowrap; }
+.face-scan {
+  font-family: var(--display);
+  font-size: clamp(24px, 7.6cqw, 54px);
+  line-height: 1;
+  letter-spacing: .03em;
+  text-transform: uppercase;
+  cursor: pointer;
+  background: radial-gradient(circle at 40% 28%, #ffdc7d 0%, #ffc83d 55%, #eeb024 100%);
+  transition: transform .12s ease-out, filter .12s ease-out;
+}
+.face-scan:hover { filter: brightness(1.05); }
+.face-scan:active { transform: scale(.95); }
+.face-scan:disabled { opacity: 1; }
+.face-scan:focus-visible { outline: 2px solid var(--text); outline-offset: 12px; }
+.dial[data-face="scan"]::before {
+  content: "";
+  position: absolute;
+  inset: -16%;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgb(255 200 61 / 24%) 55%, rgb(255 200 61 / 0%) 71%);
+}
+.face-countdown { cursor: pointer; }
+.face-countdown .dial__figure { font-size: clamp(30px, 10cqw, 76px); }
+.dial__check { width: 27%; height: auto; overflow: visible; }
+.dial__check path { fill: none; stroke: #111216; stroke-width: 8; stroke-linecap: round; stroke-linejoin: round; }
+.freed-centre { gap: 1.5cqw; }
+.freed-centre .dial__figure { font-size: clamp(22px, 7.2cqw, 54px); }
+.freed-centre.is-partial .dial__check { display: none; }
+.face-clean .dial__check { width: 40%; }
+
+/* The ring around the button: how much is checked or cleaned. */
+.dial__ring {
+  position: absolute;
+  inset: -7.5%;
+  width: 115%;
+  height: 115%;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+.dial__ring circle { fill: none; stroke-width: 2.6; }
+.dial__track { stroke: var(--track); }
+.dial__progress {
+  stroke: var(--yellow);
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+  transition: stroke-dashoffset .2s ease-out;
+}
+body[data-theme="light"] .dial__progress { stroke: #c98a00; }
+.dial__progress.is-empty { visibility: hidden; }
+.dial.no-ring .dial__ring { display: none; }
+.dial.is-counting .dial__progress { transition: stroke-dashoffset 1s linear; }
+.dial.is-still .dial__progress { transition: none; }
+
+/* SAFE and ALL, the two halves of the button. */
+.dual { overflow: hidden; }
+.dual__in {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 2px minmax(0, 1fr);
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px rgb(17 18 22 / 25%);
+}
+.dual__divider { background: #8e929c; width: 2px; }
+.half {
+  min-height: 0;
+  min-width: 0;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  color: #111216;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: .9cqw;
+  font: inherit;
+  border-radius: 0;
+}
+.half:hover { background: #e2e5ea; }
+.half.on { background: #d3d6dd; box-shadow: inset 0 4px 10px rgb(17 18 22 / 35%); }
+.half.on .pip { background: var(--yellow); }
+.half:focus-visible { outline: 2px solid #111216; outline-offset: -4px; position: relative; z-index: 1; }
+.dual__word {
+  font-family: var(--display);
+  /* Floors, not a scale-down: at the smallest chart the words stay at
+     least 18px and the sizes at least 12px, and the rings shrink. */
+  font-size: max(18px, 3.75cqw);
+  letter-spacing: .02em;
+  line-height: 1;
+  white-space: nowrap;
+}
+.half small { font-size: max(12px, 2.14cqw); line-height: 1.2; color: #3b3e46; white-space: nowrap; }
+.pip { width: 2.85cqw; height: .54cqw; border-radius: 2px; background: transparent; flex: none; }
+.half:disabled { opacity: 1; cursor: default; }
+.half:disabled .dual__word, .half:disabled small { color: #6d7280; }
+
+.caption { min-height: 42px; flex: none; text-align: center; display: flex; flex-direction: column; gap: 3px; }
+/* Folder names can be one long word, such as a hashed build folder. They
+   wrap anywhere rather than run past the pane. */
+.caption__name { margin: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.caption__size { color: var(--muted); font-weight: 400; }
+.caption__detail { margin: 0; font-size: 13px; color: var(--muted); }
+.caption.is-long .caption__detail { display: none; }
+.chart-legend { display: flex; gap: 18px; font-size: 12px; color: var(--muted); flex: none; align-items: center; }
+.chart-legend__item { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.sw-picked { width: 16px; height: 5px; border-radius: 3px; background: var(--yellow); }
+body[data-theme="light"] .sw-picked { background: #c98a00; }
+.sw-plain { background: var(--used); }
+.sw-hatch { background: repeating-linear-gradient(45deg, var(--track) 0 2px, var(--used) 2px 4px); }
+
+
+/* ---------- The stage: the words above and below the button ---------- */
+.stage-head { flex: none; text-align: center; display: flex; flex-direction: column; gap: 9px; align-items: center; }
+.stage-title { font-size: 32px; font-weight: 700; letter-spacing: -.02em; line-height: 1.15; }
+.stage-title:focus { outline: none; }
+.stage-text { font-size: 15.5px; line-height: 1.45; color: var(--muted); max-width: 60ch; }
+.stage-text:empty { display: none; }
+.stage-foot { flex: none; display: flex; flex-direction: column; align-items: center; max-width: 100%; }
+.stage-note { font-size: 13px; color: var(--muted); text-align: center; }
+.stage-action { min-width: 150px; padding: 0 24px; }
+.stage-actions { display: flex; gap: 10px; }
+.stage-foot .ghost { height: 44px; padding: 0 20px; border-radius: 10px; font-size: 14.5px; font-weight: 600; }
+.scan-line { display: flex; align-items: center; justify-content: space-between; gap: 22px; width: 460px; max-width: 100%; }
+.scan-line__words { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.scan-line__item { font-size: 14.5px; font-weight: 600; min-height: 20px; overflow-wrap: anywhere; }
+.scan-line__count { font-size: 13px; color: var(--muted); min-height: 17px; }
+.done-foot { width: 460px; max-width: 100%; display: flex; flex-direction: column; gap: 20px; }
+.done-bars { display: flex; flex-direction: column; gap: 9px; }
+.done-bars__row { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; color: var(--muted); }
+.done-bars__after { color: var(--text); font-weight: 650; }
+.done-bars__bar { display: flex; height: 10px; border-radius: 5px; background: var(--track); overflow: hidden; }
+.done-bars__fill { height: 100%; width: 0; flex: none; }
+.done-bars__fill--before { background: var(--used); }
+.done-bars__fill--gain { background: var(--yellow); transform-origin: 0 50%; }
+.done-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+
+/* What shows in which state. */
+body[data-layout="stage"] .crumbs, body[data-layout="stage"] .caption, body[data-layout="stage"] .chart-legend,
+body[data-phase="result"] .crumbs, body[data-phase="result"] .caption, body[data-phase="result"] .chart-legend { display: none; }
+body[data-layout="split"]:not([data-phase="result"]) .stage-head,
+body[data-layout="split"]:not([data-phase="result"]) .stage-foot { display: none; }
+body[data-layout="split"][data-phase="scan"] .stage-foot { display: flex; }
+/* The legend keeps its room, so the map is the same size in every split state. */
+body[data-phase="stopped"] .chart-legend, body[data-phase="projects"] .chart-legend,
+body[data-phase="scan"] .chart-legend { visibility: hidden; }
+body[data-phase="scan"] .crumbs, body[data-phase="stopped"] .crumbs { visibility: hidden; }
+
+/* One color per kind of cache, the same as in category-look.ts. A test
+   compares the two lists. */
+.cat-build { color: #338ced; }
+.cat-packages { color: #00a888; }
+.cat-containers { color: #e76624; }
+.cat-agents { color: #6d6bdc; }
+.cat-models { color: #e24d8b; }
+.cat-browsers { color: #2a9cbf; }
+.cat-editors { color: #0aa521; }
+.cat-other { color: #83879a; }
+body[data-theme="light"] .cat-build { color: #257de0; }
+body[data-theme="light"] .cat-packages { color: #00977a; }
+body[data-theme="light"] .cat-containers { color: #e0591a; }
+body[data-theme="light"] .cat-agents { color: #5a56d6; }
+body[data-theme="light"] .cat-models { color: #d83a7c; }
+body[data-theme="light"] .cat-browsers { color: #1888ac; }
+body[data-theme="light"] .cat-editors { color: #008a17; }
+body[data-theme="light"] .cat-other { color: #6d7280; }
+
+/* The kinds of cache around the Scan button. */
+.stage-chips { position: absolute; inset: 0; margin: 0; padding: 0; list-style: none; pointer-events: none; }
+.stage-chips::before, .stage-chips::after {
+  content: "";
+  position: absolute;
+  border-radius: 50%;
+  border: 1.5px solid var(--line);
+}
+.stage-chips::before { inset: 8%; border-style: dashed; }
+.stage-chips::after { inset: 18%; opacity: .55; }
+.stage-chip { position: absolute; width: 0; height: 0; }
+.stage-chip__icon {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 52px;
+  height: 52px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+  border: 1.5px solid currentColor;
+}
+.stage-chip__icon::before { content: ""; position: absolute; inset: 0; border-radius: 50%; background: currentColor; opacity: .2; }
+.stage-chip__icon .cat-icon { width: 24px; height: 24px; position: relative; }
+.stage-chip__words { position: absolute; top: 0; display: flex; flex-direction: column; gap: 1px; white-space: nowrap; transform: translateY(-50%); }
+.stage-chip[data-side="right"] .stage-chip__words { left: 40px; }
+.stage-chip[data-side="left"] .stage-chip__words { right: 40px; text-align: right; }
+.stage-chip[data-side="bottom"] .stage-chip__words { top: 32px; left: 0; transform: translateX(-50%); flex-direction: row; gap: 8px; align-items: baseline; }
+.stage-chip__name { color: var(--text); font-size: 14px; font-weight: 600; }
+.stage-chip__examples { font-size: 12.5px; color: var(--muted); }
+.cat-icon { display: block; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.stage-drops { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+
+body.simple .face-scan, body.simple .dial__progress { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .face-scan, .dial__progress { transition: none; }
+}
+@media (max-height: 720px) {
+  .stage-title { font-size: 26px; }
+  .stage-text { font-size: 14px; }
+  .stage-head { gap: 5px; }
+  .stage-chip__icon { width: 40px; height: 40px; }
+  .stage-chip__icon .cat-icon { width: 20px; height: 20px; }
+  .stage-chip[data-side="right"] .stage-chip__words { left: 30px; }
+  .stage-chip[data-side="left"] .stage-chip__words { right: 30px; }
+  .stage-chip[data-side="bottom"] .stage-chip__words { top: 24px; }
+  .stage-chip__examples { display: none; }
+  .stage-note { font-size: 12.5px; }
+  .done-foot { gap: 12px; }
+}

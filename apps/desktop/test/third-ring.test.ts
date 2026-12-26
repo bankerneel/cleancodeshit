@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  DARK_GREYS, LIGHT_GREYS, MIN_CHILD_DEGREES, OTHER_CHILD_NAME, RINGS, YELLOWS,
-  buildSegments, captionFor, childArcs, childFill, childKey, childOwner, shortenMiddle,
+  BACKGROUND, MIN_CHILD_DEGREES, OTHER_CHILD_NAME, RINGS,
+  buildSegments, captionFor, childArcs, childFill, childKey, childOwner, itemSpans, mixHex, shortenMiddle,
 } from "../src/space-map.ts";
 import type { ReviewGroup, SliceSegment } from "../src/space-map.ts";
+import { colorOf, hatchId } from "../src/category-look.ts";
 import { measuredChildren } from "../src/view.ts";
 
 const MB = 1_000_000;
@@ -56,14 +57,14 @@ function childrenOf(segments: SliceSegment[], id: string): SliceSegment[] {
 }
 
 function assertTiles(parent: SliceSegment, children: SliceSegment[]): void {
-  assert(children.length > 0, `${parent.itemId} has folder arcs`);
-  assert.ok(Math.abs(children[0].a0 - parent.a0) < 1e-9, "first folder starts where the cache starts");
+  assert(children.length > 0, `${parent.key} has arcs`);
+  assert.ok(Math.abs(children[0].a0 - parent.a0) < 1e-9, "first arc starts where the parent starts");
   for (let index = 1; index < children.length; index++) {
-    assert.ok(Math.abs(children[index].a0 - children[index - 1].a1) < 1e-9, "folders sit edge to edge");
+    assert.ok(Math.abs(children[index].a0 - children[index - 1].a1) < 1e-9, "arcs sit edge to edge");
   }
-  assert.ok(Math.abs(children.at(-1)!.a1 - parent.a1) < 1e-9, "last folder ends where the cache ends");
+  assert.ok(Math.abs(children.at(-1)!.a1 - parent.a1) < 1e-9, "last arc ends where the parent ends");
   const sum = children.reduce((total, child) => total + (child.a1 - child.a0), 0);
-  assert.ok(Math.abs(sum - (parent.a1 - parent.a0)) < 1e-9, "folder arcs add up to the cache arc");
+  assert.ok(Math.abs(sum - (parent.a1 - parent.a0)) < 1e-9, "arcs add up to the parent arc");
 }
 
 test("folder arcs add up to their cache's arc on the outer ring", () => {
@@ -106,50 +107,186 @@ test("caches without folder sizes, and caches too thin to split, have no folder 
   const segments = buildSegments(data, new Set(), null, true);
   assert.equal(childrenOf(segments, "hf_hub").length, 0);
   const thin = { ...data[0].items[0], bytes: 1000 };
-  assert.deepEqual(childArcs(thin, MIN_CHILD_DEGREES / 2), { drawn: [], other: 0, otherBytes: 0 });
+  assert.equal(MIN_CHILD_DEGREES, 4);
+  assert.deepEqual(childArcs(thin, 3.99), { drawn: [], other: 0, otherBytes: 0 });
   // Children that claim more than the cache are capped at the cache.
   const greedy = childArcs({ ...thin, children: [{ name: "a", bytes: 900 }, { name: "b", bytes: 900 }] }, 90);
   assert.equal(greedy.drawn.reduce((sum, arc) => sum + arc.span, 0) + greedy.other, 90);
   assert.equal(greedy.drawn.reduce((sum, arc) => sum + arc.bytes, 0), 1000);
 });
 
-test("folder colours step from their cache's fill: yellows in the bin, greys out of it, hatch when blocked", () => {
+test("folder and cache colors follow their kind, with hatches for blocked caches", () => {
+  assert.equal(mixHex("#000000", "#FFFFFF", 0.12), "#1F1F1F");
+  const data = groups();
+  const build = data[0];
+  const gradle = build.items[1];
+  build.items.splice(1, 0, { ...gradle, id: "cargo", bytes: 100 * MB, cleanable: true, children: undefined });
+  build.found += 100 * MB;
+  gradle.danger = true;
+  data[1].items.push({ ...gradle, id: "blocked-model", bytes: 100 * MB, danger: false });
+  data[1].found += 100 * MB;
+
   for (const dark of [true, false]) {
-    const greys = dark ? DARK_GREYS : LIGHT_GREYS;
-    const segments = buildSegments(groups(), new Set(["xcode"]), null, dark);
+    const background = dark ? BACKGROUND.dark : BACKGROUND.light;
+    const color = colorOf("build", dark);
+    const alternate = mixHex(color, "#FFFFFF", 0.12);
+    const segments = buildSegments(data, new Set(["xcode", "cargo"]), null, dark);
+    assert.equal(segments.find(segment => segment.key === "c:build")?.fill, color);
     const xcode = itemArc(segments, "xcode");
-    assert.equal(xcode.fill, YELLOWS[0]);
+    assert.equal(xcode.fill, color);
+    assert.equal(itemArc(segments, "cargo").fill, alternate);
     const [first, second, third, rest] = childrenOf(segments, "xcode");
-    assert.equal(first.fill, childFill(YELLOWS[0], 0));
-    assert.equal(second.fill, childFill(YELLOWS[0], 1));
+    assert.equal(first.fill, mixHex(color, "#FFFFFF", 0.20));
+    assert.equal(second.fill, color);
     assert.equal(third.fill, first.fill, "named folders alternate two steps");
     assert.notEqual(first.fill, second.fill);
     assert.notEqual(first.fill, xcode.fill);
-    assert.equal(rest.fill, xcode.fill, "the remainder keeps the cache's own fill");
-    for (const child of [first, second, rest]) {
-      assert.equal(child.tone, "selected");
-      const [r, g, b] = [1, 3, 5].map(at => parseInt(child.fill.slice(at, at + 2), 16));
-      assert.ok(r > b + 40 && g > b + 20, `${child.fill} stays in the yellow family`);
-    }
+    assert.equal(rest.fill, mixHex(color, background, 0.45));
+    for (const child of [first, second, rest]) assert.equal(child.tone, "selected");
+
+    const unpicked = buildSegments(data, new Set(), null, dark);
+    assert.notEqual(itemArc(unpicked, "xcode").fill, xcode.fill);
+    assert.equal(itemArc(unpicked, "xcode").fill, mixHex(color, background, 0.62));
+    assert.equal(itemArc(unpicked, "cargo").fill, mixHex(alternate, background, 0.62));
+    assert.equal(childrenOf(unpicked, "xcode")[1].fill, itemArc(unpicked, "xcode").fill);
+    const scanning = buildSegments(data, null, null, dark);
+    assert.equal(itemArc(scanning, "xcode").fill, mixHex(color, background, 0.12));
+    assert.equal(itemArc(scanning, "cargo").fill, mixHex(alternate, background, 0.12));
+
     const hf = itemArc(segments, "hf_hub");
-    assert.equal(hf.fill, greys[(4 + 1) % greys.length]);
-    for (const child of childrenOf(segments, "hf_hub")) {
-      assert.equal(child.tone, "plain");
-      const [r, g, b] = [1, 3, 5].map(at => parseInt(child.fill.slice(at, at + 2), 16));
-      assert.ok(Math.max(r, g, b) - Math.min(r, g, b) < 24, `${child.fill} stays grey`);
-    }
-    for (const child of childrenOf(segments, "gradle")) {
-      assert.equal(child.tone, "hatch");
-      assert.equal(child.fill, "url(#ccs-hatch)");
+    assert.equal(hf.fill, mixHex(colorOf("models", dark), background, 0.62));
+    const [model, other] = childrenOf(segments, "hf_hub");
+    assert.equal(model.tone, "plain");
+    assert.equal(model.fill, mixHex(hf.fill, "#FFFFFF", 0.07));
+    assert.equal(other.tone, "plain");
+    assert.equal(other.fill, mixHex(hf.fill, background, 0.45));
+    for (const [id, category, danger] of [["gradle", "build", true], ["blocked-model", "models", false]] as const) {
+      const hatch = `url(#${hatchId(category, danger)})`;
+      const folders = childrenOf(segments, id);
+      assert.ok(folders.length > 0);
+      for (const segment of [itemArc(segments, id), ...folders]) {
+        assert.equal(segment.tone, danger ? "hatch-danger" : "hatch");
+        assert.equal(segment.fill, hatch);
+      }
+      assert.equal(itemArc(scanning, id).tone, "plain", "no hatch before the scan is done");
+      assert.match(itemArc(scanning, id).fill, /^#/);
+      assert.equal(childFill(hatch, 0, true, background), hatch);
+      assert.equal(childFill(hatch, "other", false, background), hatch);
     }
   }
-  // One step lighter, then one step darker, than the cache.
-  const luminance = (hex: string) => [1, 3, 5].reduce((sum, at) => sum + parseInt(hex.slice(at, at + 2), 16), 0);
-  for (const fill of [...DARK_GREYS, ...LIGHT_GREYS, ...YELLOWS]) {
-    assert.ok(luminance(childFill(fill, 0)) > luminance(fill), `${fill} lighter step`);
-    assert.ok(luminance(childFill(fill, 1)) < luminance(fill), `${fill} darker step`);
+});
+
+test("thin caches get a minimum span in both views and category arcs tile their caches", () => {
+  const huge = 1_000_000 * MB;
+  const tiny = Array<number>(10).fill(1);
+  const spans = itemSpans([huge, ...tiny, 0], huge + 10);
+  assert.deepEqual(spans, [340, ...tiny.map(() => 2), 0]);
+  assert.equal(spans.reduce((sum, span) => sum + span, 0), 360);
+  assert.deepEqual(itemSpans([0, 0], 0), [0, 0]);
+  assert.deepEqual(itemSpans([200, 100, 0], 300, 90), [60, 30, 0]);
+
+  const data = groups();
+  const [largeGroup, smallGroup] = data;
+  largeGroup.items = [{ ...largeGroup.items[0], bytes: huge }];
+  largeGroup.found = huge;
+  smallGroup.items = tiny.map((bytes, index) => ({ ...smallGroup.items[0], id: `tiny-${index}`, bytes }));
+  smallGroup.found = 10;
+  const full = buildSegments(data, new Set(), null, true);
+  const zoom = buildSegments([{ ...largeGroup, items: [...largeGroup.items, ...smallGroup.items], found: huge + 10 }],
+    new Set(), "build", true);
+  for (const segments of [full, zoom]) {
+    for (const item of smallGroup.items) {
+      const arc = itemArc(segments, item.id);
+      assert.equal(arc.a1 - arc.a0, 2);
+      assert.deepEqual(childrenOf(segments, item.id), []);
+    }
+    assert.equal(itemArc(segments, "tiny-9").a1, 360);
   }
-  assert.equal(childFill("url(#ccs-hatch-d)", 0), "url(#ccs-hatch-d)");
+  for (const group of data) {
+    const parent = full.find(segment => segment.key === `c:${group.categoryId}`);
+    assert(parent);
+    assertTiles(parent, group.items.map(item => itemArc(full, item.id)));
+  }
+  assert.equal(captionFor("tiny-0", data, new Set(), null).size, "1 B");
+});
+
+test("the minimum is 90 degrees divided by the count up to 200 caches", () => {
+  const spans = itemSpans([951, ...Array<number>(49).fill(1)], 1000);
+  for (const span of spans.slice(1)) assert.ok(span >= 1.8 && span - 1.8 < 1e-9);
+  assert.equal(spans.reduce((sum, span) => sum + span, 0), 360);
+});
+
+test("300 caches keep their proportional spans", () => {
+  const bytes = [701, ...Array<number>(299).fill(1)];
+  const spans = itemSpans(bytes, 1000);
+  assert.ok(Math.abs(spans[0] - 252.36) < 1e-9);
+  for (const span of spans.slice(1)) assert.ok(Math.abs(span - 0.36) < 1e-9);
+  assert.equal(spans.reduce((sum, span) => sum + span, 0), 360);
+});
+
+test("only four named folders draw and extra bytes join the remainder caption", () => {
+  const data = groups();
+  const item = data[0].items[0];
+  item.children = Array.from({ length: 7 }, (_, index) => ({ name: `folder-${index}`, bytes: 250 * MB }));
+  const segments = buildSegments(data, new Set(), null, true);
+  const parent = itemArc(segments, item.id);
+  const folders = childrenOf(segments, item.id);
+  assertTiles(parent, folders);
+  assert.deepEqual(folders.map(arc => arc.child), [0, 1, 2, 3, "other"]);
+  const arcs = childArcs(item, parent.a1 - parent.a0);
+  assert.equal(arcs.otherBytes, 1000 * MB);
+  assert.equal(arcs.drawn.reduce((sum, arc) => sum + arc.bytes, arcs.otherBytes), item.bytes);
+  assert.equal(captionFor(childKey(item.id, "other"), data, new Set(), null).size, "1.0 GB");
+});
+
+test("remainder captions use the same adjusted spans as the folder ring", () => {
+  const group = groups()[0];
+  const item = group.items[0];
+  group.items = [
+    { ...item, id: "huge", bytes: 900 * MB, children: undefined },
+    { ...item, bytes: 12 * MB, children: [{ name: "folder", bytes: 10.56 * MB }] },
+    ...Array.from({ length: 10 }, (_, index) => ({ ...item, id: `tiny-${index}`, bytes: MB, children: undefined })),
+  ];
+  group.found = 922 * MB;
+  for (const focus of [null, group.categoryId]) {
+    const segments = buildSegments([group], new Set(), focus, true);
+    const key = childKey(item.id, "other");
+    assert.deepEqual(childrenOf(segments, item.id).map(arc => arc.key), [key]);
+    assert.equal(captionFor(key, [group], new Set(), focus).size, "12 MB");
+  }
+});
+
+test("the rim marks picked caches with room for the inset", () => {
+  const data = groups();
+  for (const dark of [true, false]) {
+    for (const focus of [null, "build"]) {
+      const segments = buildSegments(data, new Set(["xcode"]), focus, dark);
+      const rims = segments.filter(segment => segment.kind === "rim");
+      assert.deepEqual(rims.map(rim => rim.key), ["r:xcode"]);
+      const [rim] = rims;
+      const cache = itemArc(segments, "xcode");
+      assert.equal(rim.itemId, "xcode");
+      assert.equal(rim.tone, "selected");
+      assert.equal(rim.fill, dark ? "#FFC83D" : "#C98A00");
+      assert.equal(rim.a0, cache.a0 + 0.5);
+      assert.equal(rim.a1, cache.a1 - 0.5);
+      assert.match(rim.d, /A 293\.5 293\.5 /);
+      assert.match(rim.d, /A 298\.5 298\.5 /);
+      for (const selection of [null, new Set<string>()]) {
+        assert.ok(buildSegments(data, selection, focus, dark).every(segment => segment.kind !== "rim"));
+      }
+    }
+  }
+  const item = data[0].items[0];
+  const many = Array.from({ length: 300 }, (_, index) => ({ ...item, id: `cache-${index}`, bytes: 1 }));
+  const thin = [{ ...data[0], items: many, found: 300 }];
+  const segments = buildSegments(thin, new Set(["cache-0"]), null, true);
+  assert.ok(itemArc(segments, "cache-0").a1 < 1.5);
+  assert.ok(segments.every(segment => segment.kind !== "rim"));
+  const atCutoff = [{ ...data[0], items: many.slice(0, 240), found: 240 }];
+  const cutoff = buildSegments(atCutoff, new Set(["cache-0"]), null, true);
+  assert.equal(itemArc(cutoff, "cache-0").a1, 1.5);
+  assert.equal(cutoff.filter(segment => segment.kind === "rim").length, 1);
 });
 
 test("hovering a folder names the cache and the folder in full, with its size", () => {
@@ -157,13 +294,13 @@ test("hovering a folder names the cache and the folder in full, with its size", 
   const caption = captionFor(childKey("xcode", 0), data, new Set(["xcode"]), null);
   assert.equal(caption.name, "Xcode DerivedData / MyApp-abc123");
   assert.equal(caption.size, "1.1 GB");
-  assert.match(caption.detail, /take the whole cache out/);
+  assert.equal(caption.detail, "Picked. Click to leave the whole cache.");
 
   const long = captionFor(childKey("hf_hub", 0), data, new Set(), null);
   assert.equal(long.name,
     "Hugging Face model cache / models--sentence-transformers--paraphrase-multilingual-mpnet-base-v2",
     "the caption keeps a long name whole");
-  assert.match(long.detail, /put the whole cache in the flush bin\. Downloads again when needed\./);
+  assert.equal(long.detail, "Click to pick the whole cache. Downloads again when needed.");
 
   // The remainder is what the drawn folders leave, the sliver included.
   const rest = captionFor(childKey("xcode", "other"), data, new Set(), null);
@@ -179,6 +316,11 @@ test("hovering a folder names the cache and the folder in full, with its size", 
   assert.deepEqual(childOwner(childKey("go-12", 3)), { itemId: "go-12", child: 3 });
   assert.equal(childOwner("xcode"), null);
   assert.equal(childOwner("c:build"), null);
+  assert.deepEqual(captionFor(null, data, new Set(), null), {
+    name: "Click a slice to pick it or leave it", size: "", detail: "",
+  });
+  assert.equal(captionFor("r:xcode", data, new Set(["xcode"]), null).detail, "Picked. Click to leave it.");
+  assert.equal(captionFor("hf_hub", data, new Set(), null).detail, "Click to pick it. Downloads again when needed.");
 });
 
 test("long names shorten in the middle and short ones stay as they are", () => {
@@ -188,7 +330,7 @@ test("long names shorten in the middle and short ones stay as they are", () => {
   assert.equal([...short].length, 28);
   assert.ok(short.startsWith("models--senten"));
   assert.ok(short.endsWith("mpnet-base-v2"));
-  assert.ok(short.includes("…"));
+  assert.ok(short.includes("\u2026"));
   assert.ok(!short.includes("/"), "never a path");
 });
 
