@@ -379,9 +379,12 @@ export class ReviewScreen {
     const small = groups === state.groups ? showIcons
       : state.groups.reduce((sum, group) => sum + group.items.length, 0) <= 200;
     const flat = state.flatMap ?? (state.showPicked === undefined);
-    const raised = state.showPicked !== false && !flat && small
-      && segments.length > 0 && segments.length <= 300;
     const wasRaised = !!this.relief;
+    // Edge lines don't count and a raised map has room to grow, so picking or
+    // zooming doesn't lay it flat. During a flush it never stands up again.
+    const slices = segments.filter(segment => segment.kind !== "rim").length;
+    const raised = state.showPicked !== false && !flat && small && slices > 0
+      && slices <= (wasRaised ? 600 : 300) && (wasRaised || !state.rowStatus);
     if (raised !== wasRaised) this.setRelief(raised);
     const keys = new Set(segments.map(segment => segment.key));
     let changed = raised !== wasRaised;
@@ -497,12 +500,14 @@ export class ReviewScreen {
     const slices = segments.map(segment => this.slices.get(segment.key)!);
     const childOwners = new Set(segments.filter(segment => segment.kind === "child").map(segment => segment.itemId));
     const animate = !state.reducedMotion && typeof requestAnimationFrame === "function";
+    if (!animate) this.riseAt = now - RISE_MS;
     let end = this.riseAt + RISE_MS;
     let heightsChanged = false;
     if (anglesChanged) {
       this.anglesAt = now;
       for (const slice of slices) slice.from = slice.shown;
     }
+    if (!animate) this.anglesAt = now - ANGLE_MS;
     if (slices.some(({ from, segment, draining }) => !draining
       && (from.a0 !== segment.a0 || from.a1 !== segment.a1))) end = Math.max(end, this.anglesAt + ANGLE_MS);
 
@@ -515,6 +520,10 @@ export class ReviewScreen {
         const top = document.createElementNS(SVG_NS, "path");
         top.setAttribute("class", "relief__top");
         face.append(wall, top);
+        const key = segment.kind === "rim" ? segment.itemId : segment.key;
+        face.addEventListener("click", () => this.activate(segment));
+        face.addEventListener("mouseenter", () => this.hover(key));
+        face.addEventListener("mouseleave", () => this.hover(null));
         slice.relief = { node: face, wall, top, height: target, from: target, target, heightAt: now };
       }
       const face = slice.relief;
@@ -524,6 +533,7 @@ export class ReviewScreen {
         face.heightAt = now;
         heightsChanged = true;
       }
+      if (!animate) face.heightAt = now - HEIGHT_MS;
       if (face.from !== target && !draining) end = Math.max(end, face.heightAt + HEIGHT_MS);
       const hatch = segment.tone === "hatch" || segment.tone === "hatch-danger";
       setAttr(face.wall, "fill", mixHex(hatch ? colorOf(segment.categoryId, state.dark) : segment.fill,

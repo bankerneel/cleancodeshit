@@ -181,6 +181,18 @@ test("relief raises once, animates picking on the same frame loop, and retains f
   step(1160);
   assert.equal(path.getAttribute("d"), expected(14, 1));
 
+  // The drawing itself takes the pointer, so a wall picks its own slice.
+  const own = layer.children.slice(2).find(face =>
+    face.children[1].getAttribute("d") === path.getAttribute("d"))!;
+  own.dispatchEvent(new Event("mouseenter"));
+  assert.equal(nodes.capName.textContent, item.label);
+  own.dispatchEvent(new Event("click"));
+  assert(selectedIds.has(item.id));
+  own.dispatchEvent(new Event("click"));
+  assert.equal(selectedIds.has(item.id), false);
+  own.dispatchEvent(new Event("mouseleave"));
+  step(1500);
+
   screen.render({ ...state, flatMap: true });
   assert.equal(nodes.svg.classList.contains("is-raised"), false);
   assert.equal(nodes.spaceMap.getAttribute("data-relief"), null);

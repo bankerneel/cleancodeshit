@@ -649,14 +649,18 @@ button.projects-crumb:hover { color: var(--text); }
   font-size: 14px;
   font-weight: 700;
   transform-origin: 50% 0;
-  pointer-events: none;
-  transition: transform .42s cubic-bezier(.3, 1.35, .5, 1), opacity .16s ease-in .2s;
 }
-.flush-cover.is-open { transform: rotateX(104deg); opacity: 0; }
+/* Until it is gone, the cover keeps the pointer away from Flush. */
+.flush-cover.is-open {
+  transform: rotateX(104deg);
+  opacity: 0;
+  visibility: hidden;
+  transition: transform .42s cubic-bezier(.3, 1.35, .5, 1), opacity .16s ease-in .2s, visibility 0s .36s;
+}
 @media (prefers-reduced-motion: reduce) { .flush-cover, .flush, .face-scan, .dial__porcelain { transition: none !important; } }
 body.simple .flush-cover, body.simple .flush, body.simple .face-scan, body.simple .dial__porcelain { transition: none !important; }
 
-body.simple .half, body.simple .slice-path.draining { transition: none !important; animation: none !important; }
+body.simple .half, body.simple .slice-path { transition: none !important; animation: none !important; }
 body.simple .slice-path.draining { animation: slice-fade .3s ease-out forwards !important; }
 @media (prefers-reduced-motion: reduce) {
   .half { transition: none !important; animation: none !important; }

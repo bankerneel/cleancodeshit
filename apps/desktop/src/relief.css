@@ -1,4 +1,7 @@
-.relief { pointer-events: none; }
+/* The pointer meets what is drawn: a wall belongs to its own slice. */
+.is-raised .slice-path { pointer-events: none; }
+.relief__plate, .relief__side { pointer-events: none; }
+.relief__slice { cursor: pointer; }
 .space-svg:not(.is-raised) > .relief { visibility: hidden; }
 .relief__plate { fill: var(--surface); }
 .relief__side { fill: var(--track); }
@@ -36,6 +39,9 @@
 html[data-theme="light"] #space-map[data-relief] .dial__porcelain {
   box-shadow: 0 12px 0 #a6aab4, 0 16px 22px rgb(17 18 22 / 18%);
 }
+
+#space-map[data-relief] .dial { pointer-events: none; }
+#space-map[data-relief] .dial__face { pointer-events: auto; }
 
 /* Keep the lettering at its original proportions inside the tilted faces. */
 #space-map[data-relief] :is(.dial__figure, .dial__word, .dual__word, .half small) {

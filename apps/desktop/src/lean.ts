@@ -10,7 +10,9 @@ export function leanAt(x: number, y: number): { x: number; y: number } {
 }
 
 export function leanToPointer(button: HTMLElement, still: () => boolean): void {
+  let last = "";
   const set = (x: number, y: number) => {
+    if (last === (last = `${x.toFixed(1)} ${y.toFixed(1)}`)) return;
     button.style.setProperty("--lean-x", `${x.toFixed(1)}deg`);
     button.style.setProperty("--lean-y", `${y.toFixed(1)}deg`);
   };
