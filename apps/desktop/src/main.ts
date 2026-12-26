@@ -50,6 +50,7 @@ import {
 import "./styles.css";
 import "./stage.css";
 import "./celebrate.css";
+import "./water.css";
 import "./list.css";
 
 type Phase = "idle" | "scan" | "stopped" | "review" | "projects" | "ready" | "clean" | "result" | "empty" | "error";

@@ -60,6 +60,7 @@ export class Stage {
   private lastFigureSize: boolean | undefined;
   private lastWord: string | undefined;
   private lastCount: string | undefined;
+  private readonly water: SVGSVGElement | null;
   private lastRingOffset: string | undefined;
   private lastRingEmpty: boolean | undefined;
   private lastNoRing: boolean | undefined;
@@ -81,6 +82,7 @@ export class Stage {
     this.els = els;
     this.percentGlide = new NumberGlide(() => this.paint());
     this.bytesGlide = new NumberGlide(() => this.paint());
+    this.water = els.dial.querySelector(".water");
     els.ring.setAttribute("pathLength", "1");
     this.buildChips();
   }
@@ -106,12 +108,6 @@ export class Stage {
   private setClass(node: Element, last: boolean | undefined, name: string, next: boolean): boolean | undefined {
     if (last === next) return last;
     node.classList.toggle(name, next);
-    return next;
-  }
-
-  private setAttribute(node: Element, last: string | undefined, name: string, next: string): string | undefined {
-    if (last === next) return last;
-    node.setAttribute(name, next);
     return next;
   }
 
@@ -241,10 +237,12 @@ export class Stage {
     this.renderChips(state);
 
     const progress = state.ring === null ? 0 : Math.min(1, Math.max(0, state.ring));
-    const offset = 1 - progress;
-    this.lastRingOffset = this.setAttribute(
-      this.els.ring, this.lastRingOffset, "stroke-dashoffset", String(offset),
-    );
+    const offset = String(1 - progress);
+    if (offset !== this.lastRingOffset) {
+      this.els.ring.setAttribute("stroke-dashoffset", offset);
+      this.water?.setAttribute("stroke-dashoffset", offset);
+      this.lastRingOffset = offset;
+    }
     // The countdown runs its last second down to nothing in plain sight.
     const empty = state.ring === null || (progress === 0 && state.face !== "countdown");
     this.lastRingEmpty = this.setClass(this.els.ring, this.lastRingEmpty, "is-empty", empty);

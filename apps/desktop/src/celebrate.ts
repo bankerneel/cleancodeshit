@@ -19,6 +19,7 @@ export function drops(count = 26): Drop[] {
 export class Celebration {
   private readonly host: SVGSVGElement;
   private readonly check: SVGPathElement;
+  private swirl?: Animation;
   private drawing?: Animation;
   private played = false;
 
@@ -33,12 +34,23 @@ export class Celebration {
   play(options: { animate: boolean; dark: boolean }): void {
     if (this.played) return;
     this.played = true;
-    if (!options.animate) return;
+    const dial = this.check.closest(".dial");
+    if (!options.animate || dial?.classList.contains("is-still")) return;
+
+    const water = dial?.querySelector(".water");
+    if (water?.animate) {
+      this.swirl = water.animate([
+        { transform: "rotate(0deg) scale(1)", opacity: 1 },
+        { transform: "rotate(180deg) scale(1.12)", opacity: 1, offset: .5 },
+        { transform: "rotate(330deg) scale(.91)", opacity: 1, offset: .92 },
+        { transform: "rotate(360deg) scale(.84)", opacity: 0 },
+      ], { duration: 900, easing: "ease-in" });
+    }
 
     if (typeof this.check.animate === "function") {
       this.drawing = this.check.animate(
         [{ strokeDashoffset: 1.1 }, { strokeDashoffset: 0 }],
-        { duration: 450, easing: MOVE },
+        { duration: 450, easing: MOVE, delay: this.swirl ? 900 : 0, fill: "backwards" },
       );
     }
 
@@ -72,6 +84,8 @@ export class Celebration {
 
   clear(): void {
     if (!this.played) return;
+    this.swirl?.cancel();
+    this.swirl = undefined;
     this.drawing?.cancel?.();
     this.drawing = undefined;
     this.host.replaceChildren();

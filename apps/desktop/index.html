@@ -97,6 +97,33 @@
                   <circle class="dial__track" cx="50" cy="50" r="48"></circle>
                   <circle id="dial-ring" class="dial__progress" cx="50" cy="50" r="48" pathLength="1"></circle>
                 </svg>
+                <svg class="water" viewBox="-120 -120 240 240" aria-hidden="true" pointer-events="none">
+                  <defs>
+                    <radialGradient id="water-depth" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="120">
+                      <stop offset=".85" stop-color="#087789"></stop>
+                      <stop offset=".91" stop-color="#18babb"></stop>
+                      <stop offset=".97" stop-color="#79ede2"></stop>
+                      <stop offset="1" stop-color="#159baa"></stop>
+                    </radialGradient>
+                    <mask id="water-fill">
+                      <circle r="111" fill="none" stroke="white" stroke-width="18" pathLength="1"
+                        stroke-dasharray="1" transform="rotate(-90)"></circle>
+                    </mask>
+                  </defs>
+                  <circle class="water__track" r="111" fill="none" stroke-width="18"></circle>
+                  <g class="water__band">
+                    <circle r="111" fill="none" stroke="url(#water-depth)" stroke-width="18"></circle>
+                    <g class="water__flow" fill="#e3fffc">
+                      <path d="M-103 -48 A114 114 0 0 1 39 -109 A130 130 0 0 0 -103 -48Z"></path>
+                      <path d="M106 -25 A109 109 0 0 1 23 107 A128 128 0 0 0 106 -25Z"></path>
+                      <path d="M-22 113 A115 115 0 0 1 -102 53 A149 149 0 0 0 -22 113Z"></path>
+                      <circle cx="60" cy="-96" r="2.5"></circle>
+                      <circle cx="68" cy="-92" r="1.5"></circle>
+                    </g>
+                    <circle class="water__foam" r="111" fill="none" stroke="#dbfffa" stroke-width="14"
+                      pathLength="1" stroke-dasharray=".02 .98" stroke-linecap="round" transform="rotate(-97.2)"></circle>
+                  </g>
+                </svg>
                 <div class="dial__porcelain" aria-hidden="true"></div>
                 <button type="button" id="scan-action" class="dial__face face-scan" disabled>Scan</button>
                 <div id="face-progress" class="dial__face face-progress" aria-hidden="true" hidden>

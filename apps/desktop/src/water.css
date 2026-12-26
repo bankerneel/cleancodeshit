@@ -1,0 +1,30 @@
+/* In the map's 600 unit square the button ends at 102, the water at
+   120 and the first slice starts at 122. */
+body[data-phase="clean"] .dial { width: 34%; height: 34%; }
+body[data-phase="clean"] .dial__ring { display: none; }
+.water {
+  position: absolute;
+  inset: -8.824%;
+  width: 117.648%;
+  height: 117.648%;
+  pointer-events: none;
+  opacity: 0;
+}
+.water__track, .water__foam { display: none; }
+body[data-phase="clean"] .water { opacity: 1; }
+body[data-phase="clean"] .water__track { display: block; stroke: var(--track); }
+body[data-phase="clean"] .water__band { mask: url(#water-fill); }
+body[data-phase="clean"] .water[stroke-dashoffset="1"] .water__band { display: none; }
+.water__flow { transform-origin: center; opacity: .85; }
+.dial.is-still .water__flow { display: none; }
+
+@keyframes water-turn {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  body[data-phase="clean"]:not(.simple) .dial:not(.is-still) .water:not([stroke-dashoffset="1"]) {
+    & .water__flow { animation: water-turn 4s linear infinite; }
+    & .water__foam { display: block; }
+    & .water__foam, & mask circle { transition: stroke-dashoffset .2s ease-out; }
+  }
+}
