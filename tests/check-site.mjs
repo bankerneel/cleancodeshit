@@ -177,6 +177,7 @@ async function checkHeaders(origin) {
     ['/', 200, 'public, max-age=0, must-revalidate', 'text/html; charset=utf-8'],
     ['/assets/app.css', 200, 'public, max-age=0, must-revalidate', 'text/css; charset=utf-8'],
     ['/assets/app.js', 200, 'public, max-age=0, must-revalidate', 'text/javascript; charset=utf-8'],
+    ['/assets/theme.js', 200, 'public, max-age=0, must-revalidate', 'text/javascript; charset=utf-8'],
     ['/assets/brand/logo-dark.svg', 200, 'public, max-age=31536000, immutable', 'image/svg+xml'],
     ['/assets/fonts/archivo-black-latin-400-normal.woff2', 200, 'public, max-age=31536000, immutable', 'font/woff2'],
     ['/llms.txt', 200, 'public, max-age=0, must-revalidate', 'text/plain; charset=utf-8'],
@@ -242,6 +243,163 @@ async function smoke(origin, items) {
       }
       assert.deepEqual(problems, [], file);
     }
+  } finally {
+    await close();
+  }
+}
+
+// Light and dark: the system's theme first, then the visitor's own choice.
+async function checkThemes(origin) {
+  const problems = [];
+  let pageLoaded;
+  const { send, close } = await openChrome({
+    onEvent(message) {
+      if (message.method === 'Page.loadEventFired') pageLoaded?.();
+      if (message.method === 'Runtime.exceptionThrown') {
+        problems.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
+      }
+    },
+  });
+  async function navigate(url) {
+    const ready = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('Page load timed out for ' + url)), 8000);
+      pageLoaded = () => { clearTimeout(timeout); resolve(); };
+    });
+    await Promise.all([ready, send('Page.navigate', { url })]);
+  }
+  async function run(expression) {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    assert(!exceptionDetails, JSON.stringify(exceptionDetails));
+    return result.value;
+  }
+  const system = (value) => send('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-color-scheme', value }, { name: 'prefers-reduced-motion', value: 'reduce' }],
+  });
+  const read = `(() => {
+    const seen = (name) => Array.from(document.querySelectorAll(name)).some((node) => node.checkVisibility());
+    const button = document.querySelector('.theme');
+    return {
+      body: getComputedStyle(document.body).backgroundColor,
+      bars: Array.from(document.querySelectorAll('meta[name="theme-color"]'), (meta) => meta.content),
+      logos: [seen('img[src$="logo-dark.svg"]'), seen('img[src$="logo-light.svg"]')],
+      pictures: [seen('.tour .for-dark img'), seen('.tour .for-light img')],
+      label: button.getAttribute('aria-label'),
+      size: Math.min(button.getBoundingClientRect().width, button.getBoundingClientRect().height),
+      first: window.firstTheme,
+    };
+  })()`;
+  const looks = {
+    dark: { body: 'rgb(17, 18, 22)', bar: '#111216', shown: [true, false], label: 'Use the light theme' },
+    light: { body: 'rgb(243, 245, 248)', bar: '#f3f5f8', shown: [false, true], label: 'Use the dark theme' },
+  };
+  async function expect(theme, tag, home) {
+    const now = await run(read);
+    const look = looks[theme];
+    assert.equal(now.body, look.body, `${tag} must be ${theme}`);
+    assert(now.bars.length === 2 && now.bars.every((bar) => bar === look.bar), `${tag} browser bar must be ${theme}: ${now.bars}`);
+    assert.deepEqual(now.logos, look.shown, `${tag} must show the ${theme} logo only`);
+    if (home) assert.deepEqual(now.pictures, look.shown, `${tag} must show the ${theme} app pictures only`);
+    assert.equal(now.label, look.label, tag);
+    assert(now.size >= 44, `${tag} the theme switch is too small to press: ${now.size}`);
+    return now;
+  }
+
+  // Text against the plain color behind it. Text on the round button is left
+  // out: the button is the same in both themes, dark ink on yellow or grey.
+  const faint = `(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const pen = canvas.getContext('2d', { willReadFrequently: true });
+    const over = (colors) => {
+      pen.clearRect(0, 0, 1, 1);
+      for (const color of colors) { pen.fillStyle = color; pen.fillRect(0, 0, 1, 1); }
+      return Array.from(pen.getImageData(0, 0, 1, 1).data.slice(0, 3));
+    };
+    const light = (rgb) => {
+      const [r, g, b] = rgb.map((v) => { const s = v / 255; return s <= .04045 ? s / 12.92 : ((s + .055) / 1.055) ** 2.4; });
+      return .2126 * r + .7152 * g + .0722 * b;
+    };
+    const found = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let checked = 0;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (!node.data.trim() || parent.closest('.dial, .sr-only, .skip-link, svg, script, noscript')) continue;
+      if (!parent.checkVisibility({ visibilityProperty: true, opacityProperty: true })) continue;
+      const style = getComputedStyle(parent);
+      const behind = [];
+      for (let up = parent; up; up = up.parentElement) behind.unshift(getComputedStyle(up).backgroundColor);
+      const back = over(behind);
+      const front = over([...behind, style.color]);
+      const [high, low] = [light(back), light(front)].sort((a, b) => b - a);
+      const ratio = (high + .05) / (low + .05);
+      const size = parseFloat(style.fontSize);
+      const big = size >= 24 || (size >= 18.66 && Number(style.fontWeight) >= 700);
+      checked += 1;
+      if (ratio < (big ? 3 : 4.5)) found.push(node.data.trim().slice(0, 30) + ' ' + ratio.toFixed(2));
+    }
+    return { checked, found };
+  })()`;
+  async function checkText(tag, least) {
+    const { checked, found } = await run(faint);
+    assert(checked >= least, `${tag} only ${checked} texts were checked`);
+    assert.deepEqual(found, [], `${tag} text is too faint`);
+  }
+
+  try {
+    for (const domain of ['Page', 'Runtime']) await send(domain + '.enable');
+    // The theme when the page's first element is laid out, before any script at the end of the page.
+    await send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `new MutationObserver((changes, watcher) => {
+        if (document.body) { window.firstTheme = document.documentElement.dataset.theme || ''; watcher.disconnect(); }
+      }).observe(document, { childList: true, subtree: true });`,
+    });
+    const until = (state) => run(`new Promise((resolve, reject) => {
+      const end = performance.now() + 9000;
+      (function look() {
+        if (document.getElementById('demo').dataset.state === '${state}') resolve();
+        else if (performance.now() > end) reject(new Error('The sample never reached ${state}'));
+        else setTimeout(look, 20);
+      })();
+    })`);
+    for (const theme of ['dark', 'light']) {
+      const other = theme === 'dark' ? 'light' : 'dark';
+      await system(theme);
+      for (const width of [390, 1440]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: width < 1024 });
+        for (const [file, least] of [['/404.html', 3], ['/code-signing/', 8], ['/index.html', 150]]) {
+          const tag = `${theme} ${width} ${file}`;
+          await navigate(origin + file);
+          await expect(theme, tag, file === '/index.html');
+          await checkText(tag, least);
+        }
+        await run(`document.getElementById('scan').click()`);
+        await until('review');
+        await checkText(`${theme} ${width} results`, 150);
+      }
+
+      // The map takes the new colors at once, in the middle of a sample.
+      const arc = `document.querySelector('.map__kind').getAttribute('fill')`;
+      const before = await run(arc);
+      await run(`document.querySelector('.theme').click()`);
+      await expect(other, `${theme} system, switched`, true);
+      assert.notEqual(await run(arc), before, 'The map must change with the theme');
+      await checkText(`${theme} switched to ${other} results`, 150);
+
+      // The choice stays, on every page, from the first moment it shows.
+      for (const file of ['/index.html', '/404.html', '/code-signing/']) {
+        await navigate(origin + file);
+        const now = await expect(other, `${theme} system, ${other} chosen, ${file}`, file === '/index.html');
+        assert.equal(now.first, other, `${file} must start in the chosen theme`);
+      }
+      await run('localStorage.clear()');
+      await navigate(origin + '/index.html');
+      await expect(theme, `${theme} system, nothing chosen`, true);
+      await system(other);
+      await run('new Promise((resolve) => setTimeout(resolve, 100))');
+      await expect(other, 'The page must follow the system while it is open', true);
+    }
+    assert.deepEqual(problems, []);
   } finally {
     await close();
   }
@@ -336,7 +494,7 @@ async function checkPage(origin, version, items) {
       round: Math.abs(inner.w - inner.h),
       words,
       halves: [box(document.getElementById('safe')), box(document.getElementById('all'))],
-      targets: Array.from(document.querySelectorAll('.top nav a, .face-scan, .dual button, .face-count, #action, .copy, .fold summary, .foot nav a'))
+      targets: Array.from(document.querySelectorAll('.top nav a, .theme, .face-scan, .dual button, .face-count, #action, .copy, .fold summary, .foot nav a'))
         .filter(seen).map((node) => ({ text: node.textContent.trim(), ...box(node) })),
       chips: Array.from(document.querySelectorAll('.chip .icon, .chip__words b')).filter(seen).map(box)
         .filter((r) => r.left < 0 || r.right > document.documentElement.clientWidth).length,
@@ -519,8 +677,9 @@ if (process.argv[2] === '--serve') {
   try {
     await checkHeaders(origin);
     await smoke(origin, items);
+    await checkThemes(origin);
     await checkPage(origin, version, items);
-    console.log('Site checks passed. ' + items.length + ' CLI registrations. All pages loaded without console errors, CSP violations, or layout problems, and the sample cleanup ran to the end.');
+    console.log('Site checks passed. ' + items.length + ' CLI registrations. All pages loaded without console errors, CSP violations, or layout problems, both themes are readable, and the sample cleanup ran to the end.');
   } finally {
     server.close();
     server.closeAllConnections();
