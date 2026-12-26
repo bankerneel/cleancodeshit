@@ -1,12 +1,13 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8">
+    <script src="/theme.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>Clean Code Shit</title>
   </head>
-  <body data-theme="dark" data-layout="stage">
+  <body data-layout="stage">
     <header class="top">
       <div class="brand">
         <svg viewBox="0 0 410 64" width="170" height="27" role="img" aria-label="Clean Code Shit">
@@ -51,6 +52,14 @@
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg>
           </button>
           <div id="more-menu" class="more-menu" role="menu" aria-label="More actions" hidden>
+            <div class="theme-row">
+              <span>Theme</span>
+              <div class="theme-choices" role="group" aria-label="Theme">
+                <button type="button" id="theme-system" role="menuitemradio" aria-checked="true">System</button>
+                <button type="button" id="theme-light" role="menuitemradio" aria-checked="false">Light</button>
+                <button type="button" id="theme-dark" role="menuitemradio" aria-checked="false">Dark</button>
+              </div>
+            </div>
             <label class="toggle menu-item"><input id="simple" type="checkbox"> Simple rendering</label>
             <button type="button" id="about-open" class="menu-item" aria-expanded="false" aria-controls="about">About</button>
             <button type="button" id="scan-again" class="menu-item">Scan again</button>
