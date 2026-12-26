@@ -40,7 +40,7 @@ Releases that include the short name `ccsh` install it alongside `cleancodeshit`
 
 ### Manual install
 
-Download the three files from the [v1.4.1 release](https://github.com/bankerneel/cleancodeshit/releases/tag/v1.4.1) into one directory: `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh`. Keep them together, then check the checksum before running anything.
+Download the three files from the [v1.5.0 release](https://github.com/bankerneel/cleancodeshit/releases/tag/v1.5.0) into one directory: `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh`. Keep them together, then check the checksum before running anything.
 
 ```sh
 # Linux

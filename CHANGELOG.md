@@ -21,6 +21,16 @@ All notable changes to Clean Code Shit are recorded here. The format follows [Ke
 ### Fixed
 
 - The 2.0 core (and so the desktop app) finds uv, pnpm, npm and Go when the Mac app is opened from Finder or the Dock. It looks in the folders their installers use, after the system folders, and every program still has to pass the same checks. Tools in Homebrew's default folders stay refused, because every administrator account can change them. npx and Docker still need the app to be started from Terminal. A tool it does not find is reported as not found, no longer as not installed.
+
+## [1.5.0] - 2026-12-26
+
+### Changed
+
+- The Bash cleaner has the look of the desktop app on color terminals: one color and a total per group, a scan with a percent and the amount found, "You can free" next to the SAFE and ALL presets with their sizes, a disk bar, and rows that fit in 80 columns. Plain output, `--no-color` and `NO_COLOR` are unchanged.
+
+### Fixed
+
+- Ctrl+C and TERM now stop the running cleaning step and everything it started, and always print the Interrupted message. Before, a step could keep running in the background after the cleaner had ended.
 - The progress animation of the Bash cleaner no longer freezes while a step takes seconds. It keeps moving and names the step while it scans, asks Docker for its figures, measures the results, and removes files with admin rights.
 
 ## [1.4.1] - 2026-12-10
