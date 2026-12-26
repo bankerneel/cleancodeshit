@@ -7,9 +7,11 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 ### Changed
 
 - One round button takes you from SCAN through progress, SAFE and ALL, the countdown and the amount freed. Scan progress counts places checked. The space map uses cache colors, a yellow edge for picked slices and hatching for caches that can't be cleaned yet. Thin slices are easier to see.
+- On a Mac, the app fills its whole window. The grey title bar is gone, and the window buttons sit on the app's own header, which moves the window. Windows and Linux keep the system title bar, in the same light or dark theme as the app.
 
 ### Added
 
+- A theme switch under More: System, Light or Dark. System follows your computer and is the default. The app remembers the choice in its own config folder.
 - A third ring on the review screen's space map shows the largest folders inside each cache, such as one Xcode DerivedData project or one Hugging Face model, plus the rest of the cache as one arc. Hovering a folder names it in full with its size in the caption. Clicking it puts the whole cache in the flush bin or takes it out: cleaning, selection and confirmation stay per cache. Folder names come from the local scan and stay in the window; they are never written to the log drawer or a report.
 - Desktop preview builds for Windows x64 (NSIS `.exe`), macOS arm64 and x64 (`.dmg`), and Linux x64 (`.AppImage` and `.deb`, experimental).
 - Gradle caches can be cleaned on macOS and Linux. The whole `~/.gradle/caches` folder goes, as with the Bash cleaner, and nothing else in the Gradle user home. While a Gradle build, daemon or worker process runs, or when that check cannot run, the item is unavailable and the clean skips it, which is stricter than the Bash cleaner. The item stays disabled when `GRADLE_USER_HOME` is set, and on Windows.

@@ -12,6 +12,7 @@ use ccs_core::{ActionId, Catalog, Platform, Risk, VolumeSpace};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
+mod appearance;
 mod clean;
 mod elevated;
 mod manual_list;
@@ -309,11 +310,18 @@ fn main() -> ExitCode {
         .manage(elevated::AppHelper::at_start(mode))
         .manage(elevated::LeftBehind::default())
         .manage(manual_list::ManualLists::default())
-        .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Destroyed) {
+        .setup(|app| Ok(appearance::open_main_window(app.handle())?))
+        .on_window_event(|window, event| match event {
+            WindowEvent::Destroyed => {
                 window.state::<scan::ScanRuns>().cancel_active();
                 window.state::<clean::CleanRuns>().cancel_active();
             }
+            WindowEvent::ThemeChanged(theme) => {
+                if let Some(window) = window.get_webview_window(window.label()) {
+                    appearance::paint_behind(&window, *theme);
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             preview_catalog,
@@ -331,7 +339,9 @@ fn main() -> ExitCode {
             manual_list::manual_elevated_list,
             mark_linux_gate_phase,
             finish_linux_gate,
-            open_creator_website
+            open_creator_website,
+            appearance::theme_choice,
+            appearance::set_theme_choice
         ])
         .run(tauri::generate_context!());
     match result {

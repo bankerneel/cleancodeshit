@@ -8,7 +8,7 @@ body[data-phase="idle"] .chart-box { margin-bottom: 26px; }
 .slice-path { stroke: var(--bg); stroke-width: 1.5; cursor: pointer; transition: fill .15s ease-out; }
 .slice-path.hl, .slice-path:focus-visible { stroke: var(--edge); stroke-width: 2.5; }
 .slice-path:focus { outline: none; }
-.slice-path:focus-visible { outline: 2px solid var(--yellow); outline-offset: -2px; }
+.slice-path:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* A slice spirals in toward the centre dial and shrinks away over about
    600 ms as its item finishes cleaning. */
@@ -54,7 +54,7 @@ body[data-phase="idle"] .chart-box { margin-bottom: 26px; }
   background: radial-gradient(circle at 32% 28%, #ffffff 0%, #d5d8de 45%, #8e929c 100%);
   box-shadow: 0 10px 28px rgb(0 0 0 / 40%);
 }
-body[data-theme="light"] .dial__porcelain { box-shadow: 0 8px 22px rgb(17 18 22 / 18%); }
+html[data-theme="light"] .dial__porcelain { box-shadow: 0 8px 22px rgb(17 18 22 / 18%); }
 .dial__face {
   position: absolute;
   inset: 4.2%;
@@ -122,7 +122,7 @@ body[data-theme="light"] .dial__porcelain { box-shadow: 0 8px 22px rgb(17 18 22 
   stroke-dasharray: 1;
   transition: stroke-dashoffset .2s ease-out;
 }
-body[data-theme="light"] .dial__progress { stroke: #c98a00; }
+html[data-theme="light"] .dial__progress { stroke: #c98a00; }
 .dial__progress.is-empty { visibility: hidden; }
 .dial.no-ring .dial__ring { display: none; }
 .dial.is-counting .dial__progress { transition: stroke-dashoffset 1s linear; }
@@ -186,7 +186,7 @@ body[data-theme="light"] .dial__progress { stroke: #c98a00; }
 .chart-legend__item { display: inline-flex; align-items: center; gap: 6px; }
 .sw { width: 10px; height: 10px; border-radius: 2px; flex: none; }
 .sw-picked { width: 16px; height: 5px; border-radius: 3px; background: var(--yellow); }
-body[data-theme="light"] .sw-picked { background: #c98a00; }
+html[data-theme="light"] .sw-picked { background: #c98a00; }
 .sw-plain { background: var(--used); }
 .sw-hatch { background: repeating-linear-gradient(45deg, var(--track) 0 2px, var(--used) 2px 4px); }
 
@@ -237,14 +237,14 @@ body[data-phase="scan"] .crumbs, body[data-phase="stopped"] .crumbs { visibility
 .cat-browsers { color: #2a9cbf; }
 .cat-editors { color: #0aa521; }
 .cat-other { color: #83879a; }
-body[data-theme="light"] .cat-build { color: #257de0; }
-body[data-theme="light"] .cat-packages { color: #00977a; }
-body[data-theme="light"] .cat-containers { color: #e0591a; }
-body[data-theme="light"] .cat-agents { color: #5a56d6; }
-body[data-theme="light"] .cat-models { color: #d83a7c; }
-body[data-theme="light"] .cat-browsers { color: #1888ac; }
-body[data-theme="light"] .cat-editors { color: #008a17; }
-body[data-theme="light"] .cat-other { color: #6d7280; }
+html[data-theme="light"] .cat-build { color: #257de0; }
+html[data-theme="light"] .cat-packages { color: #00977a; }
+html[data-theme="light"] .cat-containers { color: #e0591a; }
+html[data-theme="light"] .cat-agents { color: #5a56d6; }
+html[data-theme="light"] .cat-models { color: #d83a7c; }
+html[data-theme="light"] .cat-browsers { color: #1888ac; }
+html[data-theme="light"] .cat-editors { color: #008a17; }
+html[data-theme="light"] .cat-other { color: #6d7280; }
 
 /* The kinds of cache around the Scan button. */
 .stage-chips { position: absolute; inset: 0; margin: 0; padding: 0; list-style: none; pointer-events: none; }
