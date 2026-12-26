@@ -8,3 +8,6 @@ Use Bats 1.13.0. Add its bin directory to your current command environment and r
 The tool and process shims only return fixture output or record calls. Test inputs
 can select either platform layout. CI sets `BASH_UNDER_TEST=/bin/bash` so on macOS
 the cleaner runs with the operating system's Bash 3.2.
+
+`15-interrupt.bats` presses Ctrl+C in a pseudo terminal through `pty-run.py`, so it
+needs Python 3. Without it those cases are skipped.
