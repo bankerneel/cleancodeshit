@@ -418,7 +418,7 @@ export class ReviewScreen {
       const { path } = slice;
       setAttr(path, "fill", segment.fill);
       const extra = kind === "child" || kind === "rim" ? ` slice-${kind}` : "";
-      const drain = draining ? ` draining${state.reducedMotion ? " fading" : ""}` : "";
+      const drain = draining ? ` draining${animate ? "" : " fading"}` : "";
       setAttr(path, "class", `slice-path${extra}${drain}`);
       setAttr(path, "data-category-id", categoryId);
       if (kind === "item" || kind === "category") {
