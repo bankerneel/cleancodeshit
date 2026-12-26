@@ -83,6 +83,24 @@ ccs_confirm() {
   ' "$PRODUCT" "$PRODUCT" "$@"
 }
 
+# Runs the cleaner as if stdout were a color terminal, with the output in $CONSOLE.
+ccs_terminal() {
+  assert_fake_home || return 1
+  # The Bash child expands these arguments and parameters.
+  # shellcheck disable=SC2016
+  exec "${BASH_UNDER_TEST:-bash}" -c '
+    function [ {
+      if [[ "${1:-}" = -t && "${2:-}" = 1 ]]; then return 0; fi
+      builtin [ "$@"
+    }
+    product=$1; shift
+    . "$product"
+  ' "$PRODUCT" "$PRODUCT" "$@" >"$CONSOLE" 2>&1
+}
+
+# Prints what stays on screen: the text after the last carriage return of each line.
+final_lines() { sed $'s/.*\r//; s/\033\\[[0-9;?]*[A-Za-z]//g' "$CONSOLE"; }
+
 fixture() {
   mkdir -p -- "${1%/*}"
   printf 'sample only\n' > "$1"

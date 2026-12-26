@@ -124,6 +124,9 @@ if [ -t 1 ] && [ "${TERM:-dumb}" != "dumb" ]; then IS_TTY=1; fi
 
 C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_YELLOW="" C_PORCELAIN=""
 C_SAFE_BADGE="" C_CAUTION_BADGE=""
+# One color per group, the same ones the desktop app uses. Yellow means picked or
+# freed and red means danger, so no group uses them.
+C_PACKAGES="" C_BUILD="" C_DOCKER="" C_AGENTS="" C_MODELS="" C_PROJECTS=""
 if [ "$USE_COLOR" = 1 ] && [ -z "${NO_COLOR:-}" ] && [ "$IS_TTY" = 1 ]; then
   C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'
   if [[ "${COLORTERM:-}" = truecolor || "${COLORTERM:-}" = 24bit ]]; then
@@ -131,15 +134,24 @@ if [ "$USE_COLOR" = 1 ] && [ -z "${NO_COLOR:-}" ] && [ "$IS_TTY" = 1 ]; then
     C_DIM=$'\033[38;2;142;145;155m'; C_RED=$'\033[38;2;229;56;59m'
     C_SAFE_BADGE=$'\033[38;2;17;18;22;48;2;243;245;248m'
     C_CAUTION_BADGE=$'\033[38;2;17;18;22;48;2;255;200;61m'
+    C_PACKAGES=$'\033[38;2;0;168;136m'; C_BUILD=$'\033[38;2;51;140;237m'
+    C_DOCKER=$'\033[38;2;231;102;36m'; C_AGENTS=$'\033[38;2;109;107;220m'
+    C_MODELS=$'\033[38;2;226;77;139m'; C_PROJECTS=$'\033[38;2;131;135;154m'
   elif [[ "$TERM" = *256color* ]] || { colors=$(tput colors 2>/dev/null) && [ "$colors" -ge 256 ]; }; then
     C_PORCELAIN=$'\033[38;5;255m'; C_YELLOW=$'\033[38;5;221m'
     C_DIM=$'\033[38;5;245m'; C_RED=$'\033[38;5;167m'
     C_SAFE_BADGE=$'\033[38;5;233;48;5;255m'
     C_CAUTION_BADGE=$'\033[38;5;233;48;5;221m'
+    C_PACKAGES=$'\033[38;5;36m'; C_BUILD=$'\033[38;5;33m'
+    C_DOCKER=$'\033[38;5;166m'; C_AGENTS=$'\033[38;5;62m'
+    C_MODELS=$'\033[38;5;168m'; C_PROJECTS=$'\033[38;5;103m'
   else
     C_PORCELAIN=$'\033[37m'; C_YELLOW=$'\033[33m'
     C_DIM=$'\033[2;37m'; C_RED=$'\033[31m'
     C_SAFE_BADGE=$'\033[30;47m'; C_CAUTION_BADGE=$'\033[30;43m'
+    C_PACKAGES=$'\033[36m'; C_BUILD=$'\033[34m'
+    C_DOCKER=$'\033[32m'; C_AGENTS=$'\033[35m'
+    C_MODELS=$'\033[95m'; C_PROJECTS=$'\033[37m'
   fi
 fi
 
@@ -279,7 +291,32 @@ banner() {
   local credit="Created by Neel Banker, based on real-life usage."
   banner_art
   if [ "$ASCII_ONLY" = 1 ]; then info "$credit"; else note "$credit"; fi
+  if [ -n "$C_RESET" ] && [ "$ASSUME_YES" = 0 ]; then info "Looking only. Nothing is removed until you say so."; fi
   echo
+}
+
+# Sets COLS to the width of the terminal. Run it outside of $( ), where stdout is a pipe.
+COLS=80
+measure_cols() {
+  local size=""
+  { size=$(stty size <&3 2>/dev/null); } 3>&1
+  size="${size##* }"
+  case "$size" in ''|*[!0-9]*|0) size=$(tput cols 2>/dev/null) ;; esac
+  case "$size" in ''|*[!0-9]*) size=80 ;; esac
+  [ "$size" -ge 20 ] || size=80
+  COLS=$size
+}
+
+# Sets GROUP_COLOR and GROUP_LINE for a group of items.
+group_look() {
+  case "$1" in
+    "Package managers")      GROUP_COLOR=$C_PACKAGES; GROUP_LINE="Packages kept in case you need them again" ;;
+    "Build and tool caches") GROUP_COLOR=$C_BUILD;    GROUP_LINE="Leftovers from building and testing your apps" ;;
+    Docker)                  GROUP_COLOR=$C_DOCKER;   GROUP_LINE="Containers, images and build layers" ;;
+    "AI coding agents")      GROUP_COLOR=$C_AGENTS;   GROUP_LINE="What coding agents and editors wrote down" ;;
+    "Local models")          GROUP_COLOR=$C_MODELS;   GROUP_LINE="Model files you downloaded" ;;
+    *)                       GROUP_COLOR=$C_PROJECTS; GROUP_LINE="Folders your old projects can make again" ;;
+  esac
 }
 
 # Bytes to a human size, binary units.
@@ -294,11 +331,11 @@ human() {
 
 # A bar of `width` cells, filled in proportion to value/max.
 bar() {
-  local value="$1" max="$2" width="${3:-14}" filled=0
+  local value="$1" max="$2" width="${3:-14}" color="${4:-$C_YELLOW}" filled=0
   if [ "$max" -gt 0 ] && [ "$value" -gt 0 ]; then
     filled=$(awk -v v="$value" -v m="$max" -v w="$width" 'BEGIN { f = int(v * w / m + 0.5); if (f < 1) f = 1; if (f > w) f = w; print f }')
   fi
-  printf '%s%s%s%s%s' "$C_YELLOW" "$(repeat "$G_FULL" "$filled")" "$C_DIM" "$(repeat "$G_EMPTY" $((width - filled)))" "$C_RESET"
+  printf '%s%s%s%s%s' "$color" "$(repeat "$G_FULL" "$filled")" "$C_DIM" "$(repeat "$G_EMPTY" $((width - filled)))" "$C_RESET"
 }
 
 risk_badge() {
@@ -1564,8 +1601,39 @@ probe_item() {
   BYTES[i]=-1; NOTE[i]=""; return 1
 }
 
+# Sets COUNTED to what an item adds to a sum, so that no Docker bytes count twice.
+# Stopped containers are part of "ALL containers". Images that match the
+# configuration are mostly unused images too, so only what they have on top counts.
+COUNTED=0
+count_item() {
+  COUNTED=${BYTES[$1]}
+  case "${IDS[$1]}" in
+    dk_stopped) COUNTED=0 ;;
+    dk_custom) COUNTED=$((COUNTED - D_IMG)) ;;
+  esac
+  [ "$COUNTED" -gt 0 ] || COUNTED=0
+}
+
+# Sets PROGRESS_LEAD to how far the scan is: DONE items checked and BYTES found.
+scan_lead() {
+  [ -n "$C_RESET" ] || return 0
+  PROGRESS_LEAD=""
+  [ "$COLS" -lt 72 ] || PROGRESS_LEAD="$(bar $(($1 * 20 / N)) 20 20)  "
+  PROGRESS_LEAD="$PROGRESS_LEAD$C_BOLD$(printf '%3d' $(($1 * 100 / N)))%$C_RESET  "
+  [ "$2" -le 0 ] || PROGRESS_LEAD="$PROGRESS_LEAD$(printf '%9s' "$(human "$2")") found  "
+}
+
+# Sets PROGRESS_LEAD to "3 of 9" while the selected items are cleaned or measured.
+step_lead() {
+  PROGRESS_LEAD=""
+  [ -n "$C_RESET" ] && [ "$2" -gt 1 ] || return 0
+  [ "$COLS" -lt 72 ] || PROGRESS_LEAD="$(bar $((($1 - 1) * 20 / $2)) 20 20)  "
+  PROGRESS_LEAD="$PROGRESS_LEAD$C_BOLD$1 of $2$C_RESET  "
+}
+
 scan() {
-  local i j k
+  local i j k found=0
+  scan_lead 0 0
   progress "Scanning tool settings"
   resolve_paths
   resolve_agent_paths
@@ -1575,8 +1643,10 @@ scan() {
   load_docker
   i=0
   while [ "$i" -lt "$N" ]; do
+    scan_lead "$i" "$found"
     progress "Scanning ${LABEL[i]}"
     if probe_item "$i"; then
+      count_item "$i"; found=$((found + COUNTED))
       AVAIL_IDX[${#AVAIL_IDX[@]}]=$i
       BEFORE_PARTIAL[i]=$PROBE_PARTIAL
       for j in "${!PROBE_TARGETS[@]}"; do
@@ -1593,16 +1663,18 @@ scan() {
     i=$((i + 1))
   done
   progress_done
+  PROGRESS_LEAD=""
 }
 
 # A step can block this shell for many seconds, for example a size measurement or a
 # Docker call, so a background ticker redraws the progress line until the step ends.
 SCAN_STEP=0
+PROGRESS_LEAD=""
 TICKER_PID=""
 
 # Line wrap is off while a frame prints, so a narrow window never scrolls.
 draw_progress() {
-  printf '\r\033[K\033[?7l  %s%s%s %s%s%s\033[?7h' "$C_YELLOW" "${FRAMES[$((SCAN_STEP % ${#FRAMES[@]}))]}" "$C_RESET" "$C_DIM" "$1" "$C_RESET"
+  printf '\r\033[K\033[?7l  %s%s%s %s%s%s%s\033[?7h' "$C_YELLOW" "${FRAMES[$((SCAN_STEP % ${#FRAMES[@]}))]}" "$C_RESET" "$PROGRESS_LEAD" "$C_DIM" "$1" "$C_RESET"
 }
 
 # Shows what is happening now, such as "Scanning npm cache". Color terminals only.
@@ -1648,21 +1720,44 @@ progress_done() {
 
 NUM_TO_IDX=()     # display number (1-based) to item index
 
+# The color screens share their look with the desktop app. Plain output (a pipe,
+# --no-color, NO_COLOR) keeps its own fixed wording, because scripts can read it.
 print_table() {
   local max=0 total=0 partial=0 pos=0 i j b group="" num
+  local label_width=42 bar_width=14 longest=0 color=$C_YELLOW
   NUM_TO_IDX=()
   for i in "${AVAIL_IDX[@]}"; do
     b=${BYTES[i]}
     [ "$b" -gt "$max" ] && max=$b
     [ "$b" -gt 0 ] && total=$((total + b))
     [ "${BEFORE_PARTIAL[i]}" = 0 ] || partial=1
+    [ "${#LABEL[i]}" -le "$longest" ] || longest=${#LABEL[i]}
   done
+  # A row is 29 columns plus its label and bar. In a narrow window the empty part
+  # of the label column goes first, then the bar. Labels are never cut.
+  if [ -n "$C_RESET" ] && [ $((29 + label_width + bar_width)) -gt "$COLS" ]; then
+    label_width=$((COLS - 29 - bar_width))
+    [ "$label_width" -ge "$longest" ] || label_width=$longest
+    bar_width=$((COLS - 29 - label_width))
+    [ "$bar_width" -le 14 ] || bar_width=14
+    [ "$bar_width" -ge 4 ] || bar_width=0
+  fi
   for i in "${AVAIL_IDX[@]}"; do
     pos=$((pos + 1)); NUM_TO_IDX[pos]=$i
-    if [ "${GROUP[i]}" != "$group" ]; then group="${GROUP[i]}"; section "$group"; fi
+    if [ "${GROUP[i]}" != "$group" ]; then
+      group="${GROUP[i]}"
+      if [ -n "$C_RESET" ]; then
+        group_look "$group"; color=$GROUP_COLOR
+        print_group_heading "$group" "$label_width"
+      else
+        section "$group"
+      fi
+    fi
     num=$(printf '%2d' "$pos")
-    printf '   %s%s%s  %-42s %10s  %s  %s\n' "$C_BOLD" "$num" "$C_RESET" "${LABEL[i]}" \
-      "$(measured_size "${BYTES[i]}" "${BEFORE_PARTIAL[i]}")" "$(bar "${BYTES[i]}" "$max")" "$(risk_badge "${RISK[i]}")"
+    printf '   %s%s%s  %-*s %10s  ' "$C_BOLD" "$num" "$C_RESET" "$label_width" "${LABEL[i]}" \
+      "$(measured_size "${BYTES[i]}" "${BEFORE_PARTIAL[i]}")"
+    [ "$bar_width" = 0 ] || printf '%s  ' "$(bar "${BYTES[i]}" "$max" "$bar_width" "$color")"
+    printf '%s\n' "$(risk_badge "${RISK[i]}")"
     [ -n "${NOTE[i]}" ] && printf '       %s%s%s\n' "$C_DIM" "${NOTE[i]}" "$C_RESET"
     for j in "${!DETAIL_ITEMS[@]}"; do
       [ "${DETAIL_ITEMS[j]}" != "$i" ] || printf '       %s\n' "${DETAIL_TEXT[j]}"
@@ -1670,9 +1765,20 @@ print_table() {
   done
   if [ "${#AVAIL_IDX[@]}" -eq 0 ]; then note "Nothing to clean was found."; fi
   echo
+  if [ -n "$C_RESET" ]; then
+    # The totals come last, next to the question they help to answer.
+    print_scan_notes
+    print_summary
+    return
+  fi
   info "$(printf '%sListed:%s %s across %d item(s)    %sDisk free:%s %s of %s' \
     "$C_BOLD" "$C_RESET" "$(measured_size "$total" "$partial")" "${#AVAIL_IDX[@]}" \
     "$C_BOLD" "$C_RESET" "$(human "$(disk_free_bytes)")" "$(human "$(disk_total_bytes)")")"
+  print_scan_notes
+}
+
+print_scan_notes() {
+  local j
   [ "$DOCKER_OK" = 1 ] || note "Docker items hidden: $DOCKER_WHY."
   for j in "${SCAN_NOTES[@]}"; do note "$j"; done
   if [ "${#MISSING[@]}" -gt 0 ]; then
@@ -1680,6 +1786,132 @@ print_table() {
     printf 'Nothing to clean (%d): %s.\n' "${#MISSING[@]}" "$(printf '%s, ' "${MISSING[@]}" | sed 's/, $//')" \
       | fold -s -w $((cols - 4)) | while IFS= read -r wrapped; do note "$wrapped"; done
   fi
+}
+
+# Adds up items for the color screens. Sets SUM_COUNT, SUM_BYTES and SUM_PARTIAL.
+# KIND is safe or all (the presets), danger, stale, or the name of a group.
+sum_items() {
+  local kind="$1" i
+  SUM_COUNT=0; SUM_BYTES=0; SUM_PARTIAL=0
+  for i in "${AVAIL_IDX[@]}"; do
+    case "$kind" in
+      safe|danger) [ "${RISK[i]}" = "$kind" ] || continue ;;
+      stale) [ "${IDS[i]}" = stale ] || continue ;;
+      all) [ "${RISK[i]}" != danger ] && [ "${IDS[i]}" != stale ] || continue ;;
+      *) [ "${GROUP[i]}" = "$kind" ] || continue ;;
+    esac
+    SUM_COUNT=$((SUM_COUNT + 1))
+    count_item "$i"; SUM_BYTES=$((SUM_BYTES + COUNTED))
+    [ "${BEFORE_PARTIAL[i]}" = 0 ] || SUM_PARTIAL=1
+  done
+}
+
+# The size of the last sum. Items such as unused networks have none.
+sum_size() {
+  if [ "$SUM_BYTES" -eq 0 ] && [ "$SUM_PARTIAL" = 0 ]; then printf '%s' -; else measured_size "$SUM_BYTES" "$SUM_PARTIAL"; fi
+}
+
+# A group's color, name and total. GROUP_COLOR and GROUP_LINE must be set.
+print_group_heading() {
+  local line=""
+  sum_items "$1"
+  [ $(($2 + 20 + ${#GROUP_LINE})) -gt "$COLS" ] || line="  $C_DIM$GROUP_LINE$C_RESET"
+  printf '\n  %s%s%s   %s%-*s %10s%s%s\n' "$GROUP_COLOR" "$G_FULL$G_FULL" "$C_RESET" \
+    "$C_BOLD" "$2" "$1" "$(sum_size)" "$C_RESET" "$line"
+}
+
+# The app's round map as one line: every group in its color, as wide as its share.
+# A small group still gets one cell, so it is drawn a little wider than it is.
+print_map() {
+  local width=$((COLS - 4)) i group="" k cells colors=() sizes=()
+  [ "$width" -le 81 ] || width=81
+  for i in "${AVAIL_IDX[@]}"; do
+    [ "${GROUP[i]}" != "$group" ] || continue
+    group="${GROUP[i]}"
+    sum_items "$group"
+    [ "$SUM_BYTES" -gt 0 ] || continue
+    group_look "$group"
+    colors[${#colors[@]}]=$GROUP_COLOR; sizes[${#sizes[@]}]=$SUM_BYTES
+  done
+  [ "${#sizes[@]}" -gt 0 ] || return 0
+  cells=$(printf '%s\n' "${sizes[@]}" | awk -v w="$width" '
+    { size[NR] = $1; total += $1; if ($1 > size[big]) big = NR }
+    END {
+      for (i = 1; i <= NR; i++) { cell[i] = int(size[i] * w / total); if (cell[i] < 1) cell[i] = 1; used += cell[i] }
+      cell[big] += w - used
+      for (i = 1; i <= NR; i++) printf "%d ", cell[i]
+    }')
+  printf '  '
+  k=0
+  for i in $cells; do
+    printf '%s%s' "${colors[k]}" "$(repeat "$G_FULL" "$i")"
+    k=$((k + 1))
+  done
+  printf '%s\n\n' "$C_RESET"
+}
+
+# One line of the choice: a badge, what is in it, and why.
+print_choice() {
+  local badge="$1" name="$2" why="$3" count="$SUM_COUNT items" size
+  size=$(sum_size)
+  if [ "$SUM_COUNT" = 1 ]; then count="1 item"; elif [ "$SUM_COUNT" = 0 ]; then count="none"; size=""; why=""; fi
+  printf '  %s %-8s %s  %8s  %s%10s%s' "$badge" "$name" "$C_RESET" "$count" "$C_BOLD" "$size" "$C_RESET"
+  [ $((37 + ${#why})) -gt "$COLS" ] || printf '  %s%s%s' "$C_DIM" "$why" "$C_RESET"
+  echo
+}
+
+# A bar of the USED space, its last PART bytes in yellow, then TEXT.
+print_disk() {
+  local used="$1" total="$2" part="$3" text="$4" width=$((COLS - ${#4} - 10)) cells filled marked
+  [ "$width" -le 40 ] || width=40
+  if [ "$width" -lt 10 ] || [ -z "$total" ] || [ "$total" -le 0 ]; then info "${C_BOLD}Disk$C_RESET  $text"; return; fi
+  cells=$(awk -v u="$used" -v t="$total" -v p="$part" -v w="$width" 'BEGIN {
+    f = int(u * w / t + 0.5); if (f > w) f = w; if (f < 0) f = 0
+    m = int(p * w / t + 0.5); if (p > 0 && m < 1) m = 1; if (m > w) m = w
+    print f, m }')
+  filled=${cells% *}; marked=${cells#* }
+  [ "$marked" -le "$filled" ] || filled=$marked
+  printf '  %sDisk%s  %s%s%s%s%s%s%s  %s\n' "$C_BOLD" "$C_RESET" \
+    "$C_DIM" "$(repeat "$G_FULL" $((filled - marked)))" "$C_RESET$C_YELLOW" "$(repeat "$G_FULL" "$marked")" \
+    "$C_DIM" "$(repeat "$G_EMPTY" $((width - filled)))" "$C_RESET" "$text"
+}
+
+# What the scan comes to: the map, the amount, and the presets with their sizes.
+print_summary() {
+  local i bytes=0 partial=0 free disk safe_count
+  for i in "${AVAIL_IDX[@]}"; do
+    count_item "$i"; bytes=$((bytes + COUNTED))
+    [ "${BEFORE_PARTIAL[i]}" = 0 ] || partial=1
+  done
+  if [ "${#AVAIL_IDX[@]}" -gt 0 ]; then
+    echo
+    print_map
+    if [ "$bytes" -eq 0 ]; then
+      info "${C_BOLD}You can clean ${#AVAIL_IDX[@]} item(s).$C_RESET Their size is not known."
+    elif [ "$partial" = 1 ]; then
+      info "${C_BOLD}Found at least$C_RESET $C_CAUTION_BADGE $(human "$bytes") $C_RESET Some paths could only be partially measured."
+    else
+      info "${C_BOLD}You can free up to$C_RESET $C_CAUTION_BADGE $(human "$bytes") $C_RESET"
+    fi
+    echo
+    sum_items safe; safe_count=$SUM_COUNT
+    print_choice "$C_SAFE_BADGE" SAFE "the tools rebuild or download these again"
+    sum_items all
+    if [ "$safe_count" = 0 ]; then
+      print_choice "$C_SAFE_BADGE" ALL "marked caution: slow or large to download again"
+    elif [ "$SUM_COUNT" -gt "$safe_count" ]; then
+      print_choice "$C_SAFE_BADGE" ALL "safe, and $((SUM_COUNT - safe_count)) marked caution"
+    else
+      print_choice "$C_SAFE_BADGE" ALL "nothing here is marked caution"
+    fi
+    sum_items stale
+    [ "$SUM_COUNT" = 0 ] || print_choice "$C_BOLD" PROJECTS "pick by number or name"
+    sum_items danger
+    [ "$SUM_COUNT" = 0 ] || print_choice "$C_BOLD$C_RED" DANGER "can lose data; pick by number or name"
+    echo
+  fi
+  free=$(disk_free_bytes); disk=$(disk_total_bytes)
+  print_disk $((${disk:-0} - ${free:-0})) "$disk" "$bytes" "$(human "$free") free of $(human "$disk")"
 }
 
 # ----------------------------------------------------------------------------
@@ -1742,8 +1974,13 @@ ask_selection() {
   local answer
   while :; do
     echo
-    printf '  %s%s%s Choose items: numbers, ranges or names (e.g. %s1 3 5-7%s), %ss%s = all safe, %sa%s = safe + caution, %sq%s = quit\n' \
-      "$C_YELLOW" "$G_ARROW" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+    if [ -n "$C_RESET" ]; then
+      printf '  Type %ss%s for SAFE, %sa%s for ALL, or numbers and names such as %s1 3 5-7%s. %sq%s quits.\n' \
+        "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+    else
+      printf '  %s%s%s Choose items: numbers, ranges or names (e.g. %s1 3 5-7%s), %ss%s = all safe, %sa%s = safe + caution, %sq%s = quit\n' \
+        "$C_YELLOW" "$G_ARROW" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+    fi
     printf '  %s%s%s ' "$C_YELLOW" "$G_ARROW" "$C_RESET"
     if ! IFS= read -r answer; then echo; exit 0; fi
     case "$answer" in
@@ -1777,6 +2014,8 @@ print_plan() {
   echo
   if [ "$partial" = 1 ]; then
     info "The scan measured $(measured_size "$est" "$partial"). Some paths could only be partially measured."
+  elif [ -n "$C_RESET" ]; then
+    info "$C_BOLD${#SELECTED[@]} item(s) picked, up to $(human "$est")$C_RESET could be freed (the real figure is shown afterwards)."
   else
     info "$(printf '%sUp to %s%s could be freed (the real figure is shown afterwards).' "$C_BOLD" "$(human "$est")" "$C_RESET")"
   fi
@@ -1898,7 +2137,7 @@ run_item_attempt() {
         break
       fi
       if [ -n "$C_RESET" ]; then
-        printf '\r\033[K   %s%s%s %s %s(%ss)%s' "$C_YELLOW" "${FRAMES[frame]}" "$C_RESET" "$label" "$C_DIM" "$(( $(date +%s) - start ))" "$C_RESET"
+        printf '\r\033[K\033[?7l   %s%s%s %s%s %s(%ss)%s\033[?7h' "$C_YELLOW" "${FRAMES[frame]}" "$C_RESET" "$PROGRESS_LEAD" "$label" "$C_DIM" "$(( $(date +%s) - start ))" "$C_RESET"
         frame=$(( (frame + 1) % ${#FRAMES[@]} ))
       fi
       sleep 0.1
@@ -2159,9 +2398,28 @@ measured_size() {
   fi
 }
 
+# Leads the result with what it came to. Says "Flushed." only when nothing is left to fix.
+print_done() {
+  local total="$1" problems="$2" unsure="$3" mark="$C_PORCELAIN$G_OK$C_RESET" word="Flushed." free disk
+  if [ "$problems" -gt 0 ]; then
+    mark="$C_YELLOW!$C_RESET"; word="Mostly flushed."
+    [ "$total" -gt 0 ] || word="Not flushed yet."
+  fi
+  if [ "$unsure" = 1 ] && [ "$total" -eq 0 ]; then
+    info "$mark $C_BOLD$word$C_RESET The freed space could not be measured."
+  else
+    [ "$unsure" = 0 ] || word="$word At least"
+    info "$mark $C_BOLD$word$C_RESET $C_CAUTION_BADGE $(human "$total") $C_RESET$C_BOLD freed$C_RESET"
+  fi
+  echo
+  free=$(disk_free_bytes); disk=$(disk_total_bytes)
+  # The yellow part is the space that was used before and is free now.
+  print_disk $((${disk:-0} - ${free:-0} + total)) "$disk" "$total" "$(human "$free") free, was $(human "$DISK_BEFORE")"
+}
+
 report() {
   local i before after freed freed_text total=0 failed=0 status label
-  local admins=0 held=0 held_partial=0 admin_note
+  local admins=0 held=0 held_partial=0 unsure=0 admin_note
   section "Result"
   printf '   %s%-44s %10s %10s %10s%s\n' "$C_DIM" "" "before" "after" "freed" "$C_RESET"
   for i in "${SELECTED[@]}"; do
@@ -2171,7 +2429,7 @@ report() {
     freed=0
     if [ "$before" -gt 0 ] && [ "$before" -gt "$after" ]; then freed=$((before - after)); fi
     if [ "${BEFORE_PARTIAL[i]:-0}" = 1 ] || [ "${AFTER_PARTIAL[i]:-0}" = 1 ]; then
-      freed_text='-'
+      freed_text='-'; unsure=1
     else
       freed_text=$(human "$freed")
       total=$((total + freed))
@@ -2198,9 +2456,13 @@ report() {
     fi
   done
   echo
-  info "$(printf '%sFreed:%s %s%s%s    %sDisk free:%s %s %s %s' \
-    "$C_BOLD$C_YELLOW" "$C_RESET" "$C_BOLD$C_YELLOW" "$(human "$total")" "$C_RESET" \
-    "$C_BOLD" "$C_RESET" "$(human "$DISK_BEFORE")" "$C_YELLOW$G_ARROW$C_RESET" "$(human "$(disk_free_bytes)")")"
+  if [ -n "$C_RESET" ]; then
+    print_done "$total" $((failed + admins)) "$unsure"
+  else
+    info "$(printf '%sFreed:%s %s%s%s    %sDisk free:%s %s %s %s' \
+      "$C_BOLD$C_YELLOW" "$C_RESET" "$C_BOLD$C_YELLOW" "$(human "$total")" "$C_RESET" \
+      "$C_BOLD" "$C_RESET" "$(human "$DISK_BEFORE")" "$C_YELLOW$G_ARROW$C_RESET" "$(human "$(disk_free_bytes)")")"
+  fi
   [ "$failed" -gt 0 ] && warn "$failed item(s) failed. Details are in the log."
   if [ "$admins" -gt 0 ]; then
     warn "$(measured_size "$held" "$held_partial") in $admins item(s) needs admin rights (directory permissions or files owned by root, often from sudo npm)."
@@ -2230,6 +2492,7 @@ elif [ "$STALE_DAYS_SET" = 1 ]; then
   exit 2
 fi
 
+[ -z "$C_RESET" ] || measure_cols
 banner
 scan
 print_table
@@ -2294,16 +2557,24 @@ DISK_BEFORE=$(disk_free_bytes)
 start_log || { fail "Could not create the cleanup log. Nothing changed."; exit 1; }
 
 section "Cleaning"
-for i in "${SELECTED[@]}"; do run_item "$i"; done
+step=0
+for i in "${SELECTED[@]}"; do
+  step=$((step + 1)); step_lead "$step" "${#SELECTED[@]}"
+  run_item "$i"
+done
+PROGRESS_LEAD=""
 
 # Measure again: Docker figures come from a fresh `docker system df`.
 progress "Measuring Docker"
 load_docker
+step=0
 for i in "${SELECTED[@]}"; do
+  step=$((step + 1)); step_lead "$step" "${#SELECTED[@]}"
   progress "Measuring ${LABEL[i]}"
   measure_file_results "$i" || probe_item "$i" >/dev/null 2>&1 || BYTES[i]=0
 done
 progress_done
+PROGRESS_LEAD=""
 retry_admin
 for i in "${SELECTED[@]}"; do print_cleanup_status "$i"; done
 
