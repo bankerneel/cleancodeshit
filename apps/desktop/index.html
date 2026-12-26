@@ -194,7 +194,10 @@
             </div>
             <div class="ready-actions">
               <button type="button" id="ready-back" class="ghost panel-ghost">Back</button>
-              <button type="button" id="ready-flush" class="flush num ready-flush-btn" disabled>Flush</button>
+              <div class="flush-well">
+                <button type="button" id="ready-flush" class="flush num ready-flush-btn" disabled>Flush</button>
+                <span id="flush-cover" class="flush-cover" aria-hidden="true" hidden>Type yes to lift</span>
+              </div>
             </div>
           </section>
           <section id="projects-panel" class="ready-panel" hidden aria-label="Old project folders">

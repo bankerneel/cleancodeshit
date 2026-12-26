@@ -3,6 +3,7 @@ import type { ChildSizes, RunEvent } from "./events.ts";
 import { LiveClean } from "./clean.ts";
 import type { LoadedPlan } from "./clean.ts";
 import type { FlowState } from "./clean-flow.ts";
+import { leanToPointer } from "./lean.ts";
 import { listLive, liveRunId, scanLive, searchLive } from "./live.ts";
 import { categoryIndex, categoryOf } from "./categories.ts";
 import { Celebration } from "./celebrate.ts";
@@ -376,6 +377,7 @@ export class Desktop {
     this.simple.addEventListener("change", () => this.updateMotion());
     this.mediaPreference.addEventListener("change", () => this.updateMotion());
     this.setupTheme(gate);
+    leanToPointer(byId("dial"), () => this.reducedMotion || byId("dial").dataset.face !== "scan");
     byId("log-open").addEventListener("click", () => this.setLogOpen(byId("log-drawer").hidden as boolean));
     byId("log-close").addEventListener("click", () => this.setLogOpen(false));
     byId("more-open").addEventListener("click", () => this.setMoreOpen(byId("more-menu").hidden as boolean));
@@ -1889,6 +1891,10 @@ export class Desktop {
     }
     setText(byId("ready-count"), `${plural(plan.rows.length, "item")}, ${formatByteSize(plan.totalBytes)}`);
     const button = byId<HTMLButtonElement>("ready-flush");
+    // The cover only shows the rule. What opens Flush is readyFlushReady.
+    const cover = byId("flush-cover");
+    cover.hidden = !plan.hasDanger;
+    cover.classList.toggle("is-open", this.countdown.active || this.readyFlushReady());
     if (this.countdown.active) {
       button.textContent = this.countdown.label;
       button.disabled = false;
