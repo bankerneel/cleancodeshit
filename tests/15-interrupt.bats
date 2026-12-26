@@ -188,7 +188,7 @@ both_caches_kept() {
   export CCS_DOCKER_ENABLED=1
   for stop in '--keys ^C' '--signal TERM'; do
     # shellcheck disable=SC2086
-    run terminal_run --text 'Choose items' $stop --
+    run terminal_run --text 'quit' $stop --
     stopped_cleanly 'quit'
     # shellcheck disable=SC2086
     run terminal_run --text 'Proceed?' $stop -- --select npm
