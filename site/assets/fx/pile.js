@@ -824,7 +824,8 @@
   });
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(type, letGo);
   button.addEventListener('click', () => {
-    if (mode === 'heap') sort();
+    if (mode === 'waiting') pour();
+    else if (mode === 'heap') sort();
     else if (mode === 'sorted' || mode === 'sorting') { if (mode === 'sorting') finishSorted(); tip(); }
   });
 
