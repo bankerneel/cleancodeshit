@@ -63,6 +63,7 @@ export class Stage {
   private lastRingOffset: string | undefined;
   private lastRingEmpty: boolean | undefined;
   private lastNoRing: boolean | undefined;
+  private lastStill: boolean | undefined;
   private lastChipsHidden: boolean | undefined;
   private lastScanLineHidden: boolean | undefined;
   private lastStopHidden: boolean | undefined;
@@ -250,6 +251,7 @@ export class Stage {
     this.lastNoRing = this.setClass(this.els.dial, this.lastNoRing, "no-ring", state.ring === null);
 
     const animate = !state.reducedMotion;
+    this.lastStill = this.setClass(this.els.dial, this.lastStill, "is-still", !animate);
     const settle = this.lastReducedMotion !== state.reducedMotion && !animate;
     // Another word means another count, "found" and then "freed", so the
     // number starts over and does not run back from the old one.

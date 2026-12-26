@@ -799,7 +799,9 @@ export class Desktop {
     // One drain per batch: each drain regroups and redraws every row when it ends.
     this.scheduleDrain(drained);
     if (this.phase === "scan") {
-      this.renderStage();
+      // In a huge scan the button follows the slower redraw of the list, so
+      // that scrolling stays smooth.
+      if (this.items.size <= hugeScan) this.renderStage();
       const announcement = scanProgressAnnouncement(this.scanned, this.items.size, this.scanAnnouncedDecile);
       if (announcement) {
         this.scanAnnouncedDecile = announcement.decile;

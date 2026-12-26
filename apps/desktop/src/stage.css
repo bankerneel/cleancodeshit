@@ -126,6 +126,7 @@ body[data-theme="light"] .dial__progress { stroke: #c98a00; }
 .dial__progress.is-empty { visibility: hidden; }
 .dial.no-ring .dial__ring { display: none; }
 .dial.is-counting .dial__progress { transition: stroke-dashoffset 1s linear; }
+.dial.is-still .dial__progress { transition: none; }
 
 /* SAFE and ALL, the two halves of the button. */
 .dual { overflow: hidden; }
