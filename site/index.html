@@ -60,7 +60,7 @@
     <h1>Your disk is <span>full of <em>shit.</em></span></h1>
     <p class="lede">AI agents write code fast. They also leave node_modules, browsers, Docker layers and model weights all over your machine. Clean Code Shit finds the mess and flushes only what you pick.</p>
 
-    <div class="demo" id="demo" data-state="idle" role="group" aria-label="Sample cleanup you can try">
+    <div class="demo" id="demo" data-state="idle" tabindex="-1" role="group" aria-label="Sample cleanup you can try">
       <div class="demo__words">
         <p class="demo__title" id="demo-title"></p>
         <p class="demo__text" id="demo-text"></p>
@@ -101,7 +101,7 @@
       </div>
     </div>
 
-    <p class="demo__note" id="demo-note">Go on, press it. It is a sample, so nothing on your computer is read or removed.</p>
+    <p class="demo__note" id="demo-note"><span>Go on, press it.</span> This is a sample. Nothing on your computer is read or removed.</p>
     <noscript><p class="noscript-note">JavaScript is off, so the sample cannot run. In a terminal, <code>cleancodeshit --dry-run</code> shows the real thing and changes nothing.</p></noscript>
   </section>
 
@@ -121,15 +121,15 @@
       <figure class="term">
         <figcaption><span>cleancodeshit --dry-run --select safe</span><b>Sample data</b></figcaption>
 <pre tabindex="0" aria-label="Sample dry run"><span class="t-y">&rsaquo; Package managers</span>
-1 npm cache                 3.1 GiB <span class="t-safe"> safe   </span>
-2 uv cache (unused entries) 6.4 GiB <span class="t-safe"> safe   </span>
+1 npm cache                 3.1 GiB <span class="t-safe"> safe    </span>
+2 uv cache (unused entries) 6.4 GiB <span class="t-safe"> safe    </span>
 
 <span class="t-y">&rsaquo; Docker</span>
-3 Unused images             4.1 GiB <span class="t-danger"> danger </span>
-4 Build cache               3.6 GiB <span class="t-safe"> safe   </span>
+3 Unused images             4.1 GiB <span class="t-danger"> danger  </span>
+4 Build cache               3.6 GiB <span class="t-safe"> safe    </span>
 
 <span class="t-y">&rsaquo; Local models</span>
-5 Hugging Face Hub models   6.8 GiB <span class="t-caution"> caution</span>
+5 Hugging Face Hub models   6.8 GiB <span class="t-caution"> caution </span>
 
 <b>Listed:</b> 24.0 GiB across 5 item(s)
 
@@ -164,7 +164,7 @@
         </li>
         <li>
           <div class="tour__words"><h3>You check the list</h3><p>Every item is shown once more before it goes. Flush counts down for three seconds, and one press stops it.</p></div>
-          <figure><picture><source media="(max-width:640px)" srcset="assets/desktop/ready-phone.webp" width="940" height="1360"><img src="assets/desktop/ready-1280.webp" srcset="assets/desktop/ready-1280.webp 1280w, assets/desktop/ready-2560.webp 2560w" sizes="(max-width:900px) calc(100vw - 40px), 800px" width="1280" height="800" loading="lazy" alt="The last step before cleaning, with sample data. Every picked cache is listed by name and size above the Back and Flush buttons."></picture></figure>
+          <figure><picture><source media="(max-width:640px)" srcset="assets/desktop/ready-phone.webp" width="940" height="1496"><img src="assets/desktop/ready-1280.webp" srcset="assets/desktop/ready-1280.webp 1280w, assets/desktop/ready-2560.webp 2560w" sizes="(max-width:900px) calc(100vw - 40px), 800px" width="1280" height="800" loading="lazy" alt="The last step before cleaning, with sample data. Every picked cache is listed by name and size above the Back and Flush buttons."></picture></figure>
         </li>
         <li>
           <div class="tour__words"><h3>You get the space back</h3><p>The button shows what was freed. If something stayed behind, the app says why.</p></div>

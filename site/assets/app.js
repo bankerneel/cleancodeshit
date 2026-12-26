@@ -335,6 +335,8 @@
     ring(0);
     setDisk(0, 0);
     enter('scan', action);
+    // On a narrow screen the words and the Flush button sit under the map.
+    if (window.matchMedia('(max-width: 1100px)').matches) demo.scrollIntoView({ block: 'start', behavior: slow ? 'smooth' : 'auto' });
     say('Looking for caches', '', 'Starting');
     announce('Scanning sample data.');
     paint();
@@ -390,7 +392,7 @@
     byId('figure').textContent = '0.0';
     byId('figure-text').textContent = 'GB freed';
     ring(0);
-    enter('clean', null);
+    enter('clean', demo);
     say('Flushing', '', '');
     for (var i = 0; i < list.length; i++) {
       list[i].group.classList.add('is-gone');
