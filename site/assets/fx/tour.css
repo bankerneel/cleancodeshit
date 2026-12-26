@@ -1,0 +1,117 @@
+.tour-on .tour-track {
+  --white: light-dark(var(--surface),var(--text));
+  --steel: linear-gradient(165deg,var(--white),var(--muted) 9%,var(--silver) 16%,var(--white) 29%,var(--ink) 49%,var(--muted) 52%,var(--white) 76%,var(--muted) 97%);
+  --glaze: linear-gradient(165deg,var(--raised),var(--surface) 39%,var(--bg) 85%,var(--line));
+  --pool: color-mix(in srgb,var(--shade) 32%,var(--ink));
+  --bevel: clamp(8px,2.2vw,16px);
+}
+.tour-on .tour-probe {position:absolute;pointer-events:none}
+.tour-block .tour-stage {
+  position:sticky;
+  top:var(--pin);
+  height:var(--stage);
+  isolation:isolate;
+}
+.tour-block .tour {display:block;height:100%}
+.tour-block .tour li,.tour-block .tour-tile {display:contents}
+.tour-block .tour__words {
+  position:absolute;
+  top:calc(100% - var(--copy));
+  bottom:var(--copy);
+  top:calc(var(--copy) + var(--dial) + 24px);
+  left:6%;
+  width:27%;
+  overflow-wrap:anywhere;
+}
+.tour-block .tour-stage {--dial:clamp(78px,8vw,108px)}
+.tour-block .tour__words {bottom:auto}
+.tour-block .tour__words h3 {font:400 clamp(28px,2.8vw,40px)/1.06 var(--display);letter-spacing:-.04em;text-wrap:balance}
+.tour-block .tour__words p {font-size:18px;margin-top:18px;line-height:1.55}
+.tour-block .tour-counter {
+  position:absolute;
+  top:var(--copy);
+  left:6%;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  width:calc(var(--dial)*1.6);
+  height:var(--dial);
+  background:linear-gradient(color-mix(in srgb,var(--yellow) 60%,white),var(--yellow) 49%,color-mix(in srgb,var(--yellow) 86%,var(--ink)) 50%,var(--yellow) 74%,color-mix(in srgb,var(--yellow) 78%,#a36200));
+  border-radius:16px;
+  box-shadow:inset 0 2px 2px var(--white),inset 0 -3px 3px rgb(0 0 0/.25),0 2px 0 var(--muted),0 6px 10px -5px var(--pool);
+  color:var(--ink);
+  font:400 calc(var(--dial)*.9)/1 var(--display);
+}
+.tour-block .tour-drum {height:1em;width:.7em;overflow:hidden;position:relative;perspective:240px}
+.tour-block .tour-digit {position:absolute;inset:0;text-align:center}
+.tour-block .tour-rail {
+  position:absolute;left:0;top:calc(50% - 88px);
+  border-radius:24px;background:var(--raised);
+  box-shadow:inset 0 2px 4px rgb(0 0 0/.23),0 1px 1px var(--surface);
+}
+.tour-block .tour-rail button {display:grid;place-items:center;width:44px;height:44px;background:none;border:none;border-radius:50%}
+.tour-block .tour-rail button::before {
+  content:"";width:12px;height:12px;border-radius:50%;
+  background:var(--muted);box-shadow:inset 0 2px 4px rgb(0 0 0/.5),0 1px 1px var(--surface);
+}
+.tour-block .tour-rail button:hover::before {background:var(--text)}
+.tour-block .tour-rail [aria-current="step"]::before {
+  width:20px;height:20px;background:radial-gradient(circle at 37% 22%,var(--white),var(--yellow) 28%,var(--yellow) 55%,var(--edge));
+  box-shadow:0 0 0 1px var(--accent),0 2px 4px rgb(0 0 0/.45),0 0 12px color-mix(in srgb,var(--yellow) 45%,transparent);
+}
+.tour-on .tour figure {
+  position:relative;
+  padding:var(--bevel);
+  border:none;
+  background:var(--glaze);
+  border-radius:calc(var(--bevel)*1.85);
+  box-shadow:inset 0 2px 2px var(--white),inset 0 -5px 6px rgb(0 0 0/.32),inset 0 0 0 2px var(--muted),inset 0 0 5px 3px var(--silver);
+}
+.tour-on .tour figure::before,.tour-on .tour figure::after {
+  content:"";position:absolute;inset:0;border-radius:inherit;
+  background:var(--steel);padding:4px;
+  mask:linear-gradient(white 0 0) content-box exclude,linear-gradient(white 0 0);
+}
+.tour-on .tour figure::after {
+  inset:calc(var(--bevel) - 2px);
+  border-radius:calc(var(--bevel)*.9);padding:2px;
+  background:linear-gradient(170deg,var(--muted),var(--ink),var(--silver) 76%,var(--white));
+}
+.tour-on .tour img {border-radius:calc(var(--bevel)*.8)}
+.tour-on .tour-glint {
+  position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(112deg,transparent 20%,color-mix(in srgb,var(--lamp) 24%,transparent) 43%,transparent 44% 46%,color-mix(in srgb,var(--lamp) 13%,transparent) 47%,transparent 63%);
+}
+.tour-block .tour figure,.tour-block :is(.tour-lid,.tour-base,.tour-corner,.tour-floor) {
+  position:absolute;
+  top:var(--center);right:0;
+  width:var(--width);height:var(--height);
+  backface-visibility:hidden;
+  pointer-events:none;
+}
+.tour-block :is(.tour-lid,.tour-base) {
+  height:var(--width);top:calc((100% - var(--width))/2);
+  border-radius:26px;
+  background:radial-gradient(ellipse at 30% 55%,var(--lamp),transparent 48%),var(--glaze);
+  box-shadow:inset 0 0 0 5px var(--silver),inset 0 0 20px var(--muted);
+}
+.tour-block .tour-corner {
+  width:18px;right:calc(var(--width)/2 - 9px);
+  border-radius:9px;
+  background:linear-gradient(90deg,var(--muted),var(--white) 28%,var(--silver) 42%,var(--ink) 78%,var(--white));
+}
+.tour-block .tour-floor,.tour-tiles .tour-tile::before {
+  top:calc(var(--center) + var(--height) - 5%);
+  height:16%;z-index:-1;
+  background:radial-gradient(ellipse closest-side,var(--pool),transparent 100%);
+  filter:blur(12px);
+}
+.tour-day .tour-floor,.tour-day .tour-tile::before {filter:blur(18px);background:radial-gradient(ellipse closest-side,color-mix(in srgb,var(--pool) 44%,transparent),transparent)}
+.tour-tiles .tour-tile {position:relative;isolation:isolate}
+.tour-tiles .tour-tile::before {content:"";position:absolute;inset:auto 1% -9%;height:16%}
+.tour-tiles .tour figure {
+  transform-origin:50% 87%;
+  box-shadow:inset 0 1px 2px var(--white),0 3px var(--silver),0 5px var(--muted),0 8px var(--line),0 10px var(--muted),var(--figure-shadow);
+}
+.tour-tiles .tour-glint {opacity:var(--rise,0)}
+.tour-simple .tour-glint {display:none}

@@ -1,0 +1,52 @@
+.demo.enamel .stage {
+  animation:none;
+  isolation:isolate;
+}
+.enamel .glaze,.enamel .marks {
+  position:absolute;
+  width:128%;
+  height:128%;
+  left:-14%;
+  top:-14%;
+  pointer-events:none;
+}
+.enamel .stage::before,.enamel .stage::after,.enamel .dial::before,
+.enamel .dial__rim,.enamel .dial__ring,.enamel .dual::after,
+.enamel .chip .icon,.enamel .drops {display:none}
+.enamel .chip,.enamel .chip__words {animation:none;transition:none!important}
+.enamel .map,.enamel .map * {pointer-events:none;transition:none!important}
+.enamel .map .map__kind,.enamel .map .slice,.enamel .map .map__icon {opacity:0!important}
+.demo.enamel[data-state] .map {transition:none!important}
+.enamel .stage .dial {
+  width:39%;
+  height:39%;
+  scale:1;
+  transition:none;
+  pointer-events:none;
+  transform-style:preserve-3d;
+}
+.enamel .stage .face,.enamel .stage .dual button {
+  background:none;
+  box-shadow:none;
+  transition:none;
+  scale:1;
+  pointer-events:auto;
+}
+.enamel .stage .face {inset:0}
+.enamel .stage .dual {overflow:visible;transform-style:preserve-3d;pointer-events:none}
+.enamel .dual button:first-child {border-radius:100% 0 0 100% / 50% 0 0 50%}
+.enamel .dual button:last-child {border-radius:0 100% 100% 0 / 0 50% 50% 0}
+.enamel .dual button b {font-size:4.7cqw}
+.enamel .face span {font-size:clamp(13px,2.7cqw,16px);color:var(--ink)}
+.enamel .face-progress b,.enamel .face-done b {font-size:6.7cqw}
+.enamel .face-scan {font-size:8.75cqw}
+.enamel .dual [aria-pressed=true] i {background:var(--ink)}
+.enamel .face:focus-visible {outline:3px solid var(--ink);outline-offset:0;box-shadow:0 0 0 6px white}
+.enamel .chips {position:relative;z-index:1;height:100%;pointer-events:none}
+.enamel .demo__words,.enamel .demo__side {position:relative;z-index:1}
+@media (min-width:821px) {
+  .enamel .chip__words {left:50px}
+  .enamel .chips .cat-models .chip__words,.enamel .chips .cat-browsers .chip__words,.enamel .chips .cat-editors .chip__words {left:auto;right:50px}
+  .enamel .chips .cat-agents .chip__words {left:0;top:50px}
+}
+.hero:has(.enamel) {overflow-x:clip}

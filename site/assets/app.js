@@ -462,6 +462,20 @@
 
   window.addEventListener('themechange', function () { readColors(); paint(); });
 
+  // The 3D stage reads the sample here on every frame and draws what the map
+  // shows. The map stays the one that keyboards and screen readers use.
+  window.sample = {
+    map: map,
+    kinds: kinds,
+    items: items,
+    state: function () { return state; },
+    progress: function () { return 1 - (parseFloat(byId('ring').style.strokeDashoffset) || 0) / 1.001; },
+    picked: function (item) { return picked.has(item.id); },
+    gone: function (item) { return item.group.classList.contains('is-gone'); },
+    toggle: function (item) { toggle(item); },
+    describe: function (item) { describe(item); }
+  };
+
   /* what the visitor can press */
   byId('scan').addEventListener('click', scan);
   byId('safe').addEventListener('click', function () { choose(preset('safe')); });
