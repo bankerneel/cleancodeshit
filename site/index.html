@@ -28,136 +28,191 @@
 <link rel="icon" href="assets/brand/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="assets/brand/apple-touch-icon.png" sizes="180x180">
 <link rel="manifest" href="site.webmanifest">
+<link rel="preload" href="assets/fonts/archivo-black-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="assets/app.css">
-
 </head>
 <body data-version="1.4.1">
 
 <a class="skip-link" href="#content">Skip to content</a>
 
-<div class="loader" id="loader" aria-hidden="true">
-  <div class="loader__box">
-    <svg viewBox="0 0 32 32">
-      <g class="lid"><path fill="#FFC83D" d="M4 7.8 11.65 6.17 12.36 3.55 18.83 2.17 20.56 4.27 26.86 2.93 27.75 7.2 4.89 12.07Z"/></g>
-      <g class="poo"><path transform="scale(.36)" d="M15 2c2 2 1.4 3.8-.2 4.6 3.6.2 5.8 2.2 5.5 4.6 3.3.5 5.2 2.7 4.9 5.3 2.7.8 4 3 3.5 5.4-.7 3-3.8 4.6-8.2 4.6h-11c-4.4 0-7.5-1.6-8.2-4.6-.5-2.4.8-4.6 3.5-5.4-.3-2.6 1.6-4.8 4.9-5.3-.3-2.4 1.9-4.4 5.3-4.6z" fill="#7B5236" stroke="#111216" stroke-width="1.6"/></g>
-      <path fill="#F3F5F8" fill-rule="evenodd" d="M4.8 14H27.2L25.53 27.3Q25.2 30 22.54 30H9.46Q6.8 30 6.47 27.3ZM9 17H12.1L16.1 21 12.1 25H9L13 21ZM17 22.65H23V25H17Z"/>
-    </svg>
-    <p>Indexing your <b>mess</b></p>
-  </div>
-</div>
-
-<canvas id="pile" aria-hidden="true"></canvas>
+<svg class="sprite" aria-hidden="true" width="0" height="0">
+  <symbol id="i-build" viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5z"/><path d="M3 12.5l9 5 9-5"/><path d="M3 17l9 5 9-5"/></symbol>
+  <symbol id="i-packages" viewBox="0 0 24 24"><path d="M3 7.5 12 3l9 4.5v9L12 21l-9-4.5z"/><path d="M3 7.5l9 4.5 9-4.5"/><path d="M12 12v9"/></symbol>
+  <symbol id="i-containers" viewBox="0 0 24 24"><path d="M2.5 13h5.6v5.6H2.5z"/><path d="M9.2 13h5.6v5.6H9.2z"/><path d="M15.9 13h5.6v5.6h-5.6z"/><path d="M9.2 6.3h5.6v5.6H9.2z"/></symbol>
+  <symbol id="i-agents" viewBox="0 0 24 24"><path d="M4 4.5h16v12H11l-4.5 4v-4H4z"/><path d="M8.3 8.3l2.4 2.2-2.4 2.2"/><path d="M13 12.7h3"/></symbol>
+  <symbol id="i-models" viewBox="0 0 24 24"><path d="M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/><path d="M10 10h4v4h-4z"/><path d="M9.5 6V3M14.5 6V3M9.5 21v-3M14.5 21v-3M6 9.5H3M6 14.5H3M21 9.5h-3M21 14.5h-3"/></symbol>
+  <symbol id="i-browsers" viewBox="0 0 24 24"><path d="M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2z"/><path d="M3 9.3h18"/><path d="M6.3 7h.01M9 7h.01"/></symbol>
+  <symbol id="i-editors" viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5"/><path d="M16 7l5 5-5 5"/><path d="M13.6 5l-3.2 14"/></symbol>
+  <symbol id="i-other" viewBox="0 0 24 24"><path d="M4 8V4h4M12 4h0M16 4h4v4M20 12h0M20 16v4h-4M12 20h0M8 20H4v-4M4 12h0"/></symbol>
+</svg>
 
 <header class="top">
   <a class="brand" href="#top" aria-label="Clean Code Shit, back to top"><img src="assets/brand/logo-dark.svg" alt="Clean Code Shit" width="410" height="64"></a>
-  <div class="disk" id="disk" role="img" aria-label="Sample disk usage meter">
-    <div class="disk__row"><span><span class="nm">Sample disk</span></span><span><b id="usedGB">140.0</b><span class="of"> of 256 GB used</span><span class="of2"> / 256 GB</span></span></div>
-    <div class="disk__bar"><i class="seg sys"></i><i class="seg junk" id="junkSeg"></i></div>
+  <div class="disk" id="disk" role="img" aria-label="Sample disk: 230.4 of 256 GB used">
+    <p class="disk__row"><span>Sample disk: <span id="disk-used">230.4</span> of 256 GB used</span><b class="disk__free" id="disk-free" hidden></b></p>
+    <div class="disk__bar"><i id="disk-kept"></i><i id="disk-found"></i></div>
   </div>
-  <nav><a class="gh" href="https://github.com/bankerneel/cleancodeshit">GitHub</a><a class="mini" href="#install">Install</a></nav>
+  <nav aria-label="Main"><a href="https://github.com/bankerneel/cleancodeshit">GitHub</a><a class="nav-install" href="#install">Install</a></nav>
 </header>
 
-<div class="toast" id="toast" role="status" aria-live="polite">
-  <button type="button" id="toastX" aria-label="Dismiss">&times;</button>
-  <b>One cache. 57 GB.</b>
-  <span>That is a lot of disk for packages you already installed.</span><br>
-  <a href="#flush">Flush it</a>
-</div>
-
 <main id="content" tabindex="-1">
-  <section class="hero wrap" id="top" data-fill=".15">
-    <p class="kicker">cleancodeshit 1.4.1 · free and MIT · macOS and Linux</p>
-    <h1><span>Your disk is</span><span class="l2">full of</span><span class="l3">shit.</span></h1>
-    <p class="lede">AI agents write code fast. They also leave <button type="button" class="junk stale" data-tag="stale · 9.8 GB" data-labels="node_modules" aria-expanded="false" aria-label="node_modules, stale · 9.8 GB">node_modules</button>, <button type="button" class="junk caution" data-tag="caution · browser downloads" data-labels="chromium, headless_shell" aria-expanded="false" aria-label="browsers, caution · browser downloads">browsers</button>, <button type="button" class="junk danger" data-tag="danger · containers and images" data-labels="Docker volume, image layer" aria-expanded="false" aria-label="Docker layers, danger · containers and images">Docker layers</button> and <button type="button" class="junk caution" data-tag="caution · large re-download" data-labels="gguf, safetensors" aria-expanded="false" aria-label="model weights, caution · large re-download">model weights</button> all over your machine. Clean Code Shit finds the mess, shows what each pile costs, and flushes only what you pick.</p>
-    <div class="cta"><a class="btn" href="#install">Install 1.4.1</a><a class="btn ghost" href="#story">Watch it fill up</a></div>
-    <p class="hint">Scroll to build the pile.</p>
-  </section>
+  <section class="hero wrap" id="top">
+    <h1>Your disk is <span>full of <em>shit.</em></span></h1>
+    <p class="lede">AI agents write code fast. They also leave node_modules, browsers, Docker layers and model weights all over your machine. Clean Code Shit finds the mess and flushes only what you pick.</p>
 
-  <div id="story">
-    <section class="step wrap" data-fill=".3">
-      <div class="inner">
-
-        <h2><span>It starts small.</span></h2>
-        <p>A <button type="button" class="junk safe" data-tag="safe · package downloads" data-labels="npx, uv cache, pip wheels, pnpm-store" aria-expanded="false" aria-label="package cache, safe · package downloads">package cache</button> here, a <button type="button" class="junk safe" data-tag="safe · rebuildable" data-labels="go-build, DerivedData, debug.txt, build cache" aria-expanded="false" aria-label="build folder, safe · rebuildable">build folder</button> there. Nobody notices a few gigabytes until the disk does.</p>
+    <div class="demo" id="demo" data-state="idle" tabindex="-1" role="group" aria-label="Sample cleanup you can try">
+      <div class="demo__words">
+        <p class="demo__title" id="demo-title"></p>
+        <p class="demo__text" id="demo-text"></p>
       </div>
-    </section>
-    <section class="step right wrap" data-fill=".5">
-      <div class="inner">
 
-        <h2><span>Then the agents show up.</span></h2>
-        <p>Five at a time. <button type="button" class="junk safe" data-tag="safe · 3.4 GB" data-labels="uvx" aria-expanded="false" aria-label="uvx, safe · 3.4 GB">uvx</button> pulls tools, a <button type="button" class="junk caution" data-tag="caution · browser downloads" data-labels="chromium, headless_shell" aria-expanded="false" aria-label="browser, caution · browser downloads">browser</button> downloads for one run, and <button type="button" class="junk caution" data-tag="caution · large re-download" data-labels="gguf, safetensors, ollama blob, torch hub" aria-expanded="false" aria-label="model weights, caution · large re-download">model weights</button> land just in case. <button type="button" class="junk caution" data-tag="caution · slow re-download" data-labels=".gradle, Homebrew" aria-expanded="false" aria-label="Toolchains, caution · slow re-download">Toolchains</button> join the pile.</p>
-      </div>
-    </section>
-    <section class="step wrap" data-fill=".75">
-      <div class="inner">
-
-        <h2><span>Every run leaves residue.</span></h2>
-        <p><button type="button" class="junk stale" data-tag="stale · opt-in" data-labels="node_modules, .venv, target, .next, dist, .turbo" aria-expanded="false" aria-label="Stale project folders, stale · opt-in">Stale project folders</button> outlive the projects. <button type="button" class="junk danger" data-tag="danger · 14.6 GB" data-labels="image layer" aria-expanded="false" aria-label="Image layers, danger · 14.6 GB">Image layers</button> and <button type="button" class="junk danger" data-tag="danger · 1.1 GB" data-labels="rollout.jsonl" aria-expanded="false" aria-label="agent transcripts, danger · 1.1 GB">agent transcripts</button> nobody reads pile up behind them.</p>
-      </div>
-    </section>
-    <section class="step right wrap" data-fill="1" data-slab>
-      <div class="inner">
-
-        <h2><span>One day the disk says no.</span></h2>
-        <p><button type="button" class="junk danger" data-tag="danger · needs yes" data-labels="Docker volume, container, image layer" aria-expanded="false" aria-label="Docker volumes, danger · needs yes">Docker volumes</button> are still there, never in a preset. And <button type="button" class="junk safe" data-tag="sample · 57 GB" data-labels="~/.cache/uv" aria-expanded="false" aria-label="~/.cache/uv, sample · 57 GB">~/.cache/uv</button> is holding 57&nbsp;GB on its own.</p>
-      </div>
-    </section>
-  </div>
-
-  <section class="flush wrap" id="flush">
-    <div class="flush__controls">
-      <div class="flush__intro">
-        <p class="kicker">the fix</p>
-        <h2><span>Meet the script</span><br><span>that flushes it.</span></h2>
-        <p>Small flush clears rebuildable caches. Big flush adds the slow re-downloads. Hover or focus either button to see what goes.</p>
-      </div>
-      <div class="dual" role="group" aria-label="Flush with a preset">
-        <div class="dual__in">
-          <button type="button" class="small" data-preset="safe" aria-label="safe, small flush: clean safe items">safe<small>--select safe</small></button>
-          <button type="button" class="big" data-preset="all" aria-label="all, big flush: clean safe and caution items">all<small>--select all</small></button>
+      <div class="stage">
+        <ul class="chips" aria-label="Kinds of cache it looks for">
+          <li class="chip cat-editors"><svg class="icon" aria-hidden="true"><use href="#i-editors"/></svg><span class="chip__words"><b>Editors</b> <span>VS Code, Cursor</span></span></li>
+          <li class="chip cat-build"><svg class="icon" aria-hidden="true"><use href="#i-build"/></svg><span class="chip__words"><b>Build caches</b> <span>Xcode, Cargo, Go</span></span></li>
+          <li class="chip cat-browsers"><svg class="icon" aria-hidden="true"><use href="#i-browsers"/></svg><span class="chip__words"><b>Test browsers</b> <span>Playwright, Puppeteer</span></span></li>
+          <li class="chip cat-packages"><svg class="icon" aria-hidden="true"><use href="#i-packages"/></svg><span class="chip__words"><b>Package managers</b> <span>npm, pnpm, uv, pip</span></span></li>
+          <li class="chip cat-models"><svg class="icon" aria-hidden="true"><use href="#i-models"/></svg><span class="chip__words"><b>AI models</b> <span>Hugging Face, Ollama</span></span></li>
+          <li class="chip cat-containers"><svg class="icon" aria-hidden="true"><use href="#i-containers"/></svg><span class="chip__words"><b>Containers</b> <span>Docker</span></span></li>
+          <li class="chip cat-agents"><svg class="icon" aria-hidden="true"><use href="#i-agents"/></svg><span class="chip__words"><b>AI agent logs</b> <span>Claude Code, Codex</span></span></li>
+        </ul>
+        <svg class="map" id="map" viewBox="-300 -300 600 600" role="group" aria-label="Sample map of caches by size"></svg>
+        <svg class="drops" id="drops" viewBox="-300 -300 600 600" aria-hidden="true"></svg>
+        <div class="dial">
+          <svg class="dial__ring" viewBox="-60 -60 120 120" aria-hidden="true"><circle class="dial__track" r="55"/><circle class="dial__progress" id="ring" r="55" pathLength="1"/></svg>
+          <div class="dial__rim"></div>
+          <button type="button" class="face face-scan" id="scan" aria-describedby="demo-note">Scan</button>
+          <div class="face face-progress" aria-hidden="true"><b id="figure">0%</b><span id="figure-text">0.0 GB found</span></div>
+          <div class="face dual" role="group" aria-label="Pick what goes">
+            <button type="button" id="safe" aria-pressed="false"><b>Safe</b><span id="safe-size"></span><i></i></button>
+            <button type="button" id="all" aria-pressed="false"><b>All</b><span id="all-size"></span><i></i></button>
+          </div>
+          <button type="button" class="face face-count" id="count"><b id="count-figure">3</b><span>Press to stop</span></button>
+          <div class="face face-done" id="done" tabindex="-1"><svg viewBox="0 0 64 52" aria-hidden="true"><path id="check" d="M8 26l17 17 31-35" pathLength="1"/></svg><b id="freed"></b><span>freed</span></div>
         </div>
       </div>
-      <div class="legend" aria-label="Risk legend">
-        <span class="lg lg-safe">safe</span>
-        <span class="lg lg-caution">caution</span>
-        <span class="lg lg-danger">danger</span>
-        <span class="lg lg-stale">stale, opt-in</span>
+
+      <div class="demo__side">
+        <p class="demo__picked"><span id="picked-count"></span><b id="picked-size"></b></p>
+        <button type="button" class="btn" id="action"></button>
+        <ul class="key" aria-label="What the map shows">
+          <li class="key-picked">Picked</li><li class="key-plain">Not picked</li><li class="key-hatch">Needs a typed yes</li>
+        </ul>
       </div>
-      <label class="stale-toggle"><input type="checkbox" id="include-stale"> include stale folders (<code>--in ~/code</code>)</label>
-      <div id="danger-items" role="group" aria-label="Danger items that need confirmation"></div>
-      <div id="danger-confirm"></div>
-      <button type="button" class="again" id="again" hidden>Refill the pile</button>
-      <noscript><p class="noscript-note">JavaScript is off, so the interactive pile is unavailable. Run <code>cleancodeshit --dry-run</code> in a terminal to preview cleanup, then <code>cleancodeshit --select safe</code> or <code>cleancodeshit --select all</code> to clean.</p></noscript>
     </div>
-    <div class="flush__result">
-      <div class="term" id="term" role="region" aria-label="Sample terminal">
-        <pre class="term__log" id="term-log" tabindex="0" aria-label="Cleanup commands and items"><span class="mute"># Sample disk. Pick a flush to run a cleanup.</span></pre>
-        <div class="term__summary" id="term-summary" aria-live="polite" tabindex="-1" hidden></div>
+
+    <p class="demo__note" id="demo-note"><span>Go on, press it.</span> This is a sample. Nothing on your computer is read or removed.</p>
+    <noscript><p class="noscript-note">JavaScript is off, so the sample cannot run. In a terminal, <code>cleancodeshit --dry-run</code> shows the real thing and changes nothing.</p></noscript>
+  </section>
+
+  <section class="sec" id="terminal">
+    <div class="wrap split">
+      <div class="split__words">
+        <h2>Today it runs in your terminal.</h2>
+        <p>Version 1.4.1 is one Bash command for macOS and Linux. It is free, MIT licensed, and needs no account.</p>
+        <div class="command"><pre id="brew">brew install bankerneel/tap/cleancodeshit</pre><button type="button" class="copy" data-copy="brew">Copy</button></div>
+        <p class="after-command"><a href="#install">Other ways to install</a></p>
+        <dl class="commands">
+          <div><dt><code>cleancodeshit</code></dt><dd>Scan, then pick from a list.</dd></div>
+          <div><dt><code>cleancodeshit --dry-run</code></dt><dd>See the plan. Change nothing.</dd></div>
+          <div><dt><code>cleancodeshit --select safe</code></dt><dd>Only what your tools can rebuild or download again.</dd></div>
+        </dl>
       </div>
+      <figure class="term">
+        <figcaption><span>cleancodeshit --dry-run --select safe</span><b>Sample data</b></figcaption>
+<pre tabindex="0" aria-label="Sample dry run"><span class="t-y">&rsaquo; Package managers</span>
+1 npm cache                 3.1 GiB <span class="t-safe"> safe    </span>
+2 uv cache (unused entries) 6.4 GiB <span class="t-safe"> safe    </span>
+
+<span class="t-y">&rsaquo; Docker</span>
+3 Unused images             4.1 GiB <span class="t-danger"> danger  </span>
+4 Build cache               3.6 GiB <span class="t-safe"> safe    </span>
+
+<span class="t-y">&rsaquo; Local models</span>
+5 Hugging Face Hub models   6.8 GiB <span class="t-caution"> caution </span>
+
+<b>Listed:</b> 24.0 GiB across 5 item(s)
+
+<span class="t-y">&rsaquo; Plan</span>
+<span class="t-y">&#9679;</span> npm cache
+<span class="t-m">    npm cache clean --force</span>
+<span class="t-y">&#9679;</span> uv cache (unused entries)
+<span class="t-m">    uv cache prune</span>
+<span class="t-y">&#9679;</span> Build cache
+<span class="t-m">    docker builder prune -af</span>
+
+<b>Up to 13.1 GiB</b> could be freed.
+<span class="t-m">Dry run: nothing was changed.</span></pre>
+      </figure>
     </div>
   </section>
 
-  <section class="opaque sec" id="finds">
+  <section class="sec" id="desktop">
     <div class="wrap">
-      <p class="kicker">what goes down</p>
-      <h2>41 kinds of mess.<br>Five bins.</h2>
-      <p class="intro">Every item is probed first and shown with its size and risk. Tools you do not have are skipped. Plus one opt-in sweep for stale project folders. <a href="https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md">Full item reference</a>.</p>
+      <div class="sec__head">
+        <h2>Next, one big button.</h2>
+        <p>The 2.0 desktop app for Windows, macOS and Linux is in development. There is no build to download yet. The first preview will show up on the <a href="https://github.com/bankerneel/cleancodeshit/releases">releases page</a>.</p>
+      </div>
+      <ol class="tour">
+        <li>
+          <div class="tour__words"><h3>It looks around</h3><p>Scan checks the usual places your tools keep caches. It only looks. The map grows as sizes come in.</p></div>
+          <figure><picture><source media="(max-width:640px)" srcset="assets/desktop/scan-phone.webp" width="960" height="960"><img src="assets/desktop/scan-1280.webp" srcset="assets/desktop/scan-1280.webp 1280w, assets/desktop/scan-2560.webp 2560w" sizes="(max-width:900px) calc(100vw - 40px), 800px" width="1280" height="800" loading="lazy" alt="The desktop app part way through a sample scan. The round button shows the percent done and the amount found, with the map of caches growing around it."></picture></figure>
+        </li>
+        <li>
+          <div class="tour__words"><h3>You pick</h3><p>Bigger slices are bigger caches. Press Safe, press All, or choose slices one at a time.</p></div>
+          <figure><picture><source media="(max-width:640px)" srcset="assets/desktop/pick-phone.webp" width="960" height="960"><img src="assets/desktop/pick-1280.webp" srcset="assets/desktop/pick-1280.webp 1280w, assets/desktop/pick-2560.webp 2560w" sizes="(max-width:900px) calc(100vw - 40px), 800px" width="1280" height="800" loading="lazy" alt="The desktop app after a sample scan. The button is split into Safe and All, and a list beside the map shows each cache, its size and a tick."></picture></figure>
+        </li>
+        <li>
+          <div class="tour__words"><h3>You check the list</h3><p>Every item is shown once more before it goes. Flush counts down for three seconds, and one press stops it.</p></div>
+          <figure><picture><source media="(max-width:640px)" srcset="assets/desktop/ready-phone.webp" width="940" height="1496"><img src="assets/desktop/ready-1280.webp" srcset="assets/desktop/ready-1280.webp 1280w, assets/desktop/ready-2560.webp 2560w" sizes="(max-width:900px) calc(100vw - 40px), 800px" width="1280" height="800" loading="lazy" alt="The last step before cleaning, with sample data. Every picked cache is listed by name and size above the Back and Flush buttons."></picture></figure>
+        </li>
+        <li>
+          <div class="tour__words"><h3>You get the space back</h3><p>The button shows what was freed. If something stayed behind, the app says why.</p></div>
+          <figure><picture><source media="(max-width:640px)" srcset="assets/desktop/done-phone.webp" width="960" height="1125"><img src="assets/desktop/done-1280.webp" srcset="assets/desktop/done-1280.webp 1280w, assets/desktop/done-2560.webp 2560w" sizes="(max-width:900px) calc(100vw - 40px), 800px" width="1280" height="800" loading="lazy" alt="The end of a sample cleanup: 13.9 GB freed, 23 of 24 items cleaned, and a card that says why one item is still there."></picture></figure>
+        </li>
+      </ol>
+      <p class="tour__note">Pictures of the 2.0 app in development, filled with sample data. The sizes are made up, and no real disk was scanned.</p>
+
+      <details class="fold">
+        <summary>What the desktop app can clean on each system</summary>
+        <p>Live scan works on all three systems today. The app cleans on all three: the direct items live per system, plus npm, pnpm, uv, and go through their own commands on all three, brew on macOS and Linux, NuGet on Windows, and the build cache of a local Docker on Windows and Linux. Most Docker installs on a Mac are refused for now, because every administrator account can change them.</p>
+        <p>On macOS and Linux, <code>npx</code> removes the <code>_npx</code> folder in the cache that npm reports; on Windows it uses the default npm-cache <code>_npx</code> folder.</p>
+        <p>Editor caches clean when the editor is closed: VS Code and Windsurf on all three systems, and Cursor on macOS. While the app is open the scan reports the item as unavailable, and the clean checks again before deleting it, so close the app and scan again.</p>
+        <p>Cursor on Windows and Linux stays disabled, as do Docker containers, images and volumes, agent histories on Windows, and model-weight items without a verified action, with the reason shown in the app. On macOS and Linux, old project folders are cleaned from a project folder that you choose; on Windows that is not supported yet.</p>
+      </details>
+      <details class="fold">
+        <summary>What to expect from the first preview builds</summary>
+        <p><b>Verify before opening.</b> Preview builds will be unsigned and not notarized. Check every download against <code>SHA256SUMS</code> on its release page before you run it.</p>
+        <p><b>Windows.</b> An unsigned <code>.exe</code> can trigger a SmartScreen warning. After checking the hash, choose <b>More info &gt; Run anyway</b>.</p>
+        <p><b>macOS.</b> Ad-hoc signed <code>.dmg</code> builds are not notarized. Open <b>System Settings &gt; Privacy &amp; Security &gt; Open Anyway</b> after checking the hash.</p>
+        <p><b>Linux (experimental).</b> Mark the <code>.AppImage</code> executable with <code>chmod +x</code> or install the <code>.deb</code> with <code>apt</code>. Only software rendering is tested in CI.</p>
+      </details>
+    </div>
+  </section>
+
+  <section class="sec" id="finds">
+    <div class="wrap">
+      <div class="sec__head">
+        <h2>41 kinds of mess.<br>Five bins.</h2>
+        <p>Every item is measured first and shown with its size and risk. Tools you do not have are skipped. There is one more sweep, for old project folders, that runs only when you ask. <a href="https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md">Full item reference</a>.</p>
+      </div>
       <div class="bins" id="bins"></div>
       <noscript><p class="noscript-note">JavaScript is off, so the item list is unavailable here. See the <a href="https://github.com/bankerneel/cleancodeshit/blob/main/docs/items.md">full item reference</a> for every item, its size probe, and its risk level.</p></noscript>
     </div>
   </section>
 
-  <section class="opaque sec" id="safety">
+  <section class="sec" id="safety">
     <div class="wrap">
-      <p class="kicker">the safety model</p>
-      <h2>Nothing flushes<br>without asking.</h2>
+      <div class="sec__head">
+        <h2>Nothing flushes without asking.</h2>
+        <p>Scan, choose, confirm, clean, report. Nothing is removed before you confirm.</p>
+      </div>
       <div class="rules">
-        <div class="rule"><span class="r safe">safe</span><p>A cache the tool rebuilds or re-downloads on demand.</p></div>
-        <div class="rule"><span class="r caution">caution</span><p>Re-downloading is slow or large, or it removes old versions.</p></div>
-        <div class="rule d"><span class="r danger">danger</span><p>Can lose data. Needs <code>yes</code> typed in full, is never in a preset, and is refused by <code>--yes</code>.</p></div>
+        <div class="rule"><span class="r safe">safe</span><p>A cache the tool rebuilds or downloads again when it needs to.</p></div>
+        <div class="rule"><span class="r caution">caution</span><p>Downloading it again is slow or large, or it removes old versions.</p></div>
+        <div class="rule"><span class="r danger">danger</span><p>Can lose data. Needs <code>yes</code> typed in full, is never in a preset, and is refused by <code>--yes</code>.</p></div>
       </div>
       <ul class="promises">
-        <li>Scan, choose, confirm, clean, report. Nothing is removed before you confirm.</li>
         <li><code>--list</code> and <code>--dry-run</code> change nothing at all.</li>
         <li>Never deletes outside your home folder, and refuses to run as root.</li>
         <li>Agent settings, credentials and memory are never touched. Session transcripts are danger items.</li>
@@ -167,115 +222,54 @@
     </div>
   </section>
 
-  <section class="opaque sec install" id="install">
+  <section class="sec" id="install">
     <div class="wrap">
-      <p class="kicker">install</p>
-      <h2>Install the cleaner.</h2>
-      <p class="intro">Run the cleaner as your normal user. The manual install needs Bash 3.2 or newer and no package manager.</p>
-      <div class="package-install">
-        <h3>Homebrew</h3>
-        <pre id="brew">brew install bankerneel/tap/cleancodeshit</pre>
-        <button type="button" class="copy" data-copy="brew">Copy</button>
+      <div class="sec__head">
+        <h2>Install the cleaner.</h2>
+        <p>Run it as your normal user. The manual install needs Bash 3.2 or newer and no package manager.</p>
       </div>
-      <h3 class="install-manual">Manual install</h3>
-      <div class="rollwrap" id="rollwrap">
-        <div class="roll" aria-hidden="true"><span class="roll__end"></span></div>
-        <div class="sheets-stage">
-          <div class="sheets">
-            <div class="sheet">
-              <p class="sn">sheet 1 of 3</p>
-              <h3>Download the release</h3>
-              <pre id="s1">u=https://github.com/bankerneel/cleancodeshit/releases/download/v1.4.1
+      <div class="ways">
+        <div class="way">
+          <h3>Homebrew</h3>
+          <div class="command"><pre id="brew-install">brew install bankerneel/tap/cleancodeshit</pre><button type="button" class="copy" data-copy="brew-install">Copy</button></div>
+        </div>
+        <div class="way">
+          <h3>By hand, in three steps</h3>
+          <ol class="steps">
+            <li>
+              <h4>Download the release</h4>
+              <div class="command"><pre id="s1">u=https://github.com/bankerneel/cleancodeshit/releases/download/v1.4.1
 curl -fsSL -O "$u/cleancodeshit" \
   -O "$u/cleancodeshit.sha256" \
-  -O "$u/install.sh"</pre>
-              <div class="row"><span>Three files, one folder.</span><button type="button" class="copy" data-copy="s1">Copy</button></div>
-            </div>
-            <div class="sheet">
-              <p class="sn">sheet 2 of 3</p>
-              <h3>Check the checksum</h3>
-              <pre id="s2">shasum -a 256 -c cleancodeshit.sha256   <span class="c"># macOS</span>
-sha256sum -c cleancodeshit.sha256       <span class="c"># Linux</span></pre>
-              <div class="row"><span>Both print <b>cleancodeshit: OK</b>.</span><button type="button" class="copy" data-copy="s2">Copy</button></div>
-            </div>
-            <div class="sheet">
-              <p class="sn">sheet 3 of 3</p>
-              <h3>Install, then look first</h3>
-              <pre id="s3">bash install.sh
-cleancodeshit --dry-run</pre>
-              <div class="row"><span>Installs to <b>~/.local/bin</b>; links <b>ccsh</b> when included and free.</span><button type="button" class="copy" data-copy="s3">Copy</button></div>
-            </div>
-          </div>
-          <div class="roll-edge" aria-hidden="true"></div>
+  -O "$u/install.sh"</pre><button type="button" class="copy" data-copy="s1">Copy</button></div>
+              <p>Three files, one folder.</p>
+            </li>
+            <li>
+              <h4>Check the checksum</h4>
+              <div class="command"><pre id="s2">shasum -a 256 -c cleancodeshit.sha256   <span class="c"># macOS</span>
+sha256sum -c cleancodeshit.sha256       <span class="c"># Linux</span></pre><button type="button" class="copy" data-copy="s2">Copy</button></div>
+              <p>Both print <b>cleancodeshit: OK</b>.</p>
+            </li>
+            <li>
+              <h4>Install, then look first</h4>
+              <div class="command"><pre id="s3">bash install.sh
+cleancodeshit --dry-run</pre><button type="button" class="copy" data-copy="s3">Copy</button></div>
+              <p>Installs to <b>~/.local/bin</b>; links <b>ccsh</b> when included and free.</p>
+            </li>
+          </ol>
         </div>
-      </div>
-      <div class="package-install">
-        <h3>Arch Linux (AUR)</h3>
-        <p>With <code>base-devel</code> installed, download and review the latest release's <code>PKGBUILD</code> in an empty directory. If the release predates the asset, use the manual install above.</p>
-        <pre id="arch-install">curl -fsSL -o PKGBUILD \
+        <div class="way">
+          <h3>Arch Linux (AUR)</h3>
+          <p>With <code>base-devel</code> installed, download and review the latest release's <code>PKGBUILD</code> in an empty directory. If the release predates the asset, install by hand.</p>
+          <div class="command"><pre id="arch-install">curl -fsSL -o PKGBUILD \
   https://github.com/bankerneel/cleancodeshit/releases/latest/download/PKGBUILD
-makepkg -si</pre>
-        <button type="button" class="copy" data-copy="arch-install">Copy</button>
-        <p>The AUR package is coming. <code>yay -S cleancodeshit</code> and <code>paru -S cleancodeshit</code> will be available once it is published.</p>
-      </div>
-      <div class="package-install">
-        <h3>Windows (preview)</h3>
-        <p>Unsigned Windows preview builds for x64 and ARM64 are published as pre-releases on the <a href="https://github.com/bankerneel/cleancodeshit/releases">GitHub releases page</a> with <code>SHA256SUMS</code> and <code>install.ps1</code>. Verify the checksum first, then run <code>Unblock-File</code> on a browser-downloaded ZIP before extracting or choose "More info" then "Run anyway" in SmartScreen. macOS and Linux keep the Bash cleaner.</p>
-      </div>
-    </div>
-  </section>
-
-  <section class="opaque sec desktop" id="desktop">
-    <div class="wrap">
-      <p class="kicker">desktop app</p>
-      <h2>Desktop app (preview).</h2>
-      <p class="intro">Unsigned preview builds for Windows, macOS, and Linux. Live scan works on all three systems today. The desktop app cleans on all three: the direct items live per system, plus npm, pnpm, uv, and go through their own commands on all three, brew on macOS and Linux, NuGet on Windows, and the build cache of a local Docker on Windows and Linux. Most Docker installs on a Mac are refused for now, because every administrator account can change them. On macOS and Linux, <code>npx</code> removes the <code>_npx</code> folder in the cache that npm reports; on Windows it uses the default npm-cache <code>_npx</code> folder. Editor caches clean when the editor is closed: VS Code and Windsurf on all three systems, and Cursor on macOS. While the app is open the scan reports the item as unavailable, and the clean checks again before deleting it, so close the app and scan again. Cursor on Windows and Linux stays disabled, as do Docker containers, images and volumes, agent histories on Windows, and model-weight items without a verified action, with the reason shown in the app. On macOS and Linux, old project folders are cleaned from a project folder that you choose; on Windows that is not supported yet.</p>
-      <div class="desktop-shots">
-        <p class="desktop-shots__note">These pictures show the 2.0 app in development, filled with sample data. The sizes are made up, and no real disk was scanned.</p>
-        <figure>
-          <picture>
-            <source media="(max-width:640px)" srcset="assets/desktop/pick-phone.webp" width="1040" height="1096">
-            <img src="assets/desktop/pick-1280.webp" srcset="assets/desktop/pick-1280.webp 1280w, assets/desktop/pick-2560.webp 2560w" sizes="(max-width:1280px) calc(100vw - 56px), 1224px" width="1280" height="800" loading="lazy" alt="Desktop app after a sample scan: a ring chart of caches by size around a dial, with Safe at 8.2 GB picked and All at 10.1 GB.">
-          </picture>
-          <figcaption><b>Pick what goes.</b> Bigger slices are bigger caches. Safe or All fills the flush bin, or click slices one at a time. <span class="desktop-shots__tag">Sample data</span></figcaption>
-        </figure>
-        <figure>
-          <picture>
-            <source media="(max-width:640px)" srcset="assets/desktop/ready-phone.webp" width="758" height="1096">
-            <img src="assets/desktop/ready-1800.webp" width="1800" height="1200" loading="lazy" alt="Ready to flush step with sample data: 14 items, 8.2 GB, listed by name and size above the Back and Flush 8.2 GB buttons.">
-          </picture>
-          <figcaption><b>Check the list.</b> Ready to flush shows every item before it goes. Flush counts down for three seconds, and pressing it again stops it. <span class="desktop-shots__tag">Sample data</span></figcaption>
-        </figure>
-        <figure>
-          <picture>
-            <source media="(max-width:640px)" srcset="assets/desktop/done-phone.webp" width="758" height="640">
-            <img src="assets/desktop/done-1800.webp" width="1800" height="1200" loading="lazy" alt="Done screen with sample data: 13 of 14 items cleaned, free space up from 84.8 GB to 92.2 GB, and one item left that needs administrator rights.">
-          </picture>
-          <figcaption><b>See what you got back.</b> Done shows the free space before and after, and says why anything was left behind. <span class="desktop-shots__tag">Sample data</span></figcaption>
-        </figure>
-      </div>
-      <div class="cta desktop-downloads" role="group" aria-label="Download desktop preview">
-        <a class="btn" href="https://github.com/bankerneel/cleancodeshit/releases?q=desktop-v&amp;expanded=true">Windows x64 (.exe)</a>
-        <a class="btn ghost" href="https://github.com/bankerneel/cleancodeshit/releases?q=desktop-v&amp;expanded=true">macOS Apple Silicon (.dmg)</a>
-        <a class="btn ghost" href="https://github.com/bankerneel/cleancodeshit/releases?q=desktop-v&amp;expanded=true">macOS Intel (.dmg)</a>
-        <a class="btn ghost" href="https://github.com/bankerneel/cleancodeshit/releases?q=desktop-v&amp;expanded=true">Linux x64 (.AppImage / .deb)</a>
-      </div>
-      <div class="desktop-notes">
-        <div class="desktop-note">
-          <h3>Verify before opening</h3>
-          <p>Preview builds are unsigned and not notarized. Check every download against <code>SHA256SUMS</code> on the release page before you run it.</p>
+makepkg -si</pre><button type="button" class="copy" data-copy="arch-install">Copy</button></div>
+          <p>The AUR package is coming. <code>yay -S cleancodeshit</code> and <code>paru -S cleancodeshit</code> will be available once it is published.</p>
         </div>
-        <div class="desktop-note">
-          <h3>Windows SmartScreen</h3>
-          <p>An unsigned <code>.exe</code> can trigger a SmartScreen warning. After checking the hash, choose <b>More info &gt; Run anyway</b>.</p>
-        </div>
-        <div class="desktop-note">
-          <h3>macOS Gatekeeper</h3>
-          <p>Ad-hoc signed <code>.dmg</code> builds are not notarized. Open <b>System Settings &gt; Privacy &amp; Security &gt; Open Anyway</b> after checking the hash.</p>
-        </div>
-        <div class="desktop-note">
-          <h3>Linux (experimental)</h3>
-          <p>Mark the <code>.AppImage</code> executable with <code>chmod +x</code> or install the <code>.deb</code> with <code>apt</code>. Only software rendering is tested in CI.</p>
+        <div class="way">
+          <h3>Windows (preview)</h3>
+          <p>Unsigned preview builds of the Windows terminal cleaner, for x64 and ARM64, are published as pre-releases on the <a href="https://github.com/bankerneel/cleancodeshit/releases">GitHub releases page</a> with <code>SHA256SUMS</code> and <code>install.ps1</code>.</p>
+          <p>Verify the checksum first, then run <code>Unblock-File</code> on a browser-downloaded ZIP before extracting or choose "More info" then "Run anyway" in SmartScreen. macOS and Linux keep the Bash cleaner.</p>
         </div>
       </div>
     </div>
@@ -298,6 +292,7 @@ makepkg -si</pre>
   </div>
 </footer>
 
+<p id="demo-status" class="sr-only" role="status"></p>
 <p id="copy-status" class="sr-only" role="status"></p>
 
 <script src="assets/app.js" defer></script>
