@@ -6,7 +6,7 @@
 //! A missing, long or unknown value means System.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use tauri::window::Color;
 use tauri::{AppHandle, Manager, Theme, WebviewWindow, WebviewWindowBuilder};
 
 const FILE_NAME: &str = "theme";
+const NEW_FILE_NAME: &str = "theme.new";
 const MAX_FILE_BYTES: u64 = 16;
 
 /// `--bg` of each theme in styles.css.
@@ -55,10 +56,15 @@ pub(crate) enum ThemeError {
 }
 
 fn read_choice(folder: &Path) -> ThemeChoice {
+    let path = folder.join(FILE_NAME);
+    // Opening a pipe would wait for a writer and hold the window back.
+    if !fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_file()) {
+        return ThemeChoice::System;
+    }
     let mut text = String::new();
-    let read = File::open(folder.join(FILE_NAME))
-        .and_then(|file| file.take(MAX_FILE_BYTES).read_to_string(&mut text));
-    if read.is_err() {
+    let read =
+        File::open(path).and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text));
+    if !read.is_ok_and(|bytes| bytes as u64 <= MAX_FILE_BYTES) {
         return ThemeChoice::System;
     }
     [ThemeChoice::Light, ThemeChoice::Dark]
@@ -67,9 +73,17 @@ fn read_choice(folder: &Path) -> ThemeChoice {
         .unwrap_or_default()
 }
 
+/// Writes a new file and renames it into place, so a link at the theme file is
+/// replaced and never written through.
 fn write_choice(folder: &Path, choice: ThemeChoice) -> io::Result<()> {
     fs::create_dir_all(folder)?;
-    fs::write(folder.join(FILE_NAME), choice.word())
+    let new = folder.join(NEW_FILE_NAME);
+    match fs::remove_file(&new) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    File::create_new(&new)?.write_all(choice.word().as_bytes())?;
+    fs::rename(new, folder.join(FILE_NAME))
 }
 
 fn config_folder(app: &AppHandle) -> Option<PathBuf> {
@@ -126,6 +140,8 @@ pub(crate) async fn set_theme_choice(
     choice: ThemeChoice,
 ) -> Result<(), ThemeError> {
     app.set_theme(choice.forced());
+    // On Windows the theme that the window started with wins over the app's.
+    let _ = window.set_theme(choice.forced());
     if let Ok(theme) = window.theme() {
         paint_behind(&window, theme);
     }
@@ -165,10 +181,28 @@ mod tests {
             b"dark and more",
             b"\xff\xfe",
             &[b'a'; 4096],
+            b"dark             junk",
         ] {
             fs::write(folder.join(FILE_NAME), bytes).unwrap();
             assert_eq!(read_choice(&folder), ThemeChoice::System);
         }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_neither_read_nor_written_through() {
+        let folder = test_folder("link");
+        fs::create_dir_all(&folder).unwrap();
+        let other = folder.join("other");
+        fs::write(&other, "dark").unwrap();
+        for name in [FILE_NAME, NEW_FILE_NAME] {
+            std::os::unix::fs::symlink(&other, folder.join(name)).unwrap();
+        }
+        assert_eq!(read_choice(&folder), ThemeChoice::System);
+        write_choice(&folder, ThemeChoice::Light).unwrap();
+        assert_eq!(read_choice(&folder), ThemeChoice::Light);
+        assert_eq!(fs::read_to_string(&other).unwrap(), "dark");
         fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -183,9 +217,10 @@ mod tests {
     #[test]
     fn the_colors_match_the_page() {
         let css = include_str!("../../src/styles.css");
-        for color in [DARK, LIGHT] {
+        let light = css.find("html[data-theme=\"light\"] {").unwrap();
+        for (color, block) in [(DARK, &css[..light]), (LIGHT, &css[light..])] {
             let hex = format!("--bg: #{:02x}{:02x}{:02x};", color.0, color.1, color.2);
-            assert!(css.contains(&hex), "{hex} is missing");
+            assert!(block.contains(&hex), "{hex} is missing");
         }
     }
 

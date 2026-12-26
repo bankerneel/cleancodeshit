@@ -8,7 +8,7 @@
 import AppKit
 
 let args = CommandLine.arguments
-guard ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", args.count == 3 else {
+guard ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"] == "github-hosted", args.count == 3 else {
   print("Runs on a GitHub-hosted Mac: swift mac-window.swift <app> <output folder>")
   exit(2)
 }
@@ -77,6 +77,7 @@ func inspect(_ file: URL, theme: String, width: CGFloat) {
     return print("\(theme): the window buttons are grey, because the window is not in front")
   }
   print("\(theme): window buttons x \(left) to \(right), y \(first) to \(last)")
+  if right - left < 40 { problems.append("\(theme): not all three window buttons show") }
   if right > 80 { problems.append("\(theme): the window buttons reach the logo") }
   if abs((first + last) / 2 - 26) > 3 { problems.append("\(theme): the window buttons are not centered in the header") }
 }
@@ -132,7 +133,9 @@ for theme in ["light", "dark"] {
     event?.post(tap: .cghidEventTap)
   }
   sleep(4)
-  print("full screen: \(window(of: pid)?.frame ?? .zero)")
+  let full = window(of: pid)?.frame ?? zoomed
+  print("full screen: \(full)")
+  if full.height <= zoomed.height { problems.append("the window did not go full screen") }
   shot("mac-full-screen")
 }
 if !problems.isEmpty {
