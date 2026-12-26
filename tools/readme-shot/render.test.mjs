@@ -43,6 +43,8 @@ for (const [label, raw] of [['ordinary', ordinary], ['macOS echo', macosEcho], [
   assert(!first.includes('^D'), `${label}: first visible line must not be a PTY EOF echo`);
 }
 
+assert.equal(visibleLines(crlf + '  ' + ordinary)[0], '   ██████╗', 'The first line must keep its indent');
+
 const rendered = terminalHtml(stripLeadingPtyEof(macosEcho));
 assert.equal(rendered.split('^D').length - 1, 1, 'Only the body ^D should remain');
 assert(rendered.indexOf('^D') > rendered.indexOf('██████'), 'The body ^D must stay after the banner');

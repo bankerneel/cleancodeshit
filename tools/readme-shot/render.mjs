@@ -32,7 +32,8 @@ export function stripLeadingPtyEof(raw) {
 }
 
 export function terminalHtml(raw) {
-  const lines = raw.replaceAll('\r\n', '\n').trim().split('\n');
+  // Keep the spaces in front of the first line, or the top row of the title moves left.
+  const lines = raw.replaceAll('\r\n', '\n').replace(/^\n+/, '').trimEnd().split('\n');
   let hidden = false;
   return lines.map((line) => {
     const display = line.slice(line.lastIndexOf('\r') + 1);
