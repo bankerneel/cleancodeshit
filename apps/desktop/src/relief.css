@@ -3,8 +3,14 @@
 .relief__plate { fill: var(--surface); }
 .relief__side { fill: var(--track); }
 .relief__top { stroke: rgb(255 255 255 / 22%); stroke-width: .65; }
+/* A cleaned slice goes around with the water and down behind the button. */
+@keyframes relief-drain {
+  from { transform: rotate(0deg) scale(1); opacity: 1; }
+  70% { opacity: 1; }
+  to { transform: rotate(96deg) scale(.34); opacity: 0; }
+}
 .relief__slice.draining {
-  animation: slice-drain .6s ease-in forwards;
+  animation: relief-drain .6s ease-in forwards;
   transform-box: view-box;
   transform-origin: center;
 }
@@ -16,7 +22,8 @@
 
 #space-map[data-relief] .dial__porcelain,
 #space-map[data-relief] .dial__face,
-#space-map[data-relief] .dial__ring {
+#space-map[data-relief] .dial__ring,
+#space-map[data-relief] .water {
   translate: 0 -2cqw;
   scale: 1 .848;
   transition: translate 620ms cubic-bezier(.65,0,.35,1), scale 620ms cubic-bezier(.65,0,.35,1);
@@ -36,5 +43,5 @@ html[data-theme="light"] #space-map[data-relief] .dial__porcelain {
   transition: scale 620ms cubic-bezier(.65,0,.35,1);
 }
 #space-map[data-relief] .dial.is-still :is(
-  .dial__porcelain, .dial__face, .dial__ring, .dial__figure, .dial__word, .dual__word, .half small
+  .dial__porcelain, .dial__face, .dial__ring, .water, .dial__figure, .dial__word, .dual__word, .half small
 ) { transition: none; }

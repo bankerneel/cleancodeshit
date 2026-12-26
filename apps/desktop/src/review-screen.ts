@@ -575,7 +575,9 @@ export class ReviewScreen {
           setAttr(face.wall, "d", wallPath(a0, a1, r0, r1, height - floor, k, floor));
         }
         if (icon) positionIcon(icon, shown, k);
-        return { a0, a1, r1, height, node: face.node };
+        // An edge line is a little shorter than its slice, and still lies on top of it.
+        const under = rim ? this.slices.get(segment.itemId ?? "")?.shown ?? shown : shown;
+        return { a0: under.a0, a1: under.a1, r1, height, node: face.node };
       });
       let next = plate.nextElementSibling;
       for (const face of backToFront(faces)) {
