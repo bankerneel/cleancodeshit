@@ -46,6 +46,41 @@ func mouse(_ type: CGEventType, _ point: CGPoint, clicks: Int64 = 1) {
   usleep(40_000)
 }
 
+// Reads the picture back: the app's own background has to reach the top edge,
+// and the three window buttons have to sit in the middle of the 52 pt header.
+func inspect(_ file: URL, theme: String, width: CGFloat) {
+  guard let data = try? Data(contentsOf: file), let picture = NSBitmapImageRep(data: data) else {
+    return problems.append("\(theme): the picture cannot be read")
+  }
+  let scale = CGFloat(picture.pixelsWide) / width
+  func color(_ x: CGFloat, _ y: CGFloat) -> (Int, Int, Int) {
+    guard let c = picture.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB) else { return (0, 0, 0) }
+    return (Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255))
+  }
+  let top = color(width / 2, 4)
+  let page = color(width / 2, 60)
+  print("\(theme): top edge \(top), page \(page)")
+  if abs(top.0 - page.0) + abs(top.1 - page.1) + abs(top.2 - page.2) > 12 {
+    problems.append("\(theme): something other than the app covers the top edge")
+  }
+  if (page.0 > 128) != (theme == "light") { problems.append("\(theme): the page shows the other theme") }
+  // A window button is saturated, and the header up to the logo is not.
+  var spots: [CGPoint] = []
+  for y in 0..<52 {
+    for x in 0..<88 {
+      let c = color(CGFloat(x), CGFloat(y))
+      if max(c.0, c.1, c.2) - min(c.0, c.1, c.2) > 90 { spots.append(CGPoint(x: x, y: y)) }
+    }
+  }
+  guard let left = spots.map(\.x).min(), let right = spots.map(\.x).max(),
+    let first = spots.map(\.y).min(), let last = spots.map(\.y).max() else {
+    return print("\(theme): the window buttons are grey, because the window is not in front")
+  }
+  print("\(theme): window buttons x \(left) to \(right), y \(first) to \(last)")
+  if right > 80 { problems.append("\(theme): the window buttons reach the logo") }
+  if abs((first + last) / 2 - 26) > 3 { problems.append("\(theme): the window buttons are not centered in the header") }
+}
+
 for theme in ["light", "dark"] {
   try theme.write(to: config.appendingPathComponent("theme"), atomically: true, encoding: .utf8)
   let app = Process()
@@ -56,7 +91,7 @@ for theme in ["light", "dark"] {
   defer { app.terminate() }
   func shot(_ name: String) {
     guard let id = window(of: pid)?.id else { return problems.append("\(theme): no window for \(name)") }
-    run("/usr/sbin/screencapture", ["-x", "-l\(id)", output.appendingPathComponent("\(name)-\(theme).png").path])
+    run("/usr/sbin/screencapture", ["-x", "-o", "-l\(id)", output.appendingPathComponent("\(name)-\(theme).png").path])
   }
   for _ in 0..<100 where window(of: pid) == nil { usleep(100_000) }
   sleep(4)
@@ -65,6 +100,7 @@ for theme in ["light", "dark"] {
   shot("mac-window")
   guard let start = window(of: pid)?.frame else { continue }
   print("\(theme): window \(start)")
+  inspect(output.appendingPathComponent("mac-window-\(theme).png"), theme: theme, width: start.width)
   if theme == "dark" { continue }
 
   // Empty header, between the logo and the disk meter.
