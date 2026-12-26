@@ -1,0 +1,40 @@
+.relief { pointer-events: none; }
+.space-svg:not(.is-raised) > .relief { visibility: hidden; }
+.relief__plate { fill: var(--surface); }
+.relief__side { fill: var(--track); }
+.relief__top { stroke: rgb(255 255 255 / 22%); stroke-width: .65; }
+.relief__slice.draining {
+  animation: slice-drain .6s ease-in forwards;
+  transform-box: view-box;
+  transform-origin: center;
+}
+.relief__slice.draining.fading { animation: slice-fade .3s ease-out forwards; }
+
+.is-raised .slice-path { fill-opacity: 0; }
+.is-raised .slice-path:not(.hl):not(:focus-visible) { stroke: none; }
+.is-raised .slice-rim { stroke: none; }
+
+#space-map[data-relief] .dial__porcelain,
+#space-map[data-relief] .dial__face,
+#space-map[data-relief] .dial__ring {
+  translate: 0 -2cqw;
+  scale: 1 .848;
+  transition: translate 620ms cubic-bezier(.65,0,.35,1), scale 620ms cubic-bezier(.65,0,.35,1);
+}
+#space-map[data-relief] .dial__porcelain {
+  box-shadow: 0 12px 0 #8e929c, 0 16px 28px rgb(0 0 0 / 40%);
+  transition: translate 620ms cubic-bezier(.65,0,.35,1), scale 620ms cubic-bezier(.65,0,.35,1),
+    box-shadow 620ms cubic-bezier(.65,0,.35,1);
+}
+html[data-theme="light"] #space-map[data-relief] .dial__porcelain {
+  box-shadow: 0 12px 0 #a6aab4, 0 16px 22px rgb(17 18 22 / 18%);
+}
+
+/* Keep the lettering at its original proportions inside the tilted faces. */
+#space-map[data-relief] :is(.dial__figure, .dial__word, .dual__word, .half small) {
+  scale: 1 1.179;
+  transition: scale 620ms cubic-bezier(.65,0,.35,1);
+}
+#space-map[data-relief] .dial.is-still :is(
+  .dial__porcelain, .dial__face, .dial__ring, .dial__figure, .dial__word, .dual__word, .half small
+) { transition: none; }

@@ -49,6 +49,7 @@ import {
 } from "./view.ts";
 import "./styles.css";
 import "./stage.css";
+import "./relief.css";
 import "./celebrate.css";
 import "./water.css";
 import "./list.css";
@@ -116,6 +117,7 @@ export class Desktop {
   private readonly platform: ReasonPlatform | undefined = platform;
   private readonly danger = byId<HTMLInputElement>("danger");
   private readonly dry = byId<HTMLInputElement>("dry-run");
+  private readonly flatMap = byId<HTMLInputElement>("flat-map");
   private readonly simple = byId<HTMLInputElement>("simple");
   readonly reviewScreen: ReviewScreen;
   private readonly colorPreference = matchMedia("(prefers-color-scheme: light)");
@@ -375,6 +377,7 @@ export class Desktop {
         this.updateSelection();
       }
     });
+    this.flatMap.addEventListener("change", () => this.renderScreen());
     this.simple.addEventListener("change", () => this.updateMotion());
     this.mediaPreference.addEventListener("change", () => this.updateMotion());
     this.setupTheme(gate);
@@ -453,9 +456,11 @@ export class Desktop {
 
   private updateMotion(): void {
     document.body.classList.toggle("simple", this.simple.checked);
-    if (!this.reducedMotion || this.drawnPhase === null) return;
+    if (this.drawnPhase === null) return;
     // What moves right now jumps to its end.
-    for (const move of byId("review-view").getAnimations?.({ subtree: true }) ?? []) move.finish();
+    if (this.reducedMotion) {
+      for (const move of byId("review-view").getAnimations?.({ subtree: true }) ?? []) move.finish();
+    }
     this.renderScreen();
   }
 
@@ -1806,6 +1811,7 @@ export class Desktop {
       totals: this.currentTotals,
       selectedIds: looking || phase === "result" ? new Set<string>() : this.selectedIds,
       showPicked: !looking,
+      flatMap: this.flatMap.checked || this.simple.checked,
       focusCategory: listPhase || phase === "projects" || phase === "ready" ? this.focusCategory : null,
       hoverKey: listPhase || phase === "projects" || phase === "ready" ? this.hoverKey : null,
       dark: this.resolvedTheme === "dark",

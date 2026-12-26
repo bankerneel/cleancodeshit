@@ -5,11 +5,12 @@
 // strokes, captions and row highlights, while a selection or zoom change
 // updates the slices and refreshes the recycled list rows.
 import { HATCH_IDS, categoryIcon, colorOf, hatchId, lookOf } from "./category-look.ts";
-import { Tween } from "./motion.ts";
+import { Tween, easeInOut } from "./motion.ts";
+import { backToFront, basePlate, project, sliceHeight, topPath, wallPath } from "./relief.ts";
 import { VirtualList } from "./virtual-list.ts";
 import type { RowView } from "./virtual-list.ts";
 import {
-  BACKGROUND, RINGS, arcPath, mixHex, polar, buildSegments, captionFor, childOwner, shortenMiddle,
+  BACKGROUND, RINGS, arcPath, mixHex, buildSegments, captionFor, childOwner, shortenMiddle,
 } from "./space-map.ts";
 import type { ReviewGroup, ReviewGroupItem, SliceSegment } from "./space-map.ts";
 import { formatByteSize } from "./totals.ts";
@@ -85,6 +86,8 @@ export interface ReviewRenderState {
   headOverride?: { title: string; amount: string; line: string } | null;
   // False while nothing can be picked yet, so the map shows plain colors.
   showPicked?: boolean;
+  // Callers without a phase or map setting keep the flat preview.
+  flatMap?: boolean;
   // Live scans start with nothing picked, the sample starts with Safe.
   live?: boolean;
   // Keep the list scroll position when new scan rows arrive.
@@ -215,26 +218,51 @@ interface DrawnSlice {
   draining: boolean;
   from: Angles;
   shown: Angles;
+  relief?: ReliefSlice;
 }
 
-function positionIcon(icon: SVGSVGElement, { a0, a1 }: Angles): void {
+interface ReliefSlice {
+  node: SVGGElement;
+  wall: SVGPathElement;
+  top: SVGPathElement;
+  height: number;
+  from: number;
+  target: number;
+  heightAt: number;
+  geometry?: string;
+}
+
+function setAttr(node: Element, name: string, value: string): void {
+  if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+}
+
+const RISE_MS = 620;
+const HEIGHT_MS = 220;
+const ANGLE_MS = 320;
+
+function interpolate(from: number, to: number, x: number): number {
+  return x === 1 ? to : from + (to - from) * x;
+}
+
+function sliceAngles(slice: DrawnSlice, x: number): Angles {
+  const { from, segment } = slice;
+  return x === 1 ? segment : {
+    a0: interpolate(from.a0, segment.a0, x),
+    a1: interpolate(from.a1, segment.a1, x),
+  };
+}
+
+function positionIcon(icon: SVGSVGElement, { a0, a1 }: Angles, k = 0): void {
   const radius = (RINGS.category[0] + RINGS.category[1]) / 2;
-  icon.setAttribute("visibility", a1 - a0 > 13 ? "visible" : "hidden");
-  icon.setAttribute("transform", `translate(${polar(radius, (a0 + a1) / 2)})`);
+  setAttr(icon, "visibility", a1 - a0 > 13 ? "visible" : "hidden");
+  setAttr(icon, "transform", `translate(${project(radius, (a0 + a1) / 2, 20, k)})`);
 }
 
 function drawSlice(slice: DrawnSlice, x: number, zoomed: boolean): void {
-  const { segment, from, path, icon } = slice;
-  if (x === 1) {
-    slice.shown = segment;
-    path.setAttribute("d", segment.d);
-  } else {
-    const a0 = from.a0 + (segment.a0 - from.a0) * x;
-    const a1 = from.a1 + (segment.a1 - from.a1) * x;
-    const ring = zoomed && segment.kind === "item" ? RINGS.zoomedItem : RINGS[segment.kind];
-    slice.shown = { a0, a1 };
-    path.setAttribute("d", arcPath(a0, a1, ring[0], ring[1]));
-  }
+  const { segment, path, icon } = slice;
+  const { a0, a1 } = slice.shown = sliceAngles(slice, x);
+  const ring = zoomed && segment.kind === "item" ? RINGS.zoomedItem : RINGS[segment.kind];
+  setAttr(path, "d", x === 1 ? segment.d : arcPath(a0, a1, ring[0], ring[1]));
   if (icon) positionIcon(icon, slice.shown);
 }
 
@@ -244,6 +272,9 @@ export class ReviewScreen {
   private hoverKey: string | null = null;
   private readonly slices = new Map<string, DrawnSlice>();
   private readonly tween = new Tween();
+  private relief?: { node: SVGGElement; side: SVGPathElement; plate: SVGEllipseElement };
+  private riseAt = 0;
+  private anglesAt = 0;
   private readonly patterns = new Map<boolean, SVGPatternElement[]>();
   private hatchTheme?: boolean;
   private litSlice: string | null = null;
@@ -342,14 +373,22 @@ export class ReviewScreen {
     const segments = buildSegments(groups, selected, state.focusCategory, state.dark);
     const showIcons = groups.reduce((sum, group) => sum + group.items.length, 0) <= 200;
     const animate = !state.reducedMotion && segments.length <= 600;
+    const small = groups === state.groups ? showIcons
+      : state.groups.reduce((sum, group) => sum + group.items.length, 0) <= 200;
+    const flat = state.flatMap ?? (state.showPicked === undefined);
+    const raised = state.showPicked !== false && !flat && small
+      && segments.length > 0 && segments.length <= 300;
+    const wasRaised = !!this.relief;
+    if (raised !== wasRaised) this.setRelief(raised);
     const keys = new Set(segments.map(segment => segment.key));
-    let changed = false;
+    let changed = raised !== wasRaised;
     // Where the last slice of each kind ends on screen right now.
     const ends: Partial<Record<SliceSegment["kind"], number>> = {};
     for (const [key, slice] of this.slices) {
       if (keys.has(key)) continue;
       slice.path.remove();
       slice.icon?.remove();
+      slice.relief?.node.remove();
       this.slices.delete(key);
       changed = true;
     }
@@ -371,18 +410,18 @@ export class ReviewScreen {
       slice.segment = segment;
       slice.draining = draining;
       const { path } = slice;
-      path.setAttribute("fill", segment.fill);
+      setAttr(path, "fill", segment.fill);
       const extra = kind === "child" || kind === "rim" ? ` slice-${kind}` : "";
       const drain = draining ? ` draining${state.reducedMotion ? " fading" : ""}` : "";
-      path.setAttribute("class", `slice-path${extra}${drain}`);
-      path.setAttribute("data-category-id", categoryId);
+      setAttr(path, "class", `slice-path${extra}${drain}`);
+      setAttr(path, "data-category-id", categoryId);
       if (kind === "item" || kind === "category") {
         const item = itemId ? this.findItem(itemId) : undefined;
-        if (item) path.setAttribute("data-cleanable", String(item.cleanable));
-        if (item?.danger) path.setAttribute("data-danger", "true");
+        if (item) setAttr(path, "data-cleanable", String(item.cleanable));
+        if (item?.danger) setAttr(path, "data-danger", "true");
         else path.removeAttribute("data-danger");
-        path.setAttribute("aria-label", this.sliceLabel(segment, state));
-        path.setAttribute("tabindex", state.interactiveList === false ? "-1" : "0");
+        setAttr(path, "aria-label", this.sliceLabel(segment, state));
+        setAttr(path, "tabindex", state.interactiveList === false ? "-1" : "0");
       }
       if (showIcons && kind === "category" && segment.a1 - segment.a0 > 13) {
         if (!slice.icon) {
@@ -402,6 +441,10 @@ export class ReviewScreen {
     }
 
     this.placeSlices(segments);
+    if (raised) {
+      this.renderRelief(segments, state, changed);
+      return;
+    }
 
     // A label or fill update must not restart a glide already in flight.
     if (!changed && animate) return;
@@ -419,7 +462,130 @@ export class ReviewScreen {
       for (const slice of moving) drawSlice(slice, x, !!state.focusCategory);
     };
     if (moving.length && typeof requestAnimationFrame === "function") draw(0);
-    this.tween.run(moving.length ? 320 : 0, draw);
+    this.tween.run(moving.length ? ANGLE_MS : 0, draw);
+  }
+
+  private setRelief(raised: boolean): void {
+    const { svg, spaceMap } = this.els;
+    if (!raised) {
+      this.relief?.node.remove();
+      this.relief = undefined;
+      for (const slice of this.slices.values()) slice.relief = undefined;
+      svg.classList.remove("is-raised");
+      spaceMap.removeAttribute("data-relief");
+      return;
+    }
+    const node = document.createElementNS(SVG_NS, "g");
+    const side = document.createElementNS(SVG_NS, "path");
+    const plate = document.createElementNS(SVG_NS, "ellipse");
+    node.setAttribute("class", "relief");
+    node.setAttribute("aria-hidden", "true");
+    side.setAttribute("class", "relief__side");
+    plate.setAttribute("class", "relief__plate");
+    plate.setAttribute("rx", "300");
+    node.append(side, plate);
+    svg.insertBefore(node, svg.firstElementChild);
+    spaceMap.setAttribute("data-relief", "");
+    this.relief = { node, side, plate };
+    this.riseAt = performance.now();
+  }
+
+  private renderRelief(segments: SliceSegment[], state: ReviewRenderState, anglesChanged: boolean): void {
+    const now = performance.now();
+    const { node, side, plate } = this.relief!;
+    const slices = segments.map(segment => this.slices.get(segment.key)!);
+    const childOwners = new Set(segments.filter(segment => segment.kind === "child").map(segment => segment.itemId));
+    const animate = !state.reducedMotion && typeof requestAnimationFrame === "function";
+    let end = this.riseAt + RISE_MS;
+    let heightsChanged = false;
+    if (anglesChanged) {
+      this.anglesAt = now;
+      for (const slice of slices) slice.from = slice.shown;
+    }
+    if (slices.some(({ from, segment, draining }) => !draining
+      && (from.a0 !== segment.a0 || from.a1 !== segment.a1))) end = Math.max(end, this.anglesAt + ANGLE_MS);
+
+    for (const slice of slices) {
+      const { segment, draining } = slice;
+      const target = sliceHeight(segment);
+      if (!slice.relief) {
+        const face = document.createElementNS(SVG_NS, "g");
+        const wall = document.createElementNS(SVG_NS, "path");
+        const top = document.createElementNS(SVG_NS, "path");
+        top.setAttribute("class", "relief__top");
+        face.append(wall, top);
+        slice.relief = { node: face, wall, top, height: target, from: target, target, heightAt: now };
+      }
+      const face = slice.relief;
+      if (face.target !== target) {
+        face.from = face.height;
+        face.target = target;
+        face.heightAt = now;
+        heightsChanged = true;
+      }
+      if (face.from !== target && !draining) end = Math.max(end, face.heightAt + HEIGHT_MS);
+      const hatch = segment.tone === "hatch" || segment.tone === "hatch-danger";
+      setAttr(face.wall, "fill", mixHex(hatch ? colorOf(segment.categoryId, state.dark) : segment.fill,
+        "#000000", hatch ? 0.42 : 0.38));
+      setAttr(face.top, "fill", segment.fill);
+      const drain = draining ? ` draining${state.reducedMotion ? " fading" : ""}` : "";
+      setAttr(face.node, "class", `relief__slice${drain}`);
+    }
+
+    // Color and labels can change without disturbing the frame already queued.
+    if (animate && this.tween.running && !anglesChanged && !heightsChanged) return;
+    const draw = (at: number) => {
+      const k = easeInOut((at - this.riseAt) / RISE_MS);
+      const angleProgress = easeInOut((at - this.anglesAt) / ANGLE_MS);
+      const raised = k > 0;
+      if (this.els.svg.classList.contains("is-raised") !== raised) {
+        this.els.svg.classList.toggle("is-raised", raised);
+      }
+      const base = basePlate(k);
+      setAttr(side, "d", base.side);
+      setAttr(plate, "ry", base.radius);
+      setAttr(side, "opacity", String(k));
+      setAttr(plate, "opacity", String(k));
+
+      for (const slice of slices) {
+        const face = slice.relief!;
+        slice.shown = sliceAngles(slice, slice.draining ? 1 : angleProgress);
+        face.height = interpolate(face.from, face.target,
+          slice.draining ? 1 : easeInOut((at - face.heightAt) / HEIGHT_MS));
+      }
+      const faces = slices.map(slice => {
+        const { segment, shown, path, icon } = slice;
+        const face = slice.relief!;
+        const rim = segment.kind === "rim";
+        const children = childOwners.has(segment.itemId);
+        const ring = state.focusCategory && segment.kind === "item" ? RINGS.zoomedItem : RINGS[segment.kind];
+        const edge = children ? RINGS.child[1] : RINGS.item[1];
+        const r0 = rim ? interpolate(ring[0], edge - 5, k) : ring[0];
+        const r1 = rim ? interpolate(ring[1], edge, k) : ring[1];
+        const floor = rim ? (this.slices.get(segment.itemId ?? "")?.relief?.height ?? face.height)
+          + (children ? 5 : 0) : 0;
+        const height = rim ? floor + 3 : face.height;
+        const { a0, a1 } = shown;
+        const geometry = `${a0} ${a1} ${r0} ${r1} ${height} ${k}`;
+        if (face.geometry !== geometry) {
+          face.geometry = geometry;
+          const top = topPath(a0, a1, r0, r1, height, k);
+          setAttr(path, "d", top);
+          setAttr(face.top, "d", top);
+          setAttr(face.wall, "d", wallPath(a0, a1, r0, r1, height - floor, k, floor));
+        }
+        if (icon) positionIcon(icon, shown, k);
+        return { a0, a1, r1, height, node: face.node };
+      });
+      let next = plate.nextElementSibling;
+      for (const face of backToFront(faces)) {
+        if (face.node === next) next = next.nextElementSibling;
+        else node.insertBefore(face.node, next);
+      }
+    };
+    const ms = animate ? Math.max(0, end - now) : 0;
+    if (ms > 0) draw(now);
+    this.tween.run(ms, x => draw(x === 1 ? Math.max(now, end) : now + ms * x), x => x);
   }
 
   // A new cache opens between its neighbours, where it had no width before.
@@ -446,7 +612,7 @@ export class ReviewScreen {
     const wanted: Element[] = slices.map(({ path }) => path);
     for (const { icon } of slices) if (icon) wanted.push(icon);
     const active = document.activeElement;
-    let next = svg.firstElementChild;
+    let next = this.relief ? this.relief.node.nextElementSibling : svg.firstElementChild;
     for (const node of wanted) {
       if (node === next) next = node.nextElementSibling;
       else svg.insertBefore(node, next);
