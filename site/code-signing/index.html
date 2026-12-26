@@ -12,10 +12,10 @@
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-  <main class="wrap not-found">
+  <main class="wrap page">
     <img src="/assets/brand/logo-dark.svg" alt="Clean Code Shit" width="410" height="64">
-    <p class="kicker">Code signing policy</p>
     <h1>Who signs the Windows builds.</h1>
+    <p><b>Code signing policy</b></p>
     <p>Free code signing provided by <a href="https://about.signpath.io">SignPath.io</a>, certificate by <a href="https://signpath.org">SignPath Foundation</a>. Windows shows "SignPath Foundation" as the publisher on signed files. The project does not hold the signing key.</p>
     <p><b>What gets signed.</b> Only the Windows terminal cleaner executables (<code>cleancodeshit.exe</code> for x86_64 and aarch64, shipped inside the preview ZIP files) and the Windows desktop installer (the NSIS setup executable from a desktop release tag). Nothing else is signed. macOS desktop builds are ad-hoc signed only.</p>
     <p><b>Where signed files come from.</b> Only artifacts built by GitHub Actions from this repository's source code are submitted for signing. Each signing job uploads the unsigned artifact from its own workflow run, then submits that exact file. Files built on a developer machine and upstream binaries are never submitted.</p>
