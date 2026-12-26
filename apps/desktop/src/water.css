@@ -15,7 +15,7 @@ body[data-phase="clean"] .water { opacity: 1; }
 body[data-phase="clean"] .water__track { display: block; stroke: var(--track); }
 body[data-phase="clean"] .water__band { mask: url(#water-fill); }
 body[data-phase="clean"] .water[stroke-dashoffset="1"] .water__band { display: none; }
-.water__flow { transform-origin: center; opacity: .85; }
+.water__flow { transform-origin: 0 0; opacity: .85; }
 .dial.is-still .water__flow { display: none; }
 
 @keyframes water-turn {
