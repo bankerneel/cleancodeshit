@@ -1806,16 +1806,23 @@ CURRENT_PID=""
 LOG=""
 UV_FORCE_RESULT=""
 
-# Monitor mode puts each attempt and its descendants in a separate process group.
+# Stops the attempt and everything it started: they share one process group.
+# The redirection covers the whole body so Bash's job message stays hidden.
 stop_attempt() {
-  kill -TERM -- "-$CURRENT_PID" 2>/dev/null || :
-  sleep 0.2
-  kill -KILL -- "-$CURRENT_PID" 2>/dev/null || :
-  wait "$CURRENT_PID" 2>/dev/null || :
+  {
+    kill -TERM -- "-$CURRENT_PID" || :
+    sleep 0.2
+    kill -KILL -- "-$CURRENT_PID" || :
+    wait "$CURRENT_PID" || :
+  } 2>/dev/null
 }
 
+# Bash runs this inside whatever is active, such as a call that sends its output
+# to the log or to /dev/null, so it prints to the output the cleaner started with.
+exec 3>&1
 on_interrupt() {
   trap '' INT TERM
+  exec >&3
   [ -z "$CURRENT_PID" ] || stop_attempt
   stop_ticker
   [ -n "$C_RESET" ] && { tput cnorm 2>/dev/null; printf '\r\033[K'; }
@@ -1865,6 +1872,10 @@ run_item_attempt() {
   SECONDS=0
   INTERRUPT_PENDING=0
   trap 'INTERRUPT_PENDING=1' INT TERM
+  # Monitor mode gives the attempt its own process group. It must end right after
+  # the start: while it is on, a terminal sends Ctrl+C to the command this shell
+  # waits for, such as sleep, and not to this shell.
+  set -m
   (
     set +m
     ITEM_INDEX="$i"
@@ -1873,8 +1884,9 @@ run_item_attempt() {
       exit 1
     fi
     "$@"
-  ) >>"$LOG" 2>&1 &
+  ) >>"$LOG" 2>&1 3>&- &
   CURRENT_PID=$!
+  set +m
   trap on_interrupt INT TERM
   [ "$INTERRUPT_PENDING" = 0 ] || on_interrupt
   [ -z "$C_RESET" ] || tput civis 2>/dev/null
@@ -2279,9 +2291,7 @@ DISK_BEFORE=$(disk_free_bytes)
 start_log || { fail "Could not create the cleanup log. Nothing changed."; exit 1; }
 
 section "Cleaning"
-set -m
 for i in "${SELECTED[@]}"; do run_item "$i"; done
-set +m
 
 # Measure again: Docker figures come from a fresh `docker system df`.
 progress "Measuring Docker"
