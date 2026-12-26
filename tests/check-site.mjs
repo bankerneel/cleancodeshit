@@ -447,6 +447,15 @@ async function checkPage(origin, version, items) {
     await press('action');
     await until('clean');
     assert(Date.now() - began >= 2900, 'The countdown must last three seconds');
+    await run('new Promise((resolve) => setTimeout(resolve, 350))');
+    const strays = await run(`(() => {
+      const map = document.getElementById('map').getBoundingClientRect();
+      return Array.from(document.querySelectorAll('.slice.is-gone')).filter((slice) => {
+        const r = slice.getBoundingClientRect();
+        return r.left < map.left - 2 || r.right > map.right + 2 || r.top < map.top - 2 || r.bottom > map.bottom + 2;
+      }).length;
+    })()`);
+    assert.equal(strays, 0, 'A cleaned slice must turn into the button, not fly off the map');
     await until('done');
     now = await run(read);
     assert.deepEqual([now.freed, now.title, now.action, now.focus], [now.safe[1], 'Flushed.', 'Scan again', 'done']);

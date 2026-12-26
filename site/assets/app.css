@@ -120,7 +120,7 @@ h1 em{font-style:normal;color:var(--yellow)}
 .map{opacity:0;visibility:hidden}
 .demo[data-state="scan"] .map,.demo[data-state="review"] .map,.demo[data-state="count"] .map,.demo[data-state="clean"] .map{opacity:1;visibility:visible;transition:opacity .4s}
 .map path{stroke:var(--bg);stroke-width:2}
-.map .slice{transform-box:view-box;transform-origin:center}
+.map .slice{transform-box:view-box;transform-origin:0 0}
 .map .is-gone{opacity:0;transition:opacity .4s ease-in}
 .map .slice.is-gone{transform:rotate(150deg) scale(.28);transition:transform .6s ease-in,opacity .6s ease-in;pointer-events:none}
 .demo[data-state="review"] .slice{cursor:pointer}
@@ -303,7 +303,8 @@ footer{border-top:1px solid var(--line);padding:44px 0 56px}
   .command pre{font-size:12.5px;padding:14px}
   .copy{border-left:0;border-top:1px solid var(--line)}
 }
+@media (max-width:350px){.top nav a:first-child{display:none}}
 @media (prefers-reduced-motion:reduce){
   html{scroll-behavior:auto}
-  *,*::before,*::after{transition-duration:.01ms!important;transition-delay:0s!important;animation:none!important}
+  *,*::before,*::after{transition:none!important;animation:none!important}
 }
