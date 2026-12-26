@@ -71,6 +71,9 @@ def main():
                 if at < 0:
                     break
                 matched = at + len(value.encode())
+                # A person needs a moment to react. Bash 3.2 can hold back a Ctrl+C
+                # that lands between printing a prompt and starting to read.
+                time.sleep(0.5)
             elif name == "--file":
                 if not (os.path.exists(value) and os.path.getsize(value)):
                     break
