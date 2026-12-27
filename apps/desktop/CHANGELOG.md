@@ -38,7 +38,7 @@ The first desktop preview. It is an early build for trying the app, not a finish
 These parts passed CI with fake homes and stand-in backends, but nobody has tried them by hand on a real computer yet.
 
 - macOS: the administrator password window behind "Remove with administrator rights". Cancel, Stop while the window is open, and a wrong password have not been tried by hand.
-- macOS: the new window without a title bar was checked on a hosted Mac runner on an earlier commit of this build, not on its final commit.
+- macOS: the new window without a title bar and its theme switch were checked on a hosted Mac runner, not yet on a real Mac.
 - macOS: Docker's build cache is refused on most Macs for now, because Docker Desktop, OrbStack and Homebrew live in folders that every administrator account can change.
 - macOS: the npx item is unavailable when npm comes from Homebrew, and usually when the app is opened from Finder or the Dock. Docker and npx can only be checked when the app is started from Terminal.
 - Windows: the administrator prompt and the helper's second list behind "Remove with administrator rights", and the all-users install that enables it. A hosted runner cannot answer the Windows prompt.
