@@ -1,0 +1,175 @@
+#terminal.tg-active .term {
+  --metal: linear-gradient(115deg, var(--muted), var(--text) 6%, var(--ink) 21%, var(--soft) 44%, var(--raised) 65%, var(--text) 92%, var(--muted));
+  --pool: color-mix(in srgb, var(--ink) 75%, black);
+  --lamp: var(--yellow);
+  --shade: rgb(0 0 0 / .64);
+  --skin: radial-gradient(ellipse at 20% 0, color-mix(in srgb, var(--lamp) 10%, transparent), transparent 50%), var(--pool);
+  position: relative;
+  container-type: inline-size;
+  overflow: visible;
+  margin-bottom: 72px;
+  border: 2px solid transparent;
+  border-radius: 20px;
+  background: linear-gradient(var(--pool),var(--pool)) padding-box, var(--metal) border-box;
+  box-shadow: 0 3px var(--raised), 0 26px 48px -16px var(--shade);
+}
+#terminal.tg-active.tg-day .term {
+  --lamp: var(--text);
+  --shade: rgb(29 53 81 / .35);
+}
+#terminal.tg-active .term figcaption {
+  border-radius: 18px 18px 0 0;
+  align-items: center;
+  background: linear-gradient(165deg, var(--raised), var(--surface) 62%);
+  box-shadow: inset 0 1px rgb(255 255 255 / .25);
+  font-size: min(13px, 2.8cqw);
+  padding-inline: 4cqw;
+  gap: 1cqw;
+}
+#terminal.tg-active .term figcaption b {font-size: min(13px, 3.25cqw)}
+#terminal.tg-active .term pre,
+#terminal.tg-active .tg-face {
+  font: 400 min(14.5px, 3.315cqw)/1.6 var(--mono);
+  padding-inline: 4cqw;
+  white-space: pre;
+}
+#terminal.tg-active .term pre {border-radius: 0 0 18px 18px}
+#terminal.tg-active .term pre:focus-visible {outline-offset: -4px}
+#terminal.tg-active .t-danger {color: var(--danger)}
+#terminal.tg-active .t-m {color: var(--soft)}
+#terminal.tg-active .tg-toggle {
+  position: absolute;
+  top: calc(100% + 20px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 11px;
+  width: 158px;
+  height: 46px;
+  border: 1px solid var(--muted);
+  border-radius: 24px;
+  background: linear-gradient(var(--raised),var(--ink));
+  box-shadow: inset 0 1px rgb(255 255 255 / .36), 0 2px var(--ink), 0 6px 10px -4px var(--shade);
+  font: 650 14px var(--sans);
+}
+#terminal.tg-active .tg-toggle:hover {border-color: var(--yellow)}
+#terminal.tg-active .tg-toggle:active {translate: 0 2px}
+#terminal.tg-active .tg-icon {
+  width: 15px;
+  height: 15px;
+  transform: scaleY(.5) rotate(45deg);
+  border: 2px solid var(--yellow);
+  box-shadow: 4px 4px var(--ink), 6px 6px var(--yellow), 10px 10px var(--ink), 12px 12px var(--yellow);
+  margin-top: -7px;
+}
+#terminal.tg-active .tg-scene {
+  display: none;
+  pointer-events: none;
+  user-select: none;
+  position: absolute;
+  inset: 0;
+  perspective: 1900px;
+}
+#terminal.tg-active .term.tg-open {background: none; box-shadow: none}
+#terminal.tg-active .tg-open > :is(pre, figcaption) {opacity: 0}
+#terminal.tg-active .tg-open .tg-scene {display: block}
+#terminal.tg-active :is(.tg-tray,.tg-case,.tg-plate) {
+  position: absolute;
+  inset: 0;
+  transform-style: preserve-3d;
+}
+#terminal.tg-active .tg-tray {
+  --step: 11cqw;
+  --angle: 35deg;
+  --tilt: -10deg;
+  transform: scale(calc(1 - .19 * var(--spread)))
+    rotateX(calc(var(--tilt) * var(--spread) + 9deg * var(--pitch)))
+    rotateY(calc(var(--angle) * var(--spread) + 12deg * var(--yaw)))
+    translateZ(calc(-3.2 * var(--step) * var(--spread)));
+}
+#terminal.tg-active .tg-case {
+  --depth: 26px;
+  --corner: 18px;
+  --tint: var(--muted);
+  background: var(--skin);
+  border-radius: var(--corner);
+  box-shadow: 0 0 0 2px var(--soft), inset 0 0 0 2px var(--raised);
+}
+#terminal.tg-active .tg-plate {
+  --depth: 7px;
+  --corner: 10px;
+  bottom: auto;
+  transform: translateZ(calc(var(--step) * var(--lift)));
+}
+#terminal.tg-active .tg-face {
+  position: relative;
+  padding-block: .72em;
+  border-radius: var(--corner);
+}
+#terminal.tg-active .tg-face::before,
+#terminal.tg-active .tg-face::after {
+  content: "";
+  position: absolute;
+  inset: 0 1.6cqw;
+  border-radius: inherit;
+  opacity: var(--shine);
+}
+#terminal.tg-active .tg-face::before {
+  z-index: -1;
+  background: linear-gradient(118deg, color-mix(in srgb, var(--tint) 17%, var(--raised)), transparent 58%, color-mix(in srgb, var(--tint) 14%, transparent)),
+    rgb(15 19 26 / .89);
+  border: 1px solid color-mix(in srgb, var(--tint), var(--text) 40%);
+  box-shadow: inset 0 1px 1px var(--text), inset 0 -2px 3px var(--tint), inset 0 0 14px rgb(255 255 255 / .1);
+}
+#terminal.tg-active .tg-face::after {
+  background: radial-gradient(ellipse 25% 75% at calc(22% + 50% * var(--yaw)) calc(0% + 35% * var(--pitch)), rgb(255 203 121 / .28), transparent),
+    linear-gradient(110deg,transparent 72%,rgb(255 255 255 / .07) 90%,transparent);
+  box-shadow: inset 1px 1px 1px var(--lamp);
+}
+#terminal.tg-active.tg-day .tg-face::after {
+  background: linear-gradient(112deg,transparent 35%,rgb(220 241 255 / .15) 35.4%,rgb(220 241 255 / .05) 46%, transparent 46.2% 47%,rgb(220 241 255 / .12) 47.2%, transparent 67%) calc(52% + 80% * var(--yaw)) 0 / 155% 100%;
+}
+#terminal.tg-active :is(.tg-back,.tg-left,.tg-right,.tg-top,.tg-bottom) {
+  position: absolute;
+  background: var(--metal);
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+#terminal.tg-active .tg-back {
+  inset: 0;
+  border-radius: var(--corner);
+  transform: translateZ(calc(-1 * var(--depth)));
+  box-shadow: 0 22px 36px -7px var(--shade);
+}
+#terminal.tg-active :is(.tg-left,.tg-right) {
+  top: var(--corner);
+  bottom: var(--corner);
+  width: var(--depth);
+  transform: rotateY(90deg);
+}
+#terminal.tg-active .tg-left {left: 0}
+#terminal.tg-active .tg-right {left: 100%}
+#terminal.tg-active :is(.tg-top,.tg-bottom) {
+  left: var(--corner);
+  right: var(--corner);
+  height: var(--depth);
+  transform: rotateX(-90deg);
+}
+#terminal.tg-active .tg-bottom {top: 100%}
+#terminal.tg-active .tg-plate > :is(.tg-back,.tg-left,.tg-right,.tg-bottom,.tg-top) {
+  opacity: var(--shine);
+  background: linear-gradient(120deg, var(--tint), var(--text) 25%, var(--tint) 45%, var(--ink) 78%, var(--tint));
+}
+#terminal.tg-active .tg-plate .tg-left {left: 1.6cqw}
+#terminal.tg-active .tg-plate .tg-right {left: calc(100% - 1.6cqw)}
+#terminal.tg-active .tg-plate .tg-back {
+  inset-inline: 1.6cqw;
+  background: color-mix(in srgb,var(--tint) 30%,transparent);
+  box-shadow: 0 14px 20px -4px rgb(0 0 0 / .65), inset 0 0 0 2px var(--tint);
+}
+#terminal.tg-active .tg-simple .tg-back {box-shadow: 0 7px 8px rgb(0 0 0 / .45)}
+@container (width < 480px) {
+  #terminal.tg-active .tg-tray {--step: 9cqw; --angle: 24deg; --tilt: -8deg}
+}
