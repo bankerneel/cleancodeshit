@@ -2,7 +2,7 @@
 
 All notable changes to the Clean Code Shit desktop app are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [2.0.0-alpha.1] - 2026-12-27
+## [2.0.0-alpha.1] - 2026-12-28
 
 The first desktop preview. It is an early build for trying the app, not a finished release. Scans are read only, and nothing is removed until you review a scan and flush.
 
