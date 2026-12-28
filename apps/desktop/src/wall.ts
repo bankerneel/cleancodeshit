@@ -27,6 +27,7 @@ function sync(): void {
     preview.removeEventListener("pointermove", move);
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
+    if (light.style.transform) light.style.transform = "";
   }
 }
 

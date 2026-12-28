@@ -55,6 +55,7 @@ test("wall light writes once per move burst and stops with the screen", async t 
     sync!();
     move();
     assert.equal(frame, undefined);
+    assert.equal(light.style.transform, "");
     body.dataset.phase = "result";
     sync!();
   }

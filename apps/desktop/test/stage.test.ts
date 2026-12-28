@@ -481,6 +481,14 @@ test("hiding settles a running figure and skips later glides and face fades", t 
   assert.equal((elements.faces.presets as unknown as ShimElement).animations.length, 0);
   assert.equal(elements.dial.classList.contains("is-still"), true);
   assert.equal(rafQueue.filter(Boolean).length, 0);
+
+  shimDocument.hidden = false;
+  stage.render({ ...scanning, percent: 75 }, true);
+  assert.equal(elements.figure.textContent, "75%");
+  assert.equal(elements.dial.classList.contains("is-still"), false);
+  assert.equal(rafQueue.filter(Boolean).length, 0);
+  stage.render({ ...scanning, percent: 80 });
+  assert(rafQueue.some(Boolean));
 });
 
 test("long byte totals use smaller dial text without changing the figures", () => {

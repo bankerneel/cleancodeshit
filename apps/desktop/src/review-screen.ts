@@ -355,14 +355,14 @@ export class ReviewScreen {
     return this.itemIndex.get(id);
   }
 
-  render(state: ReviewRenderState): void {
+  render(state: ReviewRenderState, settle = false): void {
     const scan = state.scanning || this.state?.scanning;
     if ((state.scanning && !this.state?.scanning) || (!scan && state.flatMap !== this.state?.flatMap)) {
       this.scanFlat = false;
     }
     this.state = state;
     this.hoverKey = state.hoverKey;
-    this.renderChart(state, !!scan);
+    this.renderChart(state, !!scan, settle);
     this.renderTexts(state);
     if (!document.hidden && !this.els.listViewport.hidden) this.renderRows(state);
     this.renderBin(state);
@@ -370,7 +370,7 @@ export class ReviewScreen {
     this.setHover(state.hoverKey);
   }
 
-  private renderChart(state: ReviewRenderState, scan: boolean): void {
+  private renderChart(state: ReviewRenderState, scan: boolean, settle: boolean): void {
     if (this.hatchTheme !== state.dark) {
       const patterns = this.patterns.get(state.dark) ?? hatchPatterns(state.dark);
       this.patterns.set(state.dark, patterns);
@@ -381,7 +381,7 @@ export class ReviewScreen {
     const selected = state.showPicked === false ? null : state.selectedIds;
     const segments = buildSegments(groups, selected, state.focusCategory, state.dark);
     const showIcons = groups.reduce((sum, group) => sum + group.items.length, 0) <= 200;
-    const animate = !state.reducedMotion && !document.hidden && segments.length <= 600;
+    const animate = !settle && !state.reducedMotion && !document.hidden && segments.length <= 600;
     const small = groups === state.groups ? showIcons
       : state.groups.reduce((sum, group) => sum + group.items.length, 0) <= 200;
     const flat = state.flatMap ?? (state.showPicked === undefined);
@@ -389,7 +389,7 @@ export class ReviewScreen {
     const slices = segments.filter(segment => segment.kind !== "rim").length;
     const fits = small && slices <= (wasRaised && !scan ? 600 : 300);
     // A scan can fall back once as it grows. Keep that choice at the handoff.
-    if (scan && (flat || !fits)) this.scanFlat = true;
+    if (scan && !fits) this.scanFlat = true;
     const raised = !this.scanFlat && !flat && fits && slices > 0 && (wasRaised || !state.rowStatus);
     if (raised !== wasRaised) this.setRelief(raised);
     const keys = new Set(segments.map(segment => segment.key));

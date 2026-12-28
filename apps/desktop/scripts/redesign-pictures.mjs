@@ -608,6 +608,64 @@ async function replaySample() {
   await picture("preview-done");
 }
 
+async function replayHiddenClean() {
+  await press("#scan-action");
+  await phase("review", "split");
+  await delay(650);
+  await openReady(false);
+  await delay(160);
+  await press("#dry-run");
+  await shows("#ready-flush", "Flush");
+
+  await evaluate(`(() => {
+    let hidden = false;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    const setTimer = window.setTimeout.bind(window);
+    const clearTimer = window.clearTimeout.bind(window);
+    const pending = new Set();
+    window.setTimeout = (callback, ms, ...args) => {
+      if (document.body.dataset.phase !== "clean" || ![350, 300, 600].includes(ms)) {
+        return setTimer(callback, ms, ...args);
+      }
+      const id = setTimer(callback, 10000, ...args);
+      pending.add(id);
+      return id;
+    };
+    window.clearTimeout = id => {
+      pending.delete(id);
+      clearTimer(id);
+    };
+    const map = document.getElementById("space-svg");
+    const observer = new MutationObserver(() => {
+      if (!map.querySelector('[data-slice-key="npm-91"].draining')) return;
+      observer.disconnect();
+      const before = pending.size;
+      hidden = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.hiddenCleanSettled = before === 2 && pending.size === 0
+        && !map.querySelector('[data-slice-key="npm-91"]')
+        && !!map.querySelector('[data-slice-key="cargo-92"]');
+    });
+    observer.observe(map, { attributes: true, childList: true, subtree: true });
+    window.wakeClean = () => {
+      window.setTimeout = setTimer;
+      window.clearTimeout = clearTimer;
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+      return pending.size === 0;
+    };
+  })()`);
+
+  await armCountdown();
+  await phase("result", "stage");
+  if (!await evaluate("window.hiddenCleanSettled && window.wakeClean()")) {
+    throw new Error("Hiding did not clear the pending recount and drain or remove the cleaned slice");
+  }
+  await shows("#freed-figure", "160 MB");
+  await shows("#disk-reclaim", "735 MB");
+  await until("!document.querySelector('#space-svg [data-slice-key]')", "the cleaned slices to stay gone");
+}
+
 // On macOS the window's own three buttons float over the header, up to x 74.
 async function replayMacHeader() {
   for (const [width, height] of sizes) {
@@ -655,6 +713,7 @@ async function replay() {
   await runScenario("admin", replayCleanResult);
   await runScenario("clean-stop", replayCleanResult);
   await runScenario("sample", replaySample);
+  await runScenario("sample", replayHiddenClean);
   await userAgent("Macintosh; Intel Mac OS X 10_15_7");
   await runScenario("small", replayMacHeader);
   await userAgent("X11; Linux x86_64");

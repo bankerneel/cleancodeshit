@@ -394,7 +394,7 @@ export class Desktop {
         }
       }
       if (this.phase === "scan" || this.phase === "clean") this.recount();
-      this.updateMotion();
+      this.updateMotion(!document.hidden);
     });
     this.setupTheme(gate);
     leanToPointer(byId("dial"), () => this.reducedMotion || byId("dial").dataset.face !== "scan");
@@ -470,7 +470,7 @@ export class Desktop {
     return this.simple.checked || this.mediaPreference.matches;
   }
 
-  private updateMotion(): void {
+  private updateMotion(settle = false): void {
     document.body.classList.toggle("simple", this.simple.checked);
     document.body.classList.toggle("motion-hidden", document.hidden);
     if (this.drawnPhase === null) return;
@@ -480,7 +480,7 @@ export class Desktop {
         if (Number.isFinite(move.effect?.getComputedTiming().endTime)) move.finish();
       }
     }
-    this.renderScreen();
+    this.renderScreen(settle);
   }
 
   private setupTheme(gate: boolean): void {
@@ -1737,20 +1737,20 @@ export class Desktop {
 
   // The button and its words alone. A scan batch calls this between the
   // slower redraws of the map and the list.
-  private renderStage(): void {
-    this.stage.render(this.stageState());
+  private renderStage(settle = false): void {
+    this.stage.render(this.stageState(), settle);
   }
 
-  private renderScreen(): void {
+  private renderScreen(settle = false): void {
     const phase = this.phase;
     const layout = this.layoutNow();
     const moved = phase !== this.drawnPhase || layout !== this.drawnLayout;
-    const animate = this.drawnPhase !== null && !this.reducedMotion && !document.hidden && this.items.size <= hugeScan;
+    const animate = this.drawnPhase !== null && !settle && !this.reducedMotion && !document.hidden && this.items.size <= hugeScan;
     const from = this.drawnLayout;
     this.drawnPhase = phase;
     this.drawnLayout = layout;
     const draw = () => {
-      this.drawFrame(phase, layout);
+      this.drawFrame(phase, layout, settle);
       if (moved) this.reviewScreen.fitChart();
     };
     if (!moved) {
@@ -1775,13 +1775,13 @@ export class Desktop {
     }
   }
 
-  private drawFrame(phase: Phase, layout: Layout): void {
+  private drawFrame(phase: Phase, layout: Layout, settle: boolean): void {
     document.body.classList.toggle("is-huge", this.items.size > hugeScan);
     document.body.dataset.phase = phase;
     document.body.dataset.layout = layout;
     byId("preview-view").dataset.phase = phase;
     this.renderDisk();
-    this.renderStage();
+    this.renderStage(settle);
 
     const pickPhase = phase === "review";
     byId("preview-label").hidden = phase !== "idle";
@@ -1858,7 +1858,7 @@ export class Desktop {
       headOverride: this.headOverride(),
       live: this.catalog === null,
       preserveScroll: phase === "scan",
-    });
+    }, settle);
 
     if (phase === "clean") {
       setText(byId("clean-status-line"), this.cleanLineText());

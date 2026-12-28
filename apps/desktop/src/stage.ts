@@ -220,9 +220,10 @@ export class Stage {
     fitDialText(this.els.word, wordText);
   }
 
-  render(state: StageState): void {
+  render(state: StageState, settle = false): void {
     this.state = state;
-    const animate = !state.reducedMotion && !document.hidden;
+    const still = state.reducedMotion || document.hidden;
+    const animate = !still && !settle;
     const previousFace = this.lastFace;
     if (previousFace !== state.face) {
       for (const [face, node] of Object.entries(this.els.faces)) {
@@ -265,8 +266,8 @@ export class Stage {
     this.lastRingEmpty = this.setClass(this.els.ring, this.lastRingEmpty, "is-empty", empty);
     this.lastNoRing = this.setClass(this.els.dial, this.lastNoRing, "no-ring", state.ring === null);
 
-    this.lastStill = this.setClass(this.els.dial, this.lastStill, "is-still", !animate);
-    const settle = !this.lastReducedMotion && !animate;
+    this.lastStill = this.setClass(this.els.dial, this.lastStill, "is-still", still);
+    settle ||= !this.lastReducedMotion && still;
     // Another word means another count, "found" and then "freed", so the
     // number starts over and does not run back from the old one.
     if (state.bytesWord !== this.lastBytesWord) {
@@ -284,7 +285,7 @@ export class Stage {
       if (state.bytes === null) this.bytesGlide.to(0, false);
       else this.bytesGlide.to(state.bytes, animate);
     }
-    this.lastReducedMotion = !animate;
+    this.lastReducedMotion = still;
     this.paint();
   }
 }

@@ -138,10 +138,11 @@ function fixture(t: TestContext) {
   const item = { id: "cache", label: "Cache", bytes: 100, cleanable: true, caution: false, danger: false, reasonText: null };
   const groups = [{ categoryId: "build", name: "Build", index: 0, items: [item], found: 100, canBeFreed: 100 }];
   const selectedIds = new Set<string>();
+  const zooms: (string | null)[] = [];
   const state: ReviewRenderState = {
     groups, selectedIds, totals: computeTotals([]), focusCategory: null, hoverKey: null,
     dark: true, safeOn: false, allOn: false, flushDisabled: true, liveNote: "",
-    scanning: true, showPicked: false, flatMap: false,
+    scanning: true, showPicked: false, flatMap: false, interactiveList: false,
   };
   const screen = new ReviewScreen(els, {
     onToggleItem(id, checked) {
@@ -149,11 +150,11 @@ function fixture(t: TestContext) {
       else selectedIds.delete(id);
       screen.render(state);
     },
-    onZoom() {}, onHover(key) { state.hoverKey = key; }, onPreset() {}, onFlush() {},
+    onZoom(key) { zooms.push(key); }, onHover(key) { state.hoverKey = key; }, onPreset() {}, onFlush() {},
   });
   const paths = () => nodes.svg.children.filter(node => node.getAttribute("data-slice-key"));
   const pathFor = (key: string) => paths().find(node => node.getAttribute("data-slice-key") === key)!;
-  return { screen, nodes, state, item, groups, selectedIds, step, frames, paths, pathFor };
+  return { screen, nodes, state, item, groups, selectedIds, step, frames, paths, pathFor, zooms };
 }
 
 function press(path: Node, key: string, repeat = false): boolean {
@@ -161,13 +162,13 @@ function press(path: Node, key: string, repeat = false): boolean {
 }
 
 test("the tilted plate and controls persist from first find through picking and cleaning", t => {
-  const { screen, nodes, state, item, groups, selectedIds, step, frames, paths, pathFor } = fixture(t);
+  const { screen, nodes, state, item, groups, selectedIds, step, frames, paths, pathFor, zooms } = fixture(t);
   screen.render({ ...state, groups: [] });
   assert.equal(nodes.spaceMap.getAttribute("data-relief"), null);
   step(0);
   assert.equal(frames.size, 0);
   selectedIds.add(item.id);
-  screen.render(state);
+  screen.render({ ...state });
   const layer = nodes.svg.firstElementChild!;
   const path = pathFor(item.id);
   const flat = buildSegments(groups, selectedIds, null, true).find(segment => segment.key === item.id)!;
@@ -185,18 +186,25 @@ test("the tilted plate and controls persist from first find through picking and 
   assert.equal(frames.size, 0);
 
   const before = paths();
-  assert.deepEqual(before.map(node => node.getAttribute("tabindex")), ["0", "0"]);
+  assert.deepEqual(before.map(node => node.getAttribute("tabindex")), ["-1", "-1"]);
   path.focus();
   assert.equal(path.classList.contains("hl"), true);
   assert.equal(nodes.capName.textContent, item.label);
   assert.equal(press(path, "Enter"), false);
-  assert.equal(selectedIds.has(item.id), false);
+  assert.equal(selectedIds.has(item.id), true);
   assert.equal(press(path, " "), false);
   assert.equal(selectedIds.has(item.id), true);
+  const faceFor = (key: string) => layer.children.slice(2).find(face =>
+    face.children[1].getAttribute("d") === pathFor(key).getAttribute("d"))!;
+  faceFor(item.id).dispatchEvent(new Event("click"));
+  faceFor("c:build").dispatchEvent(new Event("click"));
+  assert.equal(selectedIds.has(item.id), true);
+  assert.deepEqual(zooms, []);
   assert.equal(pathFor("r:cache"), undefined);
 
   state.scanning = false;
   state.showPicked = true;
+  state.interactiveList = true;
   screen.render(state);
   assert.equal(nodes.svg.firstElementChild, layer);
   assert.equal(nodes.spaceMap.getAttribute("data-relief"), "");
@@ -216,6 +224,12 @@ test("the tilted plate and controls persist from first find through picking and 
   assert.equal(selectedIds.has(item.id), false);
   step(760);
   assert.equal(path.getAttribute("d"), expected(14));
+  assert.equal(press(path, "Enter"), false);
+  assert.equal(selectedIds.has(item.id), true);
+  assert.equal(press(path, " "), false);
+  assert.equal(selectedIds.has(item.id), false);
+  faceFor("c:build").dispatchEvent(new Event("click"));
+  assert.deepEqual(zooms, ["build"]);
 
   // Pointer hit testing uses the raised face, while the path keeps keyboard focus.
   const own = layer.children.slice(2).find(face =>
@@ -244,7 +258,7 @@ test("the tilted plate and controls persist from first find through picking and 
   assert.equal(draining.children[1].getAttribute("d"), path.getAttribute("d"));
   assert.notEqual(draining.children[0].getAttribute("d"), "");
 
-  screen.render({ ...state, scanning: true, showPicked: false, flatMap: true });
+  screen.render({ ...state, scanning: true, showPicked: false, flatMap: true, interactiveList: false });
   assert.deepEqual(paths(), before);
   assert.equal(path.getAttribute("d"), flat.d);
 });
@@ -297,14 +311,14 @@ test("a new scan batch starts from the displayed arcs and leaves still paths and
   assert.equal(frames.size, 0);
 });
 
-test("the scan can fall back once for settings, item count or segment count", t => {
+test("size fallbacks persist through handoff and preferences apply immediately during a scan", t => {
   const { screen, nodes, state, groups, item, step } = fixture(t);
   const large = (count: number, children = false) => [{ ...groups[0],
     items: Array.from({ length: count }, (_, i) => ({ ...item, id: `item-${i}`,
       children: children ? [{ name: "folder", bytes: 100 }] : undefined })),
   }];
   const raised = () => nodes.spaceMap.getAttribute("data-relief") !== null;
-  for (const fallback of [{ groups: large(201) }, { groups: large(160, true) }, { flatMap: true }]) {
+  for (const fallback of [{ groups: large(201) }, { groups: large(160, true) }]) {
     screen.render({ ...state, scanning: false, showPicked: true });
     screen.render({ ...state, groups: [] });
     screen.render(state);
@@ -316,6 +330,14 @@ test("the scan can fall back once for settings, item count or segment count", t 
     screen.render({ ...state, scanning: false, showPicked: true });
     assert(!raised());
   }
+  screen.render({ ...state, flatMap: true });
+  assert(!raised());
+  screen.render(state);
+  assert(raised());
+  screen.render({ ...state, flatMap: true, reducedMotion: true });
+  assert(!raised());
+  screen.render(state);
+  assert(raised());
   step(320);
 });
 
