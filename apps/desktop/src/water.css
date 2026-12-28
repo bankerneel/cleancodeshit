@@ -8,6 +8,7 @@ body[data-phase="clean"] .dial__ring { display: none; }
   width: 117.648%;
   height: 117.648%;
   pointer-events: none;
+  overflow: visible;
   opacity: 0;
 }
 .water__track, .water__foam { display: none; }

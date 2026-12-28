@@ -1776,6 +1776,7 @@ export class Desktop {
   }
 
   private drawFrame(phase: Phase, layout: Layout): void {
+    document.body.classList.toggle("is-huge", this.items.size > hugeScan);
     document.body.dataset.phase = phase;
     document.body.dataset.layout = layout;
     byId("preview-view").dataset.phase = phase;
@@ -2126,6 +2127,8 @@ export function afterRenderOpportunity(): Promise<number> {
 const firstRenderOpportunity = afterRenderOpportunity();
 
 async function start(): Promise<void> {
+  // Many Linux desktops draw without a graphics card.
+  document.body.classList.toggle("is-linux", platform === "linux");
   if (platform === "macos") {
     document.body.dataset.window = "overlay";
     document.querySelector(".top")?.setAttribute("data-tauri-drag-region", "deep");
