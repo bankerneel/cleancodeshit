@@ -220,7 +220,10 @@ interface DrawnSlice {
 function positionIcon(icon: SVGSVGElement, { a0, a1 }: Angles): void {
   const radius = (RINGS.category[0] + RINGS.category[1]) / 2;
   icon.setAttribute("visibility", a1 - a0 > 13 ? "visible" : "hidden");
-  icon.setAttribute("transform", `translate(${polar(radius, (a0 + a1) / 2)})`);
+  // WebKit ignores a transform on an inner svg, so the icon moves by x and y.
+  const [x, y] = polar(radius, (a0 + a1) / 2).split(" ").map(Number);
+  icon.setAttribute("x", (x - 11).toFixed(2));
+  icon.setAttribute("y", (y - 11).toFixed(2));
 }
 
 function drawSlice(slice: DrawnSlice, x: number, zoomed: boolean): void {
@@ -390,8 +393,6 @@ export class ReviewScreen {
           icon.setAttribute("class", "slice-icon");
           icon.setAttribute("width", "22");
           icon.setAttribute("height", "22");
-          icon.setAttribute("x", "-11");
-          icon.setAttribute("y", "-11");
           slice.icon = icon;
           positionIcon(icon, slice.shown);
         }
