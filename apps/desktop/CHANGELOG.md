@@ -2,7 +2,9 @@
 
 All notable changes to the Clean Code Shit desktop app are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [2.0.0-alpha.1] - 2026-12-28
+
+The first desktop preview. It is an early build for trying the app, not a finished release. Scans are read only, and nothing is removed until you review a scan and flush.
 
 ### Changed
 
@@ -36,6 +38,20 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 - Cleaned slices drain around the button and no longer off to the side.
 - On a Mac, uv, pnpm, npm and Go are found when the app is opened from Finder or the Dock, in the folders their own installers use. Tools in Homebrew's default folders are found but still refused, because every administrator account can change them. The npx cache and Docker can still only be checked when the app is started from Terminal.
 - When a tool is not found, the app says so. It no longer says that the tool is not installed.
+
+### Not tested yet
+
+These parts passed CI with fake homes and stand-in backends, but nobody has tried them by hand on a real computer yet.
+
+- macOS: the administrator password window behind "Remove with administrator rights". Cancel, Stop while the window is open, and a wrong password have not been tried by hand.
+- macOS: the new window without a title bar and its theme switch were checked on a hosted Mac runner, not yet on a real Mac.
+- macOS: Docker's build cache is refused on most Macs for now, because Docker Desktop, OrbStack and Homebrew live in folders that every administrator account can change.
+- macOS: the npx item is unavailable when npm comes from Homebrew, and usually when the app is opened from Finder or the Dock. Docker and npx can only be checked when the app is started from Terminal.
+- Windows: the administrator prompt and the helper's second list behind "Remove with administrator rights", and the all-users install that enables it. A hosted runner cannot answer the Windows prompt.
+- Windows: **Copy list** on the Done card on a real Windows PC.
+- macOS and Linux: the old project folders panel in the real app. It was tested in a browser with a stand-in backend and in Rust tests with fake folders.
+- The third ring of folders on the space map on a real scan.
+- Linux: real X11 and Wayland GPU hardware. CI checks software rendering only.
 
 ### Security and first-open instructions
 
