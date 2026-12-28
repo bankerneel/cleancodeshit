@@ -52,6 +52,7 @@
   <symbol id="i-browsers" viewBox="0 0 24 24"><path d="M5 4.5h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2z"/><path d="M3 9.3h18"/><path d="M6.3 7h.01M9 7h.01"/></symbol>
   <symbol id="i-editors" viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5"/><path d="M16 7l5 5-5 5"/><path d="M13.6 5l-3.2 14"/></symbol>
   <symbol id="i-other" viewBox="0 0 24 24"><path d="M4 8V4h4M12 4h0M16 4h4v4M20 12h0M20 16v4h-4M12 20h0M8 20H4v-4M4 12h0"/></symbol>
+  <symbol id="i-get" viewBox="0 0 24 24"><path d="M12 4v11"/><path d="M7 10.5l5 5 5-5"/><path d="M5 20h14"/></symbol>
 </svg>
 
 <header class="top">
@@ -162,8 +163,14 @@ be freed.
     <div class="wrap">
       <div class="sec__head">
         <h2>Next, one big button.</h2>
-        <p>The 2.0 desktop app for Windows, macOS and Linux is in development. There is no build to download yet. The first preview will show up on the <a href="https://github.com/bankerneel/cleancodeshit/releases">releases page</a>.</p>
+        <p>The first preview of the 2.0 desktop app is out for macOS, Windows and Linux. It is an early build for trying the app, not a finished release. <a href="https://github.com/bankerneel/cleancodeshit/releases/tag/desktop-v2.0.0-alpha.1">Read the release notes</a> before you open it.</p>
       </div>
+      <ul class="gets">
+        <li><a href="https://github.com/bankerneel/cleancodeshit/releases/tag/desktop-v2.0.0-alpha.1"><b><span class="sr-only">Download for </span>Mac, Apple silicon</b><span>.dmg, not notarized</span><svg class="icon" aria-hidden="true"><use href="#i-get"/></svg></a></li>
+        <li><a href="https://github.com/bankerneel/cleancodeshit/releases/tag/desktop-v2.0.0-alpha.1"><b><span class="sr-only">Download for </span>Mac, Intel</b><span>.dmg, not notarized</span><svg class="icon" aria-hidden="true"><use href="#i-get"/></svg></a></li>
+        <li><a href="https://github.com/bankerneel/cleancodeshit/releases/tag/desktop-v2.0.0-alpha.1"><b><span class="sr-only">Download for </span>Windows, x64</b><span>.exe, unsigned</span><svg class="icon" aria-hidden="true"><use href="#i-get"/></svg></a></li>
+        <li><a href="https://github.com/bankerneel/cleancodeshit/releases/tag/desktop-v2.0.0-alpha.1"><b><span class="sr-only">Download for </span>Linux, x64</b><span>.AppImage, unsigned, experimental</span><svg class="icon" aria-hidden="true"><use href="#i-get"/></svg></a></li>
+      </ul>
       <ol class="tour">
         <li>
           <div class="tour__words"><h3>It looks around</h3><p>Scan checks the usual places your tools keep caches. It only looks. The map grows as sizes come in.</p></div>
@@ -182,7 +189,7 @@ be freed.
           <figure><picture class="for-dark"><source media="(max-width:640px)" srcset="assets/desktop/done-phone.webp" width="960" height="1125"><img src="assets/desktop/done-1280.webp" srcset="assets/desktop/done-1280.webp 1280w, assets/desktop/done-2560.webp 2560w" sizes="(max-width:900px) calc(100vw - 40px), 800px" width="1280" height="800" loading="lazy" alt="The end of a sample cleanup: 13.9 GB freed, 23 of 24 items cleaned, and a card that says why one item is still there."></picture><picture class="for-light"><source media="(max-width:640px)" srcset="assets/desktop/done-light-phone.webp" width="960" height="1125"><img src="assets/desktop/done-light-1280.webp" srcset="assets/desktop/done-light-1280.webp 1280w, assets/desktop/done-light-2560.webp 2560w" sizes="(max-width:900px) calc(100vw - 40px), 800px" width="1280" height="800" loading="lazy" alt="The end of a sample cleanup: 13.9 GB freed, 23 of 24 items cleaned, and a card that says why one item is still there."></picture></figure>
         </li>
       </ol>
-      <p class="tour__note">Pictures of the 2.0 app in development, filled with sample data. The sizes are made up, and no real disk was scanned.</p>
+      <p class="tour__note">Pictures of the 2.0 preview, filled with sample data. The sizes are made up, and no real disk was scanned.</p>
 
       <details class="fold">
         <summary>What the desktop app can clean on each system</summary>
@@ -192,11 +199,12 @@ be freed.
         <p>Cursor on Windows and Linux stays disabled, as do Docker containers, images and volumes, agent histories on Windows, and model-weight items without a verified action, with the reason shown in the app. On macOS and Linux, old project folders are cleaned from a project folder that you choose; on Windows that is not supported yet.</p>
       </details>
       <details class="fold">
-        <summary>What to expect from the first preview builds</summary>
-        <p><b>Verify before opening.</b> Preview builds will be unsigned and not notarized. Check every download against <code>SHA256SUMS</code> on its release page before you run it.</p>
+        <summary>Before you open the preview</summary>
+        <p><b>Verify before opening.</b> The preview is not notarized on a Mac, and unsigned on Windows and Linux. Check every download against <code>SHA256SUMS</code> on its <a href="https://github.com/bankerneel/cleancodeshit/releases/tag/desktop-v2.0.0-alpha.1">release page</a> before you run it.</p>
+        <p><b>Not tried by hand yet.</b> Some parts passed automated tests, but nobody has tried them on a real computer yet. The release notes list each one.</p>
         <p><b>Windows.</b> An unsigned <code>.exe</code> can trigger a SmartScreen warning. After checking the hash, choose <b>More info &gt; Run anyway</b>.</p>
         <p><b>macOS.</b> Ad-hoc signed <code>.dmg</code> builds are not notarized. Open <b>System Settings &gt; Privacy &amp; Security &gt; Open Anyway</b> after checking the hash.</p>
-        <p><b>Linux (experimental).</b> Mark the <code>.AppImage</code> executable with <code>chmod +x</code> or install the <code>.deb</code> with <code>apt</code>. Only software rendering is tested in CI.</p>
+        <p><b>Linux (experimental).</b> Mark the <code>.AppImage</code> executable with <code>chmod +x</code>, or install the <code>.deb</code> from the release page with <code>apt</code>. Only software rendering is tested in CI.</p>
       </details>
     </div>
   </section>

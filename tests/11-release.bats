@@ -122,6 +122,8 @@ release() {
   notes=$'## [Unreleased]\n\n### Fixed\n\n- Sample change.\n\n'
   release_repo
   printf 'Example %s.\n' "$current" > site/assets/version.txt
+  desktop=$(grep -o 'desktop-v[0-9][^"]*' site/index.html | sort -u)
+  [ -n "$desktop" ]
   git add site/assets/version.txt
   git commit -qm 'Add a version reference outside the homepage'
   run release "$next"
@@ -142,6 +144,8 @@ release() {
   grep -Fx "## [$next] - $(date +%F)" CHANGELOG.md
   grep -Fx "| $next | Supported, latest release |" SECURITY.md
   grep -Fx "| $current | Not supported, superseded by $next |" SECURITY.md
+  # The desktop app has its own version, and a CLI release leaves it alone.
+  [ "$(grep -o 'desktop-v[0-9][^"]*' site/index.html | sort -u)" = "$desktop" ]
   grep -F "/releases/tag/v$next" README.md
   grep -F "Code Shit $next" docs/items.md
   grep -F "/refs/tags/v$next.tar.gz" packaging/homebrew/cleancodeshit.rb.in
