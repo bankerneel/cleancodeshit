@@ -23,7 +23,7 @@ body[data-phase="idle"] .chart-box { margin-bottom: 26px; }
 .slice-path.draining {
   animation: slice-drain .6s ease-in forwards;
   transform-box: view-box;
-  transform-origin: center;
+  transform-origin: 0 0; /* the middle of the map */
   pointer-events: none;
 }
 .slice-path.draining.fading { animation: slice-fade .3s ease-out forwards; }
