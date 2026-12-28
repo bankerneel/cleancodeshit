@@ -3,6 +3,7 @@ import type { ChildSizes, RunEvent } from "./events.ts";
 import { LiveClean } from "./clean.ts";
 import type { LoadedPlan } from "./clean.ts";
 import type { FlowState } from "./clean-flow.ts";
+import { leanToPointer } from "./lean.ts";
 import { listLive, liveRunId, scanLive, searchLive } from "./live.ts";
 import { categoryIndex, categoryOf } from "./categories.ts";
 import { Celebration } from "./celebrate.ts";
@@ -18,7 +19,7 @@ import type { ProjectScan } from "./projects.ts";
 import { ReviewScreen } from "./review-screen.ts";
 import type { ReviewRenderState } from "./review-screen.ts";
 import type { ReviewGroup } from "./space-map.ts";
-import { Stage } from "./stage.ts";
+import { Stage, fitDialText } from "./stage.ts";
 import type { Face, StageState } from "./stage.ts";
 import { computeTotals, formatByteSize, formatDiskUsed } from "./totals.ts";
 import type { ReviewTotals, TotalRow } from "./totals.ts";
@@ -48,7 +49,11 @@ import {
 } from "./view.ts";
 import "./styles.css";
 import "./stage.css";
+import "./wall.css";
+import "./wall.ts";
+import "./relief.css";
 import "./celebrate.css";
+import "./water.css";
 import "./list.css";
 
 type Phase = "idle" | "scan" | "stopped" | "review" | "projects" | "ready" | "clean" | "result" | "empty" | "error";
@@ -114,6 +119,7 @@ export class Desktop {
   private readonly platform: ReasonPlatform | undefined = platform;
   private readonly danger = byId<HTMLInputElement>("danger");
   private readonly dry = byId<HTMLInputElement>("dry-run");
+  private readonly flatMap = byId<HTMLInputElement>("flat-map");
   private readonly simple = byId<HTMLInputElement>("simple");
   readonly reviewScreen: ReviewScreen;
   private readonly colorPreference = matchMedia("(prefers-color-scheme: light)");
@@ -373,9 +379,25 @@ export class Desktop {
         this.updateSelection();
       }
     });
+    this.flatMap.addEventListener("change", () => this.renderScreen());
     this.simple.addEventListener("change", () => this.updateMotion());
     this.mediaPreference.addEventListener("change", () => this.updateMotion());
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        if (this.recountTimer) {
+          clearTimeout(this.recountTimer);
+          this.recountTimer = 0;
+        }
+        if (this.drainingIds.size) {
+          this.clearDrains(true);
+          this.groupsVersion++;
+        }
+      }
+      if (this.phase === "scan" || this.phase === "clean") this.recount();
+      this.updateMotion(!document.hidden);
+    });
     this.setupTheme(gate);
+    leanToPointer(byId("dial"), () => this.reducedMotion || byId("dial").dataset.face !== "scan");
     byId("log-open").addEventListener("click", () => this.setLogOpen(byId("log-drawer").hidden as boolean));
     byId("log-close").addEventListener("click", () => this.setLogOpen(false));
     byId("more-open").addEventListener("click", () => this.setMoreOpen(byId("more-menu").hidden as boolean));
@@ -448,12 +470,17 @@ export class Desktop {
     return this.simple.checked || this.mediaPreference.matches;
   }
 
-  private updateMotion(): void {
+  private updateMotion(settle = false): void {
     document.body.classList.toggle("simple", this.simple.checked);
-    if (!this.reducedMotion || this.drawnPhase === null) return;
+    document.body.classList.toggle("motion-hidden", document.hidden);
+    if (this.drawnPhase === null) return;
     // What moves right now jumps to its end.
-    for (const move of byId("review-view").getAnimations?.({ subtree: true }) ?? []) move.finish();
-    this.renderScreen();
+    if (this.reducedMotion || document.hidden) {
+      for (const move of byId("review-view").getAnimations?.({ subtree: true }) ?? []) {
+        if (Number.isFinite(move.effect?.getComputedTiming().endTime)) move.finish();
+      }
+    }
+    this.renderScreen(settle);
   }
 
   private setupTheme(gate: boolean): void {
@@ -603,7 +630,7 @@ export class Desktop {
 
   // One pass over the items per tick. Streaming batches only schedule it.
   private scheduleRecount(): void {
-    if (this.recountTimer) return;
+    if (this.recountTimer || document.hidden) return;
     this.recountTimer = window.setTimeout(() => {
       this.recountTimer = 0;
       this.recount();
@@ -849,7 +876,7 @@ export class Desktop {
     if (this.phase === "scan") {
       // In a huge scan the button follows the slower redraw of the list, so
       // that scrolling stays smooth.
-      if (this.items.size <= hugeScan) this.renderStage();
+      if (this.items.size <= hugeScan && !document.hidden) this.renderStage();
       const announcement = scanProgressAnnouncement(this.scanned, this.items.size, this.scanAnnouncedDecile);
       if (announcement) {
         this.scanAnnouncedDecile = announcement.decile;
@@ -858,7 +885,7 @@ export class Desktop {
       this.scheduleRecount();
     } else if (this.phase === "clean") {
       if (lastCleanProgress) this.cleanCurrentId = lastCleanProgress.item_id;
-      this.renderScreen();
+      if (!document.hidden) this.renderScreen();
       this.scheduleRecount();
     }
   };
@@ -869,6 +896,14 @@ export class Desktop {
   // the chart. With reduced motion they only fade. One timer per batch.
   private scheduleDrain(ids: readonly string[]): void {
     if (!ids.length) return;
+    if (document.hidden) {
+      for (const id of ids) {
+        const item = this.items.get(id);
+        if (item) item.cleaned = true;
+      }
+      this.groupsVersion++;
+      return;
+    }
     for (const id of ids) this.drainingIds.add(id);
     const batch = [...ids];
     let resolveWaiter: () => void = () => {};
@@ -1702,20 +1737,20 @@ export class Desktop {
 
   // The button and its words alone. A scan batch calls this between the
   // slower redraws of the map and the list.
-  private renderStage(): void {
-    this.stage.render(this.stageState());
+  private renderStage(settle = false): void {
+    this.stage.render(this.stageState(), settle);
   }
 
-  private renderScreen(): void {
+  private renderScreen(settle = false): void {
     const phase = this.phase;
     const layout = this.layoutNow();
     const moved = phase !== this.drawnPhase || layout !== this.drawnLayout;
-    const animate = this.drawnPhase !== null && !this.reducedMotion && this.items.size <= hugeScan;
+    const animate = this.drawnPhase !== null && !settle && !this.reducedMotion && !document.hidden && this.items.size <= hugeScan;
     const from = this.drawnLayout;
     this.drawnPhase = phase;
     this.drawnLayout = layout;
     const draw = () => {
-      this.drawFrame(phase, layout);
+      this.drawFrame(phase, layout, settle);
       if (moved) this.reviewScreen.fitChart();
     };
     if (!moved) {
@@ -1740,12 +1775,13 @@ export class Desktop {
     }
   }
 
-  private drawFrame(phase: Phase, layout: Layout): void {
+  private drawFrame(phase: Phase, layout: Layout, settle: boolean): void {
+    document.body.classList.toggle("is-huge", this.items.size > hugeScan);
     document.body.dataset.phase = phase;
     document.body.dataset.layout = layout;
     byId("preview-view").dataset.phase = phase;
     this.renderDisk();
-    this.renderStage();
+    this.renderStage(settle);
 
     const pickPhase = phase === "review";
     byId("preview-label").hidden = phase !== "idle";
@@ -1788,7 +1824,7 @@ export class Desktop {
     if (phase === "result" && this.doneData) {
       setText(byId("freed-lead"), this.doneData.dryRun ? "would be freed"
         : this.doneData.lead === "Freed at least" ? "or more freed" : this.doneData.lead.toLowerCase());
-      setText(byId("freed-figure"), this.doneData.figureText);
+      fitDialText(byId("freed-figure"), this.doneData.figureText);
       // The check mark means a real flush with nothing left to do.
       byId("freed-centre").classList.toggle("is-partial", this.doneData.dryRun || this.doneData.cancelled || this.doneData.attention.length > 0);
     }
@@ -1803,6 +1839,8 @@ export class Desktop {
       totals: this.currentTotals,
       selectedIds: looking || phase === "result" ? new Set<string>() : this.selectedIds,
       showPicked: !looking,
+      scanning: phase === "scan",
+      flatMap: this.flatMap.checked || this.simple.checked,
       focusCategory: listPhase || phase === "projects" || phase === "ready" ? this.focusCategory : null,
       hoverKey: listPhase || phase === "projects" || phase === "ready" ? this.hoverKey : null,
       dark: this.resolvedTheme === "dark",
@@ -1820,7 +1858,7 @@ export class Desktop {
       headOverride: this.headOverride(),
       live: this.catalog === null,
       preserveScroll: phase === "scan",
-    });
+    }, settle);
 
     if (phase === "clean") {
       setText(byId("clean-status-line"), this.cleanLineText());
@@ -1834,7 +1872,7 @@ export class Desktop {
     if (phase === "ready") this.renderReadyPanel();
     if (phase === "result" && this.doneData) this.renderDonePanel();
     if (phase === "result" && this.stageWords().celebrate) {
-      this.celebration.play({ animate: !this.reducedMotion, dark: this.resolvedTheme === "dark" });
+      this.celebration.play({ animate: !this.reducedMotion && !document.hidden, dark: this.resolvedTheme === "dark" });
     } else {
       this.celebration.clear();
     }
@@ -1889,6 +1927,10 @@ export class Desktop {
     }
     setText(byId("ready-count"), `${plural(plan.rows.length, "item")}, ${formatByteSize(plan.totalBytes)}`);
     const button = byId<HTMLButtonElement>("ready-flush");
+    // The cover only shows the rule. What opens Flush is readyFlushReady.
+    const cover = byId("flush-cover");
+    cover.hidden = !plan.hasDanger;
+    cover.classList.toggle("is-open", this.countdown.active || this.readyFlushReady());
     if (this.countdown.active) {
       button.textContent = this.countdown.label;
       button.disabled = false;
@@ -2085,6 +2127,8 @@ export function afterRenderOpportunity(): Promise<number> {
 const firstRenderOpportunity = afterRenderOpportunity();
 
 async function start(): Promise<void> {
+  // Many Linux desktops draw without a graphics card.
+  document.body.classList.toggle("is-linux", platform === "linux");
   if (platform === "macos") {
     document.body.dataset.window = "overlay";
     document.querySelector(".top")?.setAttribute("data-tauri-drag-region", "deep");

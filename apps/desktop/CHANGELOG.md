@@ -2,6 +2,15 @@
 
 All notable changes to the Clean Code Shit desktop app are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The Scan button sits in a chrome basin on a tiled wall, and the kinds of cache are enamel knobs around it. A complete flush leaves the wall wet and gleaming.
+- The space map is in 3D from the first cache a scan finds. Picked caches stand high with a yellow edge, the others lie low, and the width of a slice still shows its size. **Flat map** under More brings back the flat one, and very large scans stay flat.
+- While it flushes, water fills the ring around the button in step with the progress and takes the cleaned slices with it. A complete flush ends in one swirl. Reduced motion and simple rendering show still pictures.
+- With danger items picked, a red cover lies over the Flush button until you type `yes`. The rule is the same as before.
+
 ## [2.0.0-alpha.1] - 2026-12-28
 
 The first desktop preview. It is an early build for trying the app, not a finished release. Scans are read only, and nothing is removed until you review a scan and flush.

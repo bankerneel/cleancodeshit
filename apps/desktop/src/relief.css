@@ -1,0 +1,74 @@
+/* The pointer meets what is drawn: a wall belongs to its own slice. */
+.is-raised .slice-path { pointer-events: none; }
+.relief__plate, .relief__side { pointer-events: none; }
+.relief__slice { cursor: pointer; }
+.space-svg:not(.is-raised) > .relief { visibility: hidden; }
+.relief__plate { fill: var(--surface); }
+.relief__side { fill: var(--track); }
+.relief__top { stroke: rgb(255 255 255 / 22%); stroke-width: .65; }
+/* A cleaned slice goes around with the water and down behind the button. */
+@keyframes relief-drain {
+  from { transform: rotate(0deg) scale(1); opacity: 1; }
+  70% { opacity: 1; }
+  to { transform: rotate(96deg) scale(.34); opacity: 0; }
+}
+.relief__slice.draining {
+  animation: relief-drain .6s ease-in forwards;
+  transform-box: view-box;
+  transform-origin: 0 0; /* the middle of the map */
+}
+.relief__slice.draining.fading { animation: slice-fade .3s ease-out forwards; }
+
+.is-raised .slice-path { fill-opacity: 0; }
+.is-raised .slice-path:not(.hl):not(:focus-visible) { stroke: none; }
+.is-raised .slice-rim { stroke: none; }
+
+.is-raised .slice-path:focus-visible {
+  outline: none;
+  stroke: var(--edge);
+  stroke-width: 2px;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.dial__ring {
+  transform: translateY(100%) rotate(-90deg);
+  transform-box: border-box;
+  transform-origin: 0 0;
+}
+.water { transform-origin: 0 0; }
+
+#space-map[data-relief] .dial__porcelain,
+#space-map[data-relief] .dial__face {
+  translate: 0 -2cqw;
+  scale: 1 .848;
+}
+#space-map[data-relief] :is(.dial__ring, .water) {
+  translate: 0 calc(7.6% - 2cqw);
+  scale: 1 .848;
+}
+#space-map[data-relief] .dial__porcelain {
+  box-shadow: 0 12px 0 #8e929c, 0 16px 28px rgb(0 0 0 / 40%);
+}
+html[data-theme="light"] #space-map[data-relief] .dial__porcelain {
+  box-shadow: 0 12px 0 #a6aab4, 0 16px 22px rgb(17 18 22 / 18%);
+}
+
+#space-map[data-relief] .dial { pointer-events: none; }
+#space-map[data-relief] .dial__face { pointer-events: auto; }
+
+#space-map[data-relief] :is(.dial__figure, .dial__word, .dual__word, .half small) {
+  scale: 1 1.179;
+}
+
+.face-progress .dial__figure.is-size[data-size-step="small"],
+.freed-centre .dial__figure[data-size-step="small"] { font-size: 4cqw; }
+.face-progress .dial__figure.is-size[data-size-step="smallest"],
+.freed-centre .dial__figure[data-size-step="smallest"] { font-size: 2.85cqw; }
+.dial__word:is([data-size-step="small"], [data-size-step="smallest"]) { font-size: min(17px, 2.3cqw); }
+.half small[data-size-step] { font-size: clamp(8px, 2.14cqw, 17px); }
+.half small[data-size-step="small"] { font-size: min(17px, 2.6cqw); }
+.half small[data-size-step="smallest"] { font-size: min(17px, 1.95cqw); }
+
+body.motion-hidden :is(.slice-path, .relief__slice).draining { animation: none !important; }
+body.motion-hidden :is(.face-scan, .dial__porcelain) { transition: none; }

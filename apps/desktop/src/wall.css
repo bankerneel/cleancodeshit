@@ -1,0 +1,90 @@
+.chart-box {
+  position: relative;
+  --chrome: conic-gradient(from 204deg, #78828e, #edf5ff 9%, #818b96 15%, #fafcff 25%,
+    #fff 32%, #b1bcc6 39%, #f8fbff 46%, #667381 55%, #dbe5ef 62%, white 67%,
+    #8995a1 74%, #505c69 79%, #c8d3de 88%, #fff 93%, #78828e);
+}
+
+.wall {
+  --tile: clamp(84px, 14vh, 144px);
+  --grout: #090b0e;
+  --lit: #eff8ff26;
+  --shade-edge: #0008;
+  --pool: #91cfff24;
+  --shine: #d2efff1c;
+  --bevel: var(--grout) 0 2px, var(--lit) 2px 3px, transparent 6px,
+    transparent calc(100% - 5px), var(--shade-edge) 100%;
+  position: absolute;
+  inset: 0 -28px;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+  background:
+    linear-gradient(var(--bevel)) center / var(--tile) var(--tile),
+    linear-gradient(90deg, var(--bevel)) center / var(--tile) var(--tile),
+    radial-gradient(ellipse at 25% 8%, #ffffff08, transparent 68%) center / var(--tile) var(--tile),
+    radial-gradient(ellipse closest-side, var(--pool), transparent), var(--bg);
+  -webkit-mask-image: radial-gradient(ellipse 50% 50%, black 38%, transparent 100%);
+  mask-image: radial-gradient(ellipse 50% 50%, black 38%, transparent 100%);
+}
+html[data-theme="light"] .wall {
+  --grout: #d9dfe6;
+  --lit: white;
+  --shade-edge: #637c982b;
+  --pool: white;
+  --shine: #ffffffd9;
+}
+body:is([data-phase="idle"], [data-phase="result"]) .wall { opacity: 1; }
+body[data-phase="scan"] .wall { opacity: .6; }
+/* A huge map redraws a lot, and it covers most of the wall anyway. */
+body:is(.is-huge, .is-linux)[data-phase="scan"] :is(.wall, .basin) { display: none; }
+
+.wall-light {
+  position: absolute;
+  width: 54%;
+  height: 78%;
+  background: radial-gradient(ellipse closest-side, var(--shine), transparent);
+  transform: translate(-100%, -100%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.simple) .wall { transition: opacity .36s ease-out; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wall-light { display: none; }
+}
+body.simple .wall-light, body[data-phase="scan"] .wall-light { display: none; }
+
+/* The lip ends at 31% of the chart, inside the knobs at 42%. */
+.basin {
+  visibility: hidden;
+  opacity: 0;
+  transform: scale(.76);
+  position: absolute;
+  inset: -20%;
+  pointer-events: none;
+  border-radius: 50%;
+  background: var(--chrome);
+  box-shadow: inset 1px 1px 2px white, inset -1px -2px 2px #17222f99,
+    0 2px 1px #222d38, 1px 5px 7px var(--shade), 4px 14px 26px var(--shade);
+}
+.dial:is([data-face="scan"], [data-face="freed"]) .basin { visibility: visible; opacity: 1; transform: none; }
+@media (prefers-reduced-motion: no-preference) {
+  /* It sinks behind the button when a scan starts. */
+  body:not(.simple)[data-phase="scan"] .basin { transition: transform .3s ease-in, opacity .1s ease-in .2s, visibility 0s .3s; }
+}
+.basin::before {
+  content: "";
+  position: absolute;
+  inset: 3%;
+  border-radius: 50%;
+  background:
+    radial-gradient(closest-side, #55606f 69%, transparent 86%),
+    linear-gradient(140deg, #78838e, #dbe2e9 36%, #fff 76%, #d7e2ec);
+  box-shadow: inset 0 1px 2px #202c3d, inset .6cqw 1cqw 2cqw #17253677,
+    inset -.6cqw -1cqw 1.4cqw white, 0 1px 1px white;
+}
+.dial[data-face="freed"] .freed-centre {
+  background: radial-gradient(ellipse 55% 26% at 39% 14%, white, #fff0),
+    radial-gradient(circle at 42% 31%, white, #eff5f8 53%, #bdcbd8);
+  box-shadow: inset 0 3px 4px white, inset -2px -6px 9px #59789733, 0 2px 4px #14223477;
+}

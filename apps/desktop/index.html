@@ -61,6 +61,7 @@
               </div>
             </div>
             <label class="toggle menu-item"><input id="simple" type="checkbox"> Simple rendering</label>
+            <label class="toggle menu-item"><input id="flat-map" type="checkbox"> Flat map</label>
             <button type="button" id="about-open" class="menu-item" aria-expanded="false" aria-controls="about">About</button>
             <button type="button" id="scan-again" class="menu-item">Scan again</button>
             <p class="credit">Created by Neel Banker, based on real-life usage.</p>
@@ -87,15 +88,57 @@
             <span id="crumb-current" class="crumb-current">All caches</span>
           </nav>
           <div class="chart-box" id="chart-box">
+            <div class="wall" aria-hidden="true"><div class="wall-light"></div></div>
             <div class="space-map" id="space-map">
               <svg class="slice-defs" width="0" height="0" aria-hidden="true"><defs id="slice-defs"></defs></svg>
               <svg id="space-svg" class="space-svg" viewBox="-300 -300 600 600" role="group" aria-label="Space used by developer caches"></svg>
               <ul id="stage-chips" class="stage-chips" aria-label="Kinds of cache checked"></ul>
-              <svg id="stage-drops" class="stage-drops" viewBox="-300 -300 600 600" aria-hidden="true"></svg>
+              <svg class="stage-drops" viewBox="-300 -300 600 600" aria-hidden="true">
+                <defs>
+                  <radialGradient id="bead" cx=".32" cy=".23" r=".8" fx=".29" fy=".19">
+                    <stop stop-color="white"/>
+                    <stop offset=".09" stop-color="white" stop-opacity=".94"/>
+                    <stop offset=".19" stop-color="#24405b" stop-opacity=".46"/>
+                    <stop offset=".55" stop-color="#518fae" stop-opacity=".09"/>
+                    <stop offset=".84" stop-color="#dcffff" stop-opacity=".74"/>
+                    <stop offset="1" stop-color="#39647c" stop-opacity=".48"/>
+                  </radialGradient>
+                </defs>
+                <g class="still-drops"></g>
+                <g id="stage-drops"></g>
+              </svg>
               <div id="dial" class="dial">
+                <div class="basin" aria-hidden="true"></div>
                 <svg class="dial__ring" viewBox="0 0 100 100" aria-hidden="true">
                   <circle class="dial__track" cx="50" cy="50" r="48"></circle>
                   <circle id="dial-ring" class="dial__progress" cx="50" cy="50" r="48" pathLength="1"></circle>
+                </svg>
+                <svg class="water" viewBox="-120 -120 240 240" aria-hidden="true" pointer-events="none">
+                  <defs>
+                    <radialGradient id="water-depth" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="120">
+                      <stop offset=".85" stop-color="#087789"></stop>
+                      <stop offset=".91" stop-color="#18babb"></stop>
+                      <stop offset=".97" stop-color="#79ede2"></stop>
+                      <stop offset="1" stop-color="#159baa"></stop>
+                    </radialGradient>
+                    <mask id="water-fill">
+                      <circle r="111" fill="none" stroke="white" stroke-width="18" pathLength="1"
+                        stroke-dasharray="1" transform="rotate(-90)"></circle>
+                    </mask>
+                  </defs>
+                  <circle class="water__track" r="111" fill="none" stroke-width="18"></circle>
+                  <g class="water__band">
+                    <circle r="111" fill="none" stroke="url(#water-depth)" stroke-width="18"></circle>
+                    <g class="water__flow" fill="#e3fffc">
+                      <path d="M-103 -48 A114 114 0 0 1 39 -109 A130 130 0 0 0 -103 -48Z"></path>
+                      <path d="M106 -25 A109 109 0 0 1 23 107 A128 128 0 0 0 106 -25Z"></path>
+                      <path d="M-22 113 A115 115 0 0 1 -102 53 A149 149 0 0 0 -22 113Z"></path>
+                      <circle cx="60" cy="-96" r="2.5"></circle>
+                      <circle cx="68" cy="-92" r="1.5"></circle>
+                    </g>
+                    <circle class="water__foam" r="111" fill="none" stroke="#dbfffa" stroke-width="14"
+                      pathLength="1" stroke-dasharray=".02 .98" stroke-linecap="round" transform="rotate(-97.2)"></circle>
+                  </g>
                 </svg>
                 <div class="dial__porcelain" aria-hidden="true"></div>
                 <button type="button" id="scan-action" class="dial__face face-scan" disabled>Scan</button>
@@ -194,7 +237,10 @@
             </div>
             <div class="ready-actions">
               <button type="button" id="ready-back" class="ghost panel-ghost">Back</button>
-              <button type="button" id="ready-flush" class="flush num ready-flush-btn" disabled>Flush</button>
+              <div class="flush-well">
+                <button type="button" id="ready-flush" class="flush num ready-flush-btn" disabled>Flush</button>
+                <span id="flush-cover" class="flush-cover" aria-hidden="true" hidden>Type yes to lift</span>
+              </div>
             </div>
           </section>
           <section id="projects-panel" class="ready-panel" hidden aria-label="Old project folders">
