@@ -631,7 +631,8 @@ button.projects-crumb:hover { color: var(--text); }
 /* A lip under the main buttons. It goes down when pressed. */
 .flush:not(:disabled) {
   box-shadow: 0 3px 0 #b8810a, inset 0 1px 0 rgb(255 255 255 / 45%);
-  transition: transform .08s ease-out, box-shadow .08s ease-out;
+  /* Not the shadow: WebKit then paints the whole map again, 0.7 s for 10,000 caches. */
+  transition: transform .08s ease-out;
 }
 .flush:not(:disabled):active { transform: translateY(3px); box-shadow: 0 0 0 #b8810a, inset 0 2px 5px rgb(120 78 0 / 45%); }
 

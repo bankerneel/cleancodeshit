@@ -7,7 +7,8 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 ### Changed
 
 - One round button takes you from SCAN through progress, SAFE and ALL, the countdown and the amount freed. Scan progress counts places checked. The space map uses cache colors, a yellow edge for picked slices and hatching for caches that can't be cleaned yet. Thin slices are easier to see.
-- After a scan the space map stands up in 3D. Picked caches stand high with a yellow edge, the others lie low, and the width of a slice still shows its size. **Flat map** under More brings back the flat one, and very large scans stay flat.
+- The Scan button sits in a chrome basin on a tiled wall, and the kinds of cache are enamel knobs around it. A complete flush leaves the wall wet and gleaming.
+- The space map is in 3D from the first cache a scan finds. Picked caches stand high with a yellow edge, the others lie low, and the width of a slice still shows its size. **Flat map** under More brings back the flat one, and very large scans stay flat.
 - While it flushes, water fills the ring around the button in step with the progress and takes the cleaned slices with it. A complete flush ends in one swirl. Reduced motion and simple rendering show still pictures.
 - With danger items picked, a red cover lies over the Flush button until you type `yes`. The rule is the same as before.
 - On a Mac, the app fills its whole window. The grey title bar is gone, and the window buttons sit on the app's own header, which moves the window. Windows and Linux keep the system title bar, in the same light or dark theme as the app.
