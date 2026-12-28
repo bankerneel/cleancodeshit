@@ -2,8 +2,7 @@
 .side-head { padding: 14px 24px 8px; display: flex; flex-direction: column; gap: 4px; flex: none; min-height: 66px; justify-content: flex-start; }
 .side-heading { font-size: 25px; font-weight: 700; letter-spacing: -.02em; line-height: 1.2; }
 .side-heading:focus { outline: none; }
-.side-size { white-space: nowrap; color: var(--yellow); }
-body[data-theme="light"] .side-size { color: #885900; }
+.side-size { white-space: nowrap; color: var(--accent); }
 .side-sub { margin: 0; font-size: 13px; color: var(--muted); min-height: 18px; }
 
 .review-items {
@@ -123,8 +122,8 @@ body[data-theme="light"] .side-size { color: #885900; }
 /* Quiet tags: full yellow means picked. */
 .rv-caution { background: rgb(255 200 61 / 18%); color: #ffd873; }
 .rv-risky { background: #581d24; color: #ffb8b8; }
-body[data-theme="light"] .rv-caution { background: #fbe6b0; color: #664400; }
-body[data-theme="light"] .rv-risky { background: #fbdcdc; color: #8f1d1d; }
+html[data-theme="light"] .rv-caution { background: #fbe6b0; color: #664400; }
+html[data-theme="light"] .rv-risky { background: #fbdcdc; color: #8f1d1d; }
 .rv-hatch {
   width: 16px;
   height: 16px;
@@ -143,7 +142,7 @@ body[data-theme="light"] .rv-risky { background: #fbdcdc; color: #8f1d1d; }
   flex-direction: column;
   gap: 10px;
 }
-.bin.over { background: var(--raised); outline: 2px dashed var(--yellow); outline-offset: -6px; }
+.bin.over { background: var(--raised); outline: 2px dashed var(--accent); outline-offset: -6px; }
 .bin__top { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
 .bin__title { margin: 0; font-size: 15px; font-weight: 600; }
 .bin-total { font-size: 22px; font-weight: 650; white-space: nowrap; }

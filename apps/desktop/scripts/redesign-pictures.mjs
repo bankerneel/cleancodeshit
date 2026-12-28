@@ -238,6 +238,10 @@ async function viewport([width, height] = sizes[0], theme = themes[0]) {
   });
 }
 
+async function userAgent(system) {
+  await chrome.send("Emulation.setUserAgentOverride", { userAgent: `Mozilla/5.0 (${system}) Sample` });
+}
+
 async function start(scenario) {
   context = scenario;
   if (script) await chrome.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: script });
@@ -298,6 +302,31 @@ function inspect() {
     faults.add("the page scrolls sideways");
   }
 
+  // Text contrast, WCAG AA. A gradient counts with its worst color.
+  const channels = color => (color.match(/[\d.]+/g) ?? []).map(Number);
+  const over = ([r, g, b, a = 1], [r2, g2, b2]) => [r, g, b].map((part, i) => part * a + [r2, g2, b2][i] * (1 - a));
+  const light = color => {
+    const [r, g, b] = color.map(part => part / 255).map(part => part <= .04045 ? part / 12.92 : ((part + .055) / 1.055) ** 2.4);
+    return .2126 * r + .7152 * g + .0722 * b;
+  };
+  function behind(element) {
+    if (!element) return [[255, 255, 255]];
+    const { backgroundColor, backgroundImage } = style(element);
+    const stops = backgroundImage.match(/rgba?\([^)]*\)/g);
+    if (stops) return stops.map(channels);
+    const color = channels(backgroundColor);
+    if (color.length < 4) return [color];
+    return behind(element.parentElement).map(below => over(color, below));
+  }
+  function contrast(element) {
+    const css = style(element);
+    const ink = channels(element instanceof SVGElement ? css.fill : css.color);
+    return Math.min(...behind(element).map(ground => {
+      const [a, b] = [light(over(ink, ground)), light(ground)];
+      return (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
+    }));
+  }
+
   const range = document.createRange();
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let text = walker.nextNode(); text; text = walker.nextNode()) {
@@ -314,7 +343,13 @@ function inspect() {
     }
     if (!rects.length) continue;
     words.push(value);
-    const pane = element.closest(".review-main, .review-side, .top, .log-drawer, #about");
+    if (!element.closest(":disabled, [aria-hidden='true']")) {
+      const ratio = contrast(element);
+      const { fontSize, fontWeight } = style(element);
+      const large = parseFloat(fontSize) >= 24 || (parseFloat(fontSize) >= 18.66 && Number(fontWeight) >= 700);
+      if (ratio < (large ? 3 : 4.5)) faults.add(`contrast ${ratio.toFixed(2)}: "${value}"`);
+    }
+    const pane = element.closest(".more-menu, .review-main, .review-side, .top, .log-drawer, #about");
     const bounds = clips(element);
     for (const rect of rects) {
       // The list can have rows below the fold. Check any line the window shows.
@@ -329,7 +364,7 @@ function inspect() {
   }
 
   const dial = box(document.querySelector("#dial"));
-  if (!dial.width || Math.abs(dial.width - dial.height) >= 1) {
+  if (!document.querySelector("#preview-view").hidden && (!dial.width || Math.abs(dial.width - dial.height) >= 1)) {
     faults.add(`the map button is ${dial.width} x ${dial.height}`);
   }
 
@@ -389,7 +424,7 @@ async function picture(state, { arm } = {}) {
       const name = `${state}-${size.join("x")}-${theme}`;
       context = name;
       await viewport(size, theme);
-      await until(`document.body.dataset.theme === "${theme}" &&
+      await until(`document.documentElement.dataset.theme === "${theme}" &&
         innerWidth === ${size[0]} && innerHeight === ${size[1]}`, `${theme} theme at ${size.join("x")}`);
       await frames();
       const checkEscape = arm && !reduced && size === sizes[0] && theme === themes[0];
@@ -555,6 +590,14 @@ async function replayCleanResult(scenario) {
 async function replaySample() {
   await shows("#preview-label", "Simulation preview");
   await picture("start-sample");
+  await press("#more-open");
+  await picture("menu-open");
+  await press("#about-open");
+  await picture("about");
+  await press("#about-back");
+  await press("#log-open");
+  await picture("log-open");
+  await press("#log-close");
   await press("#scan-action");
   await phase("review", "split");
   await delay(650);
@@ -563,6 +606,23 @@ async function replaySample() {
   await phase("result", "stage");
   await shows("#stage-title", "Preview done.");
   await picture("preview-done");
+}
+
+// On macOS the window's own three buttons float over the header, up to x 74.
+async function replayMacHeader() {
+  for (const [width, height] of sizes) {
+    await viewport([width, height]);
+    const gaps = await evaluate(`(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      return [box(".brand svg").left - 74, box("#disk").left - box(".brand svg").right,
+        box("#log-open").left - box("#disk").right];
+    })()`);
+    if (gaps.some(gap => gap < 12)) problems.push(`mac header at ${width}: gaps ${gaps.join(", ")}`);
+  }
+  await picture("mac-header");
+  await press("#scan-action");
+  await phase("review", "split");
+  await picture("mac-results");
 }
 
 async function runScenario(scenario, action) {
@@ -595,6 +655,9 @@ async function replay() {
   await runScenario("admin", replayCleanResult);
   await runScenario("clean-stop", replayCleanResult);
   await runScenario("sample", replaySample);
+  await userAgent("Macintosh; Intel Mac OS X 10_15_7");
+  await runScenario("small", replayMacHeader);
+  await userAgent("X11; Linux x86_64");
 
   for (const [scenario, state, title] of [
     ["empty", "nothing-found", "Nothing to clean"], ["error", "error", "Something went wrong"],
@@ -629,13 +692,11 @@ try {
   });
   await mkdir(output, { recursive: true });
   for (const domain of ["Page", "Runtime", "Log"]) await chrome.send(`${domain}.enable`);
-  await chrome.send("Emulation.setUserAgentOverride", {
-    userAgent: "Mozilla/5.0 (X11; Linux x86_64) Sample",
-  });
+  await userAgent("X11; Linux x86_64");
   await replay();
   reduced = true;
   await replay();
-  if (pictures !== 138) problems.push(`Expected 138 pictures, wrote ${pictures}`);
+  if (pictures !== 168) problems.push(`Expected 168 pictures, wrote ${pictures}`);
 } catch (error) {
   problems.push(`${context}: ${error.message}`);
 } finally {
@@ -649,5 +710,5 @@ if (problems.length) {
   console.error(problems.join("\n"));
   process.exitCode = 1;
 } else {
-  console.log(`${pictures} pictures, nothing clipped or overlapping.`);
+  console.log(`${pictures} pictures, nothing clipped, overlapping or hard to read.`);
 }

@@ -258,7 +258,7 @@ try {
       for (const theme of themes) {
         await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
         await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
-        await until(`document.body.dataset.theme === "${theme}"`, theme);
+        await until(`document.documentElement.dataset.theme === "${theme}"`, theme);
         await evaluate(`new Promise(done => {
           const card = document.querySelector("#done-attention .done-attention");
           card.scrollIntoView({ block: "end" });

@@ -247,7 +247,7 @@ async function picture(state, more = "[]") {
     for (const theme of themes) {
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
       await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
-      await until(`document.body.dataset.theme === "${theme}"`, theme);
+      await until(`document.documentElement.dataset.theme === "${theme}"`, theme);
       await evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))");
       const name = `${state}-${width}x${height}-${theme}`;
       problems.push(...[...await evaluate(faults), ...await evaluate(more)].map(fault => `${name}: ${fault}`));

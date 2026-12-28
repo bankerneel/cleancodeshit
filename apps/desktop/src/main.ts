@@ -41,6 +41,8 @@ import {
 import type { ReasonPlatform, ReviewItemLike } from "./review.ts";
 import { Terminal } from "./terminal.ts";
 import type { LineClass } from "./terminal.ts";
+import { readThemeChoice, saveThemeChoice, themeFor } from "./theme.ts";
+import type { ThemeChoice } from "./theme.ts";
 import {
   diskShares, kindOf, measured, measuredChildren, scanProgressAnnouncement, summarizePlan,
 } from "./view.ts";
@@ -69,6 +71,8 @@ const lineBudget = 10;
 // moves nothing, so a huge scan stays smooth.
 const hugeScan = 1000;
 const stageMove = 620;
+const themeChoices = ["system", "light", "dark"] as const;
+const platform = detectPlatform(typeof navigator === "undefined" ? undefined : navigator.userAgent);
 
 // Skip DOM writes that would not change the text, so a coalesced batch only dirties what moved.
 function setText(node: Node, text: string): void {
@@ -107,13 +111,13 @@ export class Desktop {
   // Selection is keyed by item ID, never by row object identity, so recycling
   // a row view or rebuilding the row list cannot lose or move a selection.
   private readonly selectedIds = new Set<string>();
-  private readonly platform: ReasonPlatform | undefined =
-    detectPlatform(typeof navigator === "undefined" ? undefined : navigator.userAgent);
+  private readonly platform: ReasonPlatform | undefined = platform;
   private readonly danger = byId<HTMLInputElement>("danger");
   private readonly dry = byId<HTMLInputElement>("dry-run");
   private readonly simple = byId<HTMLInputElement>("simple");
   readonly reviewScreen: ReviewScreen;
   private readonly colorPreference = matchMedia("(prefers-color-scheme: light)");
+  private themeChoice: ThemeChoice = "system";
   private phase: Phase = "idle";
   private serial = 0;
   private run?: Run;
@@ -371,8 +375,7 @@ export class Desktop {
     });
     this.simple.addEventListener("change", () => this.updateMotion());
     this.mediaPreference.addEventListener("change", () => this.updateMotion());
-    this.applyTheme();
-    this.colorPreference.addEventListener("change", () => this.applyTheme());
+    this.setupTheme(gate);
     byId("log-open").addEventListener("click", () => this.setLogOpen(byId("log-drawer").hidden as boolean));
     byId("log-close").addEventListener("click", () => this.setLogOpen(false));
     byId("more-open").addEventListener("click", () => this.setMoreOpen(byId("more-menu").hidden as boolean));
@@ -381,13 +384,13 @@ export class Desktop {
       if (this.phase === "result") this.scanAgainFromDone();
       else if (this.phase !== "clean") this.lastAction = this.scan();
     });
-    document.addEventListener("click", event => {
+    document.addEventListener("pointerdown", event => {
       const menu = byId("more-menu");
       if (menu.hidden || !(event.target instanceof Element)) return;
       if (!menu.contains(event.target) && !byId("more-open").contains(event.target)) {
         this.setMoreOpen(false);
       }
-    });
+    }, true);
     document.addEventListener("keydown", event => {
       if (event.key !== "Escape" || event.repeat || document.querySelector("dialog[open]")) return;
       // The countdown stops first, before the log drawer or any menu.
@@ -453,9 +456,54 @@ export class Desktop {
     this.renderScreen();
   }
 
+  private setupTheme(gate: boolean): void {
+    this.applyTheme();
+    this.colorPreference.addEventListener("change", () => this.applyTheme());
+
+    const buttons = themeChoices.map(choice => byId<HTMLButtonElement>(`theme-${choice}`));
+    let choicePressed = false;
+    let pendingSave = Promise.resolve();
+    const choose = (choice: ThemeChoice) => {
+      this.themeChoice = choice;
+      for (const [index, button] of buttons.entries()) {
+        button.setAttribute("aria-checked", String(themeChoices[index] === choice));
+      }
+      this.applyTheme();
+    };
+    for (const [index, button] of buttons.entries()) {
+      button.addEventListener("click", () => {
+        choicePressed = true;
+        const choice = themeChoices[index];
+        choose(choice);
+        if (!gate) {
+          pendingSave = pendingSave.then(() => saveThemeChoice(choice)).catch(() => {
+            setText(byId("announcer"), "Could not save the theme. It will reset when you close the app.");
+          });
+        }
+      });
+      button.addEventListener("keydown", event => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        const step = event.key === "ArrowLeft" ? -1 : 1;
+        buttons[(index + step + buttons.length) % buttons.length].focus();
+      });
+    }
+    if (!gate) {
+      void readThemeChoice().then(choice => {
+        if (!choicePressed) choose(choice);
+      });
+    }
+  }
+
+  private get resolvedTheme(): "light" | "dark" {
+    return themeFor(this.themeChoice, this.colorPreference.matches);
+  }
+
   private applyTheme(): void {
-    document.body.dataset.theme = this.colorPreference.matches ? "light" : "dark";
-    this.renderScreen();
+    const theme = this.resolvedTheme;
+    if (document.documentElement.dataset.theme === theme) return;
+    document.documentElement.dataset.theme = theme;
+    if (this.drawnPhase !== null) this.renderScreen();
   }
 
   private setLogOpen(open: boolean): void {
@@ -1757,7 +1805,7 @@ export class Desktop {
       showPicked: !looking,
       focusCategory: listPhase || phase === "projects" || phase === "ready" ? this.focusCategory : null,
       hoverKey: listPhase || phase === "projects" || phase === "ready" ? this.hoverKey : null,
-      dark: !this.colorPreference.matches,
+      dark: this.resolvedTheme === "dark",
       safeOn,
       allOn: pickPhase && !safeOn && sameAs(this.presetAllIds),
       flushDisabled: !pickPhase || !this.canOpenReady(),
@@ -1786,7 +1834,7 @@ export class Desktop {
     if (phase === "ready") this.renderReadyPanel();
     if (phase === "result" && this.doneData) this.renderDonePanel();
     if (phase === "result" && this.stageWords().celebrate) {
-      this.celebration.play({ animate: !this.reducedMotion, dark: !this.colorPreference.matches });
+      this.celebration.play({ animate: !this.reducedMotion, dark: this.resolvedTheme === "dark" });
     } else {
       this.celebration.clear();
     }
@@ -2037,6 +2085,12 @@ export function afterRenderOpportunity(): Promise<number> {
 const firstRenderOpportunity = afterRenderOpportunity();
 
 async function start(): Promise<void> {
+  if (platform === "macos") {
+    document.body.dataset.window = "overlay";
+    document.querySelector(".top")?.setAttribute("data-tauri-drag-region", "deep");
+    document.querySelector(".more-wrap")?.setAttribute("data-tauri-drag-region", "false");
+    byId("log-open").setAttribute("data-tauri-drag-region", "false");
+  }
   try {
     const preview = await invoke<{
       items: SampleItem[];

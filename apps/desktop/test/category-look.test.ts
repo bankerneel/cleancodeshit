@@ -51,6 +51,6 @@ test("the style sheet uses the same colors", () => {
   const css = readFileSync(new URL("../src/stage.css", import.meta.url), "utf8");
   for (const { id, dark, light } of LOOKS.values()) {
     assert(css.includes(`\n.cat-${id} { color: ${dark}; }`), id);
-    assert(css.includes(`body[data-theme="light"] .cat-${id} { color: ${light}; }`), id);
+    assert(css.includes(`html[data-theme="light"] .cat-${id} { color: ${light}; }`), id);
   }
 });
