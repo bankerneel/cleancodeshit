@@ -990,6 +990,14 @@ test("hatches follow the theme, icons and rims are decorative, scanning uses pla
   assert.equal(first.getAttribute("patternTransform"), "rotate(45)");
   assert.equal(defs.children[1].children[1].getAttribute("fill"), "#c62828");
   assert.equal(svg.querySelectorAll(".slice-icon").length, 3);
+  // WebKit ignores a transform on an inner svg, so icons are placed by x and y.
+  const middle = (RINGS.category[0] + RINGS.category[1]) / 2;
+  for (const icon of svg.querySelectorAll(".slice-icon")) {
+    assert.equal(icon.getAttribute("transform"), null);
+    const x = Number(icon.getAttribute("x")) + 11;
+    const y = Number(icon.getAttribute("y")) + 11;
+    assert.ok(Math.abs(Math.hypot(x, y) - middle) < 0.1, `icon at ${x} ${y}`);
+  }
   const rim = svg.querySelector(".slice-rim")!;
   assert.equal(rim.getAttribute("aria-hidden"), "true");
   assert.equal(rim.getAttribute("tabindex"), null);

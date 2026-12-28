@@ -11,11 +11,6 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 - While it flushes, water fills the ring around the button in step with the progress and takes the cleaned slices with it. A complete flush ends in one swirl. Reduced motion and simple rendering show still pictures.
 - With danger items picked, a red cover lies over the Flush button until you type `yes`. The rule is the same as before.
 
-### Fixed
-
-- The icons on the space map show on a Mac too.
-- Cleaned slices drain around the button and no longer off to the side.
-
 ## [2.0.0-alpha.1] - 2026-12-28
 
 The first desktop preview. It is an early build for trying the app, not a finished release. Scans are read only, and nothing is removed until you review a scan and flush.

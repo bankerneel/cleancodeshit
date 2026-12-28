@@ -54,3 +54,14 @@ test("the style sheet uses the same colors", () => {
     assert(css.includes(`html[data-theme="light"] .cat-${id} { color: ${light}; }`), id);
   }
 });
+
+test("draining slices turn around the middle of the map", () => {
+  // The map's viewBox starts at -300 -300, so 0 0 is its middle; center
+  // would be 300 300 in view-box terms and sends slices off to the side.
+  const css = readFileSync(new URL("../src/stage.css", import.meta.url), "utf8");
+  const rule = css.slice(css.indexOf(".slice-path.draining {"), css.indexOf("}", css.indexOf(".slice-path.draining {")));
+  assert.match(rule, /transform-box: view-box;/);
+  assert.match(rule, /transform-origin: 0 0;/);
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(html, /id="space-svg"[^>]*viewBox="-300 -300 600 600"/);
+});
