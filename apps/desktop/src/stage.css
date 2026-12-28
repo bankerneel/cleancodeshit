@@ -3,6 +3,8 @@
 /* Room for the words of the lowest chip. */
 body[data-phase="idle"] .chart-box { margin-bottom: 26px; }
 .space-map { position: relative; flex: none; container-type: inline-size; transform-origin: 0 0; }
+/* It has no size until the script gives it one. */
+.space-map:not([style]) { visibility: hidden; }
 .slice-defs { position: absolute; }
 .space-svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .slice-path { stroke: var(--bg); stroke-width: 1.5; cursor: pointer; transition: fill .15s ease-out; }
