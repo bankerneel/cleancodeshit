@@ -38,6 +38,13 @@ export function percentText(percent: number | null): string {
   return percent === null ? "Starting" : `${percent}%`;
 }
 
+export function fitDialText(node: HTMLElement, text: string): void {
+  if (node.textContent === text) return;
+  node.textContent = text;
+  const size = text.length > 11 ? "smallest" : text.length > 7 ? "small" : "regular";
+  if (node.dataset.sizeStep !== size) node.dataset.sizeStep = size;
+}
+
 export function chipSpot(index: number): { angle: number; side: "left" | "right" | "bottom" } {
   const angles = [55, 90, 125, 180, 235, 270, 305];
   const angle = angles[index] ?? 0;
@@ -55,12 +62,11 @@ export class Stage {
   private lastTitle: string | undefined;
   private lastText: string | undefined;
   private lastTextHidden: boolean | undefined;
-  private lastFigure: string | undefined;
   private lastFigureWord: boolean | undefined;
   private lastFigureSize: boolean | undefined;
-  private lastWord: string | undefined;
   private lastCount: string | undefined;
   private readonly water: SVGSVGElement | null;
+  private lastWaterOffset: string | undefined;
   private lastRingOffset: string | undefined;
   private lastRingEmpty: boolean | undefined;
   private lastNoRing: boolean | undefined;
@@ -145,21 +151,28 @@ export class Stage {
 
   // The chips come in one after another when the window opens. When a scan
   // starts they turn into the button, which is where the work now happens.
-  private renderChips(state: StageState): void {
+  private renderChips(state: StageState, animate: boolean): void {
     const before = this.lastChipsHidden;
     this.lastChipsHidden = !state.chips;
-    if (before === this.lastChipsHidden) return;
+    if (before === this.lastChipsHidden) {
+      if (!animate && this.chipMoves.length) {
+        for (const move of this.chipMoves) move.cancel();
+        this.chipMoves = [];
+        this.els.chips.hidden = this.lastChipsHidden;
+      }
+      return;
+    }
     for (const move of this.chipMoves) move.cancel();
     this.chipMoves = [];
     if (state.chips) {
       this.els.chips.hidden = false;
-      if (state.reducedMotion) return;
+      if (!animate) return;
       this.spots.forEach(({ node }, index) => {
         arrive(node, [{ opacity: 0, transform: "scale(.7)" }, { opacity: 1, transform: "none" }], 420, 80 + index * 40);
       });
       return;
     }
-    if (before === undefined || state.reducedMotion || typeof this.els.chips.animate !== "function") {
+    if (before === undefined || !animate || typeof this.els.chips.animate !== "function") {
       this.els.chips.hidden = true;
       return;
     }
@@ -200,15 +213,16 @@ export class Stage {
       figureText = formatByteSize(state.bytes === null ? null : this.bytesGlide.shown);
       wordText = state.bytesWord;
     }
-    this.lastFigure = this.setText(this.els.figure, this.lastFigure, figureText);
+    fitDialText(this.els.figure, figureText);
     const isWord = !/^\d/.test(figureText);
     this.lastFigureWord = this.setClass(this.els.figure, this.lastFigureWord, "is-word", isWord);
     this.lastFigureSize = this.setClass(this.els.figure, this.lastFigureSize, "is-size", state.lead === "bytes");
-    this.lastWord = this.setText(this.els.word, this.lastWord, wordText);
+    fitDialText(this.els.word, wordText);
   }
 
   render(state: StageState): void {
     this.state = state;
+    const animate = !state.reducedMotion && !document.hidden;
     const previousFace = this.lastFace;
     if (previousFace !== state.face) {
       for (const [face, node] of Object.entries(this.els.faces)) {
@@ -219,7 +233,7 @@ export class Stage {
       this.lastCounting = this.setClass(
         this.els.dial, this.lastCounting, "is-counting", state.face === "countdown",
       );
-      if (previousFace !== undefined && !state.reducedMotion) {
+      if (previousFace !== undefined && animate) {
         arrive(this.els.faces[state.face], [{ opacity: 0 }, { opacity: 1 }], 180);
       }
     }
@@ -234,23 +248,25 @@ export class Stage {
     this.lastStopDisabled = this.setDisabled(this.els.stop, this.lastStopDisabled, state.stopDisabled);
     this.lastCheckingName = this.setText(this.els.checkingName, this.lastCheckingName, state.checkingName);
     this.lastCheckedText = this.setText(this.els.checkedText, this.lastCheckedText, state.checkedText);
-    this.renderChips(state);
+    this.renderChips(state, animate);
 
     const progress = state.ring === null ? 0 : Math.min(1, Math.max(0, state.ring));
     const offset = String(1 - progress);
     if (offset !== this.lastRingOffset) {
       this.els.ring.setAttribute("stroke-dashoffset", offset);
-      this.water?.setAttribute("stroke-dashoffset", offset);
       this.lastRingOffset = offset;
+    }
+    if (state.face === "progress" && state.lead === "bytes" && offset !== this.lastWaterOffset) {
+      this.water?.setAttribute("stroke-dashoffset", offset);
+      this.lastWaterOffset = offset;
     }
     // The countdown runs its last second down to nothing in plain sight.
     const empty = state.ring === null || (progress === 0 && state.face !== "countdown");
     this.lastRingEmpty = this.setClass(this.els.ring, this.lastRingEmpty, "is-empty", empty);
     this.lastNoRing = this.setClass(this.els.dial, this.lastNoRing, "no-ring", state.ring === null);
 
-    const animate = !state.reducedMotion;
     this.lastStill = this.setClass(this.els.dial, this.lastStill, "is-still", !animate);
-    const settle = this.lastReducedMotion !== state.reducedMotion && !animate;
+    const settle = !this.lastReducedMotion && !animate;
     // Another word means another count, "found" and then "freed", so the
     // number starts over and does not run back from the old one.
     if (state.bytesWord !== this.lastBytesWord) {
@@ -268,7 +284,7 @@ export class Stage {
       if (state.bytes === null) this.bytesGlide.to(0, false);
       else this.bytesGlide.to(state.bytes, animate);
     }
-    this.lastReducedMotion = state.reducedMotion;
+    this.lastReducedMotion = !animate;
     this.paint();
   }
 }

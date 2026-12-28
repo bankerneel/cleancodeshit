@@ -88,12 +88,27 @@
             <span id="crumb-current" class="crumb-current">All caches</span>
           </nav>
           <div class="chart-box" id="chart-box">
+            <div class="wall" aria-hidden="true"><div class="wall-light"></div></div>
             <div class="space-map" id="space-map">
               <svg class="slice-defs" width="0" height="0" aria-hidden="true"><defs id="slice-defs"></defs></svg>
               <svg id="space-svg" class="space-svg" viewBox="-300 -300 600 600" role="group" aria-label="Space used by developer caches"></svg>
               <ul id="stage-chips" class="stage-chips" aria-label="Kinds of cache checked"></ul>
-              <svg id="stage-drops" class="stage-drops" viewBox="-300 -300 600 600" aria-hidden="true"></svg>
+              <svg class="stage-drops" viewBox="-300 -300 600 600" aria-hidden="true">
+                <defs>
+                  <radialGradient id="bead" cx=".32" cy=".23" r=".8" fx=".29" fy=".19">
+                    <stop stop-color="white"/>
+                    <stop offset=".09" stop-color="white" stop-opacity=".94"/>
+                    <stop offset=".19" stop-color="#24405b" stop-opacity=".46"/>
+                    <stop offset=".55" stop-color="#518fae" stop-opacity=".09"/>
+                    <stop offset=".84" stop-color="#dcffff" stop-opacity=".74"/>
+                    <stop offset="1" stop-color="#39647c" stop-opacity=".48"/>
+                  </radialGradient>
+                </defs>
+                <g class="still-drops"></g>
+                <g id="stage-drops"></g>
+              </svg>
               <div id="dial" class="dial">
+                <div class="basin" aria-hidden="true"></div>
                 <svg class="dial__ring" viewBox="0 0 100 100" aria-hidden="true">
                   <circle class="dial__track" cx="50" cy="50" r="48"></circle>
                   <circle id="dial-ring" class="dial__progress" cx="50" cy="50" r="48" pathLength="1"></circle>

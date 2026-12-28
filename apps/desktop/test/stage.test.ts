@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { lookOf } from "../src/category-look.ts";
 import { Stage, chipSpot, percentText } from "../src/stage.ts";
@@ -158,6 +159,7 @@ class ShimElement {
 }
 
 const shimDocument: any = {
+  hidden: false,
   createElement: (tag: string) => new ShimElement(tag),
   createElementNS: (_ns: string, tag: string) => new ShimElement(tag),
 };
@@ -201,8 +203,11 @@ function makeStage() {
     stop: el("button") as any,
   };
   rafQueue = [];
+  const water = el("svg");
+  water.className = "water";
+  (elements.dial as unknown as ShimElement).append(water);
   const stage = new Stage(elements);
-  return { elements, stage };
+  return { elements, stage, water };
 }
 
 function baseState(patch: Partial<StageState> = {}): StageState {
@@ -433,4 +438,65 @@ test("a changed face fades in only when motion is on and never on first render",
     face: "freed", percent: null, bytes: null, reducedMotion: true,
   }));
   assert.equal(elements.faces.freed.animations.length, 0);
+});
+
+
+test("only cleaning updates water, and settled faces queue no frames", t => {
+  const { elements, stage, water } = makeStage();
+  const write = t.mock.method(water, "setAttribute");
+  stage.render(baseState({ ring: .25 }));
+  stage.render(baseState({ face: "countdown", count: 2, ring: .5 }));
+  assert.equal(write.mock.callCount(), 0);
+  assert.equal(elements.ring.getAttribute("stroke-dashoffset"), "0.5");
+
+  const cleaning = baseState({ lead: "bytes", percent: null, bytesWord: "freed", ring: .5 });
+  stage.render(cleaning);
+  stage.render(cleaning);
+  assert.equal(water.getAttribute("stroke-dashoffset"), "0.5");
+  assert.equal(write.mock.callCount(), 1);
+  stage.render({ ...cleaning, ring: .75 });
+  assert.equal(write.mock.callCount(), 2);
+  for (const face of ["scan", "presets", "countdown", "freed"] as const) {
+    stage.render(baseState({ face, percent: null, bytes: null, ring: null, reducedMotion: false }));
+  }
+  assert.equal(write.mock.callCount(), 2);
+  assert.equal(rafQueue.filter(Boolean).length, 0);
+
+  const css = readFileSync(new URL("../src/water.css", import.meta.url), "utf8");
+  assert.match(css, /body\[data-phase="clean"\]:not\(\.simple, \.motion-hidden\)[^{]*\{[^}]*animation: water-turn 4s linear infinite/);
+});
+
+test("hiding settles a running figure and skips later glides and face fades", t => {
+  const { elements, stage } = makeStage();
+  t.after(() => { shimDocument.hidden = false; });
+  const scanning = baseState({ reducedMotion: false });
+  stage.render(scanning);
+  assert(rafQueue.some(Boolean));
+  shimDocument.hidden = true;
+  stage.render(scanning);
+  assert.equal(elements.figure.textContent, "42%");
+  assert.equal(elements.word.textContent, "9.7 GB found");
+  assert.equal(rafQueue.filter(Boolean).length, 0);
+  stage.render({ ...scanning, face: "presets", percent: null, bytes: null });
+  assert.equal((elements.faces.presets as unknown as ShimElement).animations.length, 0);
+  assert.equal(elements.dial.classList.contains("is-still"), true);
+  assert.equal(rafQueue.filter(Boolean).length, 0);
+});
+
+test("long byte totals use smaller dial text without changing the figures", () => {
+  const { elements, stage } = makeStage();
+  for (const [bytes, text] of [[1_234_500_000_000, "1234.5 GB"], [12_345_600_000_000, "12345.6 GB"]] as const) {
+    stage.render(baseState({ lead: "bytes", bytes }));
+    assert.equal(elements.figure.textContent, text);
+    assert.equal(elements.figure.dataset.sizeStep, "small");
+    stage.render(baseState({ lead: "percent", bytes }));
+    assert.equal(elements.word.textContent, `${text} found`);
+    assert.equal(elements.word.dataset.sizeStep, "smallest");
+  }
+  stage.render(baseState({ lead: "bytes" }));
+  assert.equal(elements.figure.textContent, "9.7 GB");
+  assert.equal(elements.figure.dataset.sizeStep, "regular");
+
+  const css = readFileSync(new URL("../src/relief.css", import.meta.url), "utf8");
+  assert.match(css, /\.face-progress \.dial__figure\.is-size\[data-size-step="small"\][^{]*\{ font-size: 4cqw; \}/);
 });

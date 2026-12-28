@@ -22,7 +22,7 @@ body[data-phase="clean"] .water[stroke-dashoffset="1"] .water__band { display: n
   to { transform: rotate(360deg); }
 }
 @media (prefers-reduced-motion: no-preference) {
-  body[data-phase="clean"]:not(.simple) .dial:not(.is-still) .water:not([stroke-dashoffset="1"]) {
+  body[data-phase="clean"]:not(.simple, .motion-hidden) .dial:not(.is-still) .water:not([stroke-dashoffset="1"]) {
     & .water__flow { animation: water-turn 4s linear infinite; }
     & .water__foam { display: block; }
     & .water__foam, & mask circle { transition: stroke-dashoffset .2s ease-out; }

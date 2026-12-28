@@ -16,11 +16,13 @@ export function leanToPointer(button: HTMLElement, still: () => boolean): void {
     button.style.setProperty("--lean-x", `${x.toFixed(1)}deg`);
     button.style.setProperty("--lean-y", `${y.toFixed(1)}deg`);
   };
+  const reset = () => set(0, 0);
+  document.addEventListener("visibilitychange", reset);
   button.addEventListener("pointermove", event => {
-    if (still() || event.pointerType === "touch") return set(0, 0);
+    if (document.hidden || still() || event.pointerType === "touch") return set(0, 0);
     const box = button.getBoundingClientRect();
     const lean = leanAt((event.clientX - box.left) / box.width * 2 - 1, (event.clientY - box.top) / box.height * 2 - 1);
     set(lean.x, lean.y);
   });
-  for (const name of ["pointerleave", "pointercancel", "blur"]) button.addEventListener(name, () => set(0, 0));
+  for (const name of ["pointerleave", "pointercancel", "blur"]) button.addEventListener(name, reset);
 }

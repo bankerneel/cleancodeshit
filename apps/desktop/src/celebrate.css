@@ -1,11 +1,51 @@
 /* Leave room for the round caps while the check is hidden. */
-#done-check {
-  stroke-dasharray: 1 2;
+#done-check { stroke-dasharray: 1 2; }
+.wet #done-check { stroke: #087780; }
+.wet .wall {
+  --pool: #67dbea38;
+  --lit: #d3fbff45;
 }
-
+html[data-theme="light"] .wet .wall {
+  --pool: #c6f1f9;
+  --grout: #c9dade;
+}
+.wet .water { opacity: 1; }
+.wet .water__band { opacity: 0; transform-origin: 0 0; }
+.wet .stage-drops { filter: drop-shadow(1px 2px 1px #071c3299); }
+.stage-drops path { fill: url(#bead); transform-origin: 0 0; }
 .celebrate-ring {
   fill: none;
-  stroke: var(--yellow);
+  stroke: #91e9ef;
   stroke-width: 2;
   opacity: 0;
+  transform-origin: 0 0;
+}
+
+@keyframes wipe {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+@keyframes glint {
+  from { opacity: 0; transform: rotate(-45deg); }
+  15%, 85% { opacity: 1; }
+  to { opacity: 0; transform: rotate(315deg); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.simple) .polish .wall::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(112deg, transparent 34%, #e6ffff17 46%, #fff6 50%, transparent 58%);
+    animation: wipe .7s .9s ease-in-out both;
+  }
+  body:not(.simple) .polish .basin::after {
+    content: "";
+    position: absolute;
+    inset: -1px;
+    border-radius: 50%;
+    background: conic-gradient(transparent 76%, #fff7 96%, white 99%, transparent);
+    -webkit-mask-image: radial-gradient(closest-side, transparent 92%, black 95%);
+    mask-image: radial-gradient(closest-side, transparent 92%, black 95%);
+    animation: glint .85s 1s ease-in-out both;
+  }
 }

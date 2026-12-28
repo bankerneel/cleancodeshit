@@ -167,6 +167,7 @@ export function glide(
   options: { ms: number; animate: boolean },
 ): void {
   const canAnimate = options.animate
+    && !globalThis.document?.hidden
     && options.ms > 0
     && typeof node.animate === "function";
   const from = canAnimate ? measure(node) : null;
@@ -191,7 +192,7 @@ export function glide(
 }
 
 export function arrive(node: Element, frames: Keyframe[], ms: number, delay = 0): void {
-  if (ms <= 0 || typeof node.animate !== "function") return;
+  if (ms <= 0 || globalThis.document?.hidden || typeof node.animate !== "function") return;
   node.animate(frames, {
     duration: ms,
     delay,

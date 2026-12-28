@@ -54,15 +54,13 @@ export function basePlate(k: number): { radius: string; side: string } {
 }
 
 export function sliceHeight({ kind, tone }: SliceSegment): number {
-  if (kind === "category") return 20;
-  // Height shows whether a cache is picked, never its size. Size stays in the angle.
-  const cache = tone === "hatch" || tone === "hatch-danger" ? 5 : tone === "selected" ? 40 : 14;
-  return cache + (kind === "child" ? 5 : 0);
+  if (tone === "selected") return kind === "child" ? 45 : 40;
+  return 14;
 }
 
-type Face = { a0: number; a1: number; r1: number; height: number };
+type Face = { a0: number; a1: number; r1: number; height: number; depth?: number };
 
-function depth({ a0, a1 }: Face): number {
+export function faceDepth({ a0, a1 }: Pick<Face, "a0" | "a1">): number {
   const front = 180 + 360 * Math.ceil((a0 - 180) / 360);
   if (front <= a1) return 1;
   const distance = Math.min(a0 - (front - 360), front - a1);
@@ -70,7 +68,7 @@ function depth({ a0, a1 }: Face): number {
 }
 
 export function backToFront<T extends Face>(segments: readonly T[]): T[] {
-  return segments.map(segment => ({ segment, depth: depth(segment) }))
+  return segments.map(segment => ({ segment, depth: segment.depth ?? faceDepth(segment) }))
     .sort((a, b) => a.depth - b.depth || a.segment.r1 - b.segment.r1 || a.segment.height - b.segment.height)
     .map(({ segment }) => segment);
 }

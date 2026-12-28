@@ -19,7 +19,7 @@ import type { ProjectScan } from "./projects.ts";
 import { ReviewScreen } from "./review-screen.ts";
 import type { ReviewRenderState } from "./review-screen.ts";
 import type { ReviewGroup } from "./space-map.ts";
-import { Stage } from "./stage.ts";
+import { Stage, fitDialText } from "./stage.ts";
 import type { Face, StageState } from "./stage.ts";
 import { computeTotals, formatByteSize, formatDiskUsed } from "./totals.ts";
 import type { ReviewTotals, TotalRow } from "./totals.ts";
@@ -49,6 +49,8 @@ import {
 } from "./view.ts";
 import "./styles.css";
 import "./stage.css";
+import "./wall.css";
+import "./wall.ts";
 import "./relief.css";
 import "./celebrate.css";
 import "./water.css";
@@ -380,6 +382,20 @@ export class Desktop {
     this.flatMap.addEventListener("change", () => this.renderScreen());
     this.simple.addEventListener("change", () => this.updateMotion());
     this.mediaPreference.addEventListener("change", () => this.updateMotion());
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        if (this.recountTimer) {
+          clearTimeout(this.recountTimer);
+          this.recountTimer = 0;
+        }
+        if (this.drainingIds.size) {
+          this.clearDrains(true);
+          this.groupsVersion++;
+        }
+      }
+      if (this.phase === "scan" || this.phase === "clean") this.recount();
+      this.updateMotion();
+    });
     this.setupTheme(gate);
     leanToPointer(byId("dial"), () => this.reducedMotion || byId("dial").dataset.face !== "scan");
     byId("log-open").addEventListener("click", () => this.setLogOpen(byId("log-drawer").hidden as boolean));
@@ -456,10 +472,13 @@ export class Desktop {
 
   private updateMotion(): void {
     document.body.classList.toggle("simple", this.simple.checked);
+    document.body.classList.toggle("motion-hidden", document.hidden);
     if (this.drawnPhase === null) return;
     // What moves right now jumps to its end.
-    if (this.reducedMotion) {
-      for (const move of byId("review-view").getAnimations?.({ subtree: true }) ?? []) move.finish();
+    if (this.reducedMotion || document.hidden) {
+      for (const move of byId("review-view").getAnimations?.({ subtree: true }) ?? []) {
+        if (Number.isFinite(move.effect?.getComputedTiming().endTime)) move.finish();
+      }
     }
     this.renderScreen();
   }
@@ -611,7 +630,7 @@ export class Desktop {
 
   // One pass over the items per tick. Streaming batches only schedule it.
   private scheduleRecount(): void {
-    if (this.recountTimer) return;
+    if (this.recountTimer || document.hidden) return;
     this.recountTimer = window.setTimeout(() => {
       this.recountTimer = 0;
       this.recount();
@@ -857,7 +876,7 @@ export class Desktop {
     if (this.phase === "scan") {
       // In a huge scan the button follows the slower redraw of the list, so
       // that scrolling stays smooth.
-      if (this.items.size <= hugeScan) this.renderStage();
+      if (this.items.size <= hugeScan && !document.hidden) this.renderStage();
       const announcement = scanProgressAnnouncement(this.scanned, this.items.size, this.scanAnnouncedDecile);
       if (announcement) {
         this.scanAnnouncedDecile = announcement.decile;
@@ -866,7 +885,7 @@ export class Desktop {
       this.scheduleRecount();
     } else if (this.phase === "clean") {
       if (lastCleanProgress) this.cleanCurrentId = lastCleanProgress.item_id;
-      this.renderScreen();
+      if (!document.hidden) this.renderScreen();
       this.scheduleRecount();
     }
   };
@@ -877,6 +896,14 @@ export class Desktop {
   // the chart. With reduced motion they only fade. One timer per batch.
   private scheduleDrain(ids: readonly string[]): void {
     if (!ids.length) return;
+    if (document.hidden) {
+      for (const id of ids) {
+        const item = this.items.get(id);
+        if (item) item.cleaned = true;
+      }
+      this.groupsVersion++;
+      return;
+    }
     for (const id of ids) this.drainingIds.add(id);
     const batch = [...ids];
     let resolveWaiter: () => void = () => {};
@@ -1718,7 +1745,7 @@ export class Desktop {
     const phase = this.phase;
     const layout = this.layoutNow();
     const moved = phase !== this.drawnPhase || layout !== this.drawnLayout;
-    const animate = this.drawnPhase !== null && !this.reducedMotion && this.items.size <= hugeScan;
+    const animate = this.drawnPhase !== null && !this.reducedMotion && !document.hidden && this.items.size <= hugeScan;
     const from = this.drawnLayout;
     this.drawnPhase = phase;
     this.drawnLayout = layout;
@@ -1796,7 +1823,7 @@ export class Desktop {
     if (phase === "result" && this.doneData) {
       setText(byId("freed-lead"), this.doneData.dryRun ? "would be freed"
         : this.doneData.lead === "Freed at least" ? "or more freed" : this.doneData.lead.toLowerCase());
-      setText(byId("freed-figure"), this.doneData.figureText);
+      fitDialText(byId("freed-figure"), this.doneData.figureText);
       // The check mark means a real flush with nothing left to do.
       byId("freed-centre").classList.toggle("is-partial", this.doneData.dryRun || this.doneData.cancelled || this.doneData.attention.length > 0);
     }
@@ -1811,6 +1838,7 @@ export class Desktop {
       totals: this.currentTotals,
       selectedIds: looking || phase === "result" ? new Set<string>() : this.selectedIds,
       showPicked: !looking,
+      scanning: phase === "scan",
       flatMap: this.flatMap.checked || this.simple.checked,
       focusCategory: listPhase || phase === "projects" || phase === "ready" ? this.focusCategory : null,
       hoverKey: listPhase || phase === "projects" || phase === "ready" ? this.hoverKey : null,
@@ -1843,7 +1871,7 @@ export class Desktop {
     if (phase === "ready") this.renderReadyPanel();
     if (phase === "result" && this.doneData) this.renderDonePanel();
     if (phase === "result" && this.stageWords().celebrate) {
-      this.celebration.play({ animate: !this.reducedMotion, dark: this.resolvedTheme === "dark" });
+      this.celebration.play({ animate: !this.reducedMotion && !document.hidden, dark: this.resolvedTheme === "dark" });
     } else {
       this.celebration.clear();
     }

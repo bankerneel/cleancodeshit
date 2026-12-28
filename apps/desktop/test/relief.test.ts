@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { readFileSync } from "node:fs";
+import test, { type TestContext } from "node:test";
 import { easeInOut } from "../src/motion.ts";
 import { backToFront, project, topPath, wallPath } from "../src/relief.ts";
 import { ReviewScreen } from "../src/review-screen.ts";
@@ -57,6 +58,9 @@ class Node extends EventTarget {
   children: Node[] = [];
   parent: Node | null = null;
   style = {};
+  dataset: Record<string, string> = {};
+  pathReads = 0;
+  nextReads = 0;
   hidden = false;
   private attrs = new Map<string, string>();
   private classes = new Set<string>();
@@ -69,6 +73,7 @@ class Node extends EventTarget {
 
   get firstElementChild() { return this.children[0] ?? null; }
   get nextElementSibling() {
+    this.nextReads++;
     return this.parent?.children[this.parent.children.indexOf(this) + 1] ?? null;
   }
   append(...nodes: Node[]) { for (const node of nodes) this.insertBefore(node, null); }
@@ -86,7 +91,10 @@ class Node extends EventTarget {
     this.parent = null;
   }
   setAttribute(name: string, value: string) { this.attrs.set(name, value); }
-  getAttribute(name: string) { return this.attrs.get(name) ?? null; }
+  getAttribute(name: string) {
+    if (name === "d") this.pathReads++;
+    return this.attrs.get(name) ?? null;
+  }
   removeAttribute(name: string) { this.attrs.delete(name); }
   focus() {
     documentShim.activeElement = this;
@@ -94,9 +102,11 @@ class Node extends EventTarget {
   }
 }
 
-const documentShim = { createElement: () => new Node(), createElementNS: () => new Node(), activeElement: null as Node | null };
+const documentShim = { hidden: false, createElement: () => new Node(), createElementNS: () => new Node(), activeElement: null as Node | null };
 
-test("relief raises once, animates picking on the same frame loop, and retains flat nodes and controls", t => {
+function fixture(t: TestContext) {
+  documentShim.hidden = false;
+  documentShim.activeElement = null;
   const frames = new Map<number, (at: number) => void>();
   let nextFrame = 0;
   let now = 0;
@@ -131,7 +141,7 @@ test("relief raises once, animates picking on the same frame loop, and retains f
   const state: ReviewRenderState = {
     groups, selectedIds, totals: computeTotals([]), focusCategory: null, hoverKey: null,
     dark: true, safeOn: false, allOn: false, flushDisabled: true, liveNote: "",
-    showPicked: false, flatMap: false,
+    scanning: true, showPicked: false, flatMap: false,
   };
   const screen = new ReviewScreen(els, {
     onToggleItem(id, checked) {
@@ -141,47 +151,73 @@ test("relief raises once, animates picking on the same frame loop, and retains f
     },
     onZoom() {}, onHover(key) { state.hoverKey = key; }, onPreset() {}, onFlush() {},
   });
-  screen.render(state);
-  step(320);
-  const flatNodes = [...nodes.svg.children];
-  const path = flatNodes.find(node => node.getAttribute("data-item-id") === item.id)!;
-  const flat = buildSegments(groups, selectedIds, null, true).find(segment => segment.key === item.id)!;
-  const expected = (height: number, k: number) => topPath(flat.a0, flat.a1, ...RINGS.item, height, k);
-  assert.equal(path.getAttribute("d"), flat.d);
-  path.focus();
-  assert.equal(path.classList.contains("hl"), true);
-  assert.equal(nodes.capName.textContent, item.label);
+  const paths = () => nodes.svg.children.filter(node => node.getAttribute("data-slice-key"));
+  const pathFor = (key: string) => paths().find(node => node.getAttribute("data-slice-key") === key)!;
+  return { screen, nodes, state, item, groups, selectedIds, step, frames, paths, pathFor };
+}
 
-  state.showPicked = true;
+function press(path: Node, key: string, repeat = false): boolean {
+  return path.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { key, repeat }));
+}
+
+test("the tilted plate and controls persist from first find through picking and cleaning", t => {
+  const { screen, nodes, state, item, groups, selectedIds, step, frames, paths, pathFor } = fixture(t);
+  screen.render({ ...state, groups: [] });
+  assert.equal(nodes.spaceMap.getAttribute("data-relief"), null);
+  step(0);
+  assert.equal(frames.size, 0);
+  selectedIds.add(item.id);
   screen.render(state);
-  step(630);
-  assert.equal(frames.size, 1);
-  assert.equal(path.getAttribute("d"), expected(14, .5));
   const layer = nodes.svg.firstElementChild!;
+  const path = pathFor(item.id);
+  const flat = buildSegments(groups, selectedIds, null, true).find(segment => segment.key === item.id)!;
+  const expected = (height: number) => topPath(flat.a0, flat.a1, ...RINGS.item, height, 1);
   assert.equal(layer.getAttribute("aria-hidden"), "true");
   assert.equal(nodes.svg.classList.contains("is-raised"), true);
   assert.equal(nodes.spaceMap.getAttribute("data-relief"), "");
-  assert.deepEqual(nodes.svg.children.slice(1), flatNodes);
-  assert.equal(documentShim.activeElement, path);
-
-  path.dispatchEvent(new Event("click"));
-  assert(selectedIds.has(item.id));
-  assert.equal(path.getAttribute("d"), expected(14, .5));
-  step(740);
-  assert.equal(path.getAttribute("d"), expected(27, easeInOut(420 / 620)));
-  assert.equal(frames.size, 1);
-  step(940);
+  assert.equal(path.getAttribute("d"), topPath(0, 0, ...RINGS.item, 0, 1));
+  assert.equal(pathFor("r:cache"), undefined);
+  assert.match(path.getAttribute("aria-label")!, /not picked/);
+  step(110);
+  assert.equal(path.getAttribute("d"), topPath(0, 360 * easeInOut(110 / 320), ...RINGS.item, 7, 1));
+  step(320);
+  assert.equal(path.getAttribute("d"), expected(14));
   assert.equal(frames.size, 0);
-  assert.equal(path.getAttribute("d"), expected(40, 1));
-  assert.equal(nodes.svg.firstElementChild, layer);
 
-  const space = Object.assign(new Event("keydown", { cancelable: true }), { key: " " });
-  assert.equal(path.dispatchEvent(space), false);
+  const before = paths();
+  assert.deepEqual(before.map(node => node.getAttribute("tabindex")), ["0", "0"]);
+  path.focus();
+  assert.equal(path.classList.contains("hl"), true);
+  assert.equal(nodes.capName.textContent, item.label);
+  assert.equal(press(path, "Enter"), false);
   assert.equal(selectedIds.has(item.id), false);
-  step(1160);
-  assert.equal(path.getAttribute("d"), expected(14, 1));
+  assert.equal(press(path, " "), false);
+  assert.equal(selectedIds.has(item.id), true);
+  assert.equal(pathFor("r:cache"), undefined);
 
-  // The drawing itself takes the pointer, so a wall picks its own slice.
+  state.scanning = false;
+  state.showPicked = true;
+  screen.render(state);
+  assert.equal(nodes.svg.firstElementChild, layer);
+  assert.equal(nodes.spaceMap.getAttribute("data-relief"), "");
+  assert.equal(path.getAttribute("d"), expected(14));
+  assert(pathFor("r:cache"));
+  assert.deepEqual(paths().filter(node => node.getAttribute("tabindex") === "0"), before);
+  assert.equal(documentShim.activeElement, path);
+  step(430);
+  assert.equal(path.getAttribute("d"), expected(27));
+  step(540);
+  assert.equal(path.getAttribute("d"), expected(40));
+  assert.equal(frames.size, 0);
+
+  assert.equal(press(path, " ", true), false);
+  assert.equal(selectedIds.has(item.id), true);
+  assert.equal(press(path, " "), false);
+  assert.equal(selectedIds.has(item.id), false);
+  step(760);
+  assert.equal(path.getAttribute("d"), expected(14));
+
+  // Pointer hit testing uses the raised face, while the path keeps keyboard focus.
   const own = layer.children.slice(2).find(face =>
     face.children[1].getAttribute("d") === path.getAttribute("d"))!;
   own.dispatchEvent(new Event("mouseenter"));
@@ -191,24 +227,128 @@ test("relief raises once, animates picking on the same frame loop, and retains f
   own.dispatchEvent(new Event("click"));
   assert.equal(selectedIds.has(item.id), false);
   own.dispatchEvent(new Event("mouseleave"));
-  step(1500);
+  step(1080);
 
   screen.render({ ...state, flatMap: true });
   assert.equal(nodes.svg.classList.contains("is-raised"), false);
   assert.equal(nodes.spaceMap.getAttribute("data-relief"), null);
-  assert.deepEqual(nodes.svg.children, flatNodes);
+  assert.deepEqual(paths(), before);
   assert.equal(path.getAttribute("d"), flat.d);
   assert.equal(documentShim.activeElement, path);
 
   screen.render({ ...state, reducedMotion: true, drainingIds: new Set([item.id]) });
-  assert.equal(path.getAttribute("d"), expected(14, 1));
-  const faces = nodes.svg.firstElementChild!.children.slice(2);
-  const draining = faces.find(face => face.getAttribute("class") === "relief__slice draining fading");
+  assert.equal(path.getAttribute("d"), expected(14));
+  const draining = nodes.svg.firstElementChild!.children.slice(2)
+    .find(face => face.getAttribute("class") === "relief__slice draining fading");
   assert(draining);
   assert.equal(draining.children[1].getAttribute("d"), path.getAttribute("d"));
   assert.notEqual(draining.children[0].getAttribute("d"), "");
 
-  screen.render({ ...state, showPicked: false });
-  assert.deepEqual(nodes.svg.children, flatNodes);
+  screen.render({ ...state, scanning: true, showPicked: false, flatMap: true });
+  assert.deepEqual(paths(), before);
   assert.equal(path.getAttribute("d"), flat.d);
+});
+
+test("a new scan batch starts from the displayed arcs and leaves still paths and depth order alone", t => {
+  const { screen, nodes, state, groups, pathFor, step, frames } = fixture(t);
+  const items = (bytes: number[]) => bytes.map((size, i) => ({ ...groups[0].items[0], id: `item-${i}`, bytes: size }));
+  const other = { ...groups[0], categoryId: "packages", items: [{ ...groups[0].items[0], id: "still" }] };
+  state.groups = [{ ...groups[0], items: items([50, 50]) }, other];
+  screen.render(state);
+  step(320);
+  const fixed = pathFor("still");
+  const path = pathFor("item-0");
+  const outline = () => path.getAttribute("d");
+
+  state.groups = [{ ...groups[0], items: items([60, 40]) }, other];
+  screen.render(state);
+  const stillReads = fixed.pathReads;
+  const plate = nodes.svg.firstElementChild!.children[1];
+  const beforeFrame = plate.nextReads;
+  step(320);
+  assert.equal(plate.nextReads, beforeFrame);
+  step(480);
+  assert.equal(fixed.pathReads, stillReads);
+  const firstGlide = outline();
+  step(495);
+  const lastShown = outline();
+  assert.notEqual(lastShown, firstGlide);
+
+  state.groups = [{ ...groups[0], items: items([60, 30, 10]) }, other];
+  screen.render(state);
+  assert.equal(outline(), lastShown);
+  assert.equal(fixed.pathReads, stillReads);
+  const newSlice = pathFor("item-2");
+  assert.equal(newSlice.getAttribute("d"), topPath(180, 180, ...RINGS.item, 0, 1));
+  step(605);
+  assert.equal(newSlice.getAttribute("d"), topPath(
+    180 - 18 * easeInOut(110 / 320), 180, ...RINGS.item, 7, 1,
+  ));
+  step(815);
+  assert.equal(frames.size, 0);
+  assert.equal(fixed.pathReads, stillReads);
+
+  const sorts = plate.nextReads;
+  const reads = path.pathReads;
+  screen.render({ ...state, dark: false });
+  assert.equal(fixed.pathReads, stillReads);
+  assert.equal(path.pathReads, reads);
+  assert.equal(plate.nextReads, sorts);
+  assert.equal(frames.size, 0);
+});
+
+test("the scan can fall back once for settings, item count or segment count", t => {
+  const { screen, nodes, state, groups, item, step } = fixture(t);
+  const large = (count: number, children = false) => [{ ...groups[0],
+    items: Array.from({ length: count }, (_, i) => ({ ...item, id: `item-${i}`,
+      children: children ? [{ name: "folder", bytes: 100 }] : undefined })),
+  }];
+  const raised = () => nodes.spaceMap.getAttribute("data-relief") !== null;
+  for (const fallback of [{ groups: large(201) }, { groups: large(160, true) }, { flatMap: true }]) {
+    screen.render({ ...state, scanning: false, showPicked: true });
+    screen.render({ ...state, groups: [] });
+    screen.render(state);
+    assert(raised());
+    screen.render({ ...state, ...fallback });
+    assert(!raised());
+    screen.render(state);
+    assert(!raised());
+    screen.render({ ...state, scanning: false, showPicked: true });
+    assert(!raised());
+  }
+  step(320);
+});
+
+test("reduced motion and hiding settle the map and leave the frame queue empty", t => {
+  const { screen, state, item, pathFor, selectedIds, frames, step } = fixture(t);
+  screen.render({ ...state, reducedMotion: true, interactiveList: false });
+  const path = pathFor(item.id);
+  assert.equal(path.getAttribute("tabindex"), "-1");
+  press(path, "Enter");
+  assert.equal(selectedIds.size, 0);
+  assert.equal(path.getAttribute("d"), topPath(0, 360, ...RINGS.item, 14, 1));
+  assert.equal(frames.size, 0);
+
+  selectedIds.add(item.id);
+  state.scanning = false;
+  state.showPicked = true;
+  screen.render(state);
+  step(110);
+  assert(frames.size > 0);
+  documentShim.hidden = true;
+  screen.render(state);
+  assert.equal(path.getAttribute("d"), topPath(0, 360, ...RINGS.item, 40, 1));
+  assert.equal(frames.size, 0);
+  documentShim.hidden = false;
+  screen.render(state);
+  step(500);
+  assert.equal(frames.size, 0);
+  screen.render({ ...state, chartGroups: [] });
+  step(600);
+  assert.equal(frames.size, 0);
+});
+
+test("the raised keyboard ring follows the projected path and uses the theme edge color", () => {
+  const css = readFileSync(new URL("../src/relief.css", import.meta.url), "utf8");
+  assert.match(css, /\.is-raised \.slice-path:focus-visible\s*\{[^}]*outline: none;[^}]*stroke: var\(--edge\);[^}]*stroke-width: 2px;[^}]*vector-effect: non-scaling-stroke;/);
 });
