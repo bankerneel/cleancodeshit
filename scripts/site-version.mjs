@@ -3,7 +3,9 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 export const stableVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
-const versionToken = /(?<![\w.])v?(\d+\.\d+\.\d+(?:-[a-z\d-]+(?:\.[a-z\d-]+)*)?(?:\+[a-z\d-]+(?:\.[a-z\d-]+)*)?)(?!\w|\.\d)/gi;
+// The desktop app has its own versions, in tags such as desktop-v2.0.0-alpha.1. A CLI release leaves those alone.
+const versionToken = /(?<![\w.]|desktop-)v?(\d+\.\d+\.\d+(?:-[a-z\d-]+(?:\.[a-z\d-]+)*)?(?:\+[a-z\d-]+(?:\.[a-z\d-]+)*)?)(?!\w|\.\d)/gi;
+const desktopToken = /(?:desktop-v|Clean-Code-Shit_)(\d+\.\d+\.\d+(?:-[a-z]+(?:\.\d+)*)?)/g;
 // SVG path coordinates may put consecutive decimals together without separators.
 const svgPath = /((?:<|%3c)path\b(?:(?!%3e)[^>])*?\sd\s*=\s*)("[^"]*"|'[^']*')/gi;
 
@@ -53,6 +55,8 @@ export function checkSiteVersions(sources, version) {
   for (const required of [`data-version="${version}"`, `/releases/download/v${version}`, `/releases/tag/v${version}`]) {
     assert(index.includes(required), `site/index.html is missing ${required}`);
   }
+  const desktop = new Set([...sources.values()].flatMap((source) => [...source.matchAll(desktopToken)].map((match) => match[1])));
+  assert(desktop.size < 2, `The site points at more than one desktop version: ${[...desktop].join(', ')}`);
   for (const [file, source] of sources) {
     versionText(source, (token, value) => {
       assert.equal(value, version, `site/${file} contains ${token}, expected ${version}`);
