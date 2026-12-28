@@ -2,6 +2,20 @@
 
 All notable changes to the Clean Code Shit desktop app are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- The Scan button sits in a chrome basin on a tiled wall, and the kinds of cache are enamel knobs around it. A complete flush leaves the wall wet and gleaming.
+- The space map is in 3D from the first cache a scan finds. Picked caches stand high with a yellow edge, the others lie low, and the width of a slice still shows its size. **Flat map** under More brings back the flat one, and very large scans stay flat.
+- While it flushes, water fills the ring around the button in step with the progress and takes the cleaned slices with it. A complete flush ends in one swirl. Reduced motion and simple rendering show still pictures.
+- With danger items picked, a red cover lies over the Flush button until you type `yes`. The rule is the same as before.
+
+### Fixed
+
+- The icons on the space map show on a Mac too.
+- Cleaned slices drain around the button and no longer off to the side.
+
 ## [2.0.0-alpha.1] - 2026-12-28
 
 The first desktop preview. It is an early build for trying the app, not a finished release. Scans are read only, and nothing is removed until you review a scan and flush.
@@ -9,10 +23,6 @@ The first desktop preview. It is an early build for trying the app, not a finish
 ### Changed
 
 - One round button takes you from SCAN through progress, SAFE and ALL, the countdown and the amount freed. Scan progress counts places checked. The space map uses cache colors, a yellow edge for picked slices and hatching for caches that can't be cleaned yet. Thin slices are easier to see.
-- The Scan button sits in a chrome basin on a tiled wall, and the kinds of cache are enamel knobs around it. A complete flush leaves the wall wet and gleaming.
-- The space map is in 3D from the first cache a scan finds. Picked caches stand high with a yellow edge, the others lie low, and the width of a slice still shows its size. **Flat map** under More brings back the flat one, and very large scans stay flat.
-- While it flushes, water fills the ring around the button in step with the progress and takes the cleaned slices with it. A complete flush ends in one swirl. Reduced motion and simple rendering show still pictures.
-- With danger items picked, a red cover lies over the Flush button until you type `yes`. The rule is the same as before.
 - On a Mac, the app fills its whole window. The grey title bar is gone, and the window buttons sit on the app's own header, which moves the window. Windows and Linux keep the system title bar, in the same light or dark theme as the app.
 
 ### Added
@@ -34,8 +44,6 @@ The first desktop preview. It is an early build for trying the app, not a finish
 
 ### Fixed
 
-- The icons on the space map show on a Mac too.
-- Cleaned slices drain around the button and no longer off to the side.
 - On a Mac, uv, pnpm, npm and Go are found when the app is opened from Finder or the Dock, in the folders their own installers use. Tools in Homebrew's default folders are found but still refused, because every administrator account can change them. The npx cache and Docker can still only be checked when the app is started from Terminal.
 - When a tool is not found, the app says so. It no longer says that the tool is not installed.
 
