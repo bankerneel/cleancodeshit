@@ -317,7 +317,7 @@ impl UnixHome {
         match fs::flock(&lock_fd, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => Ok(CleanLock {
                 _entry: guard,
-                _fd: lock_fd,
+                fd: lock_fd,
             }),
             Err(Errno::WOULDBLOCK) => Err(FsError::Busy),
             Err(error) => Err(error.into()),
@@ -376,7 +376,16 @@ impl Drop for LockEntryGuard {
 
 pub(crate) struct CleanLock {
     _entry: LockEntryGuard,
-    _fd: OwnedFd,
+    fd: OwnedFd,
+}
+
+impl Drop for CleanLock {
+    /// Closing the file is not enough. A program that another thread is just
+    /// starting has a copy of it until it runs, and that copy would keep the
+    /// lock.
+    fn drop(&mut self) {
+        let _ = fs::flock(&self.fd, FlockOperation::NonBlockingUnlock);
+    }
 }
 
 struct PinnedDirectory {
