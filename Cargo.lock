@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "ccs-core"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "ccs-desktop"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "ccs-core",
  "open",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "ccs-elevate"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "ccs-core",
  "windows-sys 0.61.2",
@@ -339,7 +339,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cleancodeshit"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "ccs-core",
  "serde_json",

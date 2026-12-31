@@ -2,19 +2,47 @@
 
 All notable changes to the Clean Code Shit desktop app are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [2.0.0-alpha.2] - 2027-01-01
+
+The second desktop preview brings the 3D look, and on a Mac it finds more of your tools when you open it from Finder. It is still an early build for trying the app, not a finished release. The places it scans and what it asks before a flush have not changed since 2.0.0-alpha.1.
 
 ### Changed
 
 - The Scan button sits in a chrome basin on a tiled wall, and the kinds of cache are enamel knobs around it. A complete flush leaves the wall wet and gleaming.
-- The space map is in 3D from the first cache a scan finds. Picked caches stand high with a yellow edge, the others lie low, and the width of a slice still shows its size. **Flat map** under More brings back the flat one, and very large scans stay flat.
+- The space map is in 3D from the first cache a scan finds. Picked caches stand high with a yellow edge, the others lie low, and the width of a slice still shows its size. **Flat map** under More brings back the flat one, and scans with more than 200 items stay flat.
 - While it flushes, water fills the ring around the button in step with the progress and takes the cleaned slices with it. A complete flush ends in one swirl. Reduced motion and simple rendering show still pictures.
 - With danger items picked, a red cover lies over the Flush button until you type `yes`. The rule is the same as before.
 
 ### Fixed
 
-- On a Mac, tools installed with a Node version manager are found when the app is opened from Finder or the Dock. That covers n, fnm, and nvm with more than one version, where the app uses the default one. Tools that Bun installed globally are found too. With pnpm both in the folder of n and from Homebrew, the app now uses the one from n. The safety checks are the same, and Volta, mise and asdf are not covered yet.
-- On macOS and Linux, the app refuses an npm that says it is older than version 5. Cleaning with it would remove everything in the npm cache folder, also what the app lists as other items.
+- On a Mac, tools installed with a Node version manager, such as pnpm, are found when the app is opened from Finder or the Dock. That covers n, fnm, and nvm with more than one version, where the app uses the default one. Tools that Bun installed globally are found too. With pnpm both in the folder of n and from Homebrew, the app now uses the one from n. The safety checks are the same, and Volta, mise and asdf are not covered yet.
+- On macOS and Linux, the app now refuses an npm that says it is version 4 or older. Cleaning with it would remove everything in the npm cache folder, also what the app lists as other items.
+
+### Known limits
+
+- macOS: Docker's build cache is refused on most Macs for now, because Docker Desktop, OrbStack and Homebrew live in folders that every administrator account can change.
+- macOS: the npx item is unavailable when npm comes from Homebrew, and usually when the app is opened from Finder or the Dock. Docker and npx can only be checked when the app is started from Terminal.
+- macOS: tools in Homebrew's default folders, and a pnpm that comes from Corepack, are found but refused.
+- Linux: on one test machine without a graphics card, the app crashed on the start screen. That happened before the 3D look too, and more often with it. The cause is not known. Another machine and the CI checks showed no crash. If it happens to you, start the app with `WEBKIT_DISABLE_COMPOSITING_MODE=1` set, which stopped it on that machine.
+
+### Not tested yet
+
+The 3D look has been tried by hand on one Mac. These parts passed CI with fake homes and stand-in backends, but nobody has reported trying them by hand on a real computer yet.
+
+- Windows and Linux: the 3D look on a real computer. CI checks software rendering only, so real X11 and Wayland GPU hardware is untested too.
+- macOS: the administrator password window behind "Remove with administrator rights". Cancel, Stop while the window is open, and a wrong password have not been tried by hand.
+- macOS: cleaning with a tool from a Node version manager, with the app opened from Finder.
+- macOS and Linux: the old project folders panel in the real app. It was tested in a browser with a stand-in backend and in Rust tests with fake folders.
+- Windows: the administrator prompt and the helper's second list behind "Remove with administrator rights", and the all-users install that enables it. A hosted runner cannot answer the Windows prompt.
+- Windows: **Copy list** on the Done card on a real Windows PC.
+- The ring of folders inside each cache on a real scan.
+
+### Security and first-open instructions
+
+- This preview is not notarized: macOS is ad-hoc signed; Windows and Linux are unsigned. The files on the release page come with `SHA256SUMS` and `manifest.json` and carry build provenance attestations; verify them with `sha256sum -c SHA256SUMS` and `gh attestation verify <file> --repo bankerneel/cleancodeshit`.
+- **Windows (unsigned `.exe`)**: Windows SmartScreen may show a warning for an unrecognized app. Choose **More info > Run anyway**.
+- **macOS (ad-hoc signed `.dmg`)**: Gatekeeper may block opening an unnotarized app. Open **System Settings > Privacy & Security > Open Anyway**.
+- **Linux (unsigned `.AppImage` and `.deb`, experimental)**: Mark the `.AppImage` executable (`chmod +x`) or install the `.deb` with `apt`.
 
 ## [2.0.0-alpha.1] - 2026-12-28
 
