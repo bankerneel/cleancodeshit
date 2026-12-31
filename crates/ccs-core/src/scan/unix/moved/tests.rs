@@ -476,7 +476,12 @@ fn values_in_a_profile_are_read_only_when_they_are_plain() {
         ("export GOCACHE=/a/b # note", "/a/b"),
         ("  export GOCACHE='/a b'; echo", "/a b"),
         ("export A=1 GOCACHE=\"$HOME/x\" B=2", "$HOME/x"),
-        ("export GOCACHE=${HOME}/x", "${HOME}/x"),
+        ("export GOCACHE=${HOME}/x", "$HOME/x"),
+        ("export GOCACHE=\"${GOCACHE:-${HOME}/x}\"", "$HOME/x"),
+        (": \"${GOCACHE:=${HOME}/x}\"", "$HOME/x"),
+        (": ${GOCACHE::=/a}", "/a"),
+        ("[[ -v GOCACHE ]] || export GOCACHE=/a", "/a"),
+        ("(( ${+GOCACHE} )) || export GOCACHE=/a", "/a"),
         ("export GOCACHE=\"$HOME\"/x", "$HOME/x"),
         ("export GOCACHE=~/x", "~/x"),
         ("typeset -gx GOCACHE=/a", "/a"),
@@ -516,6 +521,10 @@ fn values_in_a_profile_are_read_only_when_they_are_plain() {
         "setenv GOCACHE /a",
         "typeset -T GOCACHE+=/a",
         "eval 'x --GOCACHE=/a'",
+        "export {GOCACHE,B}=/a",
+        "export $(echo GOCACHE)=/a",
+        "declare -n r=GOCACHE; r=/a",
+        "echo ' #'; printf -v GOCACHE %s /a",
     ] {
         assert_eq!(plain(text), [None], "{text}");
     }
@@ -534,6 +543,8 @@ fn values_in_a_profile_are_read_only_when_they_are_plain() {
         "typeset -x GOCACHE",
         "echo ${GOCACHE:-/a}/x \"${GOCACHE:+/b}\"",
         "export A=1 # not GOCACHE",
+        "export A=1 # GOCACHE=/a",
+        "if ! set -q GOCACHE",
     ] {
         assert_eq!(plain(text), [], "{text}");
     }
@@ -635,6 +646,44 @@ fn a_setting_before_a_followed_variable_has_to_agree_with_it() {
         ],
     );
     assert_eq!(found, moved("npm_config_store_dir"));
+    // Only the first variable that is followed counts, as in the tools module.
+    let found = home.check(
+        "pnpm",
+        Platform::Linux,
+        &[
+            ("npm_config_store_dir", "HOME/.local/share/pnpm/store"),
+            ("PNPM_HOME", "HOME/.local/share/pnpm"),
+            ("XDG_DATA_HOME", "HOME/x"),
+        ],
+    );
+    assert_eq!(found, None);
+}
+
+#[test]
+fn an_npmrc_with_another_name_is_read_for_everything_that_uses_it() {
+    let home = Home::new();
+    home.write("npm/rc", "cache=/x\nstore-dir=/x\ndevdir=/x");
+    for name in ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"] {
+        for (item, setting) in [
+            ("npm", "cache"),
+            ("pnpm", "store-dir"),
+            ("nodegyp", "devdir"),
+        ] {
+            assert_eq!(home.check(item, Platform::Macos, &[]), None, "{item}");
+            let found = home.check(item, Platform::Macos, &[(name, "HOME/npm/rc")]);
+            assert_eq!(found, moved(&format!("{setting} in .npmrc")), "{item}");
+        }
+    }
+    // npm knows this variable.
+    home.write("npm/rc", "cache=${HOME}/.npm\n");
+    let named = [("NPM_CONFIG_USERCONFIG", "HOME/npm/rc")];
+    assert_eq!(home.check("npm", Platform::Macos, &named), None);
+    home.write(
+        ".zshrc",
+        "export XDG_CONFIG_HOME=~/conf\n[ XDG_CONFIG_HOME ]",
+    );
+    home.write("conf/uv/uv.toml", "cache-dir = \"/x\"");
+    assert!(home.check_from_finder("uv").is_some());
 }
 
 #[test]

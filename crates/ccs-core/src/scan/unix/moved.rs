@@ -32,6 +32,7 @@
 //! - Settings that only hold in one project, command line options and system-wide
 //!   settings files are not seen.
 //! - A profile that computes `XDG_CONFIG_HOME` hides where settings files are.
+//! - fish's universal variables and the files in its `conf.d`.
 //! - pnpm's `PNPM_CONFIG_HOME`, and Puppeteer's settings in a `package.json`.
 //! - Ollama's Mac app keeps its models folder in a database, which is not read.
 
@@ -72,6 +73,8 @@ enum Source {
 enum Format {
     /// `key = value` or `key: value`, in any section.
     Ini(&'static str),
+    /// The same, as npm reads it, which knows `${HOME}`.
+    Npmrc(&'static str),
     /// `KEY=VALUE` with nothing else on the line.
     Plain(&'static str),
     /// `key "value"`, as Yarn Classic writes it.
@@ -170,10 +173,14 @@ impl Settings<'_> {
             // `setting` names the usual folder, so the tool uses that one. When
             // `crate::tool` follows a later variable, it looks at another one.
             let usual_by = |setting: &str| {
-                group[index + 1..]
-                    .iter()
-                    .any(|later| self.is_followed_elsewhere(later))
-                    .then(|| moved_by(setting))
+                let later = group[index + 1..].iter().find_map(|later| {
+                    let Source::Followed(name) = later.source else {
+                        return None;
+                    };
+                    let value = (self.variable)(name).filter(|value| !value.is_empty())?;
+                    Some(self.is_usual(Path::new(&value), later.usual))
+                });
+                (later == Some(false)).then(|| moved_by(setting))
             };
             match &rule.source {
                 Source::Variable(name) | Source::Followed(name) => {
@@ -231,13 +238,15 @@ impl Settings<'_> {
                     if values.is_empty() {
                         continue;
                     }
-                    let is_usual = |value: &Option<String>| match value {
-                        Some(value) if !format.knows_home() => {
+                    let is_usual = |value: &Option<String>| {
+                        let Some(value) = value.as_deref() else {
+                            return false;
+                        };
+                        if format.knows(value) {
+                            self.is_usual_text(Some(value), rule.usual)
+                        } else {
                             self.is_usual(Path::new(value), rule.usual)
                         }
-                        // Only a shell knows `$HOME`.
-                        Some(value) if value.starts_with('$') => false,
-                        value => self.is_usual_text(value.as_deref(), rule.usual),
                     };
                     let setting = format!("{setting} in {label}");
                     return if values.iter().all(is_usual) {
@@ -254,16 +263,6 @@ impl Settings<'_> {
             }
         }
         None
-    }
-
-    /// Whether [`crate::tool`] follows the variable of `rule` to a folder that
-    /// is not the usual one.
-    fn is_followed_elsewhere(&self, rule: &Rule) -> bool {
-        let Source::Followed(name) = rule.source else {
-            return false;
-        };
-        (self.variable)(name)
-            .is_some_and(|value| !value.is_empty() && !self.is_usual(Path::new(&value), rule.usual))
     }
 
     fn is_usual(&self, value: &Path, usual: Option<&str>) -> bool {
@@ -296,7 +295,8 @@ impl Settings<'_> {
                 .profiles
                 .iter()
                 .flat_map(|profile| assignments(&profile.text, name))
-                .next_back()??;
+                .flatten()
+                .next_back()?;
             Some(match self.below_home(&value) {
                 Some(path) => path,
                 None => PathBuf::from(value),
@@ -368,15 +368,24 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
     let either = |on_mac, elsewhere| if mac { on_mac } else { elsewhere };
     let home = |path: &str| settings.home.join(path);
     let config_home = settings.folder("XDG_CONFIG_HOME");
+    let own_npmrc = settings
+        .folder("npm_config_userconfig")
+        .or_else(|| settings.folder("NPM_CONFIG_USERCONFIG"));
+    let npmrc = own_npmrc.clone().unwrap_or_else(|| home(".npmrc"));
     let config = config_home.clone().unwrap_or_else(|| home(".config"));
     // Caches that follow `XDG_CACHE_HOME` on Linux and not on a Mac.
     let linux_cache = || (!mac).then(|| variable("XDG_CACHE_HOME", ".cache"));
     match item {
         // The npm that is found is asked, see `check_npm_file` for the rest.
-        "npm" => vec![vec![
-            followed("npm_config_cache", ".npm"),
-            followed("NPM_CONFIG_CACHE", ".npm"),
-        ]],
+        "npm" => {
+            let mut group = vec![
+                followed("npm_config_cache", ".npm"),
+                followed("NPM_CONFIG_CACHE", ".npm"),
+            ];
+            // That npm is not told of a settings file with another name.
+            group.extend(own_npmrc.map(npm_file));
+            vec![group]
+        }
         // https://pnpm.io/settings/store#storedir, https://pnpm.io/configuring
         "pnpm" => {
             let folder = if mac && config_home.is_none() {
@@ -402,14 +411,14 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
                     folder.join("rc"),
                     "store-dir",
                     "pnpm's rc file",
-                    Format::Ini("store-dir"),
+                    Format::Npmrc("store-dir"),
                     usual,
                 ),
                 file(
-                    home(".npmrc"),
+                    npmrc,
                     "store-dir",
                     ".npmrc",
-                    Format::Ini("store-dir"),
+                    Format::Npmrc("store-dir"),
                     usual,
                 ),
                 followed("PNPM_HOME", either("Library/pnpm", ".local/share/pnpm")),
@@ -579,13 +588,7 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
             let mut group = vec![
                 variable("npm_config_devdir", usual),
                 variable("NPM_CONFIG_DEVDIR", usual),
-                file(
-                    home(".npmrc"),
-                    "devdir",
-                    ".npmrc",
-                    Format::Ini("devdir"),
-                    usual,
-                ),
+                file(npmrc, "devdir", ".npmrc", Format::Npmrc("devdir"), usual),
             ];
             group.extend(linux_cache());
             vec![group]
@@ -707,15 +710,22 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
 
 /// The user's own npm settings, for when no npm could be asked.
 pub(super) fn check_npm_file(settings: &Settings<'_>, platform: Platform) -> Option<String> {
-    let path = settings.home.join(".npmrc");
-    let format = Format::Ini("cache");
-    settings.first_moved(&[file(path, "cache", ".npmrc", format, ".npm")], platform)
+    settings.first_moved(&[npm_file(settings.home.join(".npmrc"))], platform)
+}
+
+fn npm_file(path: PathBuf) -> Rule {
+    file(path, "cache", ".npmrc", Format::Npmrc("cache"), ".npm")
 }
 
 impl Format {
-    /// Whether the tools that use this format take `~` for the home.
-    fn knows_home(&self) -> bool {
-        matches!(self, Self::Ini(_) | Self::Yarnrc(_) | Self::Yaml(_))
+    /// Whether the tools that use this format know what `value` has in front:
+    /// `~` or a variable for the home.
+    fn knows(&self, value: &str) -> bool {
+        match self {
+            Self::Npmrc(_) => !value.starts_with("$HOME"),
+            Self::Ini(_) | Self::Yarnrc(_) | Self::Yaml(_) => !value.starts_with('$'),
+            _ => false,
+        }
     }
 
     /// Every value the file gives the setting, `None` for one that is not a
@@ -730,7 +740,7 @@ impl Format {
         let text = text.trim_start_matches('\u{feff}');
         let lines = || text.lines().map(str::trim);
         Some(match self {
-            Self::Ini(key) => lines()
+            Self::Ini(key) | Self::Npmrc(key) => lines()
                 .filter(|line| !line.starts_with(['#', ';', '[']))
                 .filter_map(|line| line.split_once(['=', ':']))
                 .filter(|(name, _)| unquote(name).to_ascii_lowercase().replace('_', "-") == **key)
@@ -808,6 +818,9 @@ fn unquote(value: &str) -> String {
 /// Longer lines are not taken apart.
 const MAX_LINE: usize = 4096;
 
+/// More values than any profile gives one variable.
+const MAX_VALUES: usize = 100;
+
 /// What a profile assigns to `name`: `NAME=value`, or `set -gx NAME value` in
 /// fish. `None` for a value that only a shell can work out, and for a line that
 /// may assign one in another way. Comments and lines that only use the
@@ -823,15 +836,28 @@ fn assignments(text: &str, name: &str) -> Vec<Option<String>> {
             found.push(None);
             continue;
         }
+        if found.len() > MAX_VALUES {
+            found.push(None);
+            break;
+        }
+        let line = line.replace("${HOME}", "$HOME");
         for (start, _) in line.match_indices(name) {
             let (before, rest) = (&line[..start], &line[start + name.len()..]);
             let last = before.chars().next_back();
             if last.is_some_and(is_part) || rest.starts_with(is_part) || last == Some('$') {
                 continue;
             }
+            // `${+NAME}` and `-v NAME` ask whether it is there.
+            let asks = before.trim_end().ends_with(" -v") && !before.contains("printf");
+            if is_comment(before) || before.ends_with("${+") || asks {
+                continue;
+            }
             if before.ends_with("${") {
                 // `${NAME:=value}` sets it, all others only use it.
-                if let Some(value) = [":=", "="].iter().find_map(|sign| rest.strip_prefix(*sign)) {
+                if let Some(value) = ["::=", ":=", "="]
+                    .iter()
+                    .find_map(|sign| rest.strip_prefix(*sign))
+                {
                     let value = value.split_once('}').map(|(value, _)| value);
                     found.push(value.and_then(|value| shell_word(value, name)));
                 }
@@ -846,13 +872,23 @@ fn assignments(text: &str, name: &str) -> Vec<Option<String>> {
                 Command::Sets if rest.starts_with([' ', '\t']) => {
                     found.push(shell_word(rest.trim_start(), name));
                 }
-                Command::Names if !rest.starts_with(['=', '+', '"', '\'']) => {}
-                _ if [" #", "\t#"].iter().any(|comment| before.contains(comment)) => {}
+                Command::Names
+                    if last.is_some_and(char::is_whitespace)
+                        && (rest.is_empty() || rest.starts_with([' ', '\t', ';', '&', '|'])) => {}
                 _ => found.push(None),
             }
         }
     }
     found
+}
+
+/// Whether `before` ends inside a comment. With a quote in front of the `#`
+/// that is not known.
+fn is_comment(before: &str) -> bool {
+    [" #", "\t#"]
+        .iter()
+        .filter_map(|sign| before.find(sign))
+        .any(|start| !before[..start].contains(['"', '\'']))
 }
 
 enum Command {
@@ -869,7 +905,7 @@ fn command(before: &str) -> Command {
     let mut words = command.split_whitespace().skip_while(|word| {
         matches!(
             *word,
-            "or" | "and" | "not" | "if" | "else" | "begin" | "command" | "builtin"
+            "or" | "and" | "not" | "!" | "if" | "else" | "begin" | "command" | "builtin"
         )
     });
     let asks_or_erases = |option: &str| match option.strip_prefix("--") {
@@ -908,7 +944,7 @@ fn shell_word(text: &str, name: &str) -> Option<String> {
                 if !word.is_empty() {
                     return None;
                 }
-                let default = [":-", "-"].iter().find_map(|sign| {
+                let default = [":-", "-", ":=", "="].iter().find_map(|sign| {
                     let value = rest.strip_prefix(&format!("${{{name}{sign}"))?;
                     value.split_once('}')
                 });
