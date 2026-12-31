@@ -575,7 +575,7 @@ fn resolve_npm_target(
         let npm = search.resolve("npm", env);
         // One that will be refused is not asked either.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let npm = npm.and_then(|npm| check_npm_version(&npm, env).map(|()| npm));
+        let npm = npm.and_then(|npm| check_npm_version(&npm).map(|()| npm));
         if let Ok(binary) = npm {
             match discover_npm_cache(&binary, env, &search, cancel)? {
                 Some(raw) => validate_in_home_override(&raw, env.home())?,
@@ -861,7 +861,7 @@ fn check_launchable(
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if action == ToolAction::NpmCacheClean {
-        check_npm_version(&binary, env)?;
+        check_npm_version(&binary)?;
     }
     if is_batch_script(&binary.path) {
         let args = build_clean_args(action, abs_arg_path, false);
@@ -875,21 +875,19 @@ fn check_launchable(
 
 /// Refuses an npm whose `cache clean` removes more than `_cacache`. Before
 /// version 5 it empties the whole cache folder, `_npx` and anything else in it
-/// included. The version comes from npm's own `package.json`, npm is not started.
-/// Where it cannot be read, an npm on the user's `PATH` is still used, as in the
-/// terminal, and one that was only found in a folder of [`finder`] is not.
+/// included. It also removes npm's own logs whenever it starts, so a scan does
+/// not ask it anything. The version comes from npm's `package.json`, npm is not
+/// started. An npm behind a wrapper script, as pnpm and version managers make
+/// them, has none next to it and is used, as in the terminal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn check_npm_version(binary: &ResolvedBinary, env: &ToolEnv) -> Result<(), String> {
-    match npm_major(&binary.canonical) {
-        Some(major) if major < 5 => Err(
+fn check_npm_version(binary: &ResolvedBinary) -> Result<(), String> {
+    if npm_major(&binary.canonical).is_some_and(|major| major < 5) {
+        return Err(
             "npm was refused: before version 5 it removes everything in its cache folder"
                 .to_owned(),
-        ),
-        None if !finder::is_on_path(env, &binary.path) => {
-            Err("npm was refused: its version could not be read".to_owned())
-        }
-        _ => Ok(()),
+        );
     }
+    Ok(())
 }
 
 /// The major version of the npm package that `program`, its `bin/npm-cli.js`,

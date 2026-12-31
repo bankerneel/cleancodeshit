@@ -333,6 +333,36 @@ fn npx_is_refused_whenever_npm_may_mean_another_folder() {
     );
 }
 
+/// Before version 5 npm removes its own logs whenever it starts.
+#[test]
+fn an_old_npm_is_not_asked_for_its_cache() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".npm");
+    populate_cache_file(&cache.join("_npx/0a1b2c"), "package.json", 64);
+    install_npm(&setup, &[("npm_config_cache", &cache.to_string_lossy())]);
+    let manifest = setup
+        .bin
+        .with_file_name("lib")
+        .join("node_modules/npm/package.json");
+    let env = setup.env();
+
+    fs::write(&manifest, r#"{"name":"npm","version":"4.6.1"}"#).unwrap();
+    let snapshot = scan_npx(&setup, &env);
+    let item = &snapshot.items()[0];
+    assert_eq!(item.status, ItemStatus::Unavailable, "{item:?}");
+    assert_eq!(
+        item.detail.as_deref(),
+        Some("npm was refused: before version 5 it removes everything in its cache folder")
+    );
+    assert_eq!(npm_runs(&setup), 0);
+
+    fs::write(&manifest, r#"{"name":"npm","version":"11.6.0"}"#).unwrap();
+    let snapshot = scan_npx(&setup, &env);
+    let item = &snapshot.items()[0];
+    assert_eq!(item.status, ItemStatus::Complete, "{item:?}");
+    assert_eq!(npm_runs(&setup), 1);
+}
+
 #[test]
 fn an_npm_inside_the_reported_cache_is_refused() {
     let setup = FakeToolSetup::new();

@@ -511,28 +511,15 @@ fn install_npm(setup: &FakeToolSetup, prefix: &Path, manifest: Option<&str>) {
 #[test]
 fn an_npm_that_would_empty_its_whole_cache_folder_is_refused_and_not_started() {
     let old = "npm was refused: before version 5 it removes everything in its cache folder";
-    let unknown = "npm was refused: its version could not be read";
-    // What `package.json` holds, then the reasons from Finder and from a shell.
-    for (manifest, finder, shell) in [
-        (
-            Some(r#"{"name":"npm","version":"4.6.1"}"#),
-            Some(old),
-            Some(old),
-        ),
-        (
-            Some(r#"{"name":"npm","version":"2.15.12"}"#),
-            Some(old),
-            Some(old),
-        ),
-        (Some(r#"{"name":"npm","version":"5.0.0"}"#), None, None),
-        (Some(r#"{"name":"npm","version":"11.6.0"}"#), None, None),
-        (
-            Some(r#"{"name":"other","version":"11.6.0"}"#),
-            Some(unknown),
-            None,
-        ),
-        (Some("{"), Some(unknown), None),
-        (None, Some(unknown), None),
+    // What `package.json` holds. A wrapper script has none next to it.
+    for (manifest, reason) in [
+        (Some(r#"{"name":"npm","version":"4.6.1"}"#), Some(old)),
+        (Some(r#"{"name":"npm","version":"2.15.12"}"#), Some(old)),
+        (Some(r#"{"name":"npm","version":"5.0.0"}"#), None),
+        (Some(r#"{"name":"npm","version":"11.6.0"}"#), None),
+        (Some(r#"{"name":"other","version":"4.6.1"}"#), None),
+        (Some("{"), None),
+        (None, None),
     ] {
         let setup = FakeToolSetup::new();
         fs::create_dir_all(setup.home.join(".npm/_cacache")).unwrap();
@@ -540,7 +527,7 @@ fn an_npm_that_would_empty_its_whole_cache_folder_is_refused_and_not_started() {
         install_npm(&setup, &prefix, manifest);
         let from_finder = finder_env(&setup);
         let from_shell = setup.env().with_var("PATH", prefix.join("bin").as_os_str());
-        for (env, reason) in [(from_finder, finder), (from_shell, shell)] {
+        for env in [from_finder, from_shell] {
             let _ = fs::remove_file(&setup.log);
             let target = resolve_tool_target(
                 ToolAction::NpmCacheClean,

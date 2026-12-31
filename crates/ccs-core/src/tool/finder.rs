@@ -58,8 +58,9 @@
 //!   in it is measured and pruned.
 //! - `npm` is asked for its cache folder first, and another npm with settings of
 //!   its own can name another folder. It must be in the home, and only npm's own
-//!   `_cacache` in it is measured and cleaned, by npm. An npm that would remove
-//!   more is refused. An app opened from a Linux desktop is in the same position.
+//!   `_cacache` in it is measured and cleaned, by npm. An npm known to
+//!   remove more is refused, see [`check_npm_version`](super::check_npm_version).
+//!   An app opened from a Linux desktop is in the same position.
 //! - `brew cleanup` also removes old versions from the Cellar of the `brew` that
 //!   runs.
 //! - The first program found decides, also when it is refused. A Corepack pnpm in
