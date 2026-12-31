@@ -9,7 +9,8 @@
 //!
 //! When `PATH` names nothing but those four folders, a short fixed list of
 //! folders is searched after them. They are the folders in which the tools' own
-//! installers put them. Nothing else changes:
+//! installers and the common Node version managers put them. Nothing else
+//! changes:
 //!
 //! - **Same rules.** The folders join the user's `PATH` before the trust policy
 //!   runs, so each is judged like any other entry, and so is every program in
@@ -29,8 +30,23 @@
 //! - **Reading the profile files.** They are programs. A partial reading of
 //!   one is a guess.
 //! - **Folders of version manager shims** (Volta, mise, asdf). A shim chooses
-//!   the program when it runs, and some download it first. `nvm` has no shims,
-//!   only one folder for each Node version, see [`only_nvm_version`].
+//!   the program when it runs, and some download it first.
+//!
+//! # Version managers
+//!
+//! A version manager is searched only where its files on disk lead to the real
+//! programs of one version. Those files are read, never run.
+//!
+//! - `n` copies the active version into its prefix, so `bin` there holds real
+//!   programs and no shims. `N_PREFIX` is not known here. The two folders
+//!   searched are the one its README sets and the one `n-install` makes.
+//! - `fnm` keeps a link to the default version, `aliases/default`. The trust
+//!   policy checks the link and every folder it leads to.
+//! - `nvm` has a folder for each version and names the default in a file, see
+//!   [`nvm_version`].
+//!
+//! Global npm packages, such as `pnpm`, are in the same folder as the Node
+//! version they were installed with.
 //!
 //! # Accepted residue
 //!
@@ -59,12 +75,20 @@ use super::ToolEnv;
 const SYSTEM_FOLDERS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 /// Below the home, first match wins: uv's and other installers' folder, Cargo's
-/// folder, and pnpm's own folder as version 11 and as older versions use it.
-const HOME_FOLDERS: [&str; 4] = [
+/// folder, pnpm's own folder as version 11 and as older versions use it, Bun's
+/// folder for global packages, `n`, and the default version of `fnm` in the
+/// three places where fnm looks for its files, in fnm's order.
+const HOME_FOLDERS: [&str; 10] = [
     ".local/bin",
     ".cargo/bin",
     "Library/pnpm/bin",
     "Library/pnpm",
+    ".bun/bin",
+    ".n/bin",
+    "n/bin",
+    ".local/share/fnm/aliases/default/bin",
+    ".fnm/aliases/default/bin",
+    "Library/Application Support/fnm/aliases/default/bin",
 ];
 
 /// Below the root, after the home: Homebrew on Apple silicon, the Node installer
@@ -105,29 +129,89 @@ pub(super) fn extra_folders(env: &ToolEnv, path: &[PathBuf]) -> Vec<PathBuf> {
     }
     let home = HOME_FOLDERS.iter().map(|folder| env.home().join(folder));
     let shared = SHARED_FOLDERS.iter().map(|folder| root.join(folder));
-    home.chain(only_nvm_version(env.home()))
+    home.chain(nvm_version(env.home()))
         .chain(shared)
         // A `:` in a name cannot be written in the `PATH` of the child.
         .filter(|folder| std::env::join_paths([folder]).is_ok())
         .collect()
 }
 
-/// The program folder of the Node version that nvm installed, when there is
-/// exactly one. With more, the shell profile decides which one the terminal
-/// uses, and this does not guess. An entry that cannot be read may be a version,
-/// so it counts as one.
-fn only_nvm_version(home: &Path) -> Option<PathBuf> {
-    let mut only = None;
-    for entry in fs::read_dir(home.join(".nvm/versions/node")).ok()? {
+/// The program folder of the Node version that nvm starts in a new terminal: the
+/// only one, or with more the one that nvm's `default` alias names. Without a
+/// clear answer there is none, and this does not guess. An entry that cannot be
+/// read may be a version, so it counts as one.
+fn nvm_version(home: &Path) -> Option<PathBuf> {
+    let nvm = home.join(".nvm");
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(nvm.join("versions/node")).ok()? {
         let entry = entry.ok()?;
         let bin = entry.path().join("bin");
         let is_other_file = !entry.file_type().is_ok_and(|kind| kind.is_symlink())
             && fs::metadata(&bin).is_err_and(|error| {
                 matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
             });
-        if !is_other_file && only.replace(bin).is_some() {
-            return None;
+        if !is_other_file {
+            versions.push((entry.file_name(), bin));
         }
     }
-    only
+    if versions.len() < 2 {
+        return versions.pop().map(|(_, bin)| bin);
+    }
+    let wanted = nvm_default(&nvm.join("alias"))?;
+    versions
+        .into_iter()
+        .filter_map(|(name, bin)| Some((version_numbers(name.to_str()?.strip_prefix('v')?)?, bin)))
+        .filter(|(version, _)| version.len() == 3 && version.starts_with(&wanted))
+        .max()
+        .map(|(_, bin)| bin)
+}
+
+/// The most aliases followed from `default`. nvm's own chain has three:
+/// `lts/*`, the name of that release, and its version.
+const MAX_NVM_ALIASES: usize = 8;
+
+/// The start of the version number that nvm's `default` alias stands for: all
+/// of `22.1.0`, only `22`, or nothing for the newest one (`node`, `stable`). An
+/// alias file holds a version or the name of another alias. `None` for anything
+/// else, such as `system` or an alias with options.
+fn nvm_default(aliases: &Path) -> Option<Vec<u64>> {
+    let mut name = "default".to_owned();
+    for _ in 0..MAX_NVM_ALIASES {
+        match read_nvm_alias(aliases, &name)? {
+            Some(next) => name = next,
+            None if matches!(name.as_str(), "node" | "stable") => return Some(Vec::new()),
+            None => return version_numbers(name.strip_prefix('v').unwrap_or(&name)),
+        }
+    }
+    None
+}
+
+/// What the alias file `name` holds, or `Some(None)` when there is no such
+/// alias. `None` when the name could leave the alias folder, or when the file
+/// is not one short line.
+fn read_nvm_alias(aliases: &Path, name: &str) -> Option<Option<String>> {
+    let is_name = |part: &str| !part.is_empty() && !part.starts_with(['.', '-']);
+    if !name.split('/').all(is_name) {
+        return None;
+    }
+    let path = aliases.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= 128 => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Some(None),
+        _ => return None,
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let line = text.trim_end();
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "./*-_".contains(c);
+    (!line.is_empty() && line.chars().all(is_plain)).then(|| Some(line.to_owned()))
+}
+
+/// One to three numbers with dots between them.
+fn version_numbers(text: &str) -> Option<Vec<u64>> {
+    let number = |part: &str| {
+        let is_number = !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        is_number.then(|| part.parse().ok()).flatten()
+    };
+    let numbers: Vec<u64> = text.split('.').map(number).collect::<Option<_>>()?;
+    (numbers.len() <= 3).then_some(numbers)
 }

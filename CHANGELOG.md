@@ -20,7 +20,7 @@ All notable changes to Clean Code Shit are recorded here. The format follows [Ke
 
 ### Fixed
 
-- The 2.0 core (and so the desktop app) finds uv, pnpm, npm and Go when the Mac app is opened from Finder or the Dock. It looks in the folders their installers use, after the system folders, and every program still has to pass the same checks. Tools in Homebrew's default folders stay refused, because every administrator account can change them. npx and Docker still need the app to be started from Terminal. A tool it does not find is reported as not found, no longer as not installed.
+- The 2.0 core (and so the desktop app) finds uv, pnpm, npm and Go when the Mac app is opened from Finder or the Dock. It looks in the folders their installers use, after the system folders, and every program still has to pass the same checks. That includes the folders of n, fnm and nvm (the default version) and Bun's folder for global packages. Tools in Homebrew's default folders stay refused, because every administrator account can change them. npx and Docker still need the app to be started from Terminal. A tool it does not find is reported as not found, no longer as not installed.
 
 ## [1.5.0] - 2026-12-26
 
