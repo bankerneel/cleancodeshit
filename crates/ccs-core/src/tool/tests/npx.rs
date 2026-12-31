@@ -333,7 +333,7 @@ fn npx_is_refused_whenever_npm_may_mean_another_folder() {
     );
 }
 
-/// Before version 5 npm removes its own logs whenever it starts.
+/// Late 4.x versions of npm remove its logs when they start.
 #[test]
 fn an_old_npm_is_not_asked_for_its_cache() {
     let setup = FakeToolSetup::new();

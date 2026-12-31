@@ -875,8 +875,8 @@ fn check_launchable(
 
 /// Refuses an npm whose `cache clean` removes more than `_cacache`. Before
 /// version 5 it empties the whole cache folder, `_npx` and anything else in it
-/// included. It also removes npm's own logs whenever it starts, so a scan does
-/// not ask it anything. The version comes from npm's `package.json`, npm is not
+/// included. Late 4.x versions also remove npm's own logs when they start, so a
+/// scan does not ask an old npm anything. The version comes from npm's `package.json`, npm is not
 /// started. An npm behind a wrapper script, as pnpm and version managers make
 /// them, has none next to it and is used, as in the terminal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
