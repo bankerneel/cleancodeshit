@@ -1,0 +1,519 @@
+use std::fs;
+
+use super::*;
+use crate::Catalog;
+use crate::RootKey;
+use crate::scan::candidates;
+
+const BOTH: [Platform; 2] = [Platform::Linux, Platform::Macos];
+
+/// The temporary folder is held for as long as the home in it is used.
+struct Home(#[allow(dead_code)] tempfile::TempDir, PathBuf);
+
+impl Home {
+    fn new() -> Self {
+        let space = tempfile::tempdir().unwrap();
+        let home = space.path().canonicalize().unwrap().join("home");
+        fs::create_dir(&home).unwrap();
+        Self(space, home)
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.1.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn check(&self, item: &str, platform: Platform, variables: &[(&str, &str)]) -> Option<String> {
+        self.check_with(item, platform, variables, &[])
+    }
+
+    /// As a Mac app opened from Finder, which reads the profiles.
+    fn check_from_finder(&self, item: &str) -> Option<String> {
+        self.check_with(item, Platform::Macos, &[], &read_profiles(&self.1))
+    }
+
+    fn check_with(
+        &self,
+        item: &str,
+        platform: Platform,
+        variables: &[(&str, &str)],
+        profiles: &[Profile],
+    ) -> Option<String> {
+        let home = self.1.to_str().unwrap();
+        let variable = |asked: &str| {
+            let (_, value) = variables.iter().find(|(name, _)| *name == asked)?;
+            Some(OsString::from(value.replace("HOME", home)))
+        };
+        let settings = Settings {
+            home: &self.1,
+            variable: &variable,
+            profiles,
+        };
+        check(item, platform, &settings)
+    }
+}
+
+fn moved(setting: &str) -> Option<String> {
+    Some(moved_by(setting))
+}
+
+#[test]
+fn every_variable_of_the_catalog_and_every_xdg_folder_has_a_rule() {
+    let catalog = Catalog::builtin().unwrap();
+    for platform in BOTH {
+        for item in candidates(&catalog, platform) {
+            let id = item.info.id.as_str();
+            // Docker has no folder. npx is asked for its folder, or refused.
+            if id.starts_with("dk_") || id == "npx" {
+                continue;
+            }
+            let known = variables(id, platform);
+            for target in item.roots.iter().filter(|target| {
+                target.platforms.is_empty() || target.platforms.contains(&platform)
+            }) {
+                for name in &target.overrides {
+                    assert!(known.contains(&name.as_str()), "{platform}: {id}: {name}");
+                }
+                let xdg = match target.root {
+                    RootKey::CacheHome if platform == Platform::Linux => "XDG_CACHE_HOME",
+                    RootKey::ConfigHome => "XDG_CONFIG_HOME",
+                    RootKey::DataHome => "XDG_DATA_HOME",
+                    _ => continue,
+                };
+                assert!(known.contains(&xdg), "{platform}: {id}: {xdg}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_variable_counts_only_when_it_names_another_folder() {
+    let home = Home::new();
+    for (item, name, usual) in [
+        ("bun", "BUN_INSTALL", "HOME/.bun"),
+        ("bun", "BUN_INSTALL_CACHE_DIR", "HOME/.bun/install/cache/"),
+        ("bun", "XDG_CACHE_HOME", "HOME"),
+        ("cargo", "CARGO_HOME", "HOME/.cargo"),
+        (
+            "playwright",
+            "PLAYWRIGHT_BROWSERS_PATH",
+            "HOME/Library/Caches/ms-playwright",
+        ),
+        (
+            "electron",
+            "electron_config_cache",
+            "HOME/Library/Caches/electron",
+        ),
+        (
+            "electron",
+            "ELECTRON_BUILDER_CACHE",
+            "HOME/Library/Caches/electron-builder",
+        ),
+        (
+            "nodegyp",
+            "npm_config_devdir",
+            "HOME/Library/Caches/node-gyp",
+        ),
+        ("typescript", "XDG_CACHE_HOME", "HOME/Library/Caches"),
+        ("cocoapods", "CP_CACHE_DIR", "HOME/Library/Caches/CocoaPods"),
+        ("gradle", "GRADLE_USER_HOME", "HOME/.gradle"),
+        ("precommit", "XDG_CACHE_HOME", "HOME/.cache"),
+        ("hf_hub", "HF_HOME", "HOME/.cache/huggingface"),
+        ("torch_hub", "TORCH_HOME", "HOME/.cache/torch"),
+        ("ollama", "OLLAMA_MODELS", "HOME/.ollama/models"),
+        ("gemini_history", "GEMINI_CLI_HOME", "HOME"),
+        ("codex_logs", "CODEX_HOME", "HOME/.codex"),
+    ] {
+        let check = |value| home.check(item, Platform::Macos, &[(name, value)]);
+        assert_eq!(check(usual), None, "{name}");
+        assert_eq!(check(""), None, "{name}");
+        for other in ["HOME/elsewhere", "/elsewhere", "elsewhere", "0", "~/.bun"] {
+            assert_eq!(check(other), moved(name), "{name}={other}");
+        }
+    }
+    // These have no value that keeps the usual folder.
+    for (item, name) in [
+        ("cocoapods", "CP_HOME_DIR"),
+        ("claude_debug", "CLAUDE_CODE_DEBUG_LOGS_DIR"),
+        ("vscode", "VSCODE_PORTABLE"),
+        ("pnpm", "XDG_DATA_HOME"),
+    ] {
+        let found = home.check(item, Platform::Macos, &[(name, "HOME/.cocoapods")]);
+        assert_eq!(found, moved(name), "{name}");
+    }
+}
+
+#[test]
+fn the_first_setting_in_the_order_of_the_tool_decides() {
+    let home = Home::new();
+    let bun = |variables: &[(&str, &str)]| home.check("bun", Platform::Linux, variables);
+    // Bun's installer sets `BUN_INSTALL`, so `XDG_CACHE_HOME` does not matter.
+    let xdg = ("XDG_CACHE_HOME", "HOME/.cache");
+    assert_eq!(bun(&[xdg]), moved("XDG_CACHE_HOME"));
+    assert_eq!(bun(&[xdg, ("BUN_INSTALL", "HOME/.bun")]), None);
+    assert_eq!(
+        bun(&[
+            ("BUN_INSTALL", "/opt/bun"),
+            ("BUN_INSTALL_CACHE_DIR", "HOME/.bun/install/cache")
+        ]),
+        None
+    );
+
+    // Both folders of the item have to be the usual ones.
+    let electron = [
+        ("electron_config_cache", "HOME/.cache/electron"),
+        ("ELECTRON_BUILDER_CACHE", "/elsewhere"),
+    ];
+    let found = home.check("electron", Platform::Linux, &electron);
+    assert_eq!(found, moved("ELECTRON_BUILDER_CACHE"));
+}
+
+#[test]
+fn what_the_tools_module_follows_is_not_moved() {
+    let home = Home::new();
+    for (item, name) in [
+        ("npm", "npm_config_cache"),
+        ("pnpm", "PNPM_HOME"),
+        ("uv", "UV_CACHE_DIR"),
+        ("uv", "XDG_CACHE_HOME"),
+        ("go", "GOCACHE"),
+        ("brew", "HOMEBREW_CACHE"),
+    ] {
+        for platform in BOTH {
+            let found = home.check(item, platform, &[(name, "HOME/elsewhere")]);
+            assert_eq!(found, None, "{platform}: {name}");
+        }
+    }
+    // A variable wins over the settings file, as it does in uv and Go.
+    home.write(".config/uv/uv.toml", "cache-dir = \"/elsewhere\"");
+    let found = home.check("uv", Platform::Macos, &[("UV_CACHE_DIR", "HOME/x")]);
+    assert_eq!(found, None);
+}
+
+#[test]
+fn a_settings_file_that_names_another_folder_moves_the_cache() {
+    let mac = [
+        (
+            "pnpm",
+            "Library/Preferences/pnpm/config.yaml",
+            "storeDir: VALUE",
+            "Library/pnpm/store",
+            "storeDir in config.yaml",
+        ),
+        (
+            "pnpm",
+            "Library/Preferences/pnpm/rc",
+            "store-dir=VALUE",
+            "Library/pnpm/store",
+            "store-dir in pnpm's rc file",
+        ),
+        (
+            "yarn",
+            ".yarnrc",
+            "# comment\ncache-folder \"VALUE\"\nlastUpdateCheck 1",
+            "Library/Caches/Yarn",
+            "cache-folder in .yarnrc",
+        ),
+        (
+            "bun",
+            ".bunfig.toml",
+            "[install.cache]\ndir = \"VALUE\"",
+            ".bun/install/cache",
+            "install.cache.dir in .bunfig.toml",
+        ),
+        (
+            "uv",
+            ".config/uv/uv.toml",
+            "native-tls = true\ncache-dir = \"VALUE\"",
+            ".cache/uv",
+            "cache-dir in uv.toml",
+        ),
+        (
+            "pip",
+            "Library/Application Support/pip/pip.conf",
+            "[global]\ntimeout = 60\ncache_dir = VALUE",
+            "Library/Caches/pip",
+            "cache-dir in pip.conf",
+        ),
+        (
+            "brew",
+            ".homebrew/brew.env",
+            "HOMEBREW_NO_ANALYTICS=1\nHOMEBREW_CACHE=VALUE",
+            "Library/Caches/Homebrew",
+            "HOMEBREW_CACHE in brew.env",
+        ),
+        (
+            "go",
+            "Library/Application Support/go/env",
+            "GOPROXY=direct\nGOCACHE=VALUE",
+            "Library/Caches/go-build",
+            "GOCACHE in Go's env file",
+        ),
+        (
+            "nodegyp",
+            ".npmrc",
+            "//registry.npmjs.org/:_authToken=abc\ndevdir=VALUE",
+            "Library/Caches/node-gyp",
+            "devdir in .npmrc",
+        ),
+        (
+            "cocoapods",
+            ".cocoapods/config.yaml",
+            "---\ncache_root: 'VALUE' # big disk",
+            "Library/Caches/CocoaPods",
+            "cache_root in CocoaPods' config.yaml",
+        ),
+        (
+            "puppeteer",
+            ".puppeteerrc.json",
+            "{\"cacheDirectory\": \"VALUE\"}",
+            ".cache/puppeteer",
+            "cacheDirectory in .puppeteerrc",
+        ),
+        (
+            "lm_studio",
+            ".lmstudio/settings.json",
+            "{\"downloadsFolder\": \"VALUE\", \"x\": {}}",
+            ".lmstudio/models",
+            "The models folder in LM Studio's settings",
+        ),
+        (
+            "lm_studio",
+            ".lmstudio-home-pointer",
+            "VALUE\n",
+            ".lmstudio",
+            "The folder in LM Studio's settings",
+        ),
+    ];
+    for (item, file, text, usual, name) in mac {
+        let home = Home::new();
+        let check = |value: &str| {
+            home.write(file, &text.replace("VALUE", value));
+            home.check(item, Platform::Macos, &[])
+        };
+        assert_eq!(check(home.1.join(usual).to_str().unwrap()), None, "{file}");
+        assert_eq!(check(&format!("~/{usual}")), None, "{file}");
+        assert_eq!(check("/Volumes/Big/cache"), moved(name), "{file}");
+        assert_eq!(check("~/elsewhere"), moved(name), "{file}");
+        assert_eq!(check("${CACHE}/x"), moved(name), "{file}");
+        home.write(file, "");
+        // An empty file of these two is not valid.
+        let found = home.check(item, Platform::Macos, &[]);
+        let is_empty = |text: &str| text.starts_with('{') || text == "VALUE\n";
+        assert_eq!(found.is_some(), is_empty(text), "{file}: {found:?}");
+    }
+}
+
+#[test]
+fn a_settings_file_that_says_nothing_about_the_cache_changes_nothing() {
+    let home = Home::new();
+    home.write(".config/uv/uv.toml", "[pip]\ncache-dir = \"/x\"\n");
+    home.write(".bunfig.toml", "[install]\ncache = false\n");
+    home.write(".npmrc", "; devdir=/x\n#store-dir=/x\nprefix=/x\n");
+    home.write(".yarnrc", "# cache-folder \"/x\"\nyarn-path \"/x\"\n");
+    home.write(
+        ".cocoapods/config.yaml",
+        "# cache_root: /x\nverbose: true\n",
+    );
+    home.write(".puppeteerrc.cjs", "module.exports = {}");
+    home.write("Library/Preferences/com.apple.dt.Xcode.plist", "bplist00");
+    for item in [
+        "uv",
+        "bun",
+        "nodegyp",
+        "pnpm",
+        "yarn",
+        "cocoapods",
+        "puppeteer",
+        "xcode",
+    ] {
+        assert_eq!(home.check(item, Platform::Macos, &[]), None, "{item}");
+    }
+    // `cache = "folder"` is the short form in Bun.
+    home.write(".bunfig.toml", "[install]\ncache = \"/x\"\n");
+    assert!(home.check("bun", Platform::Macos, &[]).is_some());
+}
+
+#[test]
+fn settings_that_are_only_looked_for_move_the_cache() {
+    let home = Home::new();
+    let plist = "bplist00\u{1}_\u{10}\u{1c}IDECustomDerivedDataLocation_/x";
+    home.write("Library/Preferences/com.apple.dt.Xcode.plist", plist);
+    assert_eq!(
+        home.check("xcode", Platform::Macos, &[]),
+        moved("The Derived Data folder in Xcode's settings")
+    );
+    home.write(".puppeteerrc.cjs", "module.exports = {cacheDirectory: x()}");
+    assert_eq!(
+        home.check("puppeteer", Platform::Macos, &[]),
+        moved("cacheDirectory in .puppeteerrc")
+    );
+}
+
+#[test]
+fn a_settings_file_that_cannot_be_read_makes_the_folder_unknown() {
+    use std::os::unix::fs::symlink;
+
+    let home = Home::new();
+    let unknown = Some(unreadable("uv.toml"));
+    let file = home.1.join(".config/uv/uv.toml");
+    let check = || home.check("uv", Platform::Macos, &[]);
+    home.write(".config/uv/uv.toml", "cache-dir = ");
+    assert_eq!(check(), unknown);
+    fs::write(&file, [0xff, 0xfe]).unwrap();
+    assert_eq!(check(), unknown);
+    fs::write(&file, vec![b' '; MAX_FILE as usize + 1]).unwrap();
+    assert_eq!(check(), unknown);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert_eq!(check(), unknown);
+    fs::remove_dir(&file).unwrap();
+    // Opening a pipe that nobody writes to would wait forever.
+    let made = std::process::Command::new("mkfifo").arg(&file).status();
+    assert!(made.unwrap().success());
+    assert_eq!(check(), unknown);
+    fs::remove_file(&file).unwrap();
+
+    // Many link to these files. A link to nothing is as good as no file.
+    home.write("dotfiles/uv.toml", "cache-dir = \"/x\"");
+    symlink(home.1.join("dotfiles/uv.toml"), &file).unwrap();
+    assert_eq!(check(), moved("cache-dir in uv.toml"));
+    fs::remove_file(home.1.join("dotfiles/uv.toml")).unwrap();
+    assert_eq!(check(), None);
+}
+
+#[test]
+fn settings_files_are_looked_for_where_their_own_variable_says() {
+    let home = Home::new();
+    home.write("conf/uv/uv.toml", "cache-dir = \"/x\"");
+    home.write("conf/pnpm/config.yaml", "storeDir: /x");
+    home.write("conf/homebrew/brew.env", "HOMEBREW_CACHE=/x");
+    home.write("conf/go.env", "GOCACHE=/x");
+    let variables = [
+        ("XDG_CONFIG_HOME", "HOME/conf"),
+        ("GOENV", "HOME/conf/go.env"),
+    ];
+    for item in ["uv", "pnpm", "brew", "go"] {
+        assert_eq!(home.check(item, Platform::Macos, &[]), None, "{item}");
+        let found = home.check(item, Platform::Macos, &variables);
+        assert!(found.is_some(), "{item}");
+        // Also when only a profile sets it.
+        home.write(
+            ".zshrc",
+            "export XDG_CONFIG_HOME=\"$HOME/conf\"\nexport GOENV=~/conf/go.env",
+        );
+        assert_eq!(home.check_from_finder(item), found, "{item}");
+        fs::remove_file(home.1.join(".zshrc")).unwrap();
+    }
+}
+
+#[test]
+fn an_older_uv_folder_is_the_one_uv_uses_on_a_mac() {
+    let home = Home::new();
+    fs::create_dir_all(home.1.join("Library/Caches/uv")).unwrap();
+    let check = |platform, variables: &[_]| home.check("uv", platform, variables);
+    assert_eq!(check(Platform::Macos, &[]), Some(OLDER_FOLDER.to_owned()));
+    assert_eq!(check(Platform::Linux, &[]), None);
+    assert_eq!(check(Platform::Macos, &[("UV_CACHE_DIR", "/x")]), None);
+}
+
+#[test]
+fn from_finder_a_profile_that_moves_a_cache_is_noticed() {
+    let home = Home::new();
+    let terminal = |name: &str| {
+        Some(format!(
+            "{name} in .zshrc moves this item; start from a terminal to check it"
+        ))
+    };
+    home.write(
+        ".zshrc",
+        "export GOCACHE=/Volumes/Big/go\nCARGO_HOME=\"$HOME/rust\"; export CARGO_HOME\n",
+    );
+    assert_eq!(home.check_from_finder("go"), terminal("GOCACHE"));
+    assert_eq!(
+        home.check_from_finder("cargo"),
+        moved("CARGO_HOME in .zshrc")
+    );
+    assert_eq!(home.check_from_finder("bun"), None);
+    // Not from a terminal, where the variable itself is there.
+    assert_eq!(home.check("go", Platform::Macos, &[]), None);
+
+    // What installers write names the usual folders.
+    home.write(
+        ".zshrc",
+        "# bun\nexport BUN_INSTALL=\"$HOME/.bun\"\nexport PATH=\"$BUN_INSTALL/bin:$PATH\"\n\
+         # pnpm\nexport PNPM_HOME=\"HOME/Library/pnpm\"\ncase \":$PATH:\" in\n\
+         *\":$PNPM_HOME:\"*) ;;\n*) export PATH=\"$PNPM_HOME:$PATH\" ;;\nesac\n"
+            .replace("HOME/Lib", &format!("{}/Lib", home.1.display()))
+            .as_str(),
+    );
+    assert_eq!(home.check_from_finder("bun"), None);
+    assert_eq!(home.check_from_finder("pnpm"), None);
+
+    // Each profile counts, and one other value is enough.
+    home.write(".zprofile", "export BUN_INSTALL=/opt/bun");
+    assert_eq!(
+        home.check_from_finder("bun"),
+        moved("BUN_INSTALL in .zprofile")
+    );
+}
+
+#[test]
+fn values_in_a_profile_are_read_only_when_they_are_plain() {
+    let plain = |text: &str| assignments(text, "GOCACHE");
+    let one = |value: &str| vec![Some(value.to_owned())];
+    for (text, value) in [
+        ("GOCACHE=/a/b", "/a/b"),
+        ("export GOCACHE=/a/b # note", "/a/b"),
+        ("  export GOCACHE='/a b'; echo", "/a b"),
+        ("export A=1 GOCACHE=\"$HOME/x\" B=2", "$HOME/x"),
+        ("export GOCACHE=${HOME}/x", "${HOME}/x"),
+        ("export GOCACHE=\"$HOME\"/x", "$HOME/x"),
+        ("export GOCACHE=~/x", "~/x"),
+        ("typeset -gx GOCACHE=/a", "/a"),
+        ("[ -d /a ] && export GOCACHE=/a", "/a"),
+        ("(GOCACHE=/a)", "/a"),
+        (": GOCACHE=${GOCACHE:-$HOME/x}", "$HOME/x"),
+        ("export GOCACHE=\"${GOCACHE-/a}/b\"", "/a/b"),
+        ("set -gx GOCACHE /a/b", "/a/b"),
+        (
+            "set -q X; or set --global --export GOCACHE $HOME/x",
+            "$HOME/x",
+        ),
+        ("export GOCACHE=", ""),
+    ] {
+        assert_eq!(plain(text), one(value), "{text}");
+    }
+    for text in [
+        "export GOCACHE=$(mktemp -d)",
+        "export GOCACHE=`x`",
+        "export GOCACHE=\"$XDG_CACHE_HOME/go\"",
+        "export GOCACHE=$HOMEX/go",
+        "export GOCACHE=/a/$USER",
+        "export GOCACHE='$HOME/x'",
+        "export GOCACHE=\"~/x\"",
+        "export GOCACHE=/a\\ b",
+        "export GOCACHE=\"/a",
+        "export \"GOCACHE=/a\"",
+        "GOCACHE+=/a",
+        "export GOCACHE=${GOCACHE:-${X}}",
+    ] {
+        assert_eq!(plain(text), [None], "{text}");
+    }
+    for text in [
+        "# export GOCACHE=/a",
+        "export MY_GOCACHE=/a",
+        "export GOCACHE_X=/a",
+        "echo $GOCACHE",
+        "echo ${GOCACHE}/x",
+        "export GOCACHE",
+        "unset GOCACHE",
+        "set -e GOCACHE",
+        "set -q GOCACHE",
+        "set --erase GOCACHE",
+    ] {
+        assert_eq!(plain(text), [], "{text}");
+    }
+    assert_eq!(plain("GOCACHE=/a\nGOCACHE=/b").len(), 2);
+}

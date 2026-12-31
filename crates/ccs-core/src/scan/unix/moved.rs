@@ -1,0 +1,814 @@
+//! Whether a setting of the user moved the cache of an item away from its usual
+//! folder.
+//!
+//! The scan measures usual folders. When a tool was told to keep its cache
+//! somewhere else, the usual folder holds at most what was left behind. Showing
+//! that as the cache would be wrong, so the item is unavailable, with no size,
+//! and the reason names the setting. A setting that names the usual folder
+//! changes nothing.
+//!
+//! This only ever takes an item away. No folder found here is measured or
+//! becomes a target.
+//!
+//! # What is read
+//!
+//! - **Variables.** Some are followed by [`crate::tool`], and those do not count
+//!   as moved. The rest are listed in [`rules`].
+//! - **Settings files in the home.** They are read as data, up to a limit. One
+//!   that exists and cannot be read makes the location unknown.
+//! - **Shell profiles**, only in a Mac app opened from Finder. It does not get
+//!   the variables a profile exports. The profile is searched for the names of
+//!   those variables as text and never run. A value that is not a plain path
+//!   counts as moved, because only the shell knows it. The same app started from
+//!   a terminal gets the variable itself.
+//!
+//! # Accepted residue
+//!
+//! - A profile can load other files, and a variable can come from a tool that a
+//!   profile starts. Those are not seen from Finder.
+//! - Settings that only hold in one project, command line options and system-wide
+//!   settings files are not seen.
+//! - Ollama's Mac app keeps its models folder in a database, which is not read.
+
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use crate::Platform;
+use crate::tool::read_settings_file;
+
+/// Larger than any settings file or profile written by hand.
+const MAX_FILE: u64 = 1024 * 1024;
+
+/// One place where a tool looks for its cache folder.
+struct Rule {
+    source: Source,
+    /// What the setting holds when it changes nothing, below the home. `None`
+    /// when any value moves the cache.
+    usual: Option<&'static str>,
+}
+
+enum Source {
+    Variable(&'static str),
+    /// A variable that [`crate::tool`] follows to the new folder.
+    Followed(&'static str),
+    File {
+        path: PathBuf,
+        /// What to call the setting and the file in a reason.
+        setting: &'static str,
+        label: &'static str,
+        format: Format,
+    },
+    /// A folder that a tool uses in place of the usual one when it exists.
+    OlderFolder(&'static str),
+}
+
+/// How a settings file names one setting.
+enum Format {
+    /// `key = value` or `key: value`, in any section.
+    Ini(&'static str),
+    /// `KEY=VALUE` with nothing else on the line.
+    Plain(&'static str),
+    /// `key "value"`, as Yarn Classic writes it.
+    Yarnrc(&'static str),
+    /// A top-level `key: value`.
+    Yaml(&'static str),
+    Toml(&'static [&'static str]),
+    Json(&'static str),
+    /// The whole file is the value.
+    Whole,
+    /// The file mentions this word. Its value is not read.
+    Mentions(&'static str),
+}
+
+/// What the scan knows about the user's settings.
+pub(super) struct Settings<'a> {
+    pub home: &'a Path,
+    pub variable: &'a dyn Fn(&str) -> Option<OsString>,
+    /// The text of the shell profiles, in an app that did not get their
+    /// variables.
+    pub profiles: &'a [Profile],
+}
+
+/// A shell profile and what a reason calls it.
+pub(super) struct Profile {
+    label: &'static str,
+    text: String,
+}
+
+/// The profiles of zsh, bash and fish, below the home. `.config/zsh` is the
+/// usual folder of those who set `ZDOTDIR`.
+const PROFILES: [(&str, &str); 13] = [
+    (".zshenv", ".zshenv"),
+    (".zprofile", ".zprofile"),
+    (".zshrc", ".zshrc"),
+    (".zlogin", ".zlogin"),
+    (".config/zsh/.zshenv", ".zshenv"),
+    (".config/zsh/.zprofile", ".zprofile"),
+    (".config/zsh/.zshrc", ".zshrc"),
+    (".bash_profile", ".bash_profile"),
+    (".bash_login", ".bash_login"),
+    (".profile", ".profile"),
+    (".bashrc", ".bashrc"),
+    (".config/fish/config.fish", "config.fish"),
+    (".exports", ".exports"),
+];
+
+/// Reads the profiles that exist. One that cannot be read says nothing.
+pub(super) fn read_profiles(home: &Path) -> Vec<Profile> {
+    PROFILES
+        .iter()
+        .filter_map(|(path, label)| {
+            let bytes = read_settings_file(&home.join(path), MAX_FILE).ok()?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            Some(Profile { label, text })
+        })
+        .collect()
+}
+
+/// Why the usual folder of `item` is not known to be its cache, or `None` when
+/// nothing says that it moved.
+pub(super) fn check(item: &str, platform: Platform, settings: &Settings<'_>) -> Option<String> {
+    rules(item, platform, settings)
+        .iter()
+        .find_map(|group| settings.first_moved(group))
+}
+
+impl Settings<'_> {
+    /// The rules of a group are in the order in which the tool looks. The
+    /// first setting that is there decides.
+    fn first_moved(&self, group: &[Rule]) -> Option<String> {
+        for rule in group {
+            match &rule.source {
+                Source::Variable(name) | Source::Followed(name) => {
+                    let followed = matches!(rule.source, Source::Followed(_));
+                    if let Some(value) = (self.variable)(name).filter(|value| !value.is_empty()) {
+                        let unmoved = followed || self.is_usual(Path::new(&value), rule.usual);
+                        return (!unmoved).then(|| moved_by(name));
+                    }
+                    let mut found = false;
+                    for profile in self.profiles {
+                        for value in assignments(&profile.text, name) {
+                            found = true;
+                            if !self.is_usual_text(value.as_deref(), rule.usual) {
+                                let label = profile.label;
+                                return Some(if followed {
+                                    format!(
+                                        "{name} in {label} moves this item; start from a terminal to check it"
+                                    )
+                                } else {
+                                    moved_by(&format!("{name} in {label}"))
+                                });
+                            }
+                        }
+                    }
+                    if found {
+                        return None;
+                    }
+                }
+                Source::File {
+                    path,
+                    setting,
+                    label,
+                    format,
+                } => {
+                    let bytes = match read_settings_file(path, MAX_FILE) {
+                        Ok(bytes) => bytes,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::NotFound | ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => return Some(unreadable(label)),
+                    };
+                    let Some(values) = format.values(&bytes) else {
+                        return Some(unreadable(label));
+                    };
+                    if values.is_empty() {
+                        continue;
+                    }
+                    let usual = values
+                        .iter()
+                        .all(|value| self.is_usual_text(value.as_deref(), rule.usual));
+                    return (!usual).then(|| moved_by(&format!("{setting} in {label}")));
+                }
+                Source::OlderFolder(folder) => {
+                    if self.home.join(folder).is_dir() {
+                        return Some(OLDER_FOLDER.to_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn is_usual(&self, value: &Path, usual: Option<&str>) -> bool {
+        let same = |home: &Path, below: &str| value.components().eq(home.join(below).components());
+        usual.is_some_and(|below| {
+            // The home as the system names it, and as the scan resolved it.
+            same(self.home, below)
+                || (self.variable)("HOME").is_some_and(|home| same(Path::new(&home), below))
+        })
+    }
+
+    /// The same for the text of a file. `None` is a value that is not plain.
+    fn is_usual_text(&self, value: Option<&str>, usual: Option<&str>) -> bool {
+        value.is_some_and(|value| match self.below_home(value) {
+            Some(path) => self.is_usual(&path, usual),
+            None => self.is_usual(Path::new(value), usual),
+        })
+    }
+
+    /// The folder that a variable names, also when only a profile sets it. It
+    /// says where a settings file is, not where a cache is.
+    fn folder(&self, name: &str) -> Option<PathBuf> {
+        let from_profile = || {
+            let value = self
+                .profiles
+                .iter()
+                .flat_map(|profile| assignments(&profile.text, name))
+                .next_back()??;
+            Some(match self.below_home(&value) {
+                Some(path) => path,
+                None => PathBuf::from(value),
+            })
+        };
+        (self.variable)(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(from_profile)
+            .filter(|path| path.is_absolute())
+    }
+
+    /// `~/path` and `$HOME/path` as a path.
+    fn below_home(&self, value: &str) -> Option<PathBuf> {
+        ["~", "$HOME", "${HOME}"].iter().find_map(|prefix| {
+            let rest = value.strip_prefix(prefix)?;
+            (rest.is_empty() || rest.starts_with('/'))
+                .then(|| self.home.join(rest.trim_start_matches('/')))
+        })
+    }
+}
+
+const OLDER_FOLDER: &str = "uv still uses its older cache folder; it is not checked yet";
+
+fn moved_by(setting: &str) -> String {
+    format!("{setting} moves this item; its new folder is not checked yet")
+}
+
+fn unreadable(label: &str) -> String {
+    format!("{label} could not be read, so the folder of this item is unknown")
+}
+
+fn variable(name: &'static str, usual: impl Into<Option<&'static str>>) -> Rule {
+    Rule {
+        source: Source::Variable(name),
+        usual: usual.into(),
+    }
+}
+
+fn followed(name: &'static str, usual: impl Into<Option<&'static str>>) -> Rule {
+    Rule {
+        source: Source::Followed(name),
+        usual: usual.into(),
+    }
+}
+
+fn file(
+    path: PathBuf,
+    setting: &'static str,
+    label: &'static str,
+    format: Format,
+    usual: impl Into<Option<&'static str>>,
+) -> Rule {
+    Rule {
+        source: Source::File {
+            path,
+            setting,
+            label,
+            format,
+        },
+        usual: usual.into(),
+    }
+}
+
+/// Where each tool looks for its cache folder, first match first. A group is
+/// one folder of the item, and an item is unmoved when all its groups are.
+fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rule>> {
+    let mac = platform == Platform::Macos;
+    let either = |on_mac, elsewhere| if mac { on_mac } else { elsewhere };
+    let home = |path: &str| settings.home.join(path);
+    let config_home = settings.folder("XDG_CONFIG_HOME");
+    let config = config_home.clone().unwrap_or_else(|| home(".config"));
+    // Caches that follow `XDG_CACHE_HOME` on Linux and not on a Mac.
+    let linux_cache = || (!mac).then(|| variable("XDG_CACHE_HOME", ".cache"));
+    match item {
+        // The npm that is found is asked, see `check_npm_file` for the rest.
+        "npm" => vec![vec![
+            followed("npm_config_cache", ".npm"),
+            followed("NPM_CONFIG_CACHE", ".npm"),
+        ]],
+        // https://pnpm.io/settings/store#storedir, https://pnpm.io/configuring
+        "pnpm" => {
+            let folder = if mac && config_home.is_none() {
+                home("Library/Preferences/pnpm")
+            } else {
+                config.join("pnpm")
+            };
+            let usual = either("Library/pnpm/store", ".local/share/pnpm/store");
+            let key = "storeDir";
+            vec![vec![
+                variable("pnpm_config_store_dir", usual),
+                variable("PNPM_CONFIG_STORE_DIR", usual),
+                variable("npm_config_store_dir", usual),
+                file(
+                    folder.join("config.yaml"),
+                    key,
+                    "config.yaml",
+                    Format::Yaml(key),
+                    usual,
+                ),
+                file(
+                    folder.join("rc"),
+                    "store-dir",
+                    "pnpm's rc file",
+                    Format::Ini("store-dir"),
+                    usual,
+                ),
+                file(
+                    home(".npmrc"),
+                    "store-dir",
+                    ".npmrc",
+                    Format::Ini("store-dir"),
+                    usual,
+                ),
+                followed("PNPM_HOME", either("Library/pnpm", ".local/share/pnpm")),
+                if mac {
+                    variable("XDG_DATA_HOME", None)
+                } else {
+                    followed("XDG_DATA_HOME", ".local/share")
+                },
+            ]]
+        }
+        // https://github.com/yarnpkg/yarn/blob/master/src/config.js
+        "yarn" => {
+            let usual = either("Library/Caches/Yarn", ".cache/yarn");
+            let mut group = vec![
+                variable("YARN_CACHE_FOLDER", usual),
+                file(
+                    home(".yarnrc"),
+                    "cache-folder",
+                    ".yarnrc",
+                    Format::Yarnrc("cache-folder"),
+                    usual,
+                ),
+            ];
+            group.extend(linux_cache());
+            vec![group]
+        }
+        // https://bun.sh/docs/pm/global-cache
+        "bun" => {
+            let usual = ".bun/install/cache";
+            let folder = config_home.unwrap_or_else(|| home(""));
+            vec![vec![
+                variable("BUN_INSTALL_CACHE_DIR", usual),
+                file(
+                    folder.join(".bunfig.toml"),
+                    "install.cache.dir",
+                    ".bunfig.toml",
+                    Format::Toml(&["install", "cache", "dir"]),
+                    usual,
+                ),
+                variable("BUN_INSTALL", ".bun"),
+                variable("XDG_CACHE_HOME", ""),
+            ]]
+        }
+        // https://github.com/astral-sh/uv/blob/main/crates/uv-cache/src/cli.rs
+        "uv" => {
+            let usual = ".cache/uv";
+            let mut group = vec![
+                followed("UV_CACHE_DIR", usual),
+                file(
+                    config.join("uv/uv.toml"),
+                    "cache-dir",
+                    "uv.toml",
+                    Format::Toml(&["cache-dir"]),
+                    usual,
+                ),
+            ];
+            if mac {
+                group.push(Rule {
+                    source: Source::OlderFolder("Library/Caches/uv"),
+                    usual: None,
+                });
+            }
+            group.push(followed("XDG_CACHE_HOME", ".cache"));
+            vec![group]
+        }
+        // https://pip.pypa.io/en/stable/topics/configuration/
+        "pip" => {
+            let usual = either("Library/Caches/pip", ".cache/pip");
+            let mut group = vec![variable("PIP_CACHE_DIR", usual)];
+            for path in [
+                home("Library/Application Support/pip/pip.conf"),
+                config.join("pip/pip.conf"),
+                home(".pip/pip.conf"),
+            ] {
+                let format = Format::Ini("cache-dir");
+                group.push(file(path, "cache-dir", "pip.conf", format, usual));
+            }
+            group.extend(linux_cache());
+            vec![group]
+        }
+        // https://docs.brew.sh/Manpage#environment
+        "brew" => {
+            let usual = either("Library/Caches/Homebrew", ".cache/Homebrew");
+            let folder =
+                config_home.map_or_else(|| home(".homebrew"), |path| path.join("homebrew"));
+            let mut group = vec![
+                file(
+                    folder.join("brew.env"),
+                    "HOMEBREW_CACHE",
+                    "brew.env",
+                    Format::Plain("HOMEBREW_CACHE"),
+                    usual,
+                ),
+                followed("HOMEBREW_CACHE", usual),
+            ];
+            if !mac {
+                group.push(followed("XDG_CACHE_HOME", ".cache"));
+            }
+            vec![group]
+        }
+        // https://pkg.go.dev/cmd/go#hdr-Print_Go_environment_information
+        "go" => {
+            let usual = either("Library/Caches/go-build", ".cache/go-build");
+            let path = settings.folder("GOENV").unwrap_or_else(|| {
+                if mac {
+                    home("Library/Application Support/go/env")
+                } else {
+                    config.join("go/env")
+                }
+            });
+            let mut group = vec![
+                followed("GOCACHE", usual),
+                file(
+                    path,
+                    "GOCACHE",
+                    "Go's env file",
+                    Format::Plain("GOCACHE"),
+                    usual,
+                ),
+            ];
+            if !mac {
+                group.push(followed("XDG_CACHE_HOME", ".cache"));
+            }
+            vec![group]
+        }
+        // The key is there only when a custom folder was chosen.
+        "xcode" => vec![vec![file(
+            home("Library/Preferences/com.apple.dt.Xcode.plist"),
+            "The Derived Data folder",
+            "Xcode's settings",
+            Format::Mentions("IDECustomDerivedDataLocation"),
+            None,
+        )]],
+        // https://playwright.dev/docs/browsers#managing-browser-binaries
+        "playwright" => {
+            let usual = either("Library/Caches/ms-playwright", ".cache/ms-playwright");
+            let mut group = vec![variable("PLAYWRIGHT_BROWSERS_PATH", usual)];
+            group.extend(linux_cache());
+            vec![group]
+        }
+        // https://github.com/electron/electron/blob/main/npm/install.js
+        "electron" => {
+            let electron = either("Library/Caches/electron", ".cache/electron");
+            let builder = either("Library/Caches/electron-builder", ".cache/electron-builder");
+            let mut groups = vec![
+                vec![variable("electron_config_cache", electron)],
+                vec![variable("ELECTRON_BUILDER_CACHE", builder)],
+            ];
+            for group in &mut groups {
+                group.extend(linux_cache());
+            }
+            groups
+        }
+        // https://github.com/nodejs/node-gyp#command-options
+        "nodegyp" => {
+            let usual = either("Library/Caches/node-gyp", ".cache/node-gyp");
+            let mut group = vec![
+                variable("npm_config_devdir", usual),
+                file(
+                    home(".npmrc"),
+                    "devdir",
+                    ".npmrc",
+                    Format::Ini("devdir"),
+                    usual,
+                ),
+            ];
+            group.extend(linux_cache());
+            vec![group]
+        }
+        // Read in `getGlobalTypingsCacheLocation` of TypeScript's server.
+        "typescript" => vec![vec![variable(
+            "XDG_CACHE_HOME",
+            either("Library/Caches", ".cache"),
+        )]],
+        "cargo" => vec![vec![variable("CARGO_HOME", ".cargo")]],
+        // https://github.com/CocoaPods/CocoaPods/blob/master/lib/cocoapods/config.rb
+        "cocoapods" => {
+            let usual = "Library/Caches/CocoaPods";
+            vec![vec![
+                variable("CP_CACHE_DIR", usual),
+                variable("CP_HOME_DIR", None),
+                file(
+                    home(".cocoapods/config.yaml"),
+                    "cache_root",
+                    "CocoaPods' config.yaml",
+                    Format::Yaml("cache_root"),
+                    usual,
+                ),
+            ]]
+        }
+        "gradle" => vec![vec![variable("GRADLE_USER_HOME", ".gradle")]],
+        "precommit" => vec![vec![
+            variable("PRE_COMMIT_HOME", ".cache/pre-commit"),
+            variable("XDG_CACHE_HOME", ".cache"),
+        ]],
+        "claude_debug" => vec![
+            vec![variable("CLAUDE_CODE_DEBUG_LOGS_DIR", None)],
+            vec![variable("CLAUDE_CONFIG_DIR", ".claude")],
+        ],
+        "claude_history" => vec![vec![variable("CLAUDE_CONFIG_DIR", ".claude")]],
+        "codex_logs" | "codex_history" => vec![vec![variable("CODEX_HOME", ".codex")]],
+        "gemini_history" => vec![vec![variable("GEMINI_CLI_HOME", "")]],
+        "copilot_logs" => vec![vec![variable("COPILOT_HOME", ".copilot")]],
+        "opencode_logs" => vec![vec![variable("XDG_DATA_HOME", ".local/share")]],
+        "vscode" => {
+            let usual = either("Library/Application Support", ".config");
+            let mut group = vec![
+                variable("VSCODE_PORTABLE", None),
+                variable("VSCODE_APPDATA", usual),
+            ];
+            group.extend((!mac).then(|| variable("XDG_CONFIG_HOME", ".config")));
+            vec![group]
+        }
+        "windsurf" if !mac => vec![vec![variable("XDG_CONFIG_HOME", ".config")]],
+        // https://pptr.dev/guides/configuration, looked for up to the home.
+        "puppeteer" => {
+            let usual = ".cache/puppeteer";
+            let mut group = vec![variable("PUPPETEER_CACHE_DIR", usual)];
+            for path in [".puppeteerrc.json", ".puppeteerrc"] {
+                group.push(file(
+                    home(path),
+                    "cacheDirectory",
+                    ".puppeteerrc",
+                    Format::Json("cacheDirectory"),
+                    usual,
+                ));
+            }
+            for path in [".puppeteerrc.cjs", ".puppeteerrc.js"] {
+                group.push(file(
+                    home(path),
+                    "cacheDirectory",
+                    ".puppeteerrc",
+                    Format::Mentions("cacheDirectory"),
+                    None,
+                ));
+            }
+            vec![group]
+        }
+        "hf_hub" => vec![vec![
+            variable("HF_HUB_CACHE", ".cache/huggingface/hub"),
+            variable("HUGGINGFACE_HUB_CACHE", ".cache/huggingface/hub"),
+            variable("HF_HOME", ".cache/huggingface"),
+            variable("XDG_CACHE_HOME", ".cache"),
+        ]],
+        "torch_hub" => vec![vec![
+            variable("TORCH_HOME", ".cache/torch"),
+            variable("XDG_CACHE_HOME", ".cache"),
+        ]],
+        "ollama" => vec![vec![variable("OLLAMA_MODELS", ".ollama/models")]],
+        // Not in LM Studio's docs. Other programs that work with it read both.
+        "lm_studio" => vec![
+            vec![file(
+                home(".lmstudio-home-pointer"),
+                "The folder",
+                "LM Studio's settings",
+                Format::Whole,
+                ".lmstudio",
+            )],
+            vec![file(
+                home(".lmstudio/settings.json"),
+                "The models folder",
+                "LM Studio's settings",
+                Format::Json("downloadsFolder"),
+                ".lmstudio/models",
+            )],
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The user's own npm settings, for when no npm could be asked.
+pub(super) fn check_npm_file(settings: &Settings<'_>) -> Option<String> {
+    let path = settings.home.join(".npmrc");
+    let format = Format::Ini("cache");
+    settings.first_moved(&[file(path, "cache", ".npmrc", format, ".npm")])
+}
+
+impl Format {
+    /// Every value the file gives the setting, `None` for one that is not a
+    /// plain text. The whole is `None` when the file cannot be understood.
+    fn values(&self, bytes: &[u8]) -> Option<Vec<Option<String>>> {
+        if let Self::Mentions(word) = self {
+            let word = word.as_bytes();
+            let found = bytes.windows(word.len()).any(|window| window == word);
+            return Some(if found { vec![None] } else { Vec::new() });
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let lines = || text.lines().map(str::trim);
+        Some(match self {
+            Self::Ini(key) => lines()
+                .filter(|line| !line.starts_with(['#', ';', '[']))
+                .filter_map(|line| line.split_once(['=', ':']))
+                .filter(|(name, _)| name.trim().to_ascii_lowercase().replace('_', "-") == **key)
+                .map(|(_, value)| Some(unquote(value)))
+                .collect(),
+            Self::Plain(key) => lines()
+                .filter_map(|line| line.split_once('='))
+                .filter(|(name, _)| name == key)
+                .map(|(_, value)| Some(value.to_owned()))
+                .collect(),
+            Self::Yarnrc(key) => lines()
+                .filter_map(|line| {
+                    let rest = line.trim_start_matches('"').strip_prefix(key)?;
+                    let value = rest.trim_start_matches('"');
+                    value
+                        .starts_with([' ', '\t', ':', '='])
+                        .then(|| Some(unquote(value.trim_start_matches([' ', '\t', ':', '=']))))
+                })
+                .collect(),
+            Self::Yaml(key) => text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#') && line.contains(key))
+                .map(|line| {
+                    let line = line.trim_start_matches(['"', '\'']).strip_prefix(key)?;
+                    let value = line.trim_start_matches(['"', '\'']).strip_prefix(':')?;
+                    let value = value.trim();
+                    let value = value.split_once(" #").map_or(value, |(value, _)| value);
+                    let plain = !value.is_empty() && !value.starts_with(['|', '>', '&', '*', '{']);
+                    plain.then(|| unquote(value))
+                })
+                .collect(),
+            Self::Toml(path) => {
+                let table: toml::Table = text.parse().ok()?;
+                let mut value = toml::Value::Table(table);
+                for (depth, key) in path.iter().enumerate() {
+                    let next = value.as_table_mut().and_then(|table| table.remove(*key));
+                    match next {
+                        Some(next) => value = next,
+                        // `cache = "folder"` in place of a table with `dir`.
+                        None if depth + 1 == path.len() && value.is_str() => break,
+                        None => return Some(Vec::new()),
+                    }
+                }
+                vec![value.as_str().map(str::to_owned)]
+            }
+            Self::Json(key) => {
+                let value: serde_json::Value = serde_json::from_str(text).ok()?;
+                match value.get(key) {
+                    None | Some(serde_json::Value::Null) => Vec::new(),
+                    Some(value) => vec![value.as_str().map(str::to_owned)],
+                }
+            }
+            Self::Whole => vec![Some(text.trim().to_owned())],
+            Self::Mentions(_) => Vec::new(),
+        })
+    }
+}
+
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    ['"', '\'']
+        .iter()
+        .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote))
+        .unwrap_or(value)
+        .to_owned()
+}
+
+/// What a profile assigns to `name`, wherever it does so: `NAME=value`, or
+/// `set -gx NAME value` in fish. `None` for a value that only a shell can work
+/// out. Lines that are comments are left out.
+fn assignments(text: &str, name: &str) -> Vec<Option<String>> {
+    let mut found = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        for (start, _) in line.match_indices(name) {
+            let before = line[..start].chars().next_back();
+            if before.is_some_and(|c| !c.is_whitespace() && !";&(\"'".contains(c)) {
+                continue;
+            }
+            let rest = &line[start + name.len()..];
+            if let Some(value) = rest.strip_prefix('=') {
+                // `"NAME=value"` as one word is not taken apart.
+                let is_quoted = matches!(before, Some('"' | '\''));
+                found.push(if is_quoted {
+                    None
+                } else {
+                    shell_word(value, name)
+                });
+            } else if rest.starts_with("+=") {
+                found.push(None);
+            } else if rest.starts_with([' ', '\t']) && sets_in_fish(&line[..start]) {
+                found.push(shell_word(rest.trim_start(), name));
+            }
+        }
+    }
+    found
+}
+
+/// Whether `before`, what is in front of a name, is fish's `set` with options.
+fn sets_in_fish(before: &str) -> bool {
+    let command = before.rsplit([';', '&']).next().unwrap_or(before);
+    let mut words = command
+        .split_whitespace()
+        .skip_while(|word| matches!(*word, "or" | "and"));
+    let asks_or_erases = |option: &str| match option.strip_prefix("--") {
+        Some(long) => matches!(long, "erase" | "query"),
+        None => option.contains(['e', 'q']),
+    };
+    words.next() == Some("set") && words.all(|word| word.starts_with('-') && !asks_or_erases(word))
+}
+
+/// The one word at the start of `text`, when it is a plain path: quotes are
+/// taken off, `$HOME` and `~` stay in front, and `${NAME:-value}` is `value`.
+fn shell_word(text: &str, name: &str) -> Option<String> {
+    let mut word = String::new();
+    let mut quote = None;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, ' ' | '\t' | ';' | '&' | ')') => break,
+            (_, '\\' | '`') | (Some('\''), '$') => return None,
+            (_, '$') => {
+                // Only the home in front, or this variable with a default.
+                if !word.is_empty() {
+                    return None;
+                }
+                let default = [":-", "-"].iter().find_map(|sign| {
+                    let value = rest.strip_prefix(&format!("${{{name}{sign}"))?;
+                    value.split_once('}')
+                });
+                if let Some((value, after)) = default
+                    && !value.contains("${")
+                {
+                    word = shell_word(value, name)?;
+                    rest = after;
+                    continue;
+                }
+                let home = ["${HOME}", "$HOME"].into_iter().find(|home| {
+                    rest.strip_prefix(home).is_some_and(|after| {
+                        !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                })?;
+                word.push_str(home);
+                rest = &rest[home.len()..];
+                continue;
+            }
+            // A quoted `~` is a folder with that name.
+            (Some(_), '~') if word.is_empty() => return None,
+            (_, c) => word.push(c),
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    quote.is_none().then_some(word)
+}
+
+/// The names of the variables that [`rules`] looks at for an item.
+#[cfg(test)]
+pub(super) fn variables(item: &str, platform: Platform) -> Vec<&'static str> {
+    let settings = Settings {
+        home: Path::new("/home"),
+        variable: &|_| None,
+        profiles: &[],
+    };
+    rules(item, platform, &settings)
+        .iter()
+        .flatten()
+        .filter_map(|rule| match rule.source {
+            Source::Variable(name) | Source::Followed(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

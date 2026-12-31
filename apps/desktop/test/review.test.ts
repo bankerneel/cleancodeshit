@@ -4,10 +4,11 @@ import test from "node:test";
 import {
   DOCKER_TEXT, KNOWN_RAW_REASONS, NOT_SUPPORTED_TEXT, STALE_TEXT,
   classifyReviewItem, cleanReasonText, cleanStatusText, countReviewItems, mapReason, presetSelectionIds,
-  reviewItemVisible,
+  reviewItemListed, reviewItemVisible,
 } from "../src/review.ts";
 import type { ReviewItemLike } from "../src/review.ts";
-import { buildScreenRows } from "../src/review-screen.ts";
+import { buildScreenRows, resultHeading } from "../src/review-screen.ts";
+import { buildSegments, captionFor, groupSize, itemSize } from "../src/space-map.ts";
 import type { ReviewGroup } from "../src/space-map.ts";
 
 const MiB = 1024 ** 2;
@@ -180,6 +181,9 @@ test("every reason the core can emit today is mapped (checked against the Rust s
   check("docker reasons", literals(
     read("crates/ccs-core/src/tool/docker.rs"), "const NOT_IDENTIFIED", "\n/// The Docker items this build can clean",
   ));
+  check("moved caches", literals(
+    read("crates/ccs-core/src/scan/unix/moved.rs"), "const OLDER_FOLDER", "\nfn variable(",
+  ));
   check("scan availability", literals(read("crates/ccs-core/src/scan.rs"), "fn unavailable_action", "\nstruct Throttle"));
   check("desktop sample availability", literals(
     read("apps/desktop/src-tauri/src/main.rs"), "fn availability(action: ActionId)", "\n#[tauri::command]",
@@ -229,6 +233,67 @@ test("classification separates cleanable rows, explained rows and hidden rows", 
   assert.deepEqual(countReviewItems([item("ready"), blocked, missing], opts), {
     ready: 1, found: 2, notCleanable: 1,
   });
+});
+
+test("a cache that a setting moved is listed without a size and never counted", () => {
+  const text = (raw: string) => mapReason(raw).text;
+  const after = "moves this item; its new folder is not checked yet";
+  assert.equal(text(`BUN_INSTALL ${after}`), "Moved by BUN_INSTALL, not checked");
+  assert.equal(text(`GOCACHE in Go's env file ${after}`), "Moved by GOCACHE in Go's env file, not checked");
+  assert.equal(
+    text("GOCACHE in .zshrc moves this item; start from a terminal to check it"),
+    "Moved by GOCACHE in .zshrc. Start the app from Terminal to check it",
+  );
+  assert.equal(
+    text(".npmrc could not be read, so the folder of this item is unknown"),
+    "Could not read .npmrc, so not checked",
+  );
+  assert.equal(
+    text("uv still uses its older cache folder; it is not checked yet"),
+    "In uv's older folder, not checked",
+  );
+  // Only the words of the core pass. A path or a value never does.
+  assert.equal(mapReason(`/Users/someone/secret ${after}`).known, false);
+
+  const none = { logical_bytes: 0, allocated_bytes: 0, entries: 0 };
+  const moved = item("bun", { status: "unavailable", reason: `BUN_INSTALL ${after}`, totals: none });
+  const row = classifyReviewItem(moved, opts);
+  assert.equal(row.cleanable, false);
+  assert.equal(reviewItemListed(moved, row), true);
+  assert.equal(reviewItemVisible(moved, row), false);
+  assert.deepEqual(countReviewItems([item("ready"), moved], opts), { ready: 1, found: 1, notCleanable: 0 });
+  // Other items without a measurement stay out of the list, and so does a
+  // cache that is not there at all.
+  for (const other of [
+    item("npm", { status: "unavailable", reason: "npm was not found", totals: none }),
+    item("bun", { status: "missing", reason: "cache folder not found", totals: none }),
+  ]) assert.equal(reviewItemListed(other, classifyReviewItem(other, opts)), false);
+});
+
+test("a moved cache shows an unknown size in the list, the caption and the heading", () => {
+  const moved = {
+    id: "bun", label: "Bun", bytes: 0, cleanable: false, caution: false, danger: false,
+    reasonText: "Moved by BUN_INSTALL, not checked", sizeUnknown: true,
+  };
+  const npm = { ...moved, id: "npm", label: "npm", bytes: MiB, cleanable: true, reasonText: null, sizeUnknown: false };
+  const group: ReviewGroup = {
+    categoryId: "packages", name: "Packages", index: 0, items: [npm, moved], found: MiB, canBeFreed: MiB,
+  };
+  const alone: ReviewGroup = { ...group, items: [moved], found: 0, canBeFreed: 0 };
+  assert.equal(itemSize(moved), "Unknown");
+  assert.equal(groupSize(group), "1 MB");
+  assert.equal(groupSize(alone), "Unknown");
+  assert.deepEqual(captionFor("bun", [group], new Set(), null), {
+    name: "Bun", size: "Unknown", detail: "Moved by BUN_INSTALL, not checked",
+  });
+  // It takes no room in the map, next to others or alone.
+  assert(!buildSegments([group], new Set(), null, false).some(segment => segment.itemId === "bun"));
+  assert.deepEqual(buildSegments([alone], new Set(), null, false), []);
+  const heading = resultHeading({
+    found: 0, canBeFreed: 0, safePreset: 0, allPreset: 0, risky: 0, picked: 0,
+    safeOn: false, live: true, focusedName: "Packages",
+  });
+  assert.deepEqual(heading, { title: "Packages", amount: "", line: "Nothing was measured. Each row says why." });
 });
 
 test("screen rows keep category order and hide the header row when zoomed", () => {

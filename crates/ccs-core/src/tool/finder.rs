@@ -110,7 +110,7 @@ const SHARED_FOLDERS: [&str; 4] = [
 
 /// Whether `path`, every entry of `PATH` as it was given, is what an app opened from Finder
 /// gets. An empty `PATH` is not: something took it away.
-fn is_finder_path(path: &[PathBuf]) -> bool {
+pub(super) fn is_finder_path(path: &[PathBuf]) -> bool {
     !path.is_empty()
         && path
             .iter()

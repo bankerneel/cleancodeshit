@@ -20,6 +20,8 @@ export interface ReviewGroupItem {
   caution: boolean;
   danger: boolean;
   reasonText: string | null;
+  /** True when nothing was measured, so `bytes` says nothing. */
+  sizeUnknown?: boolean;
   /**
    * The largest children, largest first. Whatever they leave of `bytes` is
    * the remainder. Absent when the scan did not measure children.
@@ -35,6 +37,17 @@ export interface ReviewGroup {
   items: ReviewGroupItem[];
   found: number;
   canBeFreed: number;
+}
+
+export const UNKNOWN_SIZE = "Unknown";
+
+export function itemSize(item: ReviewGroupItem): string {
+  return item.sizeUnknown ? UNKNOWN_SIZE : formatByteSize(item.bytes);
+}
+
+export function groupSize(group: ReviewGroup): string {
+  return group.items.length > 0 && group.items.every(item => item.sizeUnknown)
+    ? UNKNOWN_SIZE : formatByteSize(group.found);
 }
 
 export type SliceFill = "category" | "selected" | "plain" | "hatch" | "hatch-danger";
@@ -313,7 +326,7 @@ export function captionFor(
     if (!group) return idle;
     return {
       name: group.name,
-      size: formatByteSize(group.found),
+      size: groupSize(group),
       detail: `${formatByteSize(group.canBeFreed)} can be cleaned. Click to zoom in.`,
     };
   }
@@ -327,7 +340,7 @@ export function captionFor(
       ? (item.reasonText ?? "Not cleanable yet")
       : (picked ? "Picked. Click to leave it." : "Click to pick it.")
         + (item.caution ? " Downloads again when needed." : "");
-    if (!owner) return { name: item.label, size: formatByteSize(item.bytes), detail };
+    if (!owner) return { name: item.label, size: itemSize(item), detail };
     // A folder inside a cache: its full name and size. Cleaning stays per
     // cache, so the words after it are the cache's own.
     const child = owner.child === "other" ? undefined : item.children?.[owner.child];

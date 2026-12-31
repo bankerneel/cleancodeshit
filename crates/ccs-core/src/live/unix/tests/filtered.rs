@@ -188,7 +188,7 @@ fn lm_studio_cleans_only_gguf_files_three_levels_down() {
     )
     .unwrap();
     symlink(f.path("outside-model"), root.join("pub/linked")).unwrap();
-    f.write(".lmstudio/settings.json", b"keep-settings");
+    f.write(".lmstudio/settings.json", br#"{"keep":"settings"}"#);
     let raw = non_utf8(&root.join("pub/model"), b"", b".gguf", false);
 
     scan_and_clean(&f, "lm_studio", 26);
@@ -206,7 +206,7 @@ fn lm_studio_cleans_only_gguf_files_three_levels_down() {
     f.assert_intact("outside-model/e.gguf", b"keep-linked");
     assert!(exists(&root.join("pub/model/link.gguf")));
     assert!(exists(&root.join("pub/linked")));
-    f.assert_intact(".lmstudio/settings.json", b"keep-settings");
+    f.assert_intact(".lmstudio/settings.json", br#"{"keep":"settings"}"#);
     if let Some(raw) = raw {
         assert_eq!(fs::read(raw).unwrap(), b"raw");
     }
