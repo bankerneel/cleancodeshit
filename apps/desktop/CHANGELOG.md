@@ -4,7 +4,7 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 
 ## [2.0.0-alpha.2] - 2027-01-01
 
-The second desktop preview brings the 3D look. It is still an early build for trying the app, not a finished release. What the app scans, what it can clean and what it asks before a flush have not changed since 2.0.0-alpha.1.
+The second desktop preview brings the 3D look, and on a Mac it finds more of your tools when you open it from Finder. It is still an early build for trying the app, not a finished release. The places it scans and what it asks before a flush have not changed since 2.0.0-alpha.1.
 
 ### Changed
 
@@ -13,11 +13,17 @@ The second desktop preview brings the 3D look. It is still an early build for tr
 - While it flushes, water fills the ring around the button in step with the progress and takes the cleaned slices with it. A complete flush ends in one swirl. Reduced motion and simple rendering show still pictures.
 - With danger items picked, a red cover lies over the Flush button until you type `yes`. The rule is the same as before.
 
+### Fixed
+
+- On a Mac, tools installed with a Node version manager, such as pnpm, are found when the app is opened from Finder or the Dock. That covers n, fnm, and nvm with more than one version, where the app uses the default one. Tools that Bun installed globally are found too. With pnpm both in the folder of n and from Homebrew, the app now uses the one from n. The safety checks are the same, and Volta, mise and asdf are not covered yet.
+- On macOS and Linux, the app now refuses an npm that says it is version 4 or older. Cleaning with it would remove everything in the npm cache folder, also what the app lists as other items.
+
 ### Known limits
 
 - macOS: Docker's build cache is refused on most Macs for now, because Docker Desktop, OrbStack and Homebrew live in folders that every administrator account can change.
 - macOS: the npx item is unavailable when npm comes from Homebrew, and usually when the app is opened from Finder or the Dock. Docker and npx can only be checked when the app is started from Terminal.
-- Linux: on one test machine without a graphics card, the app sometimes crashed on the start screen. The 3D look made that more likely there. Another machine and the CI checks showed no crash. If it happens to you, start the app with `WEBKIT_DISABLE_COMPOSITING_MODE=1` set, which stopped it on that machine.
+- macOS: tools in Homebrew's default folders, and a pnpm that comes from Corepack, are found but refused.
+- Linux: on one test machine without a graphics card, the app crashed on the start screen. That happened before the 3D look too, and more often with it. The cause is not known. Another machine and the CI checks showed no crash. If it happens to you, start the app with `WEBKIT_DISABLE_COMPOSITING_MODE=1` set, which stopped it on that machine.
 
 ### Not tested yet
 
@@ -25,6 +31,7 @@ The 3D look has been tried by hand on one Mac. These parts passed CI with fake h
 
 - Windows and Linux: the 3D look on a real computer. CI checks software rendering only, so real X11 and Wayland GPU hardware is untested too.
 - macOS: the administrator password window behind "Remove with administrator rights". Cancel, Stop while the window is open, and a wrong password have not been tried by hand.
+- macOS: cleaning with a tool from a Node version manager, with the app opened from Finder.
 - macOS and Linux: the old project folders panel in the real app. It was tested in a browser with a stand-in backend and in Rust tests with fake folders.
 - Windows: the administrator prompt and the helper's second list behind "Remove with administrator rights", and the all-users install that enables it. A hosted runner cannot answer the Windows prompt.
 - Windows: **Copy list** on the Done card on a real Windows PC.

@@ -572,7 +572,11 @@ fn resolve_npm_target(
         // Discovery runs npm, so it gets the same single search path a launch
         // would build, with the default cache as the forbidden root.
         let search = SearchPath::new(env, &[default_abs.as_path(), default_cacache.as_path()]);
-        if let Ok(binary) = search.resolve("npm", env) {
+        let npm = search.resolve("npm", env);
+        // One that will be refused is not asked either.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let npm = npm.and_then(|npm| check_npm_version(&npm).map(|()| npm));
+        if let Ok(binary) = npm {
             match discover_npm_cache(&binary, env, &search, cancel)? {
                 Some(raw) => validate_in_home_override(&raw, env.home())?,
                 None => default_rel,
@@ -855,6 +859,10 @@ fn check_launchable(
     if action == ToolAction::PnpmStorePrune && is_corepack_shim(&binary) {
         return Err(COREPACK_REASON.to_owned());
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if action == ToolAction::NpmCacheClean {
+        check_npm_version(&binary)?;
+    }
     if is_batch_script(&binary.path) {
         let args = build_clean_args(action, abs_arg_path, false);
         if let Err(error) = validate_batch_args(&args) {
@@ -863,6 +871,57 @@ fn check_launchable(
     }
     let plan = check_interpreter(action.binary_name(), &binary, env, search)?;
     Ok((binary, plan))
+}
+
+/// Refuses an npm whose `cache clean` removes more than `_cacache`. Before
+/// version 5 it empties the whole cache folder, `_npx` and anything else in it
+/// included. Late 4.x versions also remove npm's own logs when they start, so a
+/// scan does not ask an old npm anything. The version comes from npm's `package.json`, npm is not
+/// started. An npm behind a wrapper script, as pnpm and version managers make
+/// them, has none next to it and is used, as in the terminal.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_npm_version(binary: &ResolvedBinary) -> Result<(), String> {
+    if npm_major(&binary.canonical).is_some_and(|major| major < 5) {
+        return Err(
+            "npm was refused: before version 5 it removes everything in its cache folder"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// The major version of the npm package that `program`, its `bin/npm-cli.js`,
+/// belongs to.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn npm_major(program: &Path) -> Option<u64> {
+    let manifest = program.parent()?.parent()?.join("package.json");
+    let text = read_small_file(&manifest, 256 * 1024).ok()?;
+    let package: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if package.get("name")?.as_str()? != "npm" {
+        return None;
+    }
+    let (major, _) = package.get("version")?.as_str()?.split_once('.')?;
+    major.parse().ok()
+}
+
+/// The text of a regular file of at most `limit` bytes. A link in place of the
+/// file is not followed, and a pipe or device is neither waited for nor read.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_small_file(path: &Path, limit: u64) -> std::io::Result<String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::{Error, ErrorKind, Read};
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(Error::from(ErrorKind::InvalidInput));
+    }
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(Error::from(ErrorKind::InvalidData));
+    }
+    Ok(text)
 }
 
 /// Why a `pnpm` that is really a Corepack shim is never launched. Corepack
