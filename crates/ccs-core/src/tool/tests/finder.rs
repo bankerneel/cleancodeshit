@@ -497,15 +497,19 @@ fn a_default_version_switched_after_the_scan_stops_the_clean() {
 }
 
 /// npm as Node ships it below `prefix`: a link in `bin` to `npm-cli.js` in a
-/// package with this `package.json`.
+/// package with this `package.json`. The fake `node` next to it answers like npm.
 fn install_npm(setup: &FakeToolSetup, prefix: &Path, manifest: Option<&str>) {
+    let bin = prefix.join("bin");
+    setup.install_fake_in(&bin, "node", &[("mode", "npm")]);
     let package = prefix.join("lib/node_modules/npm");
-    let program = setup.install_fake_in(&package.join("bin"), "npm-cli.js", &[("mode", "npm")]);
+    let script = package.join("bin/npm-cli.js");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+    set_mode(&script, 0o755);
     if let Some(text) = manifest {
         fs::write(package.join("package.json"), text).unwrap();
     }
-    fs::create_dir_all(prefix.join("bin")).unwrap();
-    symlink(program, prefix.join("bin/npm")).unwrap();
+    symlink(script, bin.join("npm")).unwrap();
 }
 
 #[test]
