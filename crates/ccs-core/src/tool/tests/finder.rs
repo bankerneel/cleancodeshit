@@ -42,11 +42,38 @@ fn only_the_short_path_of_finder_gets_more_folders_in_a_fixed_order() {
     let setup = FakeToolSetup::new();
     let (home, root) = (&setup.home, root(&setup));
     let env = finder_env(&setup);
+    // fnm has three places for its files and uses the first that exists.
+    assert!(
+        !extra(&env, FINDER_PATH)
+            .iter()
+            .any(|dir| dir.ends_with("default/bin"))
+    );
+    for base in [
+        "Library/Application Support/fnm",
+        ".fnm",
+        ".local/share/fnm",
+    ] {
+        fs::create_dir_all(home.join(base)).unwrap();
+        let default = home.join(base).join("aliases/default/bin");
+        let found = extra(&env, FINDER_PATH);
+        assert_eq!(
+            found
+                .iter()
+                .filter(|dir| dir.ends_with("default/bin"))
+                .count(),
+            1
+        );
+        assert!(found.contains(&default), "{found:?}");
+    }
     let all = [
         home.join(".local/bin"),
         home.join(".cargo/bin"),
         home.join("Library/pnpm/bin"),
         home.join("Library/pnpm"),
+        home.join(".bun/bin"),
+        home.join(".n/bin"),
+        home.join("n/bin"),
+        home.join(".local/share/fnm/aliases/default/bin"),
         root.join("opt/homebrew/bin"),
         root.join("usr/local/bin"),
         root.join("usr/local/go/bin"),
@@ -172,8 +199,201 @@ fn a_tool_inside_the_cache_is_refused_from_finder_too() {
     );
 }
 
+/// A global npm package as `npm install -g pnpm` leaves it below `prefix`: a link
+/// in `bin` to a script that `env node` starts. The fake `node` next to it
+/// answers `pnpm store path`.
+fn install_npm_pnpm(setup: &FakeToolSetup, prefix: &Path) -> PathBuf {
+    let bin = prefix.join("bin");
+    let store = pnpm_store_root(setup).join("v10");
+    setup.install_fake_in(&bin, "node", &[("stdout", &store.to_string_lossy())]);
+    let package = prefix.join("lib/node_modules/pnpm/bin");
+    fs::create_dir_all(&package).unwrap();
+    let script = package.join("pnpm.cjs");
+    fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+    set_mode(&script, 0o755);
+    symlink("../lib/node_modules/pnpm/bin/pnpm.cjs", bin.join("pnpm")).unwrap();
+    bin.join("pnpm")
+}
+
+/// Homebrew's folder with a pnpm in it, open to other accounts.
+fn install_homebrew_pnpm(setup: &FakeToolSetup) {
+    let homebrew = root(setup).join("opt/homebrew/bin");
+    setup.install_fake_in(&homebrew, "pnpm", &[("mode", "pnpm")]);
+    set_mode(&homebrew, 0o777);
+}
+
 #[test]
-fn nvm_is_searched_only_when_it_has_one_version() {
+fn pnpm_from_n_is_used_before_the_refused_one_from_homebrew() {
+    let setup = FakeToolSetup::new();
+    fs::create_dir_all(pnpm_store_root(&setup).join("v10")).unwrap();
+    let env = finder_env(&setup);
+    install_homebrew_pnpm(&setup);
+    let reason = pnpm_target(&env).resolved_tool.unwrap_err();
+    assert!(
+        reason.starts_with("pnpm was refused: it is only in a folder that failed a check:"),
+        "{reason}"
+    );
+
+    let pnpm = install_npm_pnpm(&setup, &setup.home.join(".n"));
+    let target = pnpm_target(&env);
+    assert_eq!(target.resolved_tool.unwrap().path, pnpm);
+
+    // The folder of `n` has to pass the same checks as Homebrew's.
+    set_mode(pnpm.parent().unwrap(), 0o777);
+    let reason = pnpm_target(&env).resolved_tool.unwrap_err();
+    assert!(
+        reason.starts_with("pnpm was refused: it is only in a folder that failed a check:"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_corepack_pnpm_from_n_is_refused_and_no_later_pnpm_replaces_it() {
+    let setup = FakeToolSetup::new();
+    fs::create_dir_all(pnpm_store_root(&setup).join("v10")).unwrap();
+    // What `corepack enable` makes: a link into Corepack's own package.
+    let prefix = setup.home.join(".n");
+    setup.install_fake_in(&prefix.join("bin"), "node", &[]);
+    let dist = prefix.join("lib/node_modules/corepack/dist");
+    fs::create_dir_all(&dist).unwrap();
+    fs::write(dist.join("pnpm.js"), "#!/usr/bin/env node\n").unwrap();
+    set_mode(&dist.join("pnpm.js"), 0o755);
+    symlink(
+        "../lib/node_modules/corepack/dist/pnpm.js",
+        prefix.join("bin/pnpm"),
+    )
+    .unwrap();
+    setup.install_fake_in(
+        &root(&setup).join("usr/local/bin"),
+        "pnpm",
+        &[("mode", "pnpm")],
+    );
+
+    let target = pnpm_target(&finder_env(&setup));
+    assert_eq!(
+        target.resolved_tool.unwrap_err(),
+        "pnpm through Corepack is not supported yet"
+    );
+    assert!(!setup.log.exists(), "no pnpm must be started");
+}
+
+#[test]
+fn pnpm_from_the_default_version_of_fnm_is_found_through_its_link() {
+    let setup = FakeToolSetup::new();
+    fs::create_dir_all(pnpm_store_root(&setup).join("v10")).unwrap();
+    let env = finder_env(&setup);
+    let base = setup.home.join("Library/Application Support/fnm");
+    let versions = base.join("node-versions");
+    install_npm_pnpm(&setup, &versions.join("v22.1.0/installation"));
+    install_npm_pnpm(&setup, &versions.join("v24.0.0/installation"));
+    assert_eq!(found(&env, "pnpm").unwrap_err(), "pnpm was not found");
+
+    let default = base.join("aliases/default");
+    fs::create_dir_all(default.parent().unwrap()).unwrap();
+    symlink(versions.join("v22.1.0/installation"), &default).unwrap();
+    let binary = pnpm_target(&env).resolved_tool.unwrap();
+    assert_eq!(binary.path, default.join("bin/pnpm"));
+    assert!(binary.canonical.starts_with(versions.join("v22.1.0")));
+
+    // The folders behind the link are checked too.
+    set_mode(&versions, 0o777);
+    let reason = found(&env, "pnpm").unwrap_err();
+    assert!(reason.starts_with("pnpm was refused:"), "{reason}");
+}
+
+#[test]
+fn shims_of_version_managers_are_not_searched() {
+    let setup = FakeToolSetup::new();
+    for shims in [
+        ".volta/bin",
+        ".asdf/shims",
+        ".local/share/mise/shims",
+        ".nodenv/shims",
+    ] {
+        setup.install_fake_in(&setup.home.join(shims), "pnpm", &[]);
+    }
+    let env = finder_env(&setup);
+    assert_eq!(found(&env, "pnpm").unwrap_err(), "pnpm was not found");
+}
+
+#[test]
+fn nvm_with_more_versions_uses_the_one_its_default_alias_names() {
+    let setup = FakeToolSetup::new();
+    let env = finder_env(&setup);
+    let nvm = setup.home.join(".nvm");
+    let bin = |version: &str| nvm.join("versions/node").join(version).join("bin");
+    for version in ["v9.11.2", "v22.1.0", "v22.12.0", "v24.0.0"] {
+        setup.install_fake_in(&bin(version), "npm", &[]);
+    }
+    // Not a release, so never chosen.
+    setup.install_fake_in(&bin("v25.0.0-rc.1"), "npm", &[]);
+    let alias = |name: &str, text: &str| {
+        let file = nvm.join("alias").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    };
+    alias("lts/*", "lts/jod\n");
+    alias("lts/jod", "v22.12.0\n");
+    alias("lts/krypton", "v24.9.0\n");
+    alias("work", "22.1\n");
+    alias("loop", "loop\n");
+
+    for (default, version) in [
+        ("v22.1.0", "v22.1.0"),
+        ("22.1.0\n", "v22.1.0"),
+        ("22", "v22.12.0"),
+        ("v22.1", "v22.1.0"),
+        ("work", "v22.1.0"),
+        ("lts/*", "v22.12.0"),
+        ("lts/jod", "v22.12.0"),
+        ("node", "v24.0.0"),
+        ("stable", "v24.0.0"),
+    ] {
+        alias("default", default);
+        let npm = found(&env, "npm");
+        assert_eq!(npm, Ok(bin(version).join("npm")), "{default:?}");
+    }
+
+    // Not installed, not a version, more than nvm's plain forms, or a way out
+    // of the alias folder: nothing is guessed.
+    fs::write(nvm.join("outside"), "v24.0.0").unwrap();
+    for default in [
+        "",
+        "2",
+        "20",
+        "22.1.0.1",
+        "lts/krypton",
+        "system",
+        "iojs",
+        "loop",
+        "default",
+        "lts/-1",
+        "--lts node",
+        "v22.1.0 # home",
+        "v22.1.0\nv24.0.0",
+        "../outside",
+        "lts/../../outside",
+        "/etc/hostname",
+        "lts",
+        "22.",
+        "+22",
+        "99999999999999999999",
+    ] {
+        alias("default", default);
+        assert_eq!(
+            found(&env, "npm").unwrap_err(),
+            "npm was not found",
+            "{default:?}"
+        );
+    }
+    alias("default", &format!("22{}", " ".repeat(200)));
+    assert_eq!(found(&env, "npm").unwrap_err(), "npm was not found");
+    fs::remove_file(nvm.join("alias/default")).unwrap();
+    assert_eq!(found(&env, "npm").unwrap_err(), "npm was not found");
+}
+
+#[test]
+fn nvm_is_searched_without_a_default_only_when_it_has_one_version() {
     let setup = FakeToolSetup::new();
     let env = finder_env(&setup);
     let versions = setup.home.join(".nvm/versions/node");
@@ -225,6 +445,132 @@ fn a_version_added_after_the_scan_stops_the_clean() {
     );
     assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
     assert!(!setup.log.exists(), "uv must not be started");
+}
+
+#[test]
+fn a_default_version_switched_after_the_scan_stops_the_clean() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache/uv");
+    fs::create_dir_all(&cache).unwrap();
+    let nvm = setup.home.join(".nvm");
+    let fnm = setup.home.join(".fnm");
+    fs::create_dir_all(nvm.join("alias")).unwrap();
+    fs::create_dir_all(fnm.join("aliases")).unwrap();
+    let env = finder_env(&setup).with_var("UV_CACHE_DIR", cache.as_os_str());
+    let nvm_default = |version: &str| fs::write(nvm.join("alias/default"), version).unwrap();
+    let fnm_default = |version: &str| {
+        let link = fnm.join("aliases/default");
+        let _ = fs::remove_file(&link);
+        symlink(fnm.join("node-versions").join(version), link).unwrap();
+    };
+    type SetDefault<'a> = &'a dyn Fn(&str);
+    let switches: [(PathBuf, SetDefault); 2] = [
+        (nvm.join("versions/node"), &nvm_default),
+        (fnm.join("node-versions"), &fnm_default),
+    ];
+    for (versions, set_default) in switches {
+        for version in ["v22.1.0", "v24.0.0"] {
+            setup.install_fake_in(&versions.join(version).join("bin"), "uv", &[]);
+        }
+        set_default("v22.1.0");
+        let target = resolve_tool_target(
+            ToolAction::UvCachePrune,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let uv = &target.resolved_tool.as_ref().unwrap().canonical;
+        assert_eq!(uv, &versions.join("v22.1.0/bin/uv"));
+        let spec = evidence(target, ToolAction::UvCachePrune, "uv");
+
+        set_default("v24.0.0");
+        let report = run_with(
+            &spec,
+            &env,
+            || Ok(()),
+            measurements(vec![measured(4096, 1), measured(4096, 1)]),
+        );
+        assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
+        assert!(!setup.log.exists(), "uv must not be started");
+    }
+}
+
+/// npm as Node ships it below `prefix`: a link in `bin` to `npm-cli.js` in a
+/// package with this `package.json`. The fake `node` next to it answers like npm.
+fn install_npm(setup: &FakeToolSetup, prefix: &Path, manifest: Option<&str>) {
+    let bin = prefix.join("bin");
+    setup.install_fake_in(&bin, "node", &[("mode", "npm")]);
+    let package = prefix.join("lib/node_modules/npm");
+    let script = package.join("bin/npm-cli.js");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+    set_mode(&script, 0o755);
+    if let Some(text) = manifest {
+        fs::write(package.join("package.json"), text).unwrap();
+    }
+    symlink(script, bin.join("npm")).unwrap();
+}
+
+#[test]
+fn an_npm_that_would_empty_its_whole_cache_folder_is_refused_and_not_started() {
+    let old = "npm was refused: before version 5 it removes everything in its cache folder";
+    // What `package.json` holds. A wrapper script has none next to it.
+    for (manifest, reason) in [
+        (Some(r#"{"name":"npm","version":"4.6.1"}"#), Some(old)),
+        (Some(r#"{"name":"npm","version":"2.15.12"}"#), Some(old)),
+        (Some(r#"{"name":"npm","version":"5.0.0"}"#), None),
+        (Some(r#"{"name":"npm","version":"11.6.0"}"#), None),
+        (Some(r#"{"name":"other","version":"4.6.1"}"#), None),
+        (Some("{"), None),
+        (None, None),
+    ] {
+        let setup = FakeToolSetup::new();
+        fs::create_dir_all(setup.home.join(".npm/_cacache")).unwrap();
+        let prefix = setup.home.join(".n");
+        install_npm(&setup, &prefix, manifest);
+        let from_finder = finder_env(&setup);
+        let from_shell = setup.env().with_var("PATH", prefix.join("bin").as_os_str());
+        for env in [from_finder, from_shell] {
+            let _ = fs::remove_file(&setup.log);
+            let target = resolve_tool_target(
+                ToolAction::NpmCacheClean,
+                current_platform(),
+                &env,
+                &CancellationToken::default(),
+            )
+            .unwrap();
+            let refused = target.resolved_tool.err();
+            assert_eq!(refused.as_deref(), reason, "{manifest:?}");
+            // An npm in use is asked for its cache folder, a refused one is not.
+            assert_eq!(setup.log.exists(), reason.is_none(), "{manifest:?}");
+        }
+    }
+}
+
+#[test]
+fn an_nvm_alias_that_is_not_a_plain_file_is_not_read() {
+    let setup = FakeToolSetup::new();
+    let env = finder_env(&setup);
+    let nvm = setup.home.join(".nvm");
+    for version in ["v22.1.0", "v24.0.0"] {
+        let bin = nvm.join("versions/node").join(version).join("bin");
+        setup.install_fake_in(&bin, "uv", &[]);
+    }
+    let default = nvm.join("alias/default");
+    fs::create_dir_all(default.parent().unwrap()).unwrap();
+    fs::write(&default, "22").unwrap();
+    assert!(found(&env, "uv").is_ok());
+
+    fs::rename(&default, nvm.join("elsewhere")).unwrap();
+    symlink(nvm.join("elsewhere"), &default).unwrap();
+    assert_eq!(found(&env, "uv").unwrap_err(), "uv was not found");
+    fs::remove_file(&default).unwrap();
+
+    // Opening a pipe that nobody writes to would wait forever.
+    let made = std::process::Command::new("mkfifo").arg(&default).status();
+    assert!(made.unwrap().success());
+    assert_eq!(found(&env, "uv").unwrap_err(), "uv was not found");
 }
 
 #[test]
@@ -316,8 +662,13 @@ fn the_child_gets_the_folders_the_resolver_searched() {
 
 #[test]
 fn npx_stays_unavailable_from_finder_and_npm_is_not_asked() {
+    npx_is_unavailable_with_npm_in(|setup| root(setup).join("usr/local/bin"));
+    npx_is_unavailable_with_npm_in(|setup| setup.home.join(".n/bin"));
+}
+
+fn npx_is_unavailable_with_npm_in(folder: impl Fn(&FakeToolSetup) -> PathBuf) {
     let setup = FakeToolSetup::new();
-    let bin = root(&setup).join("usr/local/bin");
+    let bin = folder(&setup);
     let npm = setup.install_fake_in(&bin, "npm", &[("mode", "npm")]);
     let env = finder_env(&setup);
     assert_eq!(found(&env, "npm").unwrap(), npm);
