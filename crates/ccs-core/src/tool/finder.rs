@@ -15,9 +15,9 @@
 //! - **Same rules.** The folders join the user's `PATH` before the trust policy
 //!   runs, so each is judged like any other entry, and so is every program in
 //!   it. The resolver, the interpreter checks and the child get one list.
-//! - **Same order, every time.** The system folders stay first, so whatever was
-//!   found before is still what is found. The list below is searched in the
-//!   order written.
+//! - **Same order, every time.** The system folders stay first, so a program in
+//!   one of them is still the one that is found. The list below is searched in
+//!   the order written.
 //! - **A `PATH` that a shell or the user set is used as it is.** One other
 //!   entry is enough, and nothing is added.
 //!
@@ -40,7 +40,7 @@
 //! - `n` copies the active version into its prefix, so `bin` there holds real
 //!   programs and no shims. `N_PREFIX` is not known here. The two folders
 //!   searched are the one its README sets and the one `n-install` makes.
-//! - `fnm` keeps a link to the default version, `aliases/default`. The trust
+//! - `fnm` keeps a link to the default version, see [`fnm_default`]. The trust
 //!   policy checks the link and every folder it leads to.
 //! - `nvm` has a folder for each version and names the default in a file, see
 //!   [`nvm_version`].
@@ -53,14 +53,18 @@
 //! With the same tool in two of these folders, the terminal may start the other
 //! one. Both are the user's own or the system's, and both pass the trust policy.
 //!
-//! - `uv`, `go` and `pnpm` are told which folder to clean, so the choice does not
-//!   change it.
+//! - `uv` and `go` are told which folder to clean, so the choice does not change
+//!   it. `pnpm` is told the store, and its major version decides which `v` folder
+//!   in it is measured and pruned.
 //! - `npm` is asked for its cache folder first, and another npm with settings of
 //!   its own can name another folder. It must be in the home, and only npm's own
-//!   `_cacache` in it is measured and cleaned, by npm. An app opened from a Linux
-//!   desktop is in the same position.
+//!   `_cacache` in it is measured and cleaned, by npm. An npm that would remove
+//!   more is refused. An app opened from a Linux desktop is in the same position.
 //! - `brew cleanup` also removes old versions from the Cellar of the `brew` that
 //!   runs.
+//! - The first program found decides, also when it is refused. A Corepack pnpm in
+//!   the folder of a version manager hides a pnpm in `/usr/local/bin`, as it does
+//!   in the terminal.
 //!
 //! `npx` and Docker are left out, see [`is_on_path`]. There the answer of the
 //! program that was found picks what is removed: a whole folder, or the daemon.
@@ -69,16 +73,15 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::ToolEnv;
+use super::{ToolEnv, read_small_file};
 
 /// The `PATH` launchd gives an app: `/usr/bin:/bin:/usr/sbin:/sbin`.
 const SYSTEM_FOLDERS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 /// Below the home, first match wins: uv's and other installers' folder, Cargo's
 /// folder, pnpm's own folder as version 11 and as older versions use it, Bun's
-/// folder for global packages, `n`, and the default version of `fnm` in the
-/// three places where fnm looks for its files, in fnm's order.
-const HOME_FOLDERS: [&str; 10] = [
+/// folder for global packages, and the two folders of `n`.
+const HOME_FOLDERS: [&str; 7] = [
     ".local/bin",
     ".cargo/bin",
     "Library/pnpm/bin",
@@ -86,9 +89,13 @@ const HOME_FOLDERS: [&str; 10] = [
     ".bun/bin",
     ".n/bin",
     "n/bin",
-    ".local/share/fnm/aliases/default/bin",
-    ".fnm/aliases/default/bin",
-    "Library/Application Support/fnm/aliases/default/bin",
+];
+
+/// Where `fnm` keeps its files, below the home and in fnm's order.
+const FNM_FOLDERS: [&str; 3] = [
+    ".local/share/fnm",
+    ".fnm",
+    "Library/Application Support/fnm",
 ];
 
 /// Below the root, after the home: Homebrew on Apple silicon, the Node installer
@@ -129,11 +136,22 @@ pub(super) fn extra_folders(env: &ToolEnv, path: &[PathBuf]) -> Vec<PathBuf> {
     }
     let home = HOME_FOLDERS.iter().map(|folder| env.home().join(folder));
     let shared = SHARED_FOLDERS.iter().map(|folder| root.join(folder));
-    home.chain(nvm_version(env.home()))
+    home.chain(fnm_default(env.home()))
+        .chain(nvm_version(env.home()))
         .chain(shared)
         // A `:` in a name cannot be written in the `PATH` of the child.
         .filter(|folder| std::env::join_paths([folder]).is_ok())
         .collect()
+}
+
+/// The program folder of fnm's default version. fnm uses the first of its
+/// folders that exists, so an older one left behind does not count.
+fn fnm_default(home: &Path) -> Option<PathBuf> {
+    FNM_FOLDERS
+        .iter()
+        .map(|folder| home.join(folder))
+        .find(|folder| folder.exists())
+        .map(|folder| folder.join("aliases/default/bin"))
 }
 
 /// The program folder of the Node version that nvm starts in a new terminal: the
@@ -187,20 +205,18 @@ fn nvm_default(aliases: &Path) -> Option<Vec<u64>> {
 }
 
 /// What the alias file `name` holds, or `Some(None)` when there is no such
-/// alias. `None` when the name could leave the alias folder, or when the file
-/// is not one short line.
+/// alias. `None` when the name is not a plain one below the alias folder, or when
+/// the file is not one short line.
 fn read_nvm_alias(aliases: &Path, name: &str) -> Option<Option<String>> {
     let is_name = |part: &str| !part.is_empty() && !part.starts_with(['.', '-']);
     if !name.split('/').all(is_name) {
         return None;
     }
-    let path = aliases.join(name);
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() <= 128 => {}
+    let text = match read_small_file(&aliases.join(name), 128) {
+        Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Some(None),
-        _ => return None,
-    }
-    let text = fs::read_to_string(&path).ok()?;
+        Err(_) => return None,
+    };
     let line = text.trim_end();
     let is_plain = |c: char| c.is_ascii_alphanumeric() || "./*-_".contains(c);
     (!line.is_empty() && line.chars().all(is_plain)).then(|| Some(line.to_owned()))

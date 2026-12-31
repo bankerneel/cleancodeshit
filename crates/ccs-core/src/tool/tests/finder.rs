@@ -42,6 +42,29 @@ fn only_the_short_path_of_finder_gets_more_folders_in_a_fixed_order() {
     let setup = FakeToolSetup::new();
     let (home, root) = (&setup.home, root(&setup));
     let env = finder_env(&setup);
+    // fnm has three places for its files and uses the first that exists.
+    assert!(
+        !extra(&env, FINDER_PATH)
+            .iter()
+            .any(|dir| dir.ends_with("default/bin"))
+    );
+    for base in [
+        "Library/Application Support/fnm",
+        ".fnm",
+        ".local/share/fnm",
+    ] {
+        fs::create_dir_all(home.join(base)).unwrap();
+        let default = home.join(base).join("aliases/default/bin");
+        let found = extra(&env, FINDER_PATH);
+        assert_eq!(
+            found
+                .iter()
+                .filter(|dir| dir.ends_with("default/bin"))
+                .count(),
+            1
+        );
+        assert!(found.contains(&default), "{found:?}");
+    }
     let all = [
         home.join(".local/bin"),
         home.join(".cargo/bin"),
@@ -51,8 +74,6 @@ fn only_the_short_path_of_finder_gets_more_folders_in_a_fixed_order() {
         home.join(".n/bin"),
         home.join("n/bin"),
         home.join(".local/share/fnm/aliases/default/bin"),
-        home.join(".fnm/aliases/default/bin"),
-        home.join("Library/Application Support/fnm/aliases/default/bin"),
         root.join("opt/homebrew/bin"),
         root.join("usr/local/bin"),
         root.join("usr/local/go/bin"),
@@ -424,6 +445,141 @@ fn a_version_added_after_the_scan_stops_the_clean() {
     );
     assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
     assert!(!setup.log.exists(), "uv must not be started");
+}
+
+#[test]
+fn a_default_version_switched_after_the_scan_stops_the_clean() {
+    let setup = FakeToolSetup::new();
+    let cache = setup.home.join(".cache/uv");
+    fs::create_dir_all(&cache).unwrap();
+    let nvm = setup.home.join(".nvm");
+    let fnm = setup.home.join(".fnm");
+    fs::create_dir_all(nvm.join("alias")).unwrap();
+    fs::create_dir_all(fnm.join("aliases")).unwrap();
+    let env = finder_env(&setup).with_var("UV_CACHE_DIR", cache.as_os_str());
+    let nvm_default = |version: &str| fs::write(nvm.join("alias/default"), version).unwrap();
+    let fnm_default = |version: &str| {
+        let link = fnm.join("aliases/default");
+        let _ = fs::remove_file(&link);
+        symlink(fnm.join("node-versions").join(version), link).unwrap();
+    };
+    type SetDefault<'a> = &'a dyn Fn(&str);
+    let switches: [(PathBuf, SetDefault); 2] = [
+        (nvm.join("versions/node"), &nvm_default),
+        (fnm.join("node-versions"), &fnm_default),
+    ];
+    for (versions, set_default) in switches {
+        for version in ["v22.1.0", "v24.0.0"] {
+            setup.install_fake_in(&versions.join(version).join("bin"), "uv", &[]);
+        }
+        set_default("v22.1.0");
+        let target = resolve_tool_target(
+            ToolAction::UvCachePrune,
+            current_platform(),
+            &env,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let uv = &target.resolved_tool.as_ref().unwrap().canonical;
+        assert_eq!(uv, &versions.join("v22.1.0/bin/uv"));
+        let spec = evidence(target, ToolAction::UvCachePrune, "uv");
+
+        set_default("v24.0.0");
+        let report = run_with(
+            &spec,
+            &env,
+            || Ok(()),
+            measurements(vec![measured(4096, 1), measured(4096, 1)]),
+        );
+        assert_eq!(report.outcome, CleanOutcome::Skipped, "{report:?}");
+        assert!(!setup.log.exists(), "uv must not be started");
+    }
+}
+
+/// npm as Node ships it below `prefix`: a link in `bin` to `npm-cli.js` in a
+/// package with this `package.json`.
+fn install_npm(setup: &FakeToolSetup, prefix: &Path, manifest: Option<&str>) {
+    let package = prefix.join("lib/node_modules/npm");
+    let program = setup.install_fake_in(&package.join("bin"), "npm-cli.js", &[("mode", "npm")]);
+    if let Some(text) = manifest {
+        fs::write(package.join("package.json"), text).unwrap();
+    }
+    fs::create_dir_all(prefix.join("bin")).unwrap();
+    symlink(program, prefix.join("bin/npm")).unwrap();
+}
+
+#[test]
+fn an_npm_that_would_empty_its_whole_cache_folder_is_refused_and_not_started() {
+    let old = "npm was refused: before version 5 it removes everything in its cache folder";
+    let unknown = "npm was refused: its version could not be read";
+    // What `package.json` holds, then the reasons from Finder and from a shell.
+    for (manifest, finder, shell) in [
+        (
+            Some(r#"{"name":"npm","version":"4.6.1"}"#),
+            Some(old),
+            Some(old),
+        ),
+        (
+            Some(r#"{"name":"npm","version":"2.15.12"}"#),
+            Some(old),
+            Some(old),
+        ),
+        (Some(r#"{"name":"npm","version":"5.0.0"}"#), None, None),
+        (Some(r#"{"name":"npm","version":"11.6.0"}"#), None, None),
+        (
+            Some(r#"{"name":"other","version":"11.6.0"}"#),
+            Some(unknown),
+            None,
+        ),
+        (Some("{"), Some(unknown), None),
+        (None, Some(unknown), None),
+    ] {
+        let setup = FakeToolSetup::new();
+        fs::create_dir_all(setup.home.join(".npm/_cacache")).unwrap();
+        let prefix = setup.home.join(".n");
+        install_npm(&setup, &prefix, manifest);
+        let from_finder = finder_env(&setup);
+        let from_shell = setup.env().with_var("PATH", prefix.join("bin").as_os_str());
+        for (env, reason) in [(from_finder, finder), (from_shell, shell)] {
+            let _ = fs::remove_file(&setup.log);
+            let target = resolve_tool_target(
+                ToolAction::NpmCacheClean,
+                current_platform(),
+                &env,
+                &CancellationToken::default(),
+            )
+            .unwrap();
+            let refused = target.resolved_tool.err();
+            assert_eq!(refused.as_deref(), reason, "{manifest:?}");
+            // An npm in use is asked for its cache folder, a refused one is not.
+            assert_eq!(setup.log.exists(), reason.is_none(), "{manifest:?}");
+        }
+    }
+}
+
+#[test]
+fn an_nvm_alias_that_is_not_a_plain_file_is_not_read() {
+    let setup = FakeToolSetup::new();
+    let env = finder_env(&setup);
+    let nvm = setup.home.join(".nvm");
+    for version in ["v22.1.0", "v24.0.0"] {
+        let bin = nvm.join("versions/node").join(version).join("bin");
+        setup.install_fake_in(&bin, "uv", &[]);
+    }
+    let default = nvm.join("alias/default");
+    fs::create_dir_all(default.parent().unwrap()).unwrap();
+    fs::write(&default, "22").unwrap();
+    assert!(found(&env, "uv").is_ok());
+
+    fs::rename(&default, nvm.join("elsewhere")).unwrap();
+    symlink(nvm.join("elsewhere"), &default).unwrap();
+    assert_eq!(found(&env, "uv").unwrap_err(), "uv was not found");
+    fs::remove_file(&default).unwrap();
+
+    // Opening a pipe that nobody writes to would wait forever.
+    let made = std::process::Command::new("mkfifo").arg(&default).status();
+    assert!(made.unwrap().success());
+    assert_eq!(found(&env, "uv").unwrap_err(), "uv was not found");
 }
 
 #[test]

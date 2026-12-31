@@ -14,6 +14,7 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 ### Fixed
 
 - On a Mac, tools installed with a Node version manager are found when the app is opened from Finder or the Dock. That covers n, fnm, and nvm with more than one version, where the app uses the default one. Tools that Bun installed globally are found too. With pnpm both in the folder of n and from Homebrew, the app now uses the one from n. The safety checks are the same, and Volta, mise and asdf are not covered yet.
+- On macOS and Linux, npm before version 5 is no longer used to clean the npm cache. It would remove everything in the cache folder, also what the app lists as other items.
 
 ## [2.0.0-alpha.1] - 2026-12-28
 
