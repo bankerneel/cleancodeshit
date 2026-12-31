@@ -286,6 +286,7 @@ test("a moved cache shows an unknown size in the list, the caption and the headi
   assert.deepEqual(captionFor("bun", [group], new Set(), null), {
     name: "Bun", size: "Unknown", detail: "Moved by BUN_INSTALL, not checked",
   });
+  assert.equal(captionFor("c:packages", [alone], new Set(), null).detail, "Click to zoom in.");
   // It takes no room in the map, next to others or alone.
   assert(!buildSegments([group], new Set(), null, false).some(segment => segment.itemId === "bun"));
   assert.deepEqual(buildSegments([alone], new Set(), null, false), []);

@@ -327,7 +327,8 @@ export function captionFor(
     return {
       name: group.name,
       size: groupSize(group),
-      detail: `${formatByteSize(group.canBeFreed)} can be cleaned. Click to zoom in.`,
+      detail: groupSize(group) === UNKNOWN_SIZE ? "Click to zoom in."
+        : `${formatByteSize(group.canBeFreed)} can be cleaned. Click to zoom in.`,
     };
   }
   const owner = childOwner(hoverKey);

@@ -138,6 +138,11 @@ fn a_variable_counts_only_when_it_names_another_folder() {
         ("claude_debug", "CLAUDE_CODE_DEBUG_LOGS_DIR"),
         ("vscode", "VSCODE_PORTABLE"),
         ("pnpm", "XDG_DATA_HOME"),
+        // Yarn adds `yarn` to it, and the usual folder is `Yarn`.
+        ("yarn", "XDG_CACHE_HOME"),
+        ("electron", "ELECTRON_CACHE"),
+        ("nodegyp", "NPM_CONFIG_DEVDIR"),
+        ("pnpm", "NPM_CONFIG_STORE_DIR"),
     ] {
         let found = home.check(item, Platform::Macos, &[(name, "HOME/.cocoapods")]);
         assert_eq!(found, moved(name), "{name}");
@@ -269,7 +274,7 @@ fn a_settings_file_that_names_another_folder_moves_the_cache() {
             ".puppeteerrc.json",
             "{\"cacheDirectory\": \"VALUE\"}",
             ".cache/puppeteer",
-            "cacheDirectory in .puppeteerrc",
+            "cacheDirectory in Puppeteer's settings",
         ),
         (
             "lm_studio",
@@ -293,7 +298,10 @@ fn a_settings_file_that_names_another_folder_moves_the_cache() {
             home.check(item, Platform::Macos, &[])
         };
         assert_eq!(check(home.1.join(usual).to_str().unwrap()), None, "{file}");
-        assert_eq!(check(&format!("~/{usual}")), None, "{file}");
+        // Only some of these tools take `~` for the home.
+        let knows_home = ["pnpm", "yarn", "pip", "nodegyp", "cocoapods"].contains(&item);
+        let expected = if knows_home { None } else { moved(name) };
+        assert_eq!(check(&format!("~/{usual}")), expected, "{file}");
         assert_eq!(check("/Volumes/Big/cache"), moved(name), "{file}");
         assert_eq!(check("~/elsewhere"), moved(name), "{file}");
         assert_eq!(check("${CACHE}/x"), moved(name), "{file}");
@@ -347,7 +355,7 @@ fn settings_that_are_only_looked_for_move_the_cache() {
     home.write(".puppeteerrc.cjs", "module.exports = {cacheDirectory: x()}");
     assert_eq!(
         home.check("puppeteer", Platform::Macos, &[]),
-        moved("cacheDirectory in .puppeteerrc")
+        moved("cacheDirectory in Puppeteer's settings")
     );
 }
 
@@ -476,7 +484,11 @@ fn values_in_a_profile_are_read_only_when_they_are_plain() {
         ("(GOCACHE=/a)", "/a"),
         (": GOCACHE=${GOCACHE:-$HOME/x}", "$HOME/x"),
         ("export GOCACHE=\"${GOCACHE-/a}/b\"", "/a/b"),
+        (": ${GOCACHE:=$HOME/x}", "$HOME/x"),
+        (": \"${GOCACHE=/a}\"", "/a"),
         ("set -gx GOCACHE /a/b", "/a/b"),
+        ("command set -gx GOCACHE /a", "/a"),
+        ("else set -x GOCACHE /a", "/a"),
         (
             "set -q X; or set --global --export GOCACHE $HOME/x",
             "$HOME/x",
@@ -498,6 +510,12 @@ fn values_in_a_profile_are_read_only_when_they_are_plain() {
         "export \"GOCACHE=/a\"",
         "GOCACHE+=/a",
         "export GOCACHE=${GOCACHE:-${X}}",
+        ": ${GOCACHE:=${X}/a}",
+        // Not one of the usual ways to set it, so its value is not known.
+        "export \"GOCACHE\"=/a",
+        "setenv GOCACHE /a",
+        "typeset -T GOCACHE+=/a",
+        "eval 'x --GOCACHE=/a'",
     ] {
         assert_eq!(plain(text), [None], "{text}");
     }
@@ -512,8 +530,165 @@ fn values_in_a_profile_are_read_only_when_they_are_plain() {
         "set -e GOCACHE",
         "set -q GOCACHE",
         "set --erase GOCACHE",
+        "if set -q GOCACHE; echo; end",
+        "typeset -x GOCACHE",
+        "echo ${GOCACHE:-/a}/x \"${GOCACHE:+/b}\"",
+        "export A=1 # not GOCACHE",
     ] {
         assert_eq!(plain(text), [], "{text}");
     }
     assert_eq!(plain("GOCACHE=/a\nGOCACHE=/b").len(), 2);
+    // A very long line is not taken apart, which also bounds the time.
+    let long = "GOCACHE ".repeat(MAX_FILE as usize / 8);
+    assert_eq!(plain(&long), [None]);
+    assert_eq!(plain(&"x".repeat(MAX_FILE as usize)), []);
+}
+
+/// The scan looks in the account's own home. `HOME` can name another one.
+#[test]
+fn a_variable_below_another_home_moves_the_cache() {
+    use std::os::unix::fs::symlink;
+
+    let home = Home::new();
+    let other = home.1.with_file_name("other");
+    fs::create_dir(&other).unwrap();
+    let alias = home.1.with_file_name("alias");
+    symlink(&home.1, &alias).unwrap();
+    let check = |item: &str, name: &str, below: &str, given: &Path| {
+        let value = given.join(below);
+        let variable = |asked: &str| match asked {
+            "HOME" => Some(given.into()),
+            _ => (asked == name).then(|| value.clone().into()),
+        };
+        let settings = Settings {
+            home: &home.1,
+            variable: &variable,
+            profiles: &[],
+        };
+        super::check(item, Platform::Macos, &settings)
+    };
+    for (item, name, below) in [
+        ("claude_history", "CLAUDE_CONFIG_DIR", ".claude"),
+        ("gemini_history", "GEMINI_CLI_HOME", ""),
+        ("cargo", "CARGO_HOME", ".cargo"),
+    ] {
+        assert_eq!(check(item, name, below, &other), moved(name));
+        assert_eq!(check(item, name, below, Path::new("/nothing")), moved(name));
+        assert_eq!(check(item, name, below, &home.1), None);
+        assert_eq!(check(item, name, below, &alias), None);
+    }
+}
+
+/// The tools module knows the variables it follows, and none of the settings
+/// that a tool puts before them.
+#[test]
+fn a_setting_before_a_followed_variable_has_to_agree_with_it() {
+    for (item, file, text, name, setting) in [
+        (
+            "uv",
+            ".config/uv/uv.toml",
+            "cache-dir = \"HOME/.cache/uv\"",
+            "XDG_CACHE_HOME",
+            "cache-dir in uv.toml",
+        ),
+        (
+            "go",
+            ".config/go/env",
+            "GOCACHE=HOME/.cache/go-build",
+            "XDG_CACHE_HOME",
+            "GOCACHE in Go's env file",
+        ),
+        (
+            "pnpm",
+            ".npmrc",
+            "store-dir=HOME/.local/share/pnpm/store",
+            "PNPM_HOME",
+            "store-dir in .npmrc",
+        ),
+        (
+            "brew",
+            ".homebrew/brew.env",
+            "HOMEBREW_CACHE=HOME/.cache/Homebrew",
+            "HOMEBREW_CACHE",
+            "HOMEBREW_CACHE in brew.env",
+        ),
+    ] {
+        let home = Home::new();
+        home.write(
+            file,
+            &text.replace("HOME/", &format!("{}/", home.1.display())),
+        );
+        let check = |variables: &[_]| home.check(item, Platform::Linux, variables);
+        assert_eq!(check(&[]), None, "{item}");
+        assert_eq!(check(&[(name, "HOME/other")]), moved(setting), "{item}");
+        // Without the file, the variable is followed.
+        fs::remove_file(home.1.join(file)).unwrap();
+        assert_eq!(check(&[(name, "HOME/other")]), None, "{item}");
+    }
+    let home = Home::new();
+    let found = home.check(
+        "pnpm",
+        Platform::Linux,
+        &[
+            ("npm_config_store_dir", "HOME/.local/share/pnpm/store"),
+            ("PNPM_HOME", "HOME/ph"),
+        ],
+    );
+    assert_eq!(found, moved("npm_config_store_dir"));
+}
+
+#[test]
+fn unusual_spellings_in_settings_files_are_not_overlooked() {
+    let home = Home::new();
+    for line in [
+        "--cache-folder \"/x\"",
+        "--install.cache-folder \"/x\"",
+        "\"cache-folder\" \"/x\"",
+        "preferred-cache-folder \"/x\"",
+    ] {
+        home.write(".yarnrc", line);
+        let found = home.check("yarn", Platform::Macos, &[]);
+        assert_eq!(found, moved("cache-folder in .yarnrc"), "{line}");
+    }
+    home.write(
+        ".yarnrc",
+        "yarn-offline-mirror \"/x\"\noffline-cache-folder \"/x\"",
+    );
+    assert_eq!(home.check("yarn", Platform::Macos, &[]), None);
+    for line in ["\"devdir\"=/x", "\u{feff}devdir=/x", "DEVDIR = /x"] {
+        home.write(".npmrc", line);
+        let found = home.check("nodegyp", Platform::Macos, &[]);
+        assert_eq!(found, moved("devdir in .npmrc"), "{line}");
+    }
+    // Other files that a variable names.
+    home.write("my.toml", "cache-dir = \"/x\"");
+    home.write("my.conf", "[global]\ncache-dir = /x");
+    let uv = home.check("uv", Platform::Macos, &[("UV_CONFIG_FILE", "HOME/my.toml")]);
+    assert_eq!(uv, moved("cache-dir in uv.toml"));
+    let pip = |file| home.check("pip", Platform::Macos, &[("PIP_CONFIG_FILE", file)]);
+    assert_eq!(pip("HOME/my.conf"), moved("cache-dir in pip.conf"));
+    home.write(".pip/pip.conf", "[global]\ncache-dir = /x");
+    assert_eq!(pip("HOME/none.conf"), moved("cache-dir in pip.conf"));
+    assert_eq!(pip("/dev/null"), None);
+    home.write(
+        "puppeteer.config.js",
+        "export default {cacheDirectory: '/x'}",
+    );
+    assert!(home.check("puppeteer", Platform::Macos, &[]).is_some());
+}
+
+/// macOS asks the user before an app may read these.
+#[test]
+fn a_file_in_a_guarded_folder_is_not_read_on_a_mac() {
+    use std::os::unix::fs::symlink;
+
+    let home = Home::new();
+    home.write("Documents/dotfiles/npmrc", "devdir=/x");
+    home.write("Documents/dotfiles/zshrc", "export CARGO_HOME=/x");
+    symlink("Documents/dotfiles/npmrc", home.1.join(".npmrc")).unwrap();
+    symlink("Documents/dotfiles/zshrc", home.1.join(".zshrc")).unwrap();
+    let check = |platform| home.check("nodegyp", platform, &[]);
+    assert_eq!(check(Platform::Macos), Some(unreadable(".npmrc")));
+    assert_eq!(check(Platform::Linux), moved("devdir in .npmrc"));
+    assert_eq!(home.check_from_finder("cargo"), None);
 }

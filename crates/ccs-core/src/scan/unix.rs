@@ -487,7 +487,7 @@ impl Backend {
             Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
         };
         if !target.is_named
-            && let Some(reason) = moved::check_npm_file(settings)
+            && let Some(reason) = moved::check_npm_file(settings, self.platform)
         {
             return Probe::unavailable(reason);
         }

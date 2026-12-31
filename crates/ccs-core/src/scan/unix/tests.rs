@@ -582,6 +582,20 @@ fn a_moved_cache_has_no_size_and_binds_nothing() {
     is_measured("bun", &terminal);
     fs::remove_file(home.join(".zshrc")).unwrap();
 
+    // A variable below a `HOME` that is not the home this scan looks in.
+    let other = terminal
+        .clone()
+        .with_var("HOME", "/other")
+        .with_var("BUN_INSTALL", "/other/.bun");
+    is_moved("bun", &other, "BUN_INSTALL moves this item");
+
+    // Go's own file wins over a variable that this build would follow.
+    let file = home.join("Library/Application Support/go/env");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let usual = home.join("Library/Caches/go-build");
+    fs::write(&file, format!("GOCACHE={}", usual.display())).unwrap();
+    is_measured("go", &terminal);
+
     // No npm is found here, so its own settings file has to be read.
     fs::write(home.join(".npmrc"), "cache=/Volumes/Big/npm").unwrap();
     is_moved("npm", &terminal, "cache in .npmrc moves this item");
