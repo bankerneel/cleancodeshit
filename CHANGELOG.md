@@ -20,7 +20,7 @@ All notable changes to Clean Code Shit are recorded here. The format follows [Ke
 
 ### Fixed
 
-- Fixed a case where Ctrl+C during a cleaning step was sometimes ignored, and the cleaning went on until it was pressed again.
+- Fixed a case where Ctrl+C during a cleaning step, or right after you confirmed, was sometimes ignored, and the cleaning went on until it was pressed again.
 - The 2.0 core (and so the desktop app) finds uv, pnpm, npm and Go when the Mac app is opened from Finder or the Dock. It looks in the folders their installers use, after the system folders, and every program still has to pass the same checks. That includes the folders of n, fnm and nvm (the default version) and Bun's folder for global packages. Tools in Homebrew's default folders stay refused, because every administrator account can change them. On macOS and Linux the core refuses an npm that says it is older than version 5, because its `cache clean` removes everything in the cache folder and not only `_cacache`. npx and Docker still need the app to be started from Terminal. A tool it does not find is reported as not found, no longer as not installed.
 
 - The 2.0 core also finds uv, pnpm, npm and Go that were installed with nodenv, Volta, asdf or mise when the Mac app is opened from Finder. It reads the settings file in the home that names the version, and looks in the folder of that version. Without a clear answer it uses none of them. The shims of these managers are never started.

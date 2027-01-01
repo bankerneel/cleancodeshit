@@ -1627,7 +1627,11 @@ scan_lead() {
 step_lead() {
   PROGRESS_LEAD=""
   [ -n "$C_RESET" ] && [ "$2" -gt 1 ] || return 0
-  [ "$COLS" -lt 72 ] || PROGRESS_LEAD="$(bar $((($1 - 1) * 20 / $2)) 20 20)  "
+  if [ "$COLS" -ge 72 ]; then
+    # Not a command substitution, see ITEM_SECONDS. The bar ends without a newline.
+    IFS= read -r PROGRESS_LEAD < <(bar $((($1 - 1) * 20 / $2)) 20 20) || :
+    PROGRESS_LEAD="$PROGRESS_LEAD  "
+  fi
   PROGRESS_LEAD="$PROGRESS_LEAD$C_BOLD$1 of $2$C_RESET  "
 }
 
@@ -2102,10 +2106,20 @@ start_log() {
   return 0
 }
 
-# The seconds that all attempts of the current item took. Nothing from run_item to
-# the end of an item may use a command substitution outside of the attempt: Bash
-# forgets a Ctrl+C that comes while it waits for the end of one, and the cleaning
-# would go on. step_lead still has one between two items, which starts no program.
+# Prints the free space on a line and, when the log could be created, its path and
+# a NUL byte.
+prepare_cleaning() {
+  disk_free_bytes
+  echo
+  start_log >/dev/null || return 1
+  printf '%s\0' "$LOG"
+}
+
+# The seconds that all attempts of the current item took. Nothing from the
+# confirmation to the end of the last item may use a command substitution in this
+# shell: Bash forgets a Ctrl+C that comes while it waits for the end of one, and the
+# cleaning would go on. It does not forget one while it reads from a process
+# substitution.
 ITEM_SECONDS=0
 
 run_item_attempt() {
@@ -2560,8 +2574,8 @@ if [ "$ASSUME_YES" = 0 ]; then
 fi
 
 for i in "${SELECTED[@]}"; do BEFORE[i]=${BYTES[i]}; done
-DISK_BEFORE=$(disk_free_bytes)
-start_log || { fail "Could not create the cleanup log. Nothing changed."; exit 1; }
+{ IFS= read -r DISK_BEFORE; IFS= read -r -d '' LOG; } < <(prepare_cleaning) ||
+  { fail "Could not create the cleanup log. Nothing changed."; exit 1; }
 
 section "Cleaning"
 step=0
