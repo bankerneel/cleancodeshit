@@ -12,7 +12,7 @@ This is a short guide for agents. The full documentation is available as plain m
 - [Manual install with checksum](https://github.com/bankerneel/cleancodeshit#manual-install): download `cleancodeshit`, `cleancodeshit.sha256`, and `install.sh` from the v1.5.0 release, verify with `shasum -a 256 -c` on macOS or `sha256sum -c` on Linux, then run `bash install.sh` into `~/.local/bin`. When included in the release, the installer also links `ccsh` if no `ccsh` already exists.
 - [Arch Linux PKGBUILD](https://github.com/bankerneel/cleancodeshit#arch-linux-aur): with `base-devel` installed, download and review the release `PKGBUILD`, then run `makepkg -si` as a normal user. Packages built from releases with the short-name step also install `ccsh`.
 - [Releases](https://github.com/bankerneel/cleancodeshit/releases/latest): published assets and notes; current stable version is 1.5.0.
-- [Desktop app preview](https://github.com/bankerneel/cleancodeshit/releases/tag/desktop-v2.0.0-alpha.1): an early build for macOS, Windows x64 and Linux x64 (experimental). It is not notarized on macOS and unsigned on Windows and Linux. Check downloads against `SHA256SUMS` on the release page.
+- [Desktop app preview](https://github.com/bankerneel/cleancodeshit/releases/tag/desktop-v2.0.0-alpha.2): an early build for macOS, Windows x64 and Linux x64 (experimental). It is not notarized on macOS and unsigned on Windows and Linux. Check downloads against `SHA256SUMS` on the release page.
 
 ## Safety model
 
