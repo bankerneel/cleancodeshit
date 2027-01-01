@@ -37,7 +37,7 @@ import { elevatedNodes } from "./elevated-card.ts";
 import { ElevatedController, elevatedView } from "./elevated-flow.ts";
 import type { ElevatedButton, ElevatedState, ElevatedSystem } from "./elevated-flow.ts";
 import {
-  classifyReviewItem, cleanStatusText, detectPlatform, presetSelectionIds, reviewItemVisible,
+  classifyReviewItem, cleanStatusText, detectPlatform, presetSelectionIds, reviewItemListed, reviewItemVisible,
 } from "./review.ts";
 import type { ReasonPlatform, ReviewItemLike } from "./review.ts";
 import { Terminal } from "./terminal.ts";
@@ -1037,8 +1037,8 @@ export class Desktop {
     }
     this.recount();
     if (terminal?.type === "done") {
-      const measuredItems = this.reviewGroupsCached().reduce((sum, group) => sum + group.items.length, 0);
-      if (measuredItems === 0) {
+      const listedItems = this.reviewGroupsCached().reduce((sum, group) => sum + group.items.length, 0);
+      if (listedItems === 0) {
         this.setPhase("empty");
       } else {
         // Both branches end in updateSelection, which draws the screen.
@@ -1219,7 +1219,7 @@ export class Desktop {
       const row = classifyReviewItem(item, {
         interactive: this.interactive, includeStale: this.projects !== null, platform: this.platform,
       });
-      if (!reviewItemVisible(item, row)) continue;
+      if (!reviewItemListed(item, row)) continue;
       const category = categoryOf(item.info.id);
       let group = byCategory.get(category.id);
       if (!group) {
@@ -1242,6 +1242,7 @@ export class Desktop {
         caution: item.kind === "caution",
         danger: item.kind === "danger",
         reasonText: row.reasonText,
+        ...(row.elsewhere && !bytes ? { sizeUnknown: true } : {}),
         children: measuredChildren(item.totals, item.children),
       });
       group.found += bytes;

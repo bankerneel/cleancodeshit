@@ -24,7 +24,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
         workers: 2,
         tool_env: ToolEnv::for_test(home.clone()),
         child_sizes: false,
-        hermetic: true,
+        profiles: OnceLock::new(),
         elevation: std::sync::Mutex::default(),
     };
     (space, home, backend)
@@ -50,7 +50,7 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
 
     let catalog = Catalog::builtin().unwrap();
     let candidates = candidates(&catalog, Platform::Linux);
-    let probe = |id: &str, configured: fn(&str) -> bool| {
+    let probe = |id: &str, variable: fn(&str) -> Option<OsString>| {
         let item = candidates.iter().find(|item| item.info.id == id).unwrap();
         let direct = item.direct_deletion(Platform::Linux);
         backend.probe_with(
@@ -58,10 +58,10 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
             direct,
             &CancellationToken::default(),
             &mut |_| {},
-            configured,
+            variable,
         )
     };
-    let bun = probe("bun", |_| false);
+    let bun = probe("bun", |_| None);
     assert_eq!(bun.status, ItemStatus::Complete);
     assert_eq!(
         bun.detail.as_deref(),
@@ -71,22 +71,24 @@ fn probes_only_catalog_leaves_with_partial_totals_for_protected_entries() {
     assert_eq!(bun.totals.entries, 1);
     assert_eq!(bun.totals.logical_bytes, 1024 * 1024);
     assert!(bun.totals.allocated_bytes.unwrap() < bun.totals.logical_bytes);
-    let codex = probe("codex_logs", |_| false);
+    let codex = probe("codex_logs", |_| None);
     assert_eq!(codex.status, ItemStatus::Incomplete);
     assert!(codex.evidence.is_none());
     assert_eq!(codex.totals.entries, 0);
-    assert_eq!(probe("cargo", |_| false).status, ItemStatus::Missing);
+    assert_eq!(probe("cargo", |_| None).status, ItemStatus::Missing);
     // pip binds only the four Bash folders that exist (here `wheels`), never
     // the file at the cache root, so it is sealed for direct deletion.
-    let pip = probe("pip", |_| false);
+    let pip = probe("pip", |_| None);
     assert_eq!(pip.status, ItemStatus::Complete);
     assert!(pip.evidence.is_some());
     assert_eq!(pip.totals.logical_bytes, 5);
-    let overridden = probe("pip", |name| name == "XDG_CACHE_HOME");
+    let overridden = probe("pip", |name| {
+        (name == "XDG_CACHE_HOME").then(|| "/elsewhere".into())
+    });
     assert_eq!(overridden.status, ItemStatus::Unavailable);
     assert!(overridden.evidence.is_none());
     // `.codex` is a link, so no Codex transcript root can be bound.
-    let codex_history = probe("codex_history", |_| false);
+    let codex_history = probe("codex_history", |_| None);
     assert_eq!(codex_history.status, ItemStatus::Incomplete);
     assert!(codex_history.evidence.is_none());
     assert_eq!(codex_history.totals.entries, 0);
@@ -108,25 +110,25 @@ fn a_configured_gradle_user_home_binds_no_gradle_root() {
         .iter()
         .find(|item| item.info.id == "gradle")
         .unwrap();
-    let probe = |configured: fn(&str) -> bool| {
+    let probe = |variable: fn(&str) -> Option<OsString>| {
         backend.probe_with(
             item,
             item.direct_deletion(Platform::Linux),
             &CancellationToken::default(),
             &mut |_| {},
-            configured,
+            variable,
         )
     };
 
-    let default = probe(|_| false);
+    let default = probe(|_| None);
     assert_eq!(default.status, ItemStatus::Complete);
     assert!(default.evidence.is_some());
 
-    let overridden = probe(|name| name == "GRADLE_USER_HOME");
+    let overridden = probe(|name| (name == "GRADLE_USER_HOME").then(|| "/elsewhere".into()));
     assert_eq!(overridden.status, ItemStatus::Unavailable);
     assert_eq!(
         overridden.detail.as_deref(),
-        Some("configured cache location verification pending")
+        Some("GRADLE_USER_HOME moves this item; its new folder is not checked yet")
     );
     assert!(overridden.evidence.is_none());
 }
@@ -153,7 +155,7 @@ fn a_completed_approved_item_is_sealed_with_what_needs_elevation_and_nothing_els
             item.direct_deletion(Platform::Linux),
             &CancellationToken::default(),
             &mut |_| {},
-            |_| false,
+            |_| None,
         );
     }
     let sealed = backend.seal(empty_bound()).unwrap();
@@ -184,7 +186,7 @@ fn respects_target_platforms_and_refuses_unbounded_roots() {
             .iter()
             .find(|item| item.info.id == "vscode")
             .unwrap();
-        let paths = paths(code, platform, |_| false).unwrap();
+        let paths = paths(code, platform).unwrap();
         assert_eq!(paths.len(), 4);
         assert!(paths.iter().all(|path| path.starts_with(prefix)));
     }
@@ -202,7 +204,7 @@ fn respects_target_platforms_and_refuses_unbounded_roots() {
             action: item.action,
             must_close: item.must_close,
         };
-        assert!(paths(&candidate, Platform::Linux, |_| false).is_err());
+        assert!(paths(&candidate, Platform::Linux).is_err());
     }
 }
 
@@ -231,7 +233,7 @@ fn cancellation_during_fake_home_scan_emits_one_terminal_event() {
         events.push(event);
     };
     let result = crate::scan::collect(&request, items, &mut sink, &cancel, |item, progress| {
-        backend.probe_with(item, false, &cancel, progress, |_| false)
+        backend.probe_with(item, false, &cancel, progress, |_| None)
     })
     .map(|collected| crate::run::ScanSnapshot::new(request.run_id.clone(), collected.items));
     assert_eq!(
@@ -256,11 +258,20 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
         (Platform::Macos, "Library/Caches/Yarn"),
     ] {
         let candidates = candidates(&catalog, platform);
-        let root = |id: &str, configured: &dyn Fn(&str) -> bool| {
+        let home = Path::new("/home/someone");
+        let root = |id: &str, variable: &dyn Fn(&str) -> Option<OsString>| {
             let item = candidates.iter().find(|item| item.info.id == id).unwrap();
             assert!(Filter::for_id(id).is_some(), "{platform}: {id}");
             assert!(item.direct_deletion(platform), "{platform}: {id}");
-            paths(item, platform, configured)
+            let settings = Settings {
+                home,
+                variable,
+                profiles: &[],
+            };
+            match moved::check(id, platform, &settings) {
+                Some(reason) => Err(reason),
+                None => paths(item, platform).map_err(str::to_owned),
+            }
         };
         for (id, expected) in [
             ("yarn", yarn),
@@ -272,7 +283,7 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
             ("gemini_history", ".gemini/tmp"),
         ] {
             assert_eq!(
-                root(id, &|_| false),
+                root(id, &|_| None),
                 Ok(vec![PathBuf::from(expected)]),
                 "{platform}: {id}"
             );
@@ -280,7 +291,7 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
         // Codex has the dated sessions tree, the archive and the prompt
         // history file, as `probe_codex_history` does.
         assert_eq!(
-            root("codex_history", &|_| false),
+            root("codex_history", &|_| None),
             Ok(vec![
                 PathBuf::from(".codex/sessions"),
                 PathBuf::from(".codex/archived_sessions"),
@@ -301,10 +312,9 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
             ("codex_history", "CODEX_HOME"),
             ("gemini_history", "GEMINI_CLI_HOME"),
         ] {
-            assert!(
-                root(id, &|configured| configured == name).is_err(),
-                "{platform}: {id} with {name}"
-            );
+            let moved = root(id, &|asked| (asked == name).then(|| "/elsewhere".into()));
+            let reason = moved.expect_err(id);
+            assert!(reason.starts_with(name), "{platform}: {id}: {reason}");
         }
     }
     for id in ["pip", "bun", "codex_logs", "ollama"] {
@@ -338,7 +348,7 @@ fn filtered_id_with_its_filter_removed_binds_nothing_in_the_normal_probe() {
             true,
             &CancellationToken::default(),
             &mut |_| {},
-            |_| false,
+            |_| None,
             None,
         );
         assert_eq!(probe.status, ItemStatus::Unavailable, "{id}");
@@ -363,7 +373,7 @@ fn filtered_id_with_its_filter_removed_binds_nothing_in_the_normal_probe() {
         true,
         &CancellationToken::default(),
         &mut |_| {},
-        |_| false,
+        |_| None,
         Filter::for_id("lm_studio"),
     );
     assert_eq!(probe.status, ItemStatus::Complete);
@@ -394,7 +404,7 @@ fn filtered_items_bind_each_selected_entry_and_never_the_catalog_root() {
         true,
         &CancellationToken::default(),
         &mut |_| {},
-        |_| false,
+        |_| None,
     );
     assert_eq!(probe.status, ItemStatus::Complete);
     assert_eq!(probe.totals.logical_bytes, 16);
@@ -411,7 +421,7 @@ fn filtered_items_bind_each_selected_entry_and_never_the_catalog_root() {
         true,
         &CancellationToken::default(),
         &mut |_| {},
-        |_| false,
+        |_| None,
     );
     assert_eq!(probe.status, ItemStatus::Missing);
     assert!(probe.evidence.is_none());
@@ -450,7 +460,7 @@ fn child_sizes_rank_real_folders_and_never_follow_a_symlink() {
         direct,
         &CancellationToken::default(),
         &mut |_| {},
-        |_| false,
+        |_| None,
     );
     assert_eq!(result.status, ItemStatus::Complete);
     assert_eq!(
@@ -499,7 +509,7 @@ fn child_sizes_of_a_filtered_item_name_the_selected_entries() {
         true,
         &CancellationToken::default(),
         &mut |_| {},
-        |_| false,
+        |_| None,
     );
     assert_eq!(result.status, ItemStatus::Complete);
     let children = result.children.expect("the selected repositories");
@@ -508,4 +518,87 @@ fn child_sizes_of_a_filtered_item_name_the_selected_entries() {
     assert_eq!(children.other.logical_bytes, 0);
     let named: u64 = children.top.iter().map(|c| c.totals.logical_bytes).sum();
     assert_eq!(named, result.totals.logical_bytes);
+}
+
+/// The usual folder still holds what was there before the cache moved. It must
+/// not be shown as the cache, whether the app got the variable, found it in a
+/// profile, or found it in a settings file.
+#[test]
+fn a_moved_cache_has_no_size_and_binds_nothing() {
+    let (space, home, _) = fixture();
+    for folder in [
+        ".bun/install/cache",
+        ".npm/_cacache",
+        "Library/Caches/go-build",
+    ] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+        fs::write(home.join(folder).join("old.bin"), [1; 64]).unwrap();
+    }
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Macos);
+    let probe = |id: &str, env: &ToolEnv| {
+        let backend = Backend::fixture_with_env(&home, Platform::Macos, 1, env.clone()).unwrap();
+        let item = candidates.iter().find(|item| item.info.id == id).unwrap();
+        let direct = item.direct_deletion(Platform::Macos);
+        let probe = backend.probe(item, direct, &CancellationToken::default(), &mut |_| {});
+        let is_bound = probe.evidence.is_some() || probe.tool_evidence.is_some();
+        (probe.status, probe.totals, is_bound, probe.detail)
+    };
+    let is_measured = |id: &str, env: &ToolEnv| {
+        let (status, totals, is_bound, detail) = probe(id, env);
+        assert_eq!(status, ItemStatus::Complete, "{id}: {detail:?}");
+        assert_eq!(totals.logical_bytes, 64, "{id}");
+        assert!(is_bound, "{id}");
+    };
+    let is_moved = |id: &str, env: &ToolEnv, setting: &str| {
+        let (status, totals, is_bound, detail) = probe(id, env);
+        assert_eq!(status, ItemStatus::Unavailable, "{id}: {detail:?}");
+        assert_eq!(totals, Totals::default(), "{id}");
+        assert!(!is_bound, "{id}");
+        assert!(detail.unwrap().starts_with(setting), "{id}");
+    };
+
+    let terminal = ToolEnv::for_test(home.clone()).with_var("PATH", "/nonexistent");
+    let finder = ToolEnv::for_test(home.clone())
+        .with_var("PATH", "/usr/sbin:/sbin")
+        .with_finder_root(&space.path().join("root"));
+    for env in [&terminal, &finder] {
+        for id in ["bun", "npm", "go"] {
+            is_measured(id, env);
+        }
+    }
+
+    let variable = terminal.clone().with_var("BUN_INSTALL", "/opt/bun");
+    is_moved("bun", &variable, "BUN_INSTALL moves this item");
+
+    fs::write(
+        home.join(".zshrc"),
+        "export BUN_INSTALL=/opt/bun GOCACHE=/x npm_config_cache=/x",
+    )
+    .unwrap();
+    is_moved("bun", &finder, "BUN_INSTALL in .zshrc moves this item");
+    is_moved("go", &finder, "GOCACHE in .zshrc moves this item");
+    is_moved("npm", &finder, "npm_config_cache in .zshrc moves this item");
+    is_measured("bun", &terminal);
+    fs::remove_file(home.join(".zshrc")).unwrap();
+
+    // A variable below a `HOME` that is not the home this scan looks in.
+    let other = terminal
+        .clone()
+        .with_var("HOME", "/other")
+        .with_var("BUN_INSTALL", "/other/.bun");
+    is_moved("bun", &other, "BUN_INSTALL moves this item");
+
+    // Go's own file wins over a variable that this build would follow.
+    let file = home.join("Library/Application Support/go/env");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let usual = home.join("Library/Caches/go-build");
+    fs::write(&file, format!("GOCACHE={}", usual.display())).unwrap();
+    is_measured("go", &terminal);
+
+    // No npm is found here, so its own settings file has to be read.
+    fs::write(home.join(".npmrc"), "cache=/Volumes/Big/npm").unwrap();
+    is_moved("npm", &terminal, "cache in .npmrc moves this item");
+    fs::write(home.join(".npmrc"), "cache=~/.npm").unwrap();
+    is_measured("npm", &terminal);
 }

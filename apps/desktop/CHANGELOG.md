@@ -2,6 +2,12 @@
 
 All notable changes to the Clean Code Shit desktop app are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- On macOS and Linux, a cache that you moved with a setting is listed with an unknown size and the name of that setting. Before, the app could show what was left in the usual folder as if it were the whole cache, or leave the item out without a word. The new folder is not checked yet.
+
 ## [2.0.0-alpha.2] - 2027-01-01
 
 The second desktop preview brings the 3D look, and on a Mac it finds more of your tools when you open it from Finder. It is still an early build for trying the app, not a finished release. The places it scans and what it asks before a flush have not changed since 2.0.0-alpha.1.

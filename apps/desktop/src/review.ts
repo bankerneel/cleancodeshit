@@ -39,6 +39,8 @@ export interface MappedReason {
   hidden: boolean;
   /** False when the text is the unknown-reason fallback. */
   known: boolean;
+  /** True when the cache is in a folder that the scan did not check. */
+  elsewhere?: boolean;
 }
 
 export interface ReasonOptions {
@@ -105,6 +107,23 @@ export const KNOWN_RAW_REASONS: readonly string[] = [
 // with the general sentence.
 const OPEN_FOLDER = /^([a-z0-9][a-z0-9.+\-_]*) was refused: it is only in a folder that failed a check: .*\b(?:owned by(?! no one)|writable by|changed by|lets another|lets a group)\b/i;
 
+// A setting moved the cache, in the words of the core's scan/unix/moved.rs.
+// The setting is a name that the core wrote, never a value the user chose.
+const MOVED = /^([A-Za-z][A-Za-z0-9_.' -]{0,60}) moves this item; (?:its new folder is not checked yet|(start from a terminal to check it))$/;
+const MOVED_UNREAD = /^([A-Za-z.][A-Za-z0-9_.' -]{0,40}) could not be read, so the folder of this item is unknown$/;
+
+function movedText(text: string): string | null {
+  const moved = MOVED.exec(text);
+  if (moved) {
+    return moved[2] ? `Moved by ${moved[1]}. Start the app from Terminal to check it`
+      : `Moved by ${moved[1]}, not checked`;
+  }
+  const unread = MOVED_UNREAD.exec(text);
+  if (unread) return `Could not read ${unread[1]}, so not checked`;
+  if (text === "uv still uses its older cache folder; it is not checked yet") return "In uv's older folder, not checked";
+  return null;
+}
+
 // Translate one backend reason into row text. Unknown reasons fall back to a
 // platform sentence; the raw text is never passed through.
 export function mapReason(raw: string | null | undefined, opts: ReasonOptions = {}): MappedReason {
@@ -115,6 +134,8 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
   if (hiddenReasons.has(lower)) return { text: null, hidden: true, known: true };
   const exact = exactReasons.get(lower);
   if (exact) return { text: exact(opts), hidden: false, known: true };
+  const moved = movedText(text);
+  if (moved) return { text: moved, hidden: false, known: true, elsewhere: true };
   if (lower.startsWith("the scan was incomplete")) return { text: INCOMPLETE_TEXT, hidden: false, known: true };
   if (lower === "npx cache location is unknown: path holds only the system folders") {
     return { text: "Start the app from Terminal to check the npx cache", hidden: false, known: true };
@@ -198,6 +219,8 @@ export interface ClassifiedRow {
   cleanable: boolean;
   hidden: boolean;
   reasonText: string | null;
+  /** True when the cache is in a folder that the scan did not check. */
+  elsewhere?: boolean;
 }
 
 export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions): ClassifiedRow {
@@ -220,7 +243,10 @@ export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions):
   }
   const mapped = mapReason(raw, { id: item.info.id, platform: opts.platform });
   if (mapped.hidden) return { cleanable: false, hidden: true, reasonText: null };
-  return { cleanable: false, hidden: false, reasonText: mapped.text };
+  return {
+    cleanable: false, hidden: false, reasonText: mapped.text,
+    ...(mapped.elsewhere && item.status === "unavailable" ? { elsewhere: true } : {}),
+  };
 }
 
 export interface ReviewCounts {
@@ -234,6 +260,12 @@ export interface ReviewCounts {
 // appears in neither the chart nor the list, and in no total.
 export function reviewItemVisible(item: ReviewItemLike, row: ClassifiedRow): boolean {
   return !row.hidden && measured(item.totals) > 0;
+}
+
+// The list also names a cache that sits in a folder the scan did not check.
+// Its size is unknown, so it is in no chart, count or total.
+export function reviewItemListed(item: ReviewItemLike, row: ClassifiedRow): boolean {
+  return reviewItemVisible(item, row) || (!row.hidden && row.elsewhere === true);
 }
 
 export function countReviewItems(

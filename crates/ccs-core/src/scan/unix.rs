@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use super::{Candidate, Probe};
@@ -24,8 +24,10 @@ use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, Uni
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::{Platform, RootKey};
 use filter::{Filter, SelectError};
+use moved::Settings;
 
 mod filter;
+mod moved;
 
 /// What a probe measured and bound across all of an item's roots.
 struct Gathered {
@@ -42,10 +44,8 @@ pub(crate) struct Backend {
     tool_env: ToolEnv,
     /// Whether walks also tally the largest direct children of each root.
     child_sizes: bool,
-    /// Fixtures ignore ambient tool overrides so results do not depend on the
-    /// machine running them. Production builds have no such switch.
-    #[cfg(test)]
-    hermetic: bool,
+    /// The shell profiles, read once, in an app that did not get what they set.
+    profiles: OnceLock<Vec<moved::Profile>>,
     /// For each completed approved item, the entries that only root can remove.
     elevation: Mutex<BTreeMap<String, Candidates>>,
 }
@@ -63,8 +63,7 @@ impl Backend {
             workers,
             tool_env,
             child_sizes: false,
-            #[cfg(test)]
-            hermetic: false,
+            profiles: OnceLock::new(),
             elevation: Mutex::default(),
         })
     }
@@ -129,7 +128,7 @@ impl Backend {
             workers,
             tool_env,
             child_sizes: false,
-            hermetic: true,
+            profiles: OnceLock::new(),
             elevation: Mutex::default(),
         })
     }
@@ -171,16 +170,19 @@ impl Backend {
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
         self.probe_with(candidate, direct, cancel, progress, |name| {
-            self.configured(name)
+            self.tool_env.var(name)
         })
     }
 
-    fn configured(&self, name: &str) -> bool {
-        #[cfg(test)]
-        if self.hermetic {
-            return false;
-        }
-        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    /// The shell profiles, when this app did not get the variables they set.
+    fn profiles(&self) -> &[moved::Profile] {
+        self.profiles.get_or_init(|| {
+            if self.tool_env.is_from_finder() {
+                moved::read_profiles(self.home.path())
+            } else {
+                Vec::new()
+            }
+        })
     }
 
     fn probe_with(
@@ -189,14 +191,14 @@ impl Backend {
         direct: bool,
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
-        configured: impl Fn(&str) -> bool,
+        variable: impl Fn(&str) -> Option<OsString>,
     ) -> Probe {
         self.probe_with_filter(
             candidate,
             direct,
             cancel,
             progress,
-            configured,
+            variable,
             Filter::for_id(&candidate.info.id),
         )
     }
@@ -209,11 +211,19 @@ impl Backend {
         direct: bool,
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
-        configured: impl Fn(&str) -> bool,
+        variable: impl Fn(&str) -> Option<OsString>,
         filter: Option<Filter>,
     ) -> Probe {
+        let settings = Settings {
+            home: self.home.path(),
+            variable: &variable,
+            profiles: self.profiles(),
+        };
+        if let Some(reason) = moved::check(&candidate.info.id, self.platform, &settings) {
+            return Probe::unavailable(reason);
+        }
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
-            return self.probe_tool(tool_action, cancel, progress);
+            return self.probe_tool(tool_action, &settings, cancel, progress);
         }
         if let Some(action) = DockerAction::from_action_id(candidate.action) {
             return Probe::docker(action, &self.tool_env, cancel);
@@ -232,7 +242,7 @@ impl Backend {
                 Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
             }
         } else {
-            match paths(candidate, self.platform, configured) {
+            match paths(candidate, self.platform) {
                 Ok(paths) => paths,
                 Err(reason) => return Probe::unavailable(reason),
             }
@@ -467,6 +477,7 @@ impl Backend {
     fn probe_tool(
         &self,
         tool_action: ToolAction,
+        settings: &Settings<'_>,
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
@@ -475,6 +486,11 @@ impl Backend {
             Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
             Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
         };
+        if !target.is_named
+            && let Some(reason) = moved::check_npm_file(settings, self.platform)
+        {
+            return Probe::unavailable(reason);
+        }
         let (dir, measured_chain) = match resolve_chain(self.home.root(), &target.measured_rel) {
             Ok(found) => found,
             Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -584,11 +600,7 @@ fn links_note(count: u64) -> Option<String> {
     })
 }
 
-fn paths(
-    candidate: &Candidate<'_>,
-    platform: Platform,
-    configured: impl Fn(&str) -> bool,
-) -> Result<Vec<PathBuf>, &'static str> {
+fn paths(candidate: &Candidate<'_>, platform: Platform) -> Result<Vec<PathBuf>, &'static str> {
     let id = candidate.info.id.as_str();
     let mut paths = Vec::new();
     for target in candidate
@@ -597,43 +609,38 @@ fn paths(
         .filter(|target| target.platforms.is_empty() || target.platforms.contains(&platform))
     {
         // These use `$XDG_CACHE` on macOS too in the Bash cleaner, which
-        // defaults to `~/.cache` there.
+        // defaults to `~/.cache` there. That a variable moved one of these
+        // folders was found before, in `moved`.
         let xdg_cache_on_macos = matches!(id, "uv" | "torch_hub" | "hf_hub" | "precommit");
-        let cache_default = if platform == Platform::Macos && !xdg_cache_on_macos {
-            ("Library/Caches", None)
+        let cache_home = if platform == Platform::Macos && !xdg_cache_on_macos {
+            "Library/Caches"
         } else {
-            (".cache", Some("XDG_CACHE_HOME"))
+            ".cache"
         };
-        let (base, override_name) = match target.root {
-            RootKey::Home => ("", None),
-            RootKey::CacheHome => cache_default,
-            RootKey::ConfigHome => (".config", Some("XDG_CONFIG_HOME")),
-            RootKey::DataHome => (".local/share", Some("XDG_DATA_HOME")),
-            RootKey::NpmCache if id == "npm" => (".npm", None),
+        let base = match target.root {
+            RootKey::Home => "",
+            RootKey::CacheHome => cache_home,
+            RootKey::ConfigHome => ".config",
+            RootKey::DataHome => ".local/share",
+            RootKey::NpmCache if id == "npm" => ".npm",
             // `YARN_CACHE` in the Bash cleaner: `$CACHE_ROOT/Yarn` on macOS
             // and `$CACHE_ROOT/yarn`, so `$XDG_CACHE/yarn`, on Linux.
             RootKey::YarnCache if id == "yarn" && target.path.is_empty() => {
                 if platform == Platform::Macos {
-                    ("Library/Caches/Yarn", None)
+                    "Library/Caches/Yarn"
                 } else {
-                    (".cache/yarn", Some("XDG_CACHE_HOME"))
+                    ".cache/yarn"
                 }
             }
-            RootKey::GoCache if id == "go" && target.path.is_empty() => (
+            RootKey::GoCache if id == "go" && target.path.is_empty() => {
                 if platform == Platform::Macos {
                     "Library/Caches/go-build"
                 } else {
                     ".cache/go-build"
-                },
-                cache_default.1,
-            ),
+                }
+            }
             _ => return Err("no verified catalog root for this platform"),
         };
-        if override_name.is_some_and(&configured)
-            || target.overrides.iter().any(|name| configured(name))
-        {
-            return Err("configured cache location verification pending");
-        }
         if !target.path.is_empty() && !is_literal_leaf(&target.path) {
             return Err("no bounded catalog leaf");
         }

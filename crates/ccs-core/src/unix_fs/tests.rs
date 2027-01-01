@@ -370,6 +370,19 @@ fn remove_file_and_dir_verify_identity_locks_and_hard_links() {
     );
 }
 
+/// A program that another thread starts has a copy of every open file until it
+/// runs. That copy must not keep the lock after the cleanup has ended.
+#[test]
+fn the_cleanup_lock_ends_with_the_cleanup_while_a_program_starts() {
+    let space = tempfile::tempdir().unwrap();
+    let home = UnixHome::open(&space.path().canonicalize().unwrap()).unwrap();
+    let lock = home.lock_cleanup().unwrap();
+    // The same open file, as the program that starts has it.
+    let _copy = lock.fd.try_clone().unwrap();
+    drop(lock);
+    assert!(home.lock_cleanup().is_ok());
+}
+
 #[test]
 fn remove_file_and_delete_verified_refuse_in_place_size_changes() {
     let (_space, path, home) = fixture();

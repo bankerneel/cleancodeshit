@@ -329,6 +329,16 @@ impl ToolEnv {
         &self.home
     }
 
+    /// Whether this is a Mac app opened from Finder, which gets none of the
+    /// variables that the user's shell profile sets.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn is_from_finder(&self) -> bool {
+        self.finder_root.is_some()
+            && self.nonempty_var("PATH").is_some_and(|path| {
+                finder::is_finder_path(&std::env::split_paths(&path).collect::<Vec<_>>())
+            })
+    }
+
     /// Where child working directories and npm logs directories are made:
     /// `cleancodeshit/tmp` below `$XDG_CACHE_HOME` (inside the home) or
     /// `~/.cache` on Unix, and below `%LOCALAPPDATA%` on Windows.
@@ -467,6 +477,10 @@ pub(crate) struct ResolvedToolTarget {
     pub abs_arg_path: PathBuf,
     /// Physical path of `measured_rel`.
     pub abs_measured_path: PathBuf,
+    /// Whether the tool or a variable named the folder. Without that it is the
+    /// tool's usual one.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub is_named: bool,
     /// Discovery-time status of the tool binary, or the precise refusal reason.
     pub resolved_tool: Result<ResolvedBinary, String>,
     pub note: Option<String>,
@@ -544,6 +558,7 @@ fn resolve_simple_target(
         env,
     );
     Ok(ResolvedToolTarget {
+        is_named: true,
         arg_rel: None,
         measured_rel,
         abs_arg_path: abs_measured_path.clone(),
@@ -566,8 +581,8 @@ fn resolve_npm_target(
         .nonempty_var("npm_config_cache")
         .or_else(|| env.nonempty_var("NPM_CONFIG_CACHE"));
 
-    let arg_rel = if let Some(raw) = override_raw {
-        validate_in_home_override(&raw, env.home())?
+    let named = if let Some(raw) = override_raw {
+        Some(validate_in_home_override(&raw, env.home())?)
     } else {
         // Discovery runs npm, so it gets the same single search path a launch
         // would build, with the default cache as the forbidden root.
@@ -578,13 +593,15 @@ fn resolve_npm_target(
         let npm = npm.and_then(|npm| check_npm_version(&npm).map(|()| npm));
         if let Ok(binary) = npm {
             match discover_npm_cache(&binary, env, &search, cancel)? {
-                Some(raw) => validate_in_home_override(&raw, env.home())?,
-                None => default_rel,
+                Some(raw) => Some(validate_in_home_override(&raw, env.home())?),
+                None => None,
             }
         } else {
-            default_rel
+            None
         }
     };
+    let is_named = named.is_some();
+    let arg_rel = named.unwrap_or(default_rel);
 
     let abs_arg_path = join_components(env.home(), &arg_rel);
     let mut measured_rel = arg_rel.clone();
@@ -599,6 +616,7 @@ fn resolve_npm_target(
     );
 
     Ok(ResolvedToolTarget {
+        is_named,
         arg_rel: Some(arg_rel),
         measured_rel,
         abs_arg_path,
@@ -734,6 +752,7 @@ fn resolve_pnpm_target(
 
     let abs_measured_path = join_components(env.home(), &measured_rel);
     Ok(ResolvedToolTarget {
+        is_named: true,
         arg_rel: Some(arg_rel),
         measured_rel,
         abs_arg_path,
@@ -905,23 +924,41 @@ fn npm_major(program: &Path) -> Option<u64> {
 }
 
 /// The text of a regular file of at most `limit` bytes. A link in place of the
-/// file is not followed, and a pipe or device is neither waited for nor read.
+/// file is not followed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_small_file(path: &Path, limit: u64) -> std::io::Result<String> {
+    let bytes = read_regular_file(path, limit, rustix::fs::OFlags::NOFOLLOW)?;
+    String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData.into())
+}
+
+/// The bytes of a settings file of the user, of at most `limit`. Many keep these
+/// files somewhere else and link to them, so a link is followed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn read_settings_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    read_regular_file(path, limit, rustix::fs::OFlags::empty())
+}
+
+/// A pipe or device in place of the file is neither waited for nor read.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_regular_file(
+    path: &Path,
+    limit: u64,
+    links: rustix::fs::OFlags,
+) -> std::io::Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags};
     use std::io::{Error, ErrorKind, Read};
 
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC | links;
     let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty())?);
     if !file.metadata()?.is_file() {
         return Err(Error::from(ErrorKind::InvalidInput));
     }
-    let mut text = String::new();
-    file.take(limit + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > limit {
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(Error::from(ErrorKind::InvalidData));
     }
-    Ok(text)
+    Ok(bytes)
 }
 
 /// Why a `pnpm` that is really a Corepack shim is never launched. Corepack

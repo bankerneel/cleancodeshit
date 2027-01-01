@@ -10,7 +10,7 @@ import { backToFront, basePlate, faceDepth, project, sliceHeight, topPath, wallP
 import { VirtualList } from "./virtual-list.ts";
 import type { RowView } from "./virtual-list.ts";
 import {
-  BACKGROUND, RINGS, arcPath, mixHex, buildSegments, captionFor, childOwner, shortenMiddle,
+  BACKGROUND, RINGS, arcPath, mixHex, buildSegments, captionFor, childOwner, groupSize, itemSize, shortenMiddle,
 } from "./space-map.ts";
 import type { ReviewGroup, ReviewGroupItem, SliceSegment } from "./space-map.ts";
 import { fitDialText } from "./stage.ts";
@@ -112,10 +112,10 @@ export function resultHeading(input: HeadingInput): { title: string; amount: str
   const { found, canBeFreed, safePreset, allPreset, risky, picked, safeOn, live, focusedName } = input;
   const blocked = canBeFreed === 0;
   const title = focusedName ?? (blocked ? "Nothing can be cleaned yet" : "You can free");
-  const amount = focusedName !== null ? formatByteSize(found) : blocked ? "" : formatByteSize(canBeFreed);
+  const amount = focusedName !== null ? (found ? formatByteSize(found) : "") : blocked ? "" : formatByteSize(canBeFreed);
   let line: string;
   if (blocked) {
-    line = `${formatByteSize(found)} was found. Each row says why.`;
+    line = `${found ? `${formatByteSize(found)} was found` : "Nothing was measured"}. Each row says why.`;
   } else if (safePreset > 0 && safeOn) {
     line = `The ${formatByteSize(safePreset)} that is safe to clear is already picked.`;
   } else if (picked > 0) {
@@ -903,7 +903,7 @@ export class ReviewScreen {
           tile.replaceChildren(categoryIcon(look.id));
           line.textContent = look.line;
           catName.textContent = row.group.name;
-          catSize.textContent = formatByteSize(row.group.found);
+          catSize.textContent = groupSize(row.group);
           node.removeAttribute("draggable");
           return;
         }
@@ -934,7 +934,7 @@ export class ReviewScreen {
         blockedName.hidden = item.cleanable && !statusText;
         status.hidden = !statusText;
         if (statusText) status.textContent = statusText;
-        size.textContent = formatByteSize(item.bytes);
+        size.textContent = itemSize(item);
         size.classList.toggle("is-muted", !item.cleanable && !statusText);
         node.setAttribute("draggable", String(item.cleanable && interactive));
         (node as HTMLElement).draggable = item.cleanable && interactive;
