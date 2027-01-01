@@ -3742,11 +3742,38 @@ fn pnpm_exe_shim_text() -> String {
 }
 
 #[test]
+fn a_launch_plan_replaces_the_program_and_adds_only_a_script() {
+    let setup = FakeToolSetup::new();
+    setup.install_fake("pnpm", &[]);
+    let binary = resolve_tool_executable("pnpm", &setup.env(), &[]).unwrap();
+    let launch = |program| {
+        let plan = LaunchPlan {
+            pins: Vec::new(),
+            program,
+        };
+        let (program, args) = plan.executable_and_args(&binary, vec!["store".into()]);
+        (program.to_string_lossy().into_owned(), args)
+    };
+    assert_eq!(
+        launch(None),
+        (binary.path.to_string_lossy().into(), vec!["store".into()])
+    );
+    assert_eq!(
+        launch(Some(("pnpm.exe".into(), None))),
+        ("pnpm.exe".into(), vec!["store".into()])
+    );
+    assert_eq!(
+        launch(Some(("node.exe".into(), Some("pnpm.cjs".into())))),
+        ("node.exe".into(), vec!["pnpm.cjs".into(), "store".into()])
+    );
+}
+
+#[test]
 fn only_the_whole_shim_of_a_native_pnpm_is_accepted() {
     let text = pnpm_exe_shim_text();
     assert!(text.contains(&format!("\"%dp0%\\{PNPM_EXE}\" ")));
     assert!(is_pnpm_exe_shim(&text));
-    assert!(is_pnpm_exe_shim(&text.replace("\r\n", "\n")));
+    assert!(!is_pnpm_exe_shim(&text.replace("\r\n", "\n")));
     // The general parser still knows only shims that start node.
     assert_eq!(parse_cmd_shim(&text), Err("unrecognised command shim"));
 
@@ -3813,7 +3840,6 @@ fn a_native_pnpm_from_npm_cleans_without_node() {
     );
     assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
     assert!(!blob.exists(), "the fake pnpm did not prune the store");
-    // The first argument is pnpm's own, so no script came before it.
     let log = fs::read_to_string(&setup.log).unwrap();
     assert!(log.contains("ARGS=--store-dir\t"), "{log}");
 }
@@ -3852,7 +3878,8 @@ fn a_native_pnpm_that_is_missing_or_untrusted_is_refused() {
         } else {
             make_file_untrusted(&program);
         }
-        let refused = reason(&setup);
+        // The extension has the case that `PATHEXT` gives it.
+        let refused = reason(&setup).to_ascii_lowercase();
         assert!(
             refused.contains("the program pnpm.exe that pnpm.cmd starts was refused"),
             "{refused}"
@@ -3896,6 +3923,12 @@ fn a_global_pnpm_12_is_used_and_its_placeholder_is_refused() {
     .unwrap();
     fs::create_dir_all(&setup.bin).unwrap();
     symlink(&program, setup.bin.join("pnpm")).unwrap();
+    // On macOS the fake program sees the path of the link as its own.
+    fs::copy(
+        program.with_extension("cfg"),
+        setup.bin.join("pnpm").with_extension("cfg"),
+    )
+    .unwrap();
     let target = pnpm_target(&setup.env());
     assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
     assert!(setup.log.exists(), "pnpm was not asked for its store");

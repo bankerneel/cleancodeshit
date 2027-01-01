@@ -46,8 +46,8 @@
 //!   folder, or a shim that mentions Corepack) is blocked at scan with "pnpm
 //!   through Corepack is not supported yet" and is never launched, because
 //!   Corepack fetches and runs package manager versions the cleaner never
-//!   verified. Every child also gets `COREPACK_ENABLE_NETWORK=0`, for a
-//!   Corepack behind a script that does not mention it.
+//!   verified. Every package manager also gets `COREPACK_ENABLE_NETWORK=0`,
+//!   for a Corepack behind a script that does not mention it.
 //! - **Filtered `PATH`.** The child gets exactly the filtered `PATH` the
 //!   resolver searched, in the same order, so `env` shebang lookup sees the
 //!   folders the resolver saw. On Windows a recognised npm or pnpm `.cmd`
@@ -2013,7 +2013,7 @@ const PNPM_EXE: &str = r"node_modules\pnpm\pnpm.exe";
 /// which is a native program and needs no `node`. The whole text has to match,
 /// the program included. Without its install script that package has only a
 /// placeholder, which can download pnpm. Its shim names `pnpm` without `.exe`
-/// and is refused.
+/// and is refused. Lines end with CRLF, as npm writes them.
 #[cfg(any(windows, test))]
 fn is_pnpm_exe_shim(text: &str) -> bool {
     const LINES: [&str; 9] = [
@@ -2027,8 +2027,7 @@ fn is_pnpm_exe_shim(text: &str) -> bool {
         "CALL :find_dp0",
         "\"%dp0%\\node_modules\\pnpm\\pnpm.exe\"   %*",
     ];
-    let normalized = text.replace("\r\n", "\n");
-    normalized.strip_suffix('\n').unwrap_or(&normalized) == LINES.join("\n")
+    text.strip_suffix("\r\n") == Some(LINES.join("\r\n").as_str())
 }
 
 /// Appends a validated relative remainder to the shim folder component by
@@ -2319,12 +2318,12 @@ fn plan_pnpm_exe(name: &str, shim: &Path, shim_pin: fs::File) -> Result<LaunchPl
         .ok_or_else(|| {
             format!("{name} was refused: the program it starts (pnpm.exe) does not exist")
         })?;
-    if let Some(reason) = scoop_refusal(&program, "pnpm") {
-        return Err(reason);
-    }
     let refused =
         |reason: String| format!("the program pnpm.exe that {name} starts was refused: {reason}");
     let pin = trust::pin_file(&program).map_err(refused)?;
+    if let Some(reason) = scoop_refusal(&program, "pnpm") {
+        return Err(reason);
+    }
     trust::check_executable_pinned(&program, &pin).map_err(refused)?;
     Ok(LaunchPlan {
         pins: vec![std::sync::Arc::new(shim_pin), std::sync::Arc::new(pin)],

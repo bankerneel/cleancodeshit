@@ -180,6 +180,12 @@ fn log_invocation(cfg: &HashMap<String, String>) {
                 writeln!(f, "ENV:{key}={}", val.to_string_lossy()).unwrap();
             }
         }
+        // Not by its whole name: a pnpm that holds that word is refused.
+        for (key, val) in env::vars_os() {
+            if key.to_string_lossy().starts_with("COREP") {
+                writeln!(f, "ENV:{}={}", key.to_string_lossy(), val.to_string_lossy()).unwrap();
+            }
+        }
     }
 }
 
