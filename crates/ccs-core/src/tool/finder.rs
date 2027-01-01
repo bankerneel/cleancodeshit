@@ -29,8 +29,9 @@
 //!   prints is also mixed with whatever the profile prints.
 //! - **Reading the profile files.** They are programs. A partial reading of
 //!   one is a guess.
-//! - **Folders of version manager shims** (Volta, mise, asdf). A shim chooses
-//!   the program when it runs, and some download it first.
+//! - **Folders of version manager shims** (Volta, mise, asdf, nodenv). A shim
+//!   chooses the program when it runs, and some download it first. The real
+//!   programs behind them are searched, see below.
 //!
 //! # Version managers
 //!
@@ -44,6 +45,8 @@
 //!   policy checks the link and every folder it leads to.
 //! - `nvm` has a folder for each version and names the default in a file, see
 //!   [`nvm_version`].
+//! - nodenv, Volta, asdf and mise name the version outside of a project in a
+//!   settings file in the home, see [`managers`].
 //!
 //! Global npm packages, such as `pnpm`, are in the same folder as the Node
 //! version they were installed with.
@@ -74,7 +77,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::{ToolEnv, read_small_file};
+use super::{ToolEnv, managers, read_small_file};
 
 /// The `PATH` launchd gives an app: `/usr/bin:/bin:/usr/sbin:/sbin`.
 const SYSTEM_FOLDERS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
@@ -139,6 +142,7 @@ pub(super) fn extra_folders(env: &ToolEnv, path: &[PathBuf]) -> Vec<PathBuf> {
     let shared = SHARED_FOLDERS.iter().map(|folder| root.join(folder));
     home.chain(fnm_default(env.home()))
         .chain(nvm_version(env.home()))
+        .chain(managers::folders(env.home()))
         .chain(shared)
         // A `:` in a name cannot be written in the `PATH` of the child.
         .filter(|folder| std::env::join_paths([folder]).is_ok())

@@ -123,6 +123,8 @@ mod finder;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod managers;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod npx;
 #[cfg(test)]
 mod tests;
