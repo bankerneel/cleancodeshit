@@ -130,6 +130,65 @@ both_caches_kept() {
   both_caches_kept
 }
 
+# Bash forgets a Ctrl+C that comes while it waits for a command substitution whose
+# program has closed its output and is about to end. This date takes its time there,
+# so a date that runs beside a cleaning step would lose the key.
+@test "Ctrl+C is not lost while a cleaning step runs" {
+  setup_interrupt
+  {
+    printf '#!/usr/bin/env bash\ntrap "" INT\n%q "$@"\n' "$(command -v date)"
+    printf '[ ! -s "$CCS_STEP_PIDS" ] || { exec >&-; sleep 2; }\n'
+  } > "$CASE_ROOT/bin/date"
+  chmod +x "$CASE_ROOT/bin/date"
+  run terminal_run --file "$PIDS" --keys ^C -- --select npm,nodegyp --yes
+  stopped_cleanly Cleaning
+  both_caches_kept
+  rm -f -- "$PIDS"
+  color_terminal
+  run terminal_run --file "$PIDS" --keys ^C -- --select npm,nodegyp --yes
+  stopped_cleanly Cleaning
+  terminal_restored
+  both_caches_kept
+}
+
+# The same between the confirmation and the first step, while the log is started.
+@test "Ctrl+C after the confirmation starts no cleaning step" {
+  local marker="$CASE_ROOT/log-started"
+  setup_interrupt
+  unset CCS_INTERRUPT_PIDS
+  {
+    printf '#!/usr/bin/env bash\n[ "$#" -eq 0 ] || exec %q "$@"\n' "$(command -v date)"
+    printf 'trap "" INT\n%q\necho started > %q\nexec >&-\nsleep 2\n' "$(command -v date)" "$marker"
+  } > "$CASE_ROOT/bin/date"
+  chmod +x "$CASE_ROOT/bin/date"
+  run terminal_run --file "$marker" --keys ^C -- --select npm,nodegyp --yes
+  stopped_cleanly 'could be freed'
+  both_caches_kept
+  rm -f -- "$marker"
+  color_terminal
+  run terminal_run --text 'Proceed?' --keys y^M --file "$marker" --keys ^C -- --select npm,nodegyp
+  stopped_cleanly 'Proceed?'
+  both_caches_kept
+  [ ! -s "$CCS_CLEANUP_LOG" ] || [ "$(step_calls 'cache clean')" -eq 0 ]
+}
+
+# The same for the moments around a step. Only calls after the log exists count.
+@test "a cleaning step starts no date of its own" {
+  setup_interrupt
+  color_terminal
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'for log in "$XDG_STATE_HOME"/cleancodeshit/cleancodeshit-*; do\n'
+    printf '  [ ! -s "$log" ] || ! grep -q "=====" "$log" || echo late >> %q\ndone\n' "$CASE_ROOT/late"
+    printf 'exec %q "$@"\n' "$(command -v date)"
+  } > "$CASE_ROOT/bin/date"
+  chmod +x "$CASE_ROOT/bin/date"
+  unset CCS_INTERRUPT_PIDS
+  run terminal_run -- --select npm,nodegyp --yes
+  [ "$output" = 'exit 0' ]
+  [ ! -e "$CASE_ROOT/late" ]
+}
+
 @test "Ctrl+C stops a cleaning step that ignores polite requests to stop" {
   setup_interrupt
   color_terminal
