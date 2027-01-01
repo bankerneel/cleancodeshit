@@ -277,6 +277,20 @@ fn a_folder_is_only_named_when_its_name_is_plain() {
     assert_eq!(found.as_deref(), Some("/usr/local/bin"));
 }
 
+/// On Windows a reason can end with a line to copy. The folder goes before it.
+#[test]
+fn the_line_that_trusts_an_account_stays_last() {
+    let env = ToolEnv::for_test(PathBuf::from("/home/neel"));
+    let line = format!("; {}: [Environment]::Set('X', 'User')", trust::HOW_TO_TRUST);
+    let reason = with_folder(
+        format!("uv was refused: it is open{line}"),
+        Path::new("/opt/bin"),
+        &env,
+    );
+    let wanted = format!("uv was refused: it is open (in /opt/bin){line}");
+    assert_eq!(reason, wanted);
+}
+
 #[test]
 fn a_home_behind_a_link_is_shortened_too() {
     let setup = FakeToolSetup::new();

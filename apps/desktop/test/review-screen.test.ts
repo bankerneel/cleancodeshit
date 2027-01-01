@@ -982,7 +982,7 @@ test("group tiles zoom and rows show tags and blocked reasons", () => {
 
 test("a refused tool shows its folder in the row, the caption and the slice label", () => {
   const h = makeScreen();
-  const why = "npm is in a folder that other accounts can change";
+  const why = "npm is in or below a folder that other accounts can change";
   const render = (facts: Partial<ReviewGroupItem>) => h.render({
     groups: makeGroups().map(group => ({
       ...group, items: group.items.map(item => item.id === "npm" ? { ...item, ...facts } : item),

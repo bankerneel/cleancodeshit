@@ -1543,13 +1543,17 @@ fn refusal(binary: &str, reason: &str) -> Lookup {
 }
 
 /// The reason for a program that was found and is not used, with the folder it
-/// was found in: `... (in ~/tools/bin)`. The folder is only there to be read by
+/// was found in: `... (in ~/tools/bin)`. What failed the check can also be a
+/// folder above it, or behind a link. The folder is only there to be read by
 /// the user. Nothing is looked up or decided by it.
 fn with_folder(reason: String, dir: &Path, env: &ToolEnv) -> String {
-    match shown_folder(dir, env.home()) {
-        Some(folder) => format!("{reason}{IN_FOLDER}{folder})"),
-        None => reason,
-    }
+    let Some(folder) = shown_folder(dir, env.home()) else {
+        return reason;
+    };
+    // The line that a user copies to trust an account stays last.
+    let advice = format!("; {}", trust::HOW_TO_TRUST);
+    let (why, advice) = reason.split_at(reason.find(&advice).unwrap_or(reason.len()));
+    format!("{why}{IN_FOLDER}{folder}){advice}")
 }
 
 /// [`with_folder`] for a program that was already found.
@@ -1560,7 +1564,7 @@ fn in_folder_of(reason: String, binary: &ResolvedBinary, env: &ToolEnv) -> Strin
     }
 }
 
-/// Starts the folder at the end of a reason. The apps read it from the last one.
+/// Starts the folder in a reason. The app reads it from the last one.
 const IN_FOLDER: &str = " (in ";
 
 /// A folder as a reason names it, with `~` for the home. A name can hold

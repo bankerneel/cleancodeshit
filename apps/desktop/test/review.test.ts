@@ -45,10 +45,10 @@ test("backend reasons map to the plain words the owner was promised", () => {
     "a folder above the program has an access list that lets a group write",
     "the folder can be changed by every account",
   ]) {
-    assert.equal(mapReason(`uv ${failed} ${reason}`).text, "uv is in a folder that other accounts can change");
+    assert.equal(mapReason(`uv ${failed} ${reason}`).text, "uv is in or below a folder that other accounts can change");
     assert.equal(
       mapReason(`pnpm needs node, but node ${failed} ${reason}`).text,
-      "pnpm needs node, which is in a folder that other accounts can change",
+      "pnpm needs node, which is in or below a folder that other accounts can change",
     );
   }
   for (const reason of ["a parent folder cannot be inspected", "the folder is owned by no one", "its access control list could not be read"]) {
@@ -117,13 +117,18 @@ test("backend reasons map to the plain words the owner was promised", () => {
 test("a refused tool keeps the folder it was found in beside the plain words", () => {
   const failed = "was refused: it is only in a folder that failed a check: a folder above the program is writable by a shared group";
   for (const [raw, text, folder] of [
-    [`pnpm ${failed} (in /opt/homebrew/bin)`, "pnpm is in a folder that other accounts can change", "/opt/homebrew/bin"],
-    [`pnpm needs node, but node ${failed} (in ~/.n/bin)`, "pnpm needs node, which is in a folder that other accounts can change", "~/.n/bin"],
+    [`pnpm ${failed} (in /opt/homebrew/bin)`, "pnpm is in or below a folder that other accounts can change", "/opt/homebrew/bin"],
+    [`pnpm needs node, but node ${failed} (in ~/.n/bin)`, "pnpm needs node, which is in or below a folder that other accounts can change", "~/.n/bin"],
     ["uv was refused: it is inside the cache being cleaned (in ~/My Tools (old)/bin)", "uv could not be verified", "~/My Tools (old)/bin"],
     ["uv was refused: the program file is owned by PC\\Ann (S-1-5-21) (in C:\\Tools)", "uv could not be verified", "C:\\Tools"],
     ["uv was refused: the program file is owned by PC\\Ann (S-1-5-21)", "uv could not be verified", undefined],
     ["pnpm through Corepack is not supported yet (in ~/.n/bin)", "pnpm from Corepack is not supported yet", "~/.n/bin"],
-    ["npm was refused: before version 5 it removes everything in its cache folder (in ~/.n/bin)", "npm is older than version 5, which would remove too much", "~/.n/bin"],
+    ["npm was refused: before version 5 it removes everything in its cache folder (in ~/.n/bin)", "This npm is older than version 5 and would remove too much", "~/.n/bin"],
+    ["uv was refused: it is inside the cache being cleaned (in D:/tools/bin)", "uv could not be verified", "D:/tools/bin"],
+    ["uv was refused: it is inside the cache being cleaned (in C:)", "uv could not be verified", "C:"],
+    ["uv was refused: it is inside the cache being cleaned (in ~/\u092e\u0947\u0930\u093e/bin)", "uv could not be verified", "~/\u092e\u0947\u0930\u093e/bin"],
+    // On Windows the line that trusts an account stays last, to be copied.
+    ["uv was refused: it is only in a folder that failed a check: the folder can be changed by PC\\Team (S-1-5-21-1) (in C:\\Tools); to trust it, run this in PowerShell and start a new session: [Environment]::SetEnvironmentVariable('X', 'S-1-5-21-1', 'User')", "uv is in or below a folder that other accounts can change", "C:\\Tools"],
     // Not a folder, or not in characters that show as they are.
     ["uv was refused: it is inside the cache being cleaned (in the cache)", "uv could not be verified", undefined],
     ["uv was refused: it is inside the cache being cleaned (in ~/a\u202eb)", "uv could not be verified", undefined],
@@ -141,7 +146,7 @@ test("a refused tool keeps the folder it was found in beside the plain words", (
     }),
     { interactive: true, includeStale: false },
   );
-  assert.equal(row.reasonText, "pnpm is in a folder that other accounts can change");
+  assert.equal(row.reasonText, "pnpm is in or below a folder that other accounts can change");
   assert.equal(row.reasonFolder, "/opt/homebrew/bin");
 });
 

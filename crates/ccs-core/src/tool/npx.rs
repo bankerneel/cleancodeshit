@@ -50,7 +50,7 @@ use super::{
     NO_COMPILE_CACHE, ResolvedBinary, SearchPath, Shebang, TargetError, ToolEnv, can_execute,
     check_interpreter, check_npm_version, finder, in_folder_of, is_inside_any, join_components,
     npm_logs_dir_arg, parse_shebang, path_starts_with, read_program_head,
-    validate_in_home_override,
+    validate_in_home_override, with_folder,
 };
 use crate::process::{
     self, CapturedOutput, MAX_OUTPUT_BYTES, PrivateDir, ProcessExit, ProcessSpec,
@@ -94,11 +94,18 @@ pub(crate) fn npx_cache_rel(
     }
     let mut rel = validate_in_home_override(cache.as_os_str(), env.home())?;
     let abs = join_components(env.home(), &rel);
-    if is_inside_any(&npm.path, &npm.canonical, &[abs.as_path()])
-        || is_inside_any(&node, &node, &[abs.as_path()])
-    {
+    if is_inside_any(&npm.path, &npm.canonical, &[abs.as_path()]) {
         let reason = "npm was refused: it is inside the cache being cleaned".to_owned();
         return Err(TargetError::Unavailable(in_folder_of(reason, &npm, env)));
+    }
+    if is_inside_any(&node, &node, &[abs.as_path()]) {
+        let reason =
+            "npm needs node, but node was refused: it is inside the cache being cleaned".to_owned();
+        let reason = match node.parent() {
+            Some(dir) => with_folder(reason, dir, env),
+            None => reason,
+        };
+        return Err(TargetError::Unavailable(reason));
     }
     rel.push(OsString::from(NPX_DIR));
     Ok(rel)

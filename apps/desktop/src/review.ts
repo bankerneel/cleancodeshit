@@ -94,7 +94,7 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["the scan did not bind verified target identities", () => SCAN_AGAIN_TEXT],
   ["next build", () => NOT_SUPPORTED_TEXT],
   ["pnpm through corepack is not supported yet", () => "pnpm from Corepack is not supported yet"],
-  ["npm was refused: before version 5 it removes everything in its cache folder", () => "npm is older than version 5, which would remove too much"],
+  ["npm was refused: before version 5 it removes everything in its cache folder", () => "This npm is older than version 5 and would remove too much"],
   ["unavailable", opts => platformGenericText(opts.platform)],
   ["scan cancelled", () => "Scan was stopped"],
 ]);
@@ -132,9 +132,10 @@ function movedText(text: string): string | null {
 }
 
 // The core ends the reason for a tool that it found and does not use with the
-// folder (tool.rs, with_folder). Only an absolute folder or one in the home, in
-// characters that show as they are, is taken over.
-const IN_FOLDER = /^(.+) \(in ((?:~|\/|\\|[A-Za-z]:\\)[\p{L}\p{N}\x20-\x7e]{0,160})\)$/u;
+// folder (tool.rs, with_folder), before the line that says how to trust an
+// account on Windows. Only an absolute folder or one in the home, in characters
+// that show as they are, is taken over.
+const IN_FOLDER = /^(.+) \(in ((?:~|\/|\\|[A-Za-z]:)[\p{Alphabetic}\p{N}\x20-\x7e]{0,160}?)\)(; to trust it, .*)?$/u;
 
 // Translate one backend reason into row text. Unknown reasons fall back to a
 // platform sentence; the raw text is never passed through, apart from the
@@ -142,7 +143,7 @@ const IN_FOLDER = /^(.+) \(in ((?:~|\/|\\|[A-Za-z]:\\)[\p{L}\p{N}\x20-\x7e]{0,16
 export function mapReason(raw: string | null | undefined, opts: ReasonOptions = {}): MappedReason {
   const found = raw ? IN_FOLDER.exec(raw.trim()) : null;
   if (!found) return mapSentence(raw, opts);
-  const mapped = mapSentence(found[1], opts);
+  const mapped = mapSentence(found[1] + (found[3] ?? ""), opts);
   return mapped.known && !mapped.hidden ? { ...mapped, folder: found[2] } : mapped;
 }
 
@@ -183,7 +184,7 @@ function mapSentence(raw: string | null | undefined, opts: ReasonOptions): Mappe
   const needs = /^([a-z0-9][a-z0-9.+\-_]*) needs ([a-z0-9][a-z0-9.+\-_]*), but (\2 was (?:not found$|refused\b).*)$/i.exec(text);
   if (needs) {
     const why = / was not found$/i.test(needs[3]) ? "could not be found"
-      : OPEN_FOLDER.test(needs[3]) ? "is in a folder that other accounts can change"
+      : OPEN_FOLDER.test(needs[3]) ? "is in or below a folder that other accounts can change"
       : "could not be verified";
     return { text: `${needs[1]} needs ${needs[2]}, which ${why}`, hidden: false, known: true };
   }
@@ -203,7 +204,7 @@ function mapSentence(raw: string | null | undefined, opts: ReasonOptions): Mappe
   }
   const openFolder = OPEN_FOLDER.exec(text);
   if (openFolder) {
-    return { text: `${openFolder[1]} is in a folder that other accounts can change`, hidden: false, known: true };
+    return { text: `${openFolder[1]} is in or below a folder that other accounts can change`, hidden: false, known: true };
   }
   const refused = /^([a-z0-9][a-z0-9.+\-_]*) was refused\b/i.exec(text);
   if (refused) return { text: `${refused[1]} could not be verified`, hidden: false, known: true };

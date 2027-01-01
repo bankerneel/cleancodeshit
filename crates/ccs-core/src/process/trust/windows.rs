@@ -478,7 +478,8 @@ fn advice(sid: *mut c_void) -> String {
         Some(_) => {
             let existing = trusted_accounts_setting();
             format!(
-                "to trust it, run this in PowerShell and start a new session: {}",
+                "{} and start a new session: {}",
+                super::HOW_TO_TRUST,
                 trusted_accounts::powershell_line(existing.as_deref(), &text)
             )
         }
