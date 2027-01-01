@@ -3333,6 +3333,13 @@ fn the_child_environment_never_carries_node_path() {
             .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("NODE_PATH")),
         "{child_env:?}"
     );
+    // A pnpm that Corepack or its own placeholder would download stays away.
+    assert!(
+        child_env
+            .iter()
+            .any(|(key, value)| key == "COREPACK_ENABLE_NETWORK" && value == "0"),
+        "{child_env:?}"
+    );
     // Both compile caches live in the shared temp folder, so both are off.
     for name in ["NODE_DISABLE_COMPILE_CACHE", "DISABLE_V8_COMPILE_CACHE"] {
         assert!(
@@ -3644,7 +3651,7 @@ fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_e
     assert_eq!(
         names.join(","),
         "cmd-shim-2.0.0.cmd,cmd-shim-4.1.0-node-path.cmd,cmd-shim-4.1.0.cmd,\
-         cmd-shim-9.0.2-node-path.cmd,cmd-shim-9.0.2.cmd,\
+         cmd-shim-9.0.2-node-path.cmd,cmd-shim-9.0.2-pnpm-exe.cmd,cmd-shim-9.0.2.cmd,\
          npm-shipped-11.6.0.cmd,\
          pnpm-cmd-shim-7.0.0-node-path.cmd,pnpm-cmd-shim-7.0.0.cmd,\
          pnpm-cmd-shim-9.0.8-node-path.cmd,pnpm-cmd-shim-9.0.8.cmd"
@@ -3652,6 +3659,11 @@ fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_e
     );
     for name in &names {
         let text = fs::read_to_string(dir.join(name)).unwrap();
+        // The shim of a native pnpm has a check of its own, see below.
+        assert_eq!(is_pnpm_exe_shim(&text), name == PNPM_EXE_FIXTURE, "{name}");
+        if name == PNPM_EXE_FIXTURE {
+            continue;
+        }
         // Only the current generators' exact templates (and the shipped
         // npm template) are accepted. The older committed fixtures
         // (cmd-shim 2.0.0 and 4.1.0) are refused whole, edits or not.
@@ -3719,6 +3731,187 @@ fn shim_parser_accepts_the_committed_upstream_fixtures_and_rejects_single_line_e
             }
         }
     }
+}
+
+/// What npm writes for a global pnpm 12 on Windows.
+const PNPM_EXE_FIXTURE: &str = "cmd-shim-9.0.2-pnpm-exe.cmd";
+
+fn pnpm_exe_shim_text() -> String {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cmd-shim");
+    fs::read_to_string(fixtures.join(PNPM_EXE_FIXTURE)).unwrap()
+}
+
+#[test]
+fn only_the_whole_shim_of_a_native_pnpm_is_accepted() {
+    let text = pnpm_exe_shim_text();
+    assert!(text.contains(&format!("\"%dp0%\\{PNPM_EXE}\" ")));
+    assert!(is_pnpm_exe_shim(&text));
+    assert!(is_pnpm_exe_shim(&text.replace("\r\n", "\n")));
+    // The general parser still knows only shims that start node.
+    assert_eq!(parse_cmd_shim(&text), Err("unrecognised command shim"));
+
+    let lines: Vec<&str> = text.lines().collect();
+    for index in 0..lines.len() {
+        let mut edited = lines.clone();
+        edited[index] = "REM edited line";
+        assert!(!is_pnpm_exe_shim(&edited.join("\r\n")), "line {index}");
+        edited.remove(index);
+        assert!(!is_pnpm_exe_shim(&edited.join("\r\n")), "line {index}");
+    }
+    for (from, to) in [
+        // The placeholder of a pnpm without its install script.
+        ("pnpm.exe", "pnpm"),
+        ("pnpm.exe", "pnpx.exe"),
+        (r"node_modules\pnpm\", r"node_modules\corepack\"),
+        (r"node_modules\pnpm\", r"..\node_modules\pnpm\"),
+        ("%*", "%* & calc.exe"),
+        ("%*", "--store-dir C:\\other %*"),
+        ("SETLOCAL", "calc.exe"),
+    ] {
+        let other = text.replace(from, to);
+        assert_ne!(other, text, "{from}");
+        assert!(!is_pnpm_exe_shim(&other), "{to}");
+    }
+    assert!(!is_pnpm_exe_shim(&format!("{text}calc.exe\r\n")));
+    assert!(!is_pnpm_exe_shim(&format!("{text}\r\n")));
+    assert!(!is_pnpm_exe_shim(""));
+}
+
+/// A global pnpm 12 as npm installs it on Windows: the shim and the native
+/// program in the package. There is no node anywhere.
+#[cfg(windows)]
+fn install_native_pnpm(setup: &FakeToolSetup, cfg_lines: &[(&str, &str)]) -> PathBuf {
+    fs::write(setup.bin.join("pnpm.cmd"), pnpm_exe_shim_text()).unwrap();
+    let package = sub(&setup.bin, &["node_modules", "pnpm"]);
+    setup.install_fake_in(&package, "pnpm", cfg_lines)
+}
+
+#[cfg(windows)]
+#[test]
+fn a_native_pnpm_from_npm_cleans_without_node() {
+    let setup = FakeToolSetup::new();
+    let store = pnpm_store_root(&setup).join("v10");
+    let blob = populate_cache_file(&store, "pkg.bin", 4096);
+    install_native_pnpm(
+        &setup,
+        &[("mode", "pnpm"), ("empty_dir", &store.to_string_lossy())],
+    );
+    let env = setup.env();
+    let target = pnpm_target(&env);
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+    assert_eq!(target.abs_measured_path, store);
+    let spec = evidence(
+        target,
+        ToolAction::PnpmStorePrune,
+        "AppData/Local/pnpm/store/v10",
+    );
+    let report = run_with(
+        &spec,
+        &env,
+        || Ok(()),
+        measurements(vec![measured(4096, 1), measured(0, 0)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
+    assert!(!blob.exists(), "the fake pnpm did not prune the store");
+    // The first argument is pnpm's own, so no script came before it.
+    let log = fs::read_to_string(&setup.log).unwrap();
+    assert!(log.contains("ARGS=--store-dir\t"), "{log}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_native_pnpm_that_is_missing_or_untrusted_is_refused() {
+    let reason = |setup: &FakeToolSetup| pnpm_target(&setup.env()).resolved_tool.unwrap_err();
+
+    // Only the placeholder is there, and the shim still names the program.
+    let setup = FakeToolSetup::new();
+    fs::create_dir_all(pnpm_store_root(&setup).join("v10")).unwrap();
+    let program = install_native_pnpm(&setup, &[("mode", "pnpm")]);
+    fs::rename(&program, program.with_extension("")).unwrap();
+    let missing = reason(&setup);
+    assert!(missing.contains("pnpm.exe) does not exist"), "{missing}");
+
+    // The shim of the placeholder names a file without `.exe`.
+    let shim = pnpm_exe_shim_text().replace("pnpm.exe", "pnpm");
+    fs::write(setup.bin.join("pnpm.cmd"), shim).unwrap();
+    let placeholder = reason(&setup);
+    assert!(
+        placeholder.contains("unrecognised command shim"),
+        "{placeholder}"
+    );
+
+    // Another account can change the program, or a folder above it.
+    for untrusted_folder in [false, true] {
+        let setup = FakeToolSetup::new();
+        fs::create_dir_all(pnpm_store_root(&setup).join("v10")).unwrap();
+        let program = install_native_pnpm(&setup, &[("mode", "pnpm")]);
+        assert!(pnpm_target(&setup.env()).resolved_tool.is_ok());
+        fs::remove_file(&setup.log).unwrap();
+        if untrusted_folder {
+            make_untrusted_dir(program.parent().unwrap());
+        } else {
+            make_file_untrusted(&program);
+        }
+        let refused = reason(&setup);
+        assert!(
+            refused.contains("the program pnpm.exe that pnpm.cmd starts was refused"),
+            "{refused}"
+        );
+        assert!(!setup.log.exists(), "the refused pnpm was launched");
+    }
+
+    // The same text under another name does not start pnpm.
+    let setup = FakeToolSetup::new();
+    install_native_pnpm(&setup, &[("mode", "pnpm")]);
+    fs::rename(setup.bin.join("pnpm.cmd"), setup.bin.join("npm.cmd")).unwrap();
+    let env = setup
+        .env()
+        .with_var("npm_config_cache", setup.home.join(".npm").as_os_str());
+    let npm = resolve_tool_target(
+        ToolAction::NpmCacheClean,
+        current_platform(),
+        &env,
+        &CancellationToken::default(),
+    );
+    let npm = npm.unwrap().resolved_tool.unwrap_err();
+    assert!(npm.contains("unrecognised command shim"), "{npm}");
+}
+
+/// A global pnpm 12 as npm installs it on macOS and Linux. Its `bin/pnpm.mjs`
+/// is for Corepack and says so, the program that `pnpm` links to is another file.
+#[cfg(unix)]
+#[test]
+fn a_global_pnpm_12_is_used_and_its_placeholder_is_refused() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let setup = FakeToolSetup::new();
+    fs::create_dir_all(pnpm_store_root(&setup).join("v10")).unwrap();
+    let package = setup.dir.path().join("lib/node_modules/pnpm");
+    let program = setup.install_fake_in(&package, "pnpm", &[("mode", "pnpm")]);
+    fs::create_dir_all(package.join("bin")).unwrap();
+    fs::write(
+        package.join("bin/pnpm.mjs"),
+        "#!/usr/bin/env node\n// Corepack's entry point into pnpm.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(&setup.bin).unwrap();
+    symlink(&program, setup.bin.join("pnpm")).unwrap();
+    let target = pnpm_target(&setup.env());
+    assert!(target.resolved_tool.is_ok(), "{:?}", target.resolved_tool);
+    assert!(setup.log.exists(), "pnpm was not asked for its store");
+
+    // Without its install script the package has a shell script without a
+    // `#!` line in that place, which can download pnpm.
+    fs::remove_file(&setup.log).unwrap();
+    fs::remove_file(&program).unwrap();
+    fs::write(&program, "\n# pnpm's native binary replaces this file\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let reason = pnpm_target(&setup.env()).resolved_tool.unwrap_err();
+    assert!(
+        reason.contains("neither a native program nor a script that starts with #!"),
+        "{reason}"
+    );
+    assert!(!setup.log.exists());
 }
 
 #[test]
