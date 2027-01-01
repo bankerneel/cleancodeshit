@@ -44,6 +44,8 @@ import { Terminal } from "./terminal.ts";
 import type { LineClass } from "./terminal.ts";
 import { readThemeChoice, saveThemeChoice, themeFor } from "./theme.ts";
 import type { ThemeChoice } from "./theme.ts";
+import { Updates } from "./updates.ts";
+import type { UpdateView } from "./updates.ts";
 import {
   diskShares, kindOf, measured, measuredChildren, scanProgressAnnouncement, summarizePlan,
 } from "./view.ts";
@@ -522,6 +524,51 @@ export class Desktop {
     }
   }
 
+  private updates: Updates | null = null;
+
+  // Live windows only: the sample and measuring modes never use the network.
+  setupUpdates(): void {
+    const daily = byId<HTMLInputElement>("updates-daily");
+    const check = byId<HTMLButtonElement>("updates-check");
+    const open = byId("updates-open");
+    const notice = byId("update-notice");
+    const main = byId("update-notice-main");
+    const close = byId("update-notice-close");
+    let shownNotice: UpdateView["notice"] = null;
+    const render = (view: UpdateView) => {
+      byId("updates-daily-row").hidden = !view.known;
+      daily.checked = view.daily;
+      check.hidden = !view.known;
+      check.setAttribute("aria-disabled", String(view.checking));
+      byId("updates-line").hidden = !view.line;
+      setText(byId("updates-line"), view.line);
+      open.hidden = !view.newer;
+      shownNotice = view.notice;
+      const focused = notice.contains(document.activeElement);
+      notice.hidden = !view.notice;
+      if (!view.notice) {
+        if (focused) byId("more-open").focus({ preventScroll: true });
+        return;
+      }
+      setText(byId("update-notice-text"), view.noticeText);
+      setText(main, view.notice === "first" ? "Turn off" : "Open the release page");
+      setText(close, view.notice === "first" ? "OK" : "Not now");
+    };
+    const updates = new Updates({
+      state: () => invoke("update_state"),
+      check: byHand => invoke("check_for_updates", { byHand }),
+      setDaily: value => invoke("set_daily_updates", { daily: value }),
+      openPage: () => invoke("open_release_page"),
+    }, render, text => setText(byId("announcer"), text), () => this.phase === "idle" || this.phase === "result" || this.phase === "empty");
+    this.updates = updates;
+    daily.addEventListener("change", () => void updates.setDaily(daily.checked));
+    check.addEventListener("click", () => void updates.checkNow());
+    open.addEventListener("click", () => void updates.openPage());
+    main.addEventListener("click", () => void (shownNotice === "first" ? updates.setDaily(false) : updates.openPage()));
+    close.addEventListener("click", () => updates.dismiss());
+    void updates.start();
+  }
+
   private get resolvedTheme(): "light" | "dark" {
     return themeFor(this.themeChoice, this.colorPreference.matches);
   }
@@ -558,6 +605,7 @@ export class Desktop {
     document.body.dataset.phase = phase;
     if (render) this.renderScreen();
     if (phase === previous) return;
+    this.updates?.resume();
     if (phase === "ready") byId("ready-title").focus({ preventScroll: true });
     // Never to Stop: a held Enter that started the scan must not stop it.
     if (phase === "scan" || phase === "error" || phase === "result") {
@@ -2149,6 +2197,7 @@ async function start(): Promise<void> {
       : gate ? gateCatalog(preview.items)
       // As in a live scan, project folders have no size before a search.
       : preview.items.map(item => item.id === PROJECTS_ID ? { ...item, availability: PROJECTS_PENDING } : item), gate);
+    if (preview.mode === "live") void firstRenderOpportunity.then(() => desktop.setupUpdates());
     if (gate) {
       const interactive = performance.now();
       const { runGate } = await import("./linux-gate.ts");

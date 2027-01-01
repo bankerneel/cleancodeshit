@@ -4,6 +4,11 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 
 ## [Unreleased]
 
+### Added
+
+- The app can tell you about a newer version. Once a day, when it starts, it asks GitHub for the list of releases and shows one line if there is a newer one, with a button that opens the release page in your browser. **Check for updates** under More asks at once.
+- The first start only says that later starts will ask. **Turn off** there, or **Look for updates daily** under More, stops it. The request says nothing about you, your computer or the version you have. The app still downloads and installs nothing by itself.
+
 ### Fixed
 
 - On macOS and Linux, a cache that you moved with a setting is listed as "Moved", with the name of that setting. Before, the app could show what was left in the usual folder as if it were the whole cache, or leave the item out without a word.

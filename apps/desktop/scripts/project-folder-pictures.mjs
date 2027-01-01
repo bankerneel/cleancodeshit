@@ -1,8 +1,10 @@
-// Pictures, layout checks and a walk through the old project folder panel.
+// Pictures, layout checks and a walk through the old project folder panel and
+// the notice about a newer version.
 //   node project-folder-pictures.mjs <output-folder>
 // It serves the built window from dist/ on a loopback port and opens it in a
 // headless Chrome with a stand-in backend. The stand-in answers with made-up
-// names and sizes. It reads no folder and removes nothing.
+// names, sizes and versions. It reads no folder, removes nothing and asks no
+// other computer.
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -18,7 +20,7 @@ const themes = ["dark", "light"];
 const longName = "a-client-project-with-a-rather-long-sample-name-that-has-to-wrap";
 
 // Runs in the page before its own scripts.
-function standIn(mode, longName) {
+function standIn(mode, longName, updates) {
   const MB = 1_000_000;
   const items = [
     ["npm", "Package managers", "npm cache", "safe", 1840], ["cargo", "Package managers", "Cargo registry cache", "safe", 912],
@@ -111,6 +113,10 @@ function standIn(mode, longName) {
       once();
     },
     clean: () => new Promise(() => {}),
+    update_state: () => updates && { current: "2.0.0-alpha.2", daily: true, first: updates === "first" },
+    check_for_updates: ({ byHand }) => updates === "newer"
+      ? { outcome: "newer", version: "2.0.0-alpha.3" }
+      : { outcome: byHand ? "current" : "failed", version: null },
   };
   const callbacks = new Map();
   let serial = 0;
@@ -242,7 +248,7 @@ const faults = `(() => {
 })()`;
 
 let pictures = 0;
-async function picture(state, more = "[]") {
+async function picture(state, more = "[]", words = ".review-side") {
   for (const [width, height] of sizes) {
     for (const theme of themes) {
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
@@ -258,19 +264,23 @@ async function picture(state, more = "[]") {
   }
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
   // The words of the pane in the log, for a reader without the pictures.
-  const words = await evaluate("document.querySelector('.review-side').innerText");
-  console.log(`${state}: ${words.split("\n").map(line => line.trim()).filter(Boolean).join(" | ")}`);
+  const seen = await evaluate(`document.querySelector(${JSON.stringify(words)}).innerText`);
+  console.log(`${state}: ${seen.split("\n").map(line => line.trim()).filter(Boolean).join(" | ")}`);
 }
 
 let script;
-async function start(mode, userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Sample") {
+async function open(mode, userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Sample", updates = null) {
   if (script) await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: script });
-  const source = `(${standIn})(${JSON.stringify(mode)}, ${JSON.stringify(longName)})`;
+  const source = `(${standIn})(${JSON.stringify(mode)}, ${JSON.stringify(longName)}, ${JSON.stringify(updates)})`;
   ({ identifier: script } = await send("Page.addScriptToEvaluateOnNewDocument", { source }));
   await send("Emulation.setUserAgentOverride", { userAgent });
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
   await send("Page.navigate", { url: `${origin}/?${mode}-${Math.random()}` });
   await until("document.readyState === 'complete' && document.body.dataset.phase === 'idle'", "the start screen");
+}
+
+async function start(mode, userAgent) {
+  await open(mode, userAgent);
   await pressId("scan-action");
   await until("document.body.dataset.phase === 'review'", "the review screen");
   await new Promise(done => setTimeout(done, 800));
@@ -396,6 +406,70 @@ try {
   assert.deepEqual(await calls("list_project_folders"), []);
   await start("demo", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Sample");
   assert.equal(await evaluate("document.getElementById('projects-row').hidden"), true);
+
+  // A backend without an answer, and the sample window, show nothing about
+  // updates and ask nothing.
+  for (const mode of ["live", "demo"]) {
+    await open(mode);
+    await pressId("more-open");
+    assert.equal(await evaluate("document.getElementById('updates-check').hidden"), true);
+    assert.equal(await evaluate("document.getElementById('update-notice').hidden"), true);
+    assert.deepEqual(await calls("check_for_updates"), []);
+  }
+
+  // The bar and the menu stay inside the window and cover nothing.
+  const bar = `(() => {
+    const found = [];
+    const [header, bar, view] = [".top", "#update-notice", "#preview-view"]
+      .map(selector => document.querySelector(selector).getBoundingClientRect());
+    if (bar.height < 30 || bar.height > 100) found.push("the bar is " + bar.height + " high");
+    if (bar.top < header.bottom - 1 || bar.bottom > view.top + 1) found.push("the bar overlaps");
+    if (view.bottom > innerHeight + 1) found.push("the view runs out of the window");
+    for (const part of document.querySelectorAll("#update-notice *")) {
+      const box = part.getBoundingClientRect();
+      if (box.left < 0 || box.right > innerWidth + 1 || box.bottom > bar.bottom) found.push("outside the bar: " + part.id);
+    }
+    const dial = document.getElementById("dial").getBoundingClientRect();
+    if (dial.top < view.top || dial.bottom > view.bottom) found.push("the scan button does not fit");
+    return found;
+  })()`;
+  const menu = `(() => {
+    const menu = document.getElementById("more-menu");
+    const box = menu.getBoundingClientRect();
+    const found = [];
+    if (box.bottom > innerHeight || box.left < 0 || box.right > innerWidth) found.push("the menu runs out of the window");
+    for (const part of menu.querySelectorAll("[id^=updates-]")) if (part.scrollWidth > part.clientWidth + 1) found.push("clipped: " + part.id);
+    return found;
+  })()`;
+
+  // The first start says what the app does, and asks nothing yet.
+  await open("live", undefined, "first");
+  await shows("update-notice-text", "once a day");
+  await picture("updates-first", bar, "#update-notice");
+  await pressId("update-notice-main");
+  await until("document.getElementById('update-notice').hidden");
+  assert.deepEqual(await calls("set_daily_updates"), [{ daily: false }]);
+  assert.deepEqual(await calls("check_for_updates"), []);
+  await pressId("more-open");
+  assert.equal(await evaluate("document.getElementById('updates-daily').checked"), false);
+  await pressId("updates-check");
+  await shows("updates-line", "You have the newest version");
+  assert.deepEqual(await calls("check_for_updates"), [{ byHand: true }]);
+  await picture("updates-menu", menu, "#more-menu");
+
+  // A later start that finds something newer. The page is never opened unasked,
+  // and the window passes no address.
+  await open("live", undefined, "newer");
+  await shows("update-notice-text", "Version 2.0.0-alpha.3 is out");
+  assert.deepEqual(await calls("check_for_updates"), [{ byHand: false }]);
+  await picture("updates-newer", bar, "#update-notice");
+  await pressId("more-open");
+  await picture("updates-newer-menu", menu, "#more-menu");
+  await pressId("more-open");
+  assert.deepEqual(await calls("open_release_page"), []);
+  await pressId("update-notice-main");
+  await until("document.getElementById('update-notice').hidden");
+  assert.deepEqual(await calls("open_release_page"), [{}]);
 
   assert.deepEqual(problems, []);
   console.log(`${pictures} pictures, nothing clipped or overlapping.`);

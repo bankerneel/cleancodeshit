@@ -169,7 +169,24 @@ html[data-theme="light"] .brand-bucket path:last-child { fill: #111216; }
   cursor: pointer;
 }
 .more-menu .menu-item:hover { background: var(--raised); }
+.more-menu .menu-item[aria-disabled="true"] { opacity: .56; cursor: default; }
+.more-menu .menu-accent { color: var(--accent); font-weight: 600; }
+.more-menu .menu-line { padding: 0 10px 6px; font-size: 12px; line-height: 1.4; color: var(--muted); overflow-wrap: anywhere; }
 .more-menu .credit { padding: 8px 10px 2px; font-size: 11px; color: var(--muted); }
+/* A row of its own under the header, so it covers no control. */
+body:has(> .update-notice:not([hidden])) { grid-template-rows: auto auto minmax(0, 1fr); }
+.update-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 20px;
+  border-block: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.update-notice p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.update-notice .ghost { flex: none; }
 .theme-row {
   display: flex;
   align-items: center;

@@ -5,16 +5,16 @@
 //! page itself (through `prefers-color-scheme`) start in the right theme.
 //! A missing, long or unknown value means System.
 
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tauri::window::Color;
-use tauri::{AppHandle, Manager, Theme, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Theme, WebviewWindow, WebviewWindowBuilder};
+
+use crate::settings;
 
 const FILE_NAME: &str = "theme";
-const NEW_FILE_NAME: &str = "theme.new";
 const MAX_FILE_BYTES: u64 = 16;
 
 /// `--bg` of each theme in styles.css.
@@ -56,38 +56,15 @@ pub(crate) enum ThemeError {
 }
 
 fn read_choice(folder: &Path) -> ThemeChoice {
-    let path = folder.join(FILE_NAME);
-    // Opening a pipe would wait for a writer and hold the window back.
-    if !fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_file()) {
-        return ThemeChoice::System;
-    }
-    let mut text = String::new();
-    let read =
-        File::open(path).and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_string(&mut text));
-    if !read.is_ok_and(|bytes| bytes as u64 <= MAX_FILE_BYTES) {
-        return ThemeChoice::System;
-    }
+    let text = settings::read(folder, FILE_NAME, MAX_FILE_BYTES).unwrap_or_default();
     [ThemeChoice::Light, ThemeChoice::Dark]
         .into_iter()
         .find(|choice| choice.word() == text.trim())
         .unwrap_or_default()
 }
 
-/// Writes a new file and renames it into place, so a link at the theme file is
-/// replaced and never written through.
 fn write_choice(folder: &Path, choice: ThemeChoice) -> io::Result<()> {
-    fs::create_dir_all(folder)?;
-    let new = folder.join(NEW_FILE_NAME);
-    match fs::remove_file(&new) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    File::create_new(&new)?.write_all(choice.word().as_bytes())?;
-    fs::rename(new, folder.join(FILE_NAME))
-}
-
-fn config_folder(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok()
+    settings::write(folder, FILE_NAME, choice.word())
 }
 
 /// Colors what shows before the page has painted and at the edges while the
@@ -105,7 +82,7 @@ pub(crate) fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
         .windows
         .first()
         .ok_or(tauri::Error::WindowNotFound)?;
-    let choice = config_folder(app).map_or(ThemeChoice::System, |folder| read_choice(&folder));
+    let choice = settings::folder(app).map_or(ThemeChoice::System, |folder| read_choice(&folder));
     let first = if choice == ThemeChoice::Light {
         LIGHT
     } else {
@@ -123,7 +100,7 @@ pub(crate) fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
 
 #[tauri::command]
 pub(crate) async fn theme_choice(app: AppHandle) -> ThemeChoice {
-    let Some(folder) = config_folder(&app) else {
+    let Some(folder) = settings::folder(&app) else {
         return ThemeChoice::System;
     };
     tauri::async_runtime::spawn_blocking(move || read_choice(&folder))
@@ -145,7 +122,7 @@ pub(crate) async fn set_theme_choice(
     if let Ok(theme) = window.theme() {
         paint_behind(&window, theme);
     }
-    let folder = config_folder(&app).ok_or(ThemeError::NotSaved)?;
+    let folder = settings::folder(&app).ok_or(ThemeError::NotSaved)?;
     tauri::async_runtime::spawn_blocking(move || write_choice(&folder, choice))
         .await
         .map_err(|_| ThemeError::NotSaved)?
@@ -154,6 +131,8 @@ pub(crate) async fn set_theme_choice(
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, path::PathBuf};
+
     use super::*;
 
     fn test_folder(name: &str) -> PathBuf {
@@ -196,7 +175,7 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         let other = folder.join("other");
         fs::write(&other, "dark").unwrap();
-        for name in [FILE_NAME, NEW_FILE_NAME] {
+        for name in [FILE_NAME, "theme.new"] {
             std::os::unix::fs::symlink(&other, folder.join(name)).unwrap();
         }
         assert_eq!(read_choice(&folder), ThemeChoice::System);
