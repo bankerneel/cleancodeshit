@@ -503,7 +503,9 @@ pub(crate) fn resolve_tool_target(
     }
     match action {
         ToolAction::NpmCacheClean => resolve_npm_target(platform, env, cancel),
-        ToolAction::PnpmStorePrune => resolve_pnpm_target(platform, env, cancel),
+        ToolAction::PnpmStorePrune => {
+            resolve_pnpm_target(pnpm_root_rel(platform, env)?, env, cancel)
+        }
         ToolAction::UvCachePrune => {
             resolve_simple_target(action, uv_cache_rel(platform, env)?, env)
         }
@@ -542,6 +544,29 @@ pub(crate) fn resolve_tool_target(
             }
             resolve_simple_target(action, nuget_temp_rel(env)?, env)
         }
+    }
+}
+
+/// The target of a tool whose cache is at `rel` below the home, because its
+/// settings file says so. The caller has proved what the folder is.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn resolve_moved_tool_target(
+    action: ToolAction,
+    rel: Vec<OsString>,
+    env: &ToolEnv,
+    cancel: &CancellationToken,
+) -> Result<ResolvedToolTarget, TargetError> {
+    if cancel.is_cancelled() {
+        return Err(TargetError::Cancelled);
+    }
+    match action {
+        ToolAction::UvCachePrune | ToolAction::GoCacheClean => {
+            resolve_simple_target(action, rel, env)
+        }
+        ToolAction::PnpmStorePrune => resolve_pnpm_target(rel, env, cancel),
+        _ => Err(TargetError::Unavailable(
+            "no verified catalog root for this platform".to_owned(),
+        )),
     }
 }
 
@@ -685,11 +710,10 @@ fn npm_logs_dir_arg(dir: &Path) -> OsString {
 }
 
 fn resolve_pnpm_target(
-    platform: Platform,
+    arg_rel: Vec<OsString>,
     env: &ToolEnv,
     cancel: &CancellationToken,
 ) -> Result<ResolvedToolTarget, TargetError> {
-    let arg_rel = pnpm_root_rel(platform, env)?;
     let abs_arg_path = join_components(env.home(), &arg_rel);
 
     let search = SearchPath::new(env, &[abs_arg_path.as_path()]);
@@ -2671,6 +2695,8 @@ pub(crate) struct ToolEvidenceSpec {
 
 pub(crate) enum PreRunStop {
     Gone,
+    #[cfg_attr(windows, allow(dead_code))]
+    Cancelled,
     Skip(String),
 }
 
@@ -2729,6 +2755,8 @@ pub(crate) fn run_tool_cleanup(
 
     match verify_pre_run() {
         Ok(()) => {}
+        // The walk below ends at once, and the report says so.
+        Err(PreRunStop::Cancelled) => {}
         Err(PreRunStop::Gone) => {
             return ItemReport::skipped("everything was already removed since the scan");
         }
@@ -3182,6 +3210,9 @@ impl ToolRun<'_> {
         timeout: Duration,
         before: &CacheMeasurement,
     ) -> Result<Attempt, ToolExecError> {
+        // The walk and a wait for a lock can be long. The sealed cache folders
+        // must still be the ones of the scan when the tool starts.
+        self.recheck_cache()?;
         let exit = self.launch(binary, args, binding, false, timeout)?;
         if matches!(exit, ProcessExit::Cancelled) {
             return Err(ToolExecError::Cancelled(None));
@@ -3241,10 +3272,12 @@ impl ToolRun<'_> {
         result
     }
 
-    /// Re-checks the sealed cache folders, for launches that follow a wait.
+    /// Re-checks the sealed cache folders, right before a launch that can
+    /// change them.
     fn recheck_cache(&self) -> Result<(), ToolExecError> {
         match (self.verify_pre_run)() {
             Ok(()) => Ok(()),
+            Err(PreRunStop::Cancelled) => Err(ToolExecError::Cancelled(None)),
             Err(PreRunStop::Gone) => Err(ToolExecError::Refused(
                 "everything was already removed since the scan".to_owned(),
             )),
@@ -3373,11 +3406,9 @@ impl ToolRun<'_> {
                 lock_timeout.as_secs()
             )
         };
-        // The lock wait can be long. Confirm the sealed cache folders are
-        // still the ones the scan bound before forcing the prune, then take a
-        // fresh baseline for this attempt: the cache may have changed while
-        // the first attempt waited, and that change is not the retry's.
-        self.recheck_cache()?;
+        // The lock wait can be long. Take a fresh baseline for this attempt:
+        // the cache may have changed while the first attempt waited, and that
+        // change is not the retry's.
         let force_before = (self.measure)(self.cancel);
         if self.cancel.is_cancelled() {
             return Err(ToolExecError::Cancelled(None));

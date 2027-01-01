@@ -40,6 +40,17 @@ impl Home {
         variables: &[(&str, &str)],
         profiles: &[Profile],
     ) -> Option<String> {
+        let moved = self.moved(item, platform, variables, profiles)?;
+        Some(moved.reason)
+    }
+
+    fn moved(
+        &self,
+        item: &str,
+        platform: Platform,
+        variables: &[(&str, &str)],
+        profiles: &[Profile],
+    ) -> Option<Moved> {
         let home = self.1.to_str().unwrap();
         let variable = |asked: &str| {
             let (_, value) = variables.iter().find(|(name, _)| *name == asked)?;
@@ -51,6 +62,23 @@ impl Home {
             profiles,
         };
         check(item, platform, &settings)
+    }
+
+    /// The folder that is handed on, below the home where it is in it.
+    fn names(
+        &self,
+        item: &str,
+        platform: Platform,
+        variables: &[(&str, &str)],
+        profiles: &[Profile],
+    ) -> Option<PathBuf> {
+        let moved = self.moved(item, platform, variables, profiles);
+        let path = moved.unwrap().folder?.path;
+        Some(
+            path.strip_prefix(&self.1)
+                .map(Path::to_path_buf)
+                .unwrap_or(path),
+        )
     }
 }
 
@@ -392,6 +420,22 @@ fn a_settings_file_that_cannot_be_read_makes_the_folder_unknown() {
 }
 
 #[test]
+fn a_file_that_the_tool_was_told_to_leave_alone_is_not_read() {
+    let home = Home::new();
+    home.write(".config/uv/uv.toml", "cache-dir = \"/x\"");
+    home.write(".config/go/env", "GOCACHE=/x");
+    for (item, variable) in [("uv", ("UV_NO_CONFIG", "1")), ("go", ("GOENV", "off"))] {
+        assert!(home.check(item, Platform::Linux, &[]).is_some(), "{item}");
+        let found = home.check(item, Platform::Linux, &[variable]);
+        assert_eq!(found, None, "{item}");
+    }
+    for no in ["false", "off", "0"] {
+        let found = home.check("uv", Platform::Linux, &[("UV_NO_CONFIG", no)]);
+        assert!(found.is_some(), "{no}");
+    }
+}
+
+#[test]
 fn settings_files_are_looked_for_where_their_own_variable_says() {
     let home = Home::new();
     home.write("conf/uv/uv.toml", "cache-dir = \"/x\"");
@@ -584,7 +628,7 @@ fn a_variable_below_another_home_moves_the_cache() {
             variable: &variable,
             profiles: &[],
         };
-        super::check(item, Platform::Macos, &settings)
+        super::check(item, Platform::Macos, &settings).map(|moved| moved.reason)
     };
     for (item, name, below) in [
         ("claude_history", "CLAUDE_CONFIG_DIR", ".claude"),
@@ -779,4 +823,106 @@ fn a_file_in_a_guarded_folder_is_not_read_on_a_mac() {
     assert_eq!(check(Platform::Macos), Some(unreadable(".npmrc")));
     assert_eq!(check(Platform::Linux), moved("devdir in .npmrc"));
     assert_eq!(home.check_from_finder("cargo"), None);
+}
+
+/// Only a clear folder from the tool's own file is handed on.
+#[test]
+fn only_one_clear_folder_in_a_settings_file_is_handed_on() {
+    let mac = Platform::Macos;
+    let home = Home::new();
+    let conf = "Library/Application Support/pip/pip.conf";
+    let cases = [
+        ("uv", ".config/uv/uv.toml", "cache-dir = \"VALUE\""),
+        ("go", "Library/Application Support/go/env", "GOCACHE=VALUE"),
+        (
+            "pnpm",
+            "Library/Preferences/pnpm/config.yaml",
+            "storeDir: VALUE",
+        ),
+        ("pip", conf, "[global]\ncache-dir = VALUE"),
+        ("yarn", ".yarnrc", "cache-folder \"VALUE\""),
+    ];
+    for (item, file, text) in cases {
+        let write = |value: &str| home.write(file, &text.replace("VALUE", value));
+        let inside = home.1.join("big/cache").display().to_string();
+        write(&inside);
+        assert_eq!(
+            home.names(item, mac, &[], &[]),
+            Some("big/cache".into()),
+            "{item}"
+        );
+        // It is only text here: the scan refuses one outside of the home.
+        write("/opt/cache");
+        assert_eq!(
+            home.names(item, mac, &[], &[]),
+            Some("/opt/cache".into()),
+            "{item}"
+        );
+        for unclear in ["big/cache", "$HOME/cache", "$X/cache", ""] {
+            write(unclear);
+            assert_eq!(home.names(item, mac, &[], &[]), None, "{item}: {unclear}");
+        }
+        write("~/cache");
+        let knows_home = ["pnpm", "pip"].contains(&item);
+        let expected = knows_home.then(|| "cache".into());
+        assert_eq!(home.names(item, mac, &[], &[]), expected, "{item}");
+        fs::remove_file(home.1.join(file)).unwrap();
+    }
+
+    // Two values, or two files that do not agree.
+    home.write(conf, "cache-dir = /a\ncache-dir = /a");
+    assert_eq!(home.names("pip", mac, &[], &[]), Some("/a".into()));
+    home.write(conf, "cache-dir = /a\ncache-dir = /b");
+    assert_eq!(home.names("pip", mac, &[], &[]), None);
+    home.write(conf, "cache-dir = /a");
+    home.write(".pip/pip.conf", "cache-dir = /b");
+    assert_eq!(home.names("pip", mac, &[], &[]), None);
+    home.write(".pip/pip.conf", "cache-dir = /a");
+    assert_eq!(home.names("pip", mac, &[], &[]), Some("/a".into()));
+    fs::write(home.1.join(".pip/pip.conf"), [0xff]).unwrap();
+    assert_eq!(home.names("pip", mac, &[], &[]), None);
+}
+
+#[test]
+fn a_variable_or_a_profile_is_never_handed_on() {
+    let mac = Platform::Macos;
+    let home = Home::new();
+    for (item, name) in [
+        ("pip", "PIP_CACHE_DIR"),
+        ("yarn", "YARN_CACHE_FOLDER"),
+        ("pnpm", "npm_config_store_dir"),
+        ("bun", "BUN_INSTALL"),
+    ] {
+        let named = [(name, "HOME/big")];
+        assert_eq!(home.names(item, mac, &named, &[]), None, "{name}");
+        home.write(".zshrc", &format!("export {name}=~/big"));
+        let profiles = read_profiles(&home.1);
+        assert_eq!(home.names(item, mac, &[], &profiles), None, "{name}");
+    }
+    // A variable before the file decides, also when only a profile sets it.
+    home.write(".config/uv/uv.toml", "cache-dir = \"/a\"");
+    home.write(".zshrc", "export UV_CACHE_DIR=~/big");
+    let profiles = read_profiles(&home.1);
+    assert_eq!(home.names("uv", mac, &[], &profiles), None);
+
+    // The place of the file is known from the environment, or from a profile.
+    fs::remove_file(home.1.join(".config/uv/uv.toml")).unwrap();
+    home.write("conf/uv/uv.toml", "cache-dir = \"/a\"");
+    let conf = [("XDG_CONFIG_HOME", "HOME/conf")];
+    assert_eq!(home.names("uv", mac, &conf, &[]), Some("/a".into()));
+    home.write(".zshrc", "export XDG_CONFIG_HOME=~/conf");
+    let profiles = read_profiles(&home.1);
+    assert_eq!(home.names("uv", mac, &[], &profiles), None);
+    assert_eq!(home.names("uv", mac, &conf, &profiles), Some("/a".into()));
+}
+
+#[test]
+fn the_older_folder_of_uv_is_handed_to_the_scan() {
+    let home = Home::new();
+    fs::create_dir_all(home.1.join("Library/Caches/uv")).unwrap();
+    let older = home.moved("uv", Platform::Macos, &[], &[]).unwrap();
+    let folder = older.folder.as_ref().unwrap();
+    assert_eq!(folder.path, home.1.join("Library/Caches/uv"));
+    assert_eq!(folder.file, None);
+    assert!(older.unproved().starts_with("uv's older folder moves"));
 }

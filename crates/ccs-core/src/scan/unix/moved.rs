@@ -7,8 +7,10 @@
 //! and the reason names the setting. A setting that names the usual folder
 //! changes nothing.
 //!
-//! This only ever takes an item away. No folder found here is measured or
-//! becomes a target.
+//! This module measures nothing and binds nothing. When the tool's own settings
+//! file names one clear folder, that folder is handed on in [`Moved::folder`].
+//! It is text from a file until `Backend::follow` has proved what it is, by the
+//! rules under "Following a moved cache" in the design document.
 //!
 //! # What is read
 //!
@@ -134,14 +136,23 @@ const GUARDED: [&str; 5] = [
     "Library/CloudStorage",
 ];
 
+/// Whether macOS asks the user before an app may look at `path`. The names of
+/// these folders are compared without case, as the usual volume does.
+pub(super) fn is_guarded(path: &Path, home: &Path) -> bool {
+    let lower = |path: &Path| PathBuf::from(path.as_os_str().to_ascii_lowercase());
+    let path = lower(path);
+    GUARDED
+        .iter()
+        .any(|folder| path.starts_with(lower(&home.join(folder))))
+}
+
 /// Reads a settings file, but not one that leads into a guarded folder or to
 /// another volume on a Mac.
 fn read(path: &Path, home: &Path, platform: Platform) -> std::io::Result<Vec<u8>> {
     if platform == Platform::Macos {
         let real = path.canonicalize()?;
-        let guarded = |folder: &&str| real.starts_with(home.join(folder));
         let other_volume = real.starts_with("/Volumes") && !home.starts_with("/Volumes");
-        if other_volume || GUARDED.iter().any(guarded) {
+        if other_volume || is_guarded(&real, home) {
             return Err(ErrorKind::PermissionDenied.into());
         }
     }
@@ -160,18 +171,90 @@ pub(super) fn read_profiles(home: &Path) -> Vec<Profile> {
         .collect()
 }
 
-/// Why the usual folder of `item` is not known to be its cache, or `None` when
+/// The usual folder of an item is not known to be its cache.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Moved {
+    pub reason: String,
+    /// What to call the setting in another reason.
+    pub setting: String,
+    /// The one folder that the tool's settings name, when that is clear.
+    pub folder: Option<Named>,
+}
+
+/// A folder that is only text so far.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Named {
+    pub path: PathBuf,
+    /// The settings file that names it. `None` for a fixed path.
+    pub file: Option<PathBuf>,
+}
+
+impl Moved {
+    /// Moved to a folder that is not looked at.
+    fn by(setting: &str) -> Self {
+        Self {
+            reason: moved_by(setting),
+            setting: setting.to_owned(),
+            folder: None,
+        }
+    }
+
+    fn because(reason: String) -> Self {
+        Self {
+            reason,
+            setting: String::new(),
+            folder: None,
+        }
+    }
+
+    /// The reason when the folder is not proved to be this cache and nothing
+    /// else.
+    pub(super) fn unproved(&self) -> String {
+        self.with("its new folder may hold other things too and stays as it is")
+    }
+
+    /// The reason when nothing is at the path.
+    pub(super) fn absent(&self) -> String {
+        self.with("its new folder does not exist")
+    }
+
+    fn with(&self, text: &str) -> String {
+        if self.setting.is_empty() {
+            return self.reason.clone();
+        }
+        format!("{} moves this item; {text}", self.setting)
+    }
+}
+
+/// Whether the usual folder of `item` is not known to be its cache. `None` when
 /// nothing says that it moved.
-pub(super) fn check(item: &str, platform: Platform, settings: &Settings<'_>) -> Option<String> {
-    rules(item, platform, settings)
+pub(super) fn check(item: &str, platform: Platform, settings: &Settings<'_>) -> Option<Moved> {
+    let groups = rules(item, platform, settings);
+    let moved = groups
         .iter()
-        .find_map(|group| settings.first_moved(group, platform))
+        .find_map(|group| settings.first_moved(group, platform))?;
+    // An item with more than one folder is not followed, and neither is a
+    // settings file whose place only a profile names.
+    let alone = Settings {
+        profiles: &[],
+        ..*settings
+    };
+    let is_usual_file = |file: &PathBuf| {
+        rules(item, platform, &alone)
+            .iter()
+            .flatten()
+            .any(|rule| matches!(&rule.source, Source::File { path, .. } if path == file))
+    };
+    let folder = moved
+        .folder
+        .filter(|named| groups.len() == 1 && named.file.as_ref().is_none_or(is_usual_file));
+    Some(Moved { folder, ..moved })
 }
 
 impl Settings<'_> {
     /// The rules of a group are in the order in which the tool looks. The
     /// first setting that is there decides.
-    fn first_moved(&self, group: &[Rule], platform: Platform) -> Option<String> {
+    fn first_moved(&self, group: &[Rule], platform: Platform) -> Option<Moved> {
         for (index, rule) in group.iter().enumerate() {
             // `setting` names the usual folder, so the tool uses that one. When
             // `crate::tool` follows a later variable, it looks at another one.
@@ -183,7 +266,7 @@ impl Settings<'_> {
                     let value = (self.variable)(name).filter(|value| !value.is_empty())?;
                     Some(self.is_usual(Path::new(&value), later.usual))
                 });
-                (later == Some(false)).then(|| moved_by(setting))
+                (later == Some(false)).then(|| Moved::by(setting))
             };
             match &rule.source {
                 Source::Variable(name) | Source::Followed(name) => {
@@ -195,7 +278,7 @@ impl Settings<'_> {
                         if self.is_usual(Path::new(&value), rule.usual) {
                             return usual_by(name);
                         }
-                        return Some(moved_by(name));
+                        return Some(Moved::by(name));
                     }
                     let mut found = None;
                     for profile in self.profiles {
@@ -204,11 +287,11 @@ impl Settings<'_> {
                             if !self.is_usual_text(value.as_deref(), rule.usual) {
                                 let label = profile.label;
                                 return Some(if followed {
-                                    format!(
+                                    Moved::because(format!(
                                         "{name} in {label} moves this item; start from a terminal to check it"
-                                    )
+                                    ))
                                 } else {
-                                    moved_by(&format!("{name} in {label}"))
+                                    Moved::by(&format!("{name} in {label}"))
                                 });
                             }
                         }
@@ -233,10 +316,10 @@ impl Settings<'_> {
                         {
                             continue;
                         }
-                        Err(_) => return Some(unreadable(label)),
+                        Err(_) => return Some(Moved::because(unreadable(label))),
                     };
                     let Some(values) = format.values(&bytes) else {
-                        return Some(unreadable(label));
+                        return Some(Moved::because(unreadable(label)));
                     };
                     if values.is_empty() {
                         continue;
@@ -255,18 +338,54 @@ impl Settings<'_> {
                     return if values.iter().all(is_usual) {
                         usual_by(&setting)
                     } else {
-                        Some(moved_by(&setting))
+                        let folder = format
+                            .one_folder(&values, self.home)
+                            .filter(|folder| self.agree(&group[index + 1..], folder, platform))
+                            .map(|folder| Named {
+                                path: folder,
+                                file: Some(path.clone()),
+                            });
+                        Some(Moved {
+                            folder,
+                            ..Moved::by(&setting)
+                        })
                     };
                 }
-                Source::UnknownFile(label) => return Some(unreadable(label)),
+                Source::UnknownFile(label) => return Some(Moved::because(unreadable(label))),
                 Source::OlderFolder(folder) => {
                     if self.home.join(folder).is_dir() {
-                        return Some(OLDER_FOLDER.to_owned());
+                        return Some(Moved {
+                            reason: OLDER_FOLDER.to_owned(),
+                            setting: "uv's older folder".to_owned(),
+                            folder: Some(Named {
+                                path: self.home.join(folder),
+                                file: None,
+                            }),
+                        });
                     }
                 }
             }
         }
         None
+    }
+
+    /// Whether no settings file among `rules` names another folder. Which one
+    /// wins can depend on the version of the tool.
+    fn agree(&self, rules: &[Rule], folder: &Path, platform: Platform) -> bool {
+        rules.iter().all(|rule| {
+            let Source::File { path, format, .. } = &rule.source else {
+                return !matches!(rule.source, Source::UnknownFile(_));
+            };
+            match read(path, self.home, platform) {
+                Ok(bytes) => format.values(&bytes).is_some_and(|values| {
+                    values.is_empty()
+                        || format.one_folder(&values, self.home).as_deref() == Some(folder)
+                }),
+                Err(error) => {
+                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                }
+            }
+        })
     }
 
     fn is_usual(&self, value: &Path, usual: Option<&str>) -> bool {
@@ -480,18 +599,20 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
         // https://github.com/astral-sh/uv/blob/main/crates/uv-cache/src/cli.rs
         "uv" => {
             let usual = ".cache/uv";
-            let mut group = vec![
-                followed("UV_CACHE_DIR", usual),
-                file(
-                    settings
-                        .folder("UV_CONFIG_FILE")
-                        .unwrap_or_else(|| config.join("uv/uv.toml")),
-                    "cache-dir",
-                    "uv.toml",
-                    Format::Toml(&["cache-dir"]),
-                    usual,
-                ),
-            ];
+            let mut group = vec![followed("UV_CACHE_DIR", usual)];
+            // uv then reads no settings file at all.
+            let no_files = settings.own_variable("UV_NO_CONFIG").is_some_and(|value| {
+                ["1", "true", "yes", "on", "t", "y"]
+                    .iter()
+                    .any(|yes| value.as_os_str().eq_ignore_ascii_case(yes))
+            });
+            if !no_files {
+                let path = settings
+                    .folder("UV_CONFIG_FILE")
+                    .unwrap_or_else(|| config.join("uv/uv.toml"));
+                let format = Format::Toml(&["cache-dir"]);
+                group.push(file(path, "cache-dir", "uv.toml", format, usual));
+            }
             if mac {
                 group.push(Rule {
                     source: Source::OlderFolder("Library/Caches/uv"),
@@ -551,16 +672,12 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
                     config.join("go/env")
                 }
             });
-            let mut group = vec![
-                followed("GOCACHE", usual),
-                file(
-                    path,
-                    "GOCACHE",
-                    "Go's env file",
-                    Format::Plain("GOCACHE"),
-                    usual,
-                ),
-            ];
+            let mut group = vec![followed("GOCACHE", usual)];
+            // Go then reads no settings file at all.
+            if settings.own_variable("GOENV").as_deref() != Some(Path::new("off")) {
+                let format = Format::Plain("GOCACHE");
+                group.push(file(path, "GOCACHE", "Go's env file", format, usual));
+            }
             if !mac {
                 group.push(followed("XDG_CACHE_HOME", ".cache"));
             }
@@ -724,6 +841,11 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
 
 /// The user's own npm settings, for when no npm could be asked.
 pub(super) fn check_npm_file(settings: &Settings<'_>, platform: Platform) -> Option<String> {
+    let moved = npm_file_moves(settings, platform)?;
+    Some(moved.reason)
+}
+
+fn npm_file_moves(settings: &Settings<'_>, platform: Platform) -> Option<Moved> {
     let path = settings.home.join(".npmrc");
     settings.first_moved(&[npm_file(path, "cache", ".npm")], platform)
 }
@@ -764,6 +886,25 @@ impl Format {
             Self::Ini(_) | Self::Yarnrc(_) | Self::Yaml(_) => !value.starts_with('$'),
             _ => false,
         }
+    }
+
+    /// The one absolute folder that all `values` name. Only the files of pip,
+    /// npm and pnpm are known to take `~` for the home.
+    fn one_folder(&self, values: &[Option<String>], home: &Path) -> Option<PathBuf> {
+        let expand = |value: &str| {
+            let below = match self {
+                Self::Npmrc(_) => value
+                    .strip_prefix("~/")
+                    .or_else(|| value.strip_prefix("${HOME}/")),
+                Self::Ini(_) | Self::Yaml(_) => value.strip_prefix("~/"),
+                _ => None,
+            };
+            below.map_or_else(|| PathBuf::from(value), |below| home.join(below))
+        };
+        let mut folders = values.iter().map(|value| value.as_deref().map(expand));
+        let first = folders.next()??;
+        (first.is_absolute() && folders.all(|other| other.as_ref() == Some(&first)))
+            .then_some(first)
     }
 
     /// Every value the file gives the setting, `None` for one that is not a

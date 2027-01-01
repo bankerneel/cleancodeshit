@@ -39,8 +39,9 @@ export interface MappedReason {
   hidden: boolean;
   /** False when the text is the unknown-reason fallback. */
   known: boolean;
-  /** True when the cache is in a folder that the scan did not check. */
-  elsewhere?: boolean;
+  /** What to say in place of a size, when the cache is in a folder that the
+   * scan did not check. */
+  elsewhere?: string;
 }
 
 export interface ReasonOptions {
@@ -109,14 +110,16 @@ const OPEN_FOLDER = /^([a-z0-9][a-z0-9.+\-_]*) was refused: it is only in a fold
 
 // A setting moved the cache, in the words of the core's scan/unix/moved.rs.
 // The setting is a name that the core wrote, never a value the user chose.
-const MOVED = /^([A-Za-z][A-Za-z0-9_.' -]{0,60}) moves this item; (?:its new folder is not checked yet|(start from a terminal to check it))$/;
+const MOVED = /^([A-Za-z][A-Za-z0-9_.' -]{0,60}) moves this item; (?:its new folder is not checked yet|(start from a terminal to check it)|(its new folder may hold other things too and stays as it is)|(its new folder does not exist))$/;
 const MOVED_UNREAD = /^([A-Za-z.][A-Za-z0-9_.' -]{0,40}) could not be read, so the folder of this item is unknown$/;
 
 function movedText(text: string): string | null {
   const moved = MOVED.exec(text);
   if (moved) {
-    return moved[2] ? `Moved by ${moved[1]}. Start the app from Terminal to check it`
-      : `Moved by ${moved[1]}, not checked`;
+    if (moved[2]) return `Moved by ${moved[1]}. Start the app from Terminal to check it`;
+    if (moved[3]) return `Moved by ${moved[1]}. That folder may hold other files too, so it stays`;
+    if (moved[4]) return `Moved by ${moved[1]} to a folder that does not exist`;
+    return `Moved by ${moved[1]}, not checked`;
   }
   const unread = MOVED_UNREAD.exec(text);
   if (unread) return `Could not read ${unread[1]}, so not checked`;
@@ -135,7 +138,10 @@ export function mapReason(raw: string | null | undefined, opts: ReasonOptions = 
   const exact = exactReasons.get(lower);
   if (exact) return { text: exact(opts), hidden: false, known: true };
   const moved = movedText(text);
-  if (moved) return { text: moved, hidden: false, known: true, elsewhere: true };
+  if (moved) {
+    const elsewhere = moved.startsWith("Could not read") ? "Unknown" : "Moved";
+    return { text: moved, hidden: false, known: true, elsewhere };
+  }
   if (lower.startsWith("the scan was incomplete")) return { text: INCOMPLETE_TEXT, hidden: false, known: true };
   if (lower === "npx cache location is unknown: path holds only the system folders") {
     return { text: "Start the app from Terminal to check the npx cache", hidden: false, known: true };
@@ -219,8 +225,9 @@ export interface ClassifiedRow {
   cleanable: boolean;
   hidden: boolean;
   reasonText: string | null;
-  /** True when the cache is in a folder that the scan did not check. */
-  elsewhere?: boolean;
+  /** What to say in place of a size, when the cache is in a folder that the
+   * scan did not check. */
+  elsewhere?: string;
 }
 
 export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions): ClassifiedRow {
@@ -245,7 +252,7 @@ export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions):
   if (mapped.hidden) return { cleanable: false, hidden: true, reasonText: null };
   return {
     cleanable: false, hidden: false, reasonText: mapped.text,
-    ...(mapped.elsewhere && item.status === "unavailable" ? { elsewhere: true } : {}),
+    ...(mapped.elsewhere && item.status === "unavailable" ? { elsewhere: mapped.elsewhere } : {}),
   };
 }
 
@@ -265,7 +272,7 @@ export function reviewItemVisible(item: ReviewItemLike, row: ClassifiedRow): boo
 // The list also names a cache that sits in a folder the scan did not check.
 // Its size is unknown, so it is in no chart, count or total.
 export function reviewItemListed(item: ReviewItemLike, row: ClassifiedRow): boolean {
-  return reviewItemVisible(item, row) || (!row.hidden && row.elsewhere === true);
+  return reviewItemVisible(item, row) || (!row.hidden && row.elsewhere !== undefined);
 }
 
 export function countReviewItems(

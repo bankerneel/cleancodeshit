@@ -115,7 +115,7 @@ export function resultHeading(input: HeadingInput): { title: string; amount: str
   const amount = focusedName !== null ? (found ? formatByteSize(found) : "") : blocked ? "" : formatByteSize(canBeFreed);
   let line: string;
   if (blocked) {
-    line = `${found ? `${formatByteSize(found)} was found` : "Nothing was measured"}. Each row says why.`;
+    line = `${found ? `${formatByteSize(found)} was found` : "Nothing was measured"}. Point at a row to see why.`;
   } else if (safePreset > 0 && safeOn) {
     line = `The ${formatByteSize(safePreset)} that is safe to clear is already picked.`;
   } else if (picked > 0) {

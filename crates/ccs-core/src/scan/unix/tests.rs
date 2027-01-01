@@ -269,7 +269,7 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
                 profiles: &[],
             };
             match moved::check(id, platform, &settings) {
-                Some(reason) => Err(reason),
+                Some(moved) => Err(moved.reason),
                 None => paths(item, platform).map_err(str::to_owned),
             }
         };

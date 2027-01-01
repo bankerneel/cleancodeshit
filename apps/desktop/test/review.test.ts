@@ -245,6 +245,14 @@ test("a cache that a setting moved is listed without a size and never counted", 
     "Moved by GOCACHE in .zshrc. Start the app from Terminal to check it",
   );
   assert.equal(
+    text("cache-dir in uv.toml moves this item; its new folder may hold other things too and stays as it is"),
+    "Moved by cache-dir in uv.toml. That folder may hold other files too, so it stays",
+  );
+  assert.equal(
+    text("cache-dir in uv.toml moves this item; its new folder does not exist"),
+    "Moved by cache-dir in uv.toml to a folder that does not exist",
+  );
+  assert.equal(
     text(".npmrc could not be read, so the folder of this item is unknown"),
     "Could not read .npmrc, so not checked",
   );
@@ -270,21 +278,30 @@ test("a cache that a setting moved is listed without a size and never counted", 
   ]) assert.equal(reviewItemListed(other, classifyReviewItem(other, opts)), false);
 });
 
-test("a moved cache shows an unknown size in the list, the caption and the heading", () => {
+test("a moved cache says so in place of a size in the list, the caption and the heading", () => {
   const moved = {
     id: "bun", label: "Bun", bytes: 0, cleanable: false, caution: false, danger: false,
-    reasonText: "Moved by BUN_INSTALL, not checked", sizeUnknown: true,
+    reasonText: "Moved by BUN_INSTALL, not checked", sizeWord: "Moved",
   };
-  const npm = { ...moved, id: "npm", label: "npm", bytes: MiB, cleanable: true, reasonText: null, sizeUnknown: false };
+  const npm = { ...moved, id: "npm", label: "npm", bytes: MiB, cleanable: true, reasonText: null, sizeWord: undefined };
   const group: ReviewGroup = {
     categoryId: "packages", name: "Packages", index: 0, items: [npm, moved], found: MiB, canBeFreed: MiB,
   };
   const alone: ReviewGroup = { ...group, items: [moved], found: 0, canBeFreed: 0 };
-  assert.equal(itemSize(moved), "Unknown");
+  assert.equal(itemSize(moved), "Moved");
   assert.equal(groupSize(group), "1 MB");
-  assert.equal(groupSize(alone), "Unknown");
+  assert.equal(groupSize(alone), "Moved");
+  const unread = { ...moved, id: "pnpm", sizeWord: "Unknown" };
+  assert.equal(groupSize({ ...alone, items: [moved, unread] }), "Unknown");
+  // Nothing to click when nothing was measured, in all or in one category.
+  const other: ReviewGroup = { ...group, categoryId: "build" };
+  const idle = (groups: ReviewGroup[], focus: string | null) => captionFor(null, groups, new Set(), focus).name;
+  assert.equal(idle([alone], null), "There is no map, because nothing was measured");
+  assert.equal(idle([alone, other], "packages"), "There is no map, because nothing was measured");
+  assert.equal(idle([alone, other], null), "Click a slice to pick it or leave it");
+  assert.equal(idle([], null), "Click a slice to pick it or leave it");
   assert.deepEqual(captionFor("bun", [group], new Set(), null), {
-    name: "Bun", size: "Unknown", detail: "Moved by BUN_INSTALL, not checked",
+    name: "Bun", size: "Moved", detail: "Moved by BUN_INSTALL, not checked",
   });
   assert.equal(captionFor("c:packages", [alone], new Set(), null).detail, "Click to zoom in.");
   // It takes no room in the map, next to others or alone.
@@ -294,7 +311,7 @@ test("a moved cache shows an unknown size in the list, the caption and the headi
     found: 0, canBeFreed: 0, safePreset: 0, allPreset: 0, risky: 0, picked: 0,
     safeOn: false, live: true, focusedName: "Packages",
   });
-  assert.deepEqual(heading, { title: "Packages", amount: "", line: "Nothing was measured. Each row says why." });
+  assert.deepEqual(heading, { title: "Packages", amount: "", line: "Nothing was measured. Point at a row to see why." });
 });
 
 test("screen rows keep category order and hide the header row when zoomed", () => {

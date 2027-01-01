@@ -1242,7 +1242,7 @@ export class Desktop {
         caution: item.kind === "caution",
         danger: item.kind === "danger",
         reasonText: row.reasonText,
-        ...(row.elsewhere && !bytes ? { sizeUnknown: true } : {}),
+        ...(row.elsewhere && !bytes ? { sizeWord: row.elsewhere } : {}),
         children: measuredChildren(item.totals, item.children),
       });
       group.found += bytes;

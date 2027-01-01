@@ -95,6 +95,14 @@ struct Probe {
 }
 
 impl Probe {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn missing() -> Self {
+        Self {
+            status: ItemStatus::Missing,
+            ..Self::unavailable("cache folder not found")
+        }
+    }
+
     fn unavailable(reason: impl Into<String>) -> Self {
         Self {
             totals: Totals::default(),
