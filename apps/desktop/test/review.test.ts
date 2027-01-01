@@ -305,6 +305,25 @@ test("a cache that a setting moved is listed without a size and never counted", 
     text("uv still uses its older cache folder; it is not checked yet"),
     "In uv's older folder, not checked",
   );
+  // The row has room for about 34 letters, so it says what matters most.
+  for (const [raw, short] of [
+    [`GOCACHE in Go's env file ${after}`, "Its new folder is not checked"],
+    ["GOCACHE in .zshrc moves this item; start from a terminal to check it", "Start the app from Terminal"],
+    ["cache-dir in uv.toml moves this item; its new folder may hold other things too and stays as it is", "May hold other files, so it stays"],
+    ["cache-dir in uv.toml moves this item; its new folder does not exist", "Its new folder does not exist"],
+    ["config.yaml could not be read, so the folder of this item is unknown", "Could not read config.yaml"],
+    ["the settings file of a longer name could not be read, so the folder of this item is unknown", "Could not read its settings"],
+    ["uv still uses its older cache folder; it is not checked yet", undefined],
+    ["pnpm through Corepack is not supported yet (in ~/.n/bin)", "Corepack's pnpm is not supported"],
+    ["npm was refused: before version 5 it removes everything in its cache folder", "This npm is too old"],
+  ] as const) {
+    const mapped = mapReason(raw);
+    assert.equal(mapped.short, short, raw);
+    const shown = mapped.short ?? mapped.text ?? "";
+    assert(shown.length <= 34, shown);
+    // The size column says "Moved" already.
+    assert.doesNotMatch(shown, /moved/i);
+  }
   // Only the words of the core pass. A path or a value never does.
   assert.equal(mapReason(`/Users/someone/secret ${after}`).known, false);
 
@@ -312,6 +331,8 @@ test("a cache that a setting moved is listed without a size and never counted", 
   const moved = item("bun", { status: "unavailable", reason: `BUN_INSTALL ${after}`, totals: none });
   const row = classifyReviewItem(moved, opts);
   assert.equal(row.cleanable, false);
+  assert.equal(row.reasonText, "Moved by BUN_INSTALL, not checked");
+  assert.equal(row.reasonShort, "Its new folder is not checked");
   assert.equal(reviewItemListed(moved, row), true);
   assert.equal(reviewItemVisible(moved, row), false);
   assert.deepEqual(countReviewItems([item("ready"), moved], opts), { ready: 1, found: 1, notCleanable: 0 });
