@@ -1014,10 +1014,10 @@ test("a blocked row says why below its name, and the whole sentence elsewhere", 
   assert.equal(row().blocked.getAttribute("title"), `${why}: ${long}`);
   assert(h.sliceByItem("npm").getAttribute("aria-label")!.includes(long));
 
-  // A moved cache has no folder and no shorter words. Nothing of before is left.
+  // A moved cache has shorter words and no folder. Nothing of before is left.
   const moved = "Moved by npm_config_cache, not checked";
-  render({ cleanable: false, reasonText: moved, sizeWord: "Moved" });
-  assert.equal(row().reason.textContent, moved);
+  render({ cleanable: false, reasonText: moved, reasonShort: "Its new folder is not checked", sizeWord: "Moved" });
+  assert.equal(row().reason.textContent, "Its new folder is not checked");
   assert.equal(row().folder.hidden, true);
   assert.equal(row().folder.textContent, "");
   assert.equal(row().spoken.textContent, moved);

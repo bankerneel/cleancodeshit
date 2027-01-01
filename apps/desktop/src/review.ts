@@ -101,6 +101,12 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["scan cancelled", () => "Scan was stopped"],
 ]);
 
+// Fewer words for the row, for sentences above that do not fit there.
+const shortReasons = new Map<string, string>([
+  ["pnpm through corepack is not supported yet", "Corepack's pnpm is not supported"],
+  ["npm was refused: before version 5 it removes everything in its cache folder", "This npm is too old"],
+]);
+
 // Every static raw reason listed above, plus the hidden ones. Tests check the
 // backend sources against the mapping, so a new core reason fails CI until it
 // is mapped here.
@@ -121,17 +127,28 @@ const openFolderShort = (tool: string): string => `Others can change ${tool}'s f
 const MOVED = /^([A-Za-z][A-Za-z0-9_.' -]{0,60}) moves this item; (?:its new folder is not checked yet|(start from a terminal to check it)|(its new folder may hold other things too and stays as it is)|(its new folder does not exist))$/;
 const MOVED_UNREAD = /^([A-Za-z.][A-Za-z0-9_.' -]{0,40}) could not be read, so the folder of this item is unknown$/;
 
-function movedText(text: string): string | null {
+// The whole sentence and, for the row, the part of it that matters most. The
+// row says "Moved" or "Unknown" in place of the size, so that is left out there.
+function movedText(text: string): { text: string; short?: string } | null {
   const moved = MOVED.exec(text);
   if (moved) {
-    if (moved[2]) return `Moved by ${moved[1]}. Start the app from Terminal to check it`;
-    if (moved[3]) return `Moved by ${moved[1]}. That folder may hold other files too, so it stays`;
-    if (moved[4]) return `Moved by ${moved[1]} to a folder that does not exist`;
-    return `Moved by ${moved[1]}, not checked`;
+    if (moved[2]) {
+      return { text: `Moved by ${moved[1]}. Start the app from Terminal to check it`, short: "Start the app from Terminal" };
+    }
+    if (moved[3]) {
+      return { text: `Moved by ${moved[1]}. That folder may hold other files too, so it stays`, short: "May hold other files, so it stays" };
+    }
+    if (moved[4]) return { text: `Moved by ${moved[1]} to a folder that does not exist`, short: "Its new folder does not exist" };
+    return { text: `Moved by ${moved[1]}, not checked`, short: "Its new folder is not checked" };
   }
   const unread = MOVED_UNREAD.exec(text);
-  if (unread) return `Could not read ${unread[1]}, so not checked`;
-  if (text === "uv still uses its older cache folder; it is not checked yet") return "In uv's older folder, not checked";
+  if (unread) {
+    const short = `Could not read ${unread[1]}`;
+    return { text: `${short}, so not checked`, short: short.length <= 34 ? short : "Could not read its settings" };
+  }
+  if (text === "uv still uses its older cache folder; it is not checked yet") {
+    return { text: "In uv's older folder, not checked" };
+  }
   return null;
 }
 
@@ -158,11 +175,14 @@ function mapSentence(raw: string | null | undefined, opts: ReasonOptions): Mappe
   const lower = text.toLowerCase();
   if (hiddenReasons.has(lower)) return { text: null, hidden: true, known: true };
   const exact = exactReasons.get(lower);
-  if (exact) return { text: exact(opts), hidden: false, known: true };
+  if (exact) {
+    const short = shortReasons.get(lower);
+    return { text: exact(opts), hidden: false, known: true, ...(short ? { short } : {}) };
+  }
   const moved = movedText(text);
   if (moved) {
-    const elsewhere = moved.startsWith("Could not read") ? "Unknown" : "Moved";
-    return { text: moved, hidden: false, known: true, elsewhere };
+    const elsewhere = moved.text.startsWith("Could not read") ? "Unknown" : "Moved";
+    return { ...moved, hidden: false, known: true, elsewhere };
   }
   if (lower.startsWith("the scan was incomplete")) return { text: INCOMPLETE_TEXT, hidden: false, known: true };
   if (lower === "npx cache location is unknown: path holds only the system folders") {
