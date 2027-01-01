@@ -353,6 +353,21 @@ fn nodenv_leads_to_the_version_in_its_file() {
         write(&setup, ".nodenv/version", text);
         none();
     }
+    // nodenv reads this one first for everything below the home.
+    write(&setup, ".nodenv/version", "22.1.0");
+    write(&setup, ".node-version", "24.0.0");
+    assert!(
+        found(&env, "npm")
+            .unwrap()
+            .starts_with(versions.join("24.0.0"))
+    );
+    write(&setup, ".node-version", "20.0.0");
+    none();
+    write(&setup, ".node-version", "");
+    assert_eq!(found(&env, "npm").unwrap(), npm);
+    // Another account could choose the version.
+    set_mode(&setup.home.join(".nodenv/version"), 0o666);
+    none();
 }
 
 #[test]
@@ -383,13 +398,20 @@ fn volta_leads_to_its_default_platform_in_its_order() {
         r#"{"name":"pnpm","package":"pnpm"}"#,
     );
     assert_eq!(found(&env, "pnpm").unwrap(), package);
+    let both = r#"{"node":{"runtime":"22.1.0","npm":"10.9.0"},"pnpm":"10.20.0"}"#;
+    write(&setup, platform, both);
+    assert_eq!(found(&env, "npm").unwrap(), npm);
+    // Which of two pnpm Volta starts depends on a variable.
+    assert_eq!(found(&env, "pnpm").unwrap_err(), "pnpm was not found");
+    fs::remove_file(setup.home.join(".volta/tools/user/bins/pnpm.json")).unwrap();
+    assert_eq!(found(&env, "pnpm").unwrap(), pnpm);
+    // The npm of Node is not the one that was chosen.
     write(
         &setup,
         platform,
-        r#"{"node":{"runtime":"22.1.0","npm":"10.9.0"},"pnpm":"10.20.0"}"#,
+        r#"{"node":{"runtime":"22.1.0","npm":"11.0.0"}}"#,
     );
-    assert_eq!(found(&env, "npm").unwrap(), npm);
-    assert_eq!(found(&env, "pnpm").unwrap(), pnpm);
+    assert_eq!(found(&env, "npm").unwrap_err(), "npm was not found");
 
     for text in [
         "",
@@ -406,11 +428,12 @@ fn volta_leads_to_its_default_platform_in_its_order() {
         );
     }
     // A package with the program of another one.
+    install("packages/other", "pnpm");
     write(&setup, platform, r#"{"node":{"runtime":"22.1.0"}}"#);
     write(
         &setup,
         ".volta/tools/user/bins/pnpm.json",
-        r#"{"package":"../../evil"}"#,
+        r#"{"package":"other"}"#,
     );
     assert_eq!(found(&env, "pnpm").unwrap_err(), "pnpm was not found");
 }
@@ -435,6 +458,13 @@ fn asdf_leads_to_the_versions_that_the_home_names() {
     for (tool, path) in [("uv", uv), ("go", go), ("npm", npm), ("pnpm", pnpm)] {
         assert_eq!(found(&env, tool).unwrap(), path);
     }
+    // Node's folder has a pnpm too, and it is not the one that is named.
+    for line in ["pnpm 9.9.9", "pnpm system", "pnpm path:/x"] {
+        write(&setup, ".tool-versions", &format!("nodejs 22.1.0\n{line}"));
+        assert!(found(&env, "pnpm").is_err(), "{line}");
+    }
+    write(&setup, ".tool-versions", "nodejs 22.1.0");
+    assert!(found(&env, "pnpm").is_ok());
     for line in [
         "uv",
         "uv system 0.9.1",
@@ -476,16 +506,49 @@ fn mise_leads_to_the_versions_of_its_global_file() {
     }
     assert_eq!(fs::canonicalize(found(&env, "npm").unwrap()).unwrap(), npm);
 
-    // A file in the home is nearer than the global one.
+    // mise's own file wins, and the other one fills in.
     let other = install("uv/0.8.0/bin", "uv");
-    write(&setup, ".tool-versions", "uv 0.8.0");
+    write(&setup, ".tool-versions", "uv 0.8.0\nnode 24");
+    assert!(
+        found(&env, "uv")
+            .unwrap()
+            .starts_with(installs.join("uv/0.9.1"))
+    );
+    write(&setup, config, "[tools]\npnpm = \"10.20.0\"");
     assert_eq!(found(&env, "uv").unwrap(), other);
+    assert!(found(&env, "npm").is_ok());
+
+    // asdf reads the second file only. Both have to mean the same version.
+    let asdf = setup.home.join(".asdf/installs/uv");
+    setup.install_fake_in(&asdf.join("0.8.0/bin"), "uv", &[]);
+    assert_eq!(found(&env, "uv").unwrap(), other);
+    setup.install_fake_in(&asdf.join("0.9.1/bin"), "uv", &[]);
+    write(&setup, config, "[tools]\nuv = \"0.9.1\"");
+    assert_eq!(found(&env, "uv").unwrap_err(), "uv was not found");
     fs::remove_file(setup.home.join(".tool-versions")).unwrap();
+    assert!(found(&env, "uv").is_ok());
+
+    // The link that newer versions of mise keep to what they use.
+    let global = installs.join("uv/global");
+    symlink("./0.9.1", &global).unwrap();
+    assert!(found(&env, "uv").is_ok());
+    fs::remove_file(&global).unwrap();
+    symlink("./0.8.0", &global).unwrap();
+    assert_eq!(found(&env, "uv").unwrap_err(), "uv was not found");
+    fs::remove_file(&global).unwrap();
 
     // mise reads these too, and they can say something else.
     for file in [
         "mise.toml",
         ".mise.local.toml",
+        ".miserc.toml",
+        "mise/config.toml",
+        ".config/mise.toml",
+        ".config/mise/config.local.toml",
+        ".config/mise/config.override.toml",
+        ".config/mise/config.work.toml",
+        ".config/mise/miserc.toml",
+        ".config/mise/mise.lock",
         ".config/mise/conf.d/a.toml",
     ] {
         write(&setup, file, "");
@@ -493,10 +556,14 @@ fn mise_leads_to_the_versions_of_its_global_file() {
         fs::remove_file(setup.home.join(file)).unwrap();
         let _ = fs::remove_dir(setup.home.join(".config/mise/conf.d"));
     }
+    write(&setup, ".config/mise/notes.toml", "");
     assert!(found(&env, "uv").is_ok());
     for text in [
         "tools = 1",
         "[tools]\nuv = 1",
+        "[tools]\nuv = { version = \"0.9.1\", os = [\"linux\"] }",
+        "include = [\"x\"]\n[tools]\nuv = \"0.9.1\"",
+        "[alias]\n[tools]\nuv = \"0.9.1\"",
         "[tools]\nuv = \"path:/x\"",
         "[tools]\nuv = [\"system\", \"0.9.1\"]",
         "[tools]\nuv = \"../uv/0.9.1\"",
@@ -781,6 +848,44 @@ fn an_old_npm_of_a_version_manager_is_refused_too() {
         assert_eq!(target.resolved_tool.is_err(), is_old, "{version}");
         assert_eq!(setup.log.exists(), !is_old, "{version}");
     }
+}
+
+/// Volta's npm and pnpm are shell scripts that start the first `node` they find.
+#[test]
+fn the_node_behind_a_launcher_script_is_checked_too() {
+    let launcher = "#!/bin/sh\nbasedir=`dirname \"$0\"`\nnode \"$basedir/pnpm.cjs\" \"$@\"\n";
+    let setup = FakeToolSetup::new();
+    let env = finder_env(&setup);
+    let image = setup.home.join(".volta/tools/image");
+    setup.install_fake_in(&image.join("node/22.1.0/bin"), "node", &[]);
+    for (tool, folder) in [("pnpm", "pnpm/10.20.0/bin"), ("npm", "npm/10.9.0/bin")] {
+        let script = image.join(folder).join(tool);
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, launcher).unwrap();
+        set_mode(&script, 0o755);
+    }
+    let platform = r#"{"node":{"runtime":"22.1.0","npm":"10.9.0"},"pnpm":"10.20.0"}"#;
+    write(&setup, ".volta/tools/user/platform.json", platform);
+    let check = |tool: &str| {
+        let search = SearchPath::new(&env, &[]);
+        let binary = search.resolve(tool, &env).unwrap();
+        check_interpreter(tool, &binary, &env, &search).map(|_| ())
+    };
+    assert_eq!((check("pnpm"), check("npm")), (Ok(()), Ok(())));
+
+    // An earlier folder has another one, and anyone can change it.
+    let open = setup.home.join("open/node");
+    setup.install_fake_in(open.parent().unwrap(), "node", &[]);
+    set_mode(&open, 0o777);
+    fs::create_dir_all(setup.home.join(".local/bin")).unwrap();
+    symlink(&open, setup.home.join(".local/bin/node")).unwrap();
+    for tool in ["pnpm", "npm"] {
+        let reason = check(tool).unwrap_err();
+        let start = format!("{tool} needs node, but node was refused:");
+        assert!(reason.starts_with(&start), "{reason}");
+    }
+    set_mode(&open, 0o755);
+    assert_eq!((check("pnpm"), check("npm")), (Ok(()), Ok(())));
 }
 
 /// From the scan to the clean, with the version that the home names.

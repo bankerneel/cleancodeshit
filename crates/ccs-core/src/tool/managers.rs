@@ -11,17 +11,25 @@
 //!   variables, such as `VOLTA_HOME`, are set in a shell profile.
 //! - Without that file, or with anything but a plain version in it (`system`, a
 //!   path, a Git reference), there is no folder.
-//! - A version that is not installed gives no folder, and no other is taken.
+//! - A version that is not installed gives no folder. Node's folder is left out
+//!   too when it holds the same program, because that would be another version.
 //! - For asdf and mise, which keep each tool on its own, a folder counts only
-//!   when the program is in it.
+//!   when the program is in it. Where both name a tool, both must lead to the
+//!   same version.
+//! - Only the user may be able to change the settings files.
+//!
+//! The version matters. An older uv removes what a newer one keeps in the same
+//! cache, and the major version of pnpm decides which store it cleans.
 //!
 //! The folders join the search of [`super::finder`], so the trust policy checks
 //! each of them, every folder above and every link on the way, as it does for
 //! every other.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::read_settings_file;
+use crate::process::trust;
 
 /// The most that is read of one settings file.
 const MAX_FILE: u64 = 64 * 1024;
@@ -31,14 +39,14 @@ const MAX_FILE: u64 = 64 * 1024;
 pub(super) fn folders(home: &Path) -> Vec<PathBuf> {
     let mut found = Vec::from_iter(nodenv(home));
     found.extend(volta(home).unwrap_or_default());
-    let tool_versions = read(&home.join(".tool-versions")).unwrap_or_default();
-    found.extend(asdf(home, &tool_versions));
-    found.extend(mise(home, &tool_versions));
+    found.extend(asdf_and_mise(home));
     found
 }
 
 fn read(path: &Path) -> Option<String> {
-    String::from_utf8(read_settings_file(path, MAX_FILE).ok()?).ok()
+    let bytes = read_settings_file(path, MAX_FILE).ok()?;
+    trust::check_executable(path).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 /// A version as a folder name. Not a path, an option or a word with a prefix
@@ -52,12 +60,22 @@ fn is_plain(version: &str) -> bool {
         && version != "system"
 }
 
-/// The first word of `~/.nodenv/version` names a folder below `versions`, also
-/// without the `v` or `node-` in front.
+/// The first word of `~/.node-version`, or else of `~/.nodenv/version`, names a
+/// folder below `versions`, also without the `v` or `node-` in front.
+/// <https://github.com/nodenv/nodenv/blob/main/libexec/nodenv-version-file>
 /// <https://github.com/nodenv/nodenv/blob/main/libexec/nodenv-version-name>
 fn nodenv(home: &Path) -> Option<PathBuf> {
     let root = home.join(".nodenv");
-    let text = read(&root.join("version"))?;
+    let nearest = home.join(".node-version");
+    let is_used = match fs::metadata(&nearest) {
+        Ok(file) => file.len() > 0,
+        Err(_) => false,
+    };
+    let text = read(&if is_used {
+        nearest
+    } else {
+        root.join("version")
+    })?;
     let version = text
         .split_whitespace()
         .next()
@@ -71,7 +89,8 @@ fn nodenv(home: &Path) -> Option<PathBuf> {
 }
 
 /// Volta's default platform, in the order in which Volta puts it in front of
-/// `PATH`, and then pnpm as a global package.
+/// `PATH`, and pnpm as a global package. Whether Volta starts that one or the
+/// pnpm of the platform depends on a variable, so with both there is none.
 /// <https://github.com/volta-cli/volta/blob/main/crates/volta-core/src/platform/image.rs>
 /// <https://github.com/volta-cli/volta/blob/main/crates/volta-layout/src/v4.rs>
 fn volta(home: &Path) -> Option<Vec<PathBuf>> {
@@ -85,14 +104,20 @@ fn volta(home: &Path) -> Option<Vec<PathBuf>> {
         Some(tools.join("image").join(tool).join(version).join("bin"))
     };
     let node = &platform["node"];
-    // Without a default Node, Volta starts none of the others.
     let runtime = folder("node", &node["runtime"])?;
-    let mut found = Vec::from_iter(folder("npm", &node["npm"]));
-    found.extend(folder("pnpm", &platform["pnpm"]));
-    if let Some(package) = json("bins/pnpm.json")
-        && let Some(name @ ("pnpm" | "@pnpm/exe")) = package["package"].as_str()
-    {
-        found.push(tools.join("image/packages").join(name).join("bin"));
+    let mut found = Vec::new();
+    if !node["npm"].is_null() {
+        // Node's own npm is another version, so one that is missing ends this.
+        found.push(folder("npm", &node["npm"]).filter(|folder| folder.join("npm").is_file())?);
+    }
+    let package = json("bins/pnpm.json").and_then(|package| {
+        let name = package["package"].as_str()?;
+        let is_pnpm = matches!(name, "pnpm" | "@pnpm/exe");
+        is_pnpm.then(|| tools.join("image/packages").join(name).join("bin"))
+    });
+    let pnpm = folder("pnpm", &platform["pnpm"]);
+    if pnpm.is_none() || package.is_none() {
+        found.extend(pnpm.or(package));
     }
     found.push(runtime);
     Some(found)
@@ -106,7 +131,23 @@ struct Tool {
     folders: &'static [&'static str],
 }
 
-/// Node last, because its folder can hold a pnpm of its own.
+/// What a manager says about one tool.
+enum Answer {
+    /// It does not name this tool.
+    Silent,
+    /// It does, and what it would start is not known.
+    Unclear,
+    Found(Install),
+}
+
+struct Install {
+    /// The folder of the version, with every link followed.
+    version: PathBuf,
+    folder: PathBuf,
+}
+
+/// Node last, because its folder can hold a pnpm of its own. [`MISE`] has the
+/// same order.
 /// <https://github.com/asdf-community/asdf-golang/blob/master/bin/list-bin-paths>
 const ASDF: [Tool; 4] = [
     Tool {
@@ -166,18 +207,19 @@ const MISE: [Tool; 4] = [
 impl Tool {
     /// The folder of the first of `versions` that has the program. A version
     /// that is not plain ends the search, because the shim would use it.
-    fn find(&self, installs: &Path, versions: &[String]) -> Option<PathBuf> {
-        versions
-            .iter()
-            .take_while(|version| is_plain(version))
-            .flat_map(|version| {
-                let root = installs.join(version);
-                self.folders.iter().map(move |folder| match *folder {
-                    "" => root.clone(),
-                    folder => root.join(folder),
-                })
-            })
-            .find(|folder| folder.join(self.program).is_file())
+    fn find(&self, installs: &Path, versions: &[String]) -> Answer {
+        for version in versions.iter().take_while(|version| is_plain(version)) {
+            let root = installs.join(version);
+            let mut folders = self.folders.iter().map(|folder| match *folder {
+                "" => root.clone(),
+                folder => root.join(folder),
+            });
+            let folder = folders.find(|folder| folder.join(self.program).is_file());
+            if let (Some(folder), Ok(version)) = (folder, fs::canonicalize(&root)) {
+                return Answer::Found(Install { version, folder });
+            }
+        }
+        Answer::Unclear
     }
 
     /// What `.tool-versions` says: on each line a name and its versions, the
@@ -193,66 +235,146 @@ impl Tool {
     }
 }
 
-/// `~/.tool-versions` holds for every folder below the home that has no file of
-/// its own. <https://asdf-vm.com/manage/configuration.html#tool-versions>
-fn asdf(home: &Path, tool_versions: &str) -> Vec<PathBuf> {
-    let installs = home.join(".asdf/installs");
-    ASDF.iter()
-        .filter_map(|tool| tool.find(&installs.join(tool.names[0]), &tool.listed(tool_versions)?))
-        .collect()
+/// asdf and mise name each tool on its own, and mise reads asdf's file too. An
+/// old installation of one is often still there next to the other.
+fn asdf_and_mise(home: &Path) -> Vec<PathBuf> {
+    let tool_versions = read(&home.join(".tool-versions")).unwrap_or_default();
+    let answers = asdf(home, &tool_versions)
+        .into_iter()
+        .zip(mise(home, &tool_versions))
+        .map(|both| match both {
+            (Answer::Silent, only) | (only, Answer::Silent) => only,
+            (Answer::Found(one), Answer::Found(other))
+                if one.version.file_name() == other.version.file_name() =>
+            {
+                Answer::Found(other)
+            }
+            _ => Answer::Unclear,
+        });
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut unclear = Vec::new();
+    for (answer, tool) in answers.zip(&MISE) {
+        match answer {
+            Answer::Silent => {}
+            Answer::Unclear => unclear.push(tool.program),
+            Answer::Found(install) => {
+                let has_another = |program: &&str| install.folder.join(program).is_file();
+                if !unclear.iter().any(has_another) {
+                    found.push(install.folder);
+                }
+            }
+        }
+    }
+    found
 }
 
-/// Files that mise also reads in the home, and that can name other versions.
-/// With one of them the answer is not clear.
-/// <https://mise.jdx.dev/configuration.html>
-const MISE_OTHER_FILES: [&str; 16] = [
-    "mise.toml",
-    "mise.local.toml",
-    ".mise.toml",
-    ".mise.local.toml",
+/// `~/.tool-versions` holds for every folder below the home that has no file of
+/// its own. <https://asdf-vm.com/manage/configuration.html#tool-versions>
+fn asdf(home: &Path, tool_versions: &str) -> [Answer; 4] {
+    let installs = home.join(".asdf/installs");
+    let is_used = installs.is_dir();
+    ASDF.each_ref()
+        .map(|tool| match tool.listed(tool_versions) {
+            Some(versions) if is_used => tool.find(&installs.join(tool.names[0]), &versions),
+            _ => Answer::Silent,
+        })
+}
+
+/// Folders with settings of mise in the home, next to its global ones.
+const MISE_FOLDERS: [&str; 6] = [
     "mise/config.toml",
     "mise/config.local.toml",
     "mise/conf.d",
     ".mise/config.toml",
     ".mise/config.local.toml",
     ".mise/conf.d",
-    ".config/mise.toml",
-    ".config/mise.local.toml",
-    ".config/mise/mise.toml",
-    ".config/mise/mise.local.toml",
-    ".config/mise/config.local.toml",
-    ".config/mise/conf.d",
 ];
 
-/// A version in `~/.tool-versions`, or else in mise's global settings file. mise
-/// keeps a link for each shorter version, such as `24`, and for `latest`.
+/// mise's global settings file, or else `~/.tool-versions`. mise reads more
+/// files in the home, and some of them win over the global one. With any of
+/// those the answer is not clear. mise keeps a link for each shorter version,
+/// such as `24`, and for `latest`.
+/// <https://github.com/jdx/mise/blob/main/src/config/filenames.rs>
+/// <https://mise.jdx.dev/configuration.html>
 /// <https://mise.jdx.dev/directories.html#local-share-mise-installs>
-fn mise(home: &Path, tool_versions: &str) -> Vec<PathBuf> {
+fn mise(home: &Path, tool_versions: &str) -> [Answer; 4] {
     let installs = home.join(".local/share/mise/installs");
-    let is_there = |file: &&str| home.join(file).symlink_metadata().is_ok();
-    if !installs.is_dir() || MISE_OTHER_FILES.iter().any(is_there) {
-        return Vec::new();
+    if !installs.is_dir() {
+        return MISE.each_ref().map(|_| Answer::Silent);
     }
-    let config: toml::Table = match read(&home.join(".config/mise/config.toml")) {
-        Some(text) => text.parse().unwrap_or_default(),
-        None => toml::Table::new(),
+    let global = home.join(".config/mise/config.toml");
+    let config: Option<toml::Table> = if has_other_mise_files(home) {
+        None
+    } else if global.symlink_metadata().is_ok() {
+        read(&global).and_then(|text| text.parse().ok())
+    } else {
+        Some(toml::Table::new())
+    };
+    let is_plain_config = |config: &toml::Table| {
+        ["include", "alias", "tool_alias"]
+            .iter()
+            .all(|key| !config.contains_key(*key))
+    };
+    let Some(config) = config.filter(is_plain_config) else {
+        return MISE.each_ref().map(|_| Answer::Unclear);
     };
     let tools = config.get("tools").and_then(toml::Value::as_table);
-    MISE.iter()
-        .filter_map(|tool| {
-            let versions = tool.listed(tool_versions).or_else(|| {
-                let tools = tools?;
-                mise_versions(tool.names.iter().find_map(|name| tools.get(*name))?)
-            })?;
-            tool.find(&installs.join(tool.names[0]), &versions)
-        })
-        .collect()
+    MISE.each_ref().map(|tool| {
+        let named = tools.and_then(|tools| tool.names.iter().find_map(|name| tools.get(*name)));
+        let versions = match named {
+            Some(value) => mise_versions(value),
+            None => match tool.listed(tool_versions) {
+                Some(versions) => Some(versions),
+                None => return Answer::Silent,
+            },
+        };
+        let installs = installs.join(tool.names[0]);
+        let answer = versions.map_or(Answer::Unclear, |versions| tool.find(&installs, &versions));
+        // Newer versions of mise keep a link to the version that they use.
+        match (answer, fs::canonicalize(installs.join("global"))) {
+            (Answer::Found(install), Ok(global)) if install.version != global => Answer::Unclear,
+            (answer, _) => answer,
+        }
+    })
 }
 
-/// `"24"`, `["24", "22"]` or `{ version = "24" }`. `None` with anything else.
+/// Settings of mise besides the global file: `mise.toml`, `.mise.local.toml`,
+/// `.miserc.toml`, `config.override.toml`, one for an environment, fragments, or
+/// a lock file.
+fn has_other_mise_files(home: &Path) -> bool {
+    let is_one = |folder: &str, names: &[&str]| {
+        let entries = match fs::read_dir(home.join(folder)) {
+            Ok(entries) => entries,
+            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+        };
+        entries.into_iter().any(|entry| {
+            let Ok(entry) = entry else { return true };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_settings = name.ends_with(".toml") || name.ends_with(".lock");
+            name != "config.toml"
+                && is_settings
+                && names.iter().any(|start| name.starts_with(start))
+        })
+    };
+    MISE_FOLDERS
+        .iter()
+        .chain(&[".config/mise/conf.d"])
+        .any(|file| home.join(file).symlink_metadata().is_ok())
+        || is_one("", &["mise.", ".mise.", ".miserc."])
+        || is_one(".config", &["mise."])
+        || is_one(".config/mise", &["config.", "mise.", "miserc."])
+}
+
+/// `"24"`, `["24", "22"]` or `{ version = "24" }`. `None` with anything else,
+/// such as a tool for one system only.
 fn mise_versions(value: &toml::Value) -> Option<Vec<String>> {
     let one = |value: &toml::Value| {
-        let version = value.get("version").unwrap_or(value);
+        let version = match value.as_table() {
+            Some(table) if table.len() == 1 => table.get("version")?,
+            Some(_) => return None,
+            None => value,
+        };
         version.as_str().map(str::to_owned)
     };
     match value.as_array() {

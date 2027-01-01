@@ -922,8 +922,8 @@ fn check_launchable(
 /// version 5 it empties the whole cache folder, `_npx` and anything else in it
 /// included. Late 4.x versions also remove npm's own logs when they start, so a
 /// scan does not ask an old npm anything. The version comes from npm's `package.json`, npm is not
-/// started. An npm behind a wrapper script, as pnpm and version managers make
-/// them, has none next to it and is used, as in the terminal.
+/// started. An npm behind a wrapper script without one next to it is used, as in
+/// the terminal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_npm_version(binary: &ResolvedBinary) -> Result<(), String> {
     if npm_major(&binary.canonical).is_some_and(|major| major < 5) {
@@ -2224,7 +2224,7 @@ const MAX_INTERPRETER_DEPTH: usize = 4;
 /// the checked interpreter itself, so the launch plan is plain on Unix.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_interpreter(
-    _name: &str,
+    name: &str,
     binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
@@ -2234,7 +2234,45 @@ fn check_interpreter(
         |n| n.to_string_lossy().into_owned(),
     );
     check_script_chain(&program, &binary.canonical, env, search, 0)?;
+    if matches!(name, "npm" | "pnpm") {
+        check_wrapped_node(&program, &binary.canonical, env, search)?;
+    }
     Ok(LaunchPlan::plain())
+}
+
+/// npm and pnpm behind a shell script, as Volta and pnpm itself make them: the
+/// script starts the first `node` on the `PATH` of the child, so that one has to
+/// pass the checks of an interpreter too. Without a `node` in those folders the
+/// script has its own next to it, or fails.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_wrapped_node(
+    program: &str,
+    script: &Path,
+    env: &ToolEnv,
+    search: &SearchPath,
+) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let head = read_program_head(script)
+        .map_err(|_| format!("{program} cannot be read to check how it starts"))?;
+    let Ok(Shebang::Script { interpreter, arg }) = parse_shebang(&head) else {
+        return Ok(());
+    };
+    let interpreter = Path::new(std::ffi::OsStr::from_bytes(interpreter)).file_name();
+    let is_node = |name: &std::ffi::OsStr| name == "node";
+    if interpreter.is_some_and(is_node) || arg == Some(b"node") {
+        return Ok(());
+    }
+    for dir in &search.dirs {
+        match find_in_dir(dir, "node", search) {
+            Lookup::Found(node) => {
+                return check_script_chain(program, &node.canonical, env, search, 1);
+            }
+            Lookup::Refused(reason) => return Err(format!("{program} needs node, but {reason}")),
+            Lookup::Absent => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -57,8 +57,9 @@
 //! one. Both are the user's own or the system's, and both pass the trust policy.
 //!
 //! - `uv` and `go` are told which folder to clean, so the choice does not change
-//!   it. `pnpm` is told the store, and its major version decides which `v` folder
-//!   in it is measured and pruned.
+//!   the folder. An older `uv` can remove more in it, because it does not know
+//!   the folders of a newer one. `pnpm` is told the store, and its major version
+//!   decides which `v` folder in it is measured and pruned.
 //! - `npm` is asked for its cache folder first, and another npm with settings of
 //!   its own can name another folder. It must be in the home, and only npm's own
 //!   `_cacache` in it is measured and cleaned, by npm. An npm known to
