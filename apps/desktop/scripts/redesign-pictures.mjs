@@ -355,8 +355,9 @@ function inspect() {
       // The list can have rows below the fold. Check any line the window shows.
       if (bounds.some(room => room.scrolls && (rect.bottom <= room.top || rect.top >= room.bottom))) continue;
       // Two lines may be cut: the words under a group in the small window, and
-      // a reason that does not fit, which the caption says in full.
-      if (element.closest(".rv-reason") || (innerWidth === 900 && element.closest(".rv-line"))) continue;
+      // the reason or folder of a blocked row, which the caption says in full.
+      // The sentence for screen readers is never in view.
+      if (element.closest(".rv-why, .sr-only") || (innerWidth === 900 && element.closest(".rv-line"))) continue;
       if (outside(rect, viewport) || (pane && outside(rect, box(pane))) || bounds.some(room => outside(rect, room))) {
         faults.add(`clipped or outside its pane: "${value}"`);
       }
