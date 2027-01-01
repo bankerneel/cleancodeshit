@@ -601,9 +601,11 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
             let usual = ".cache/uv";
             let mut group = vec![followed("UV_CACHE_DIR", usual)];
             // uv then reads no settings file at all.
-            let no_files = settings
-                .own_variable("UV_NO_CONFIG")
-                .is_some_and(|value| value != Path::new("0") && value != Path::new("false"));
+            let no_files = settings.own_variable("UV_NO_CONFIG").is_some_and(|value| {
+                ["1", "true", "yes", "on", "t", "y"]
+                    .iter()
+                    .any(|yes| value.as_os_str().eq_ignore_ascii_case(yes))
+            });
             if !no_files {
                 let path = settings
                     .folder("UV_CONFIG_FILE")

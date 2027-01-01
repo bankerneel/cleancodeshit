@@ -7,7 +7,7 @@
 //! alone. Names are compared with what each tool's own source makes, listed in
 //! the design document under "Following a moved cache".
 //!
-//! Only names, kinds and two short files are read. Links, special files, mount
+//! Only names, kinds and a few short files are read. Links, special files, mount
 //! points, `.git` and disk images are never an entry of these caches.
 
 use std::ffi::OsStr;
@@ -47,8 +47,8 @@ const CACHE_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55
 const GO_README: &[u8] = b"This directory holds cached build artifacts from the Go build system.";
 
 /// The buckets of uv, each with `-v` and a number behind it, and the highest
-/// number that is taken for uv's: five more than in the source at the time of
-/// writing. `uv cache prune` removes a bucket whole when its number is not the
+/// number that is taken for uv's: a few more than in the source at the time of
+/// writing, and `simple` gets a new number often. `uv cache prune` removes a bucket whole when its number is not the
 /// one that this uv uses.
 const UV_BUCKETS: [(&str, u16); 15] = [
     ("archive", 5),
@@ -64,7 +64,7 @@ const UV_BUCKETS: [(&str, u16); 15] = [
     ("osv", 6),
     ("python", 6),
     ("sdists", 16),
-    ("simple", 33),
+    ("simple", 60),
     ("wheels", 13),
 ];
 
@@ -89,9 +89,14 @@ const PNPM_FOLDERS: [&str; 6] = [
     "tmp",
 ];
 const PNPM_FILES: [&str; 3] = ["index.db", "index.db-shm", "index.db-wal"];
+/// The one file in the folder of a package that has no checksum in the
+/// registry, such as one from a Git host.
+const PNPM_PACKAGE_FILES: [&str; 2] = ["integrity.json", "integrity-not-built.json"];
 
-/// The hex digits that a file named by a hash has at least.
-const HASH: usize = 56;
+/// The hex digits of a SHA-224, which pip uses, and the ones that are left in
+/// a file name in pnpm's store when a registry has only a SHA-1.
+const PIP_HASH: usize = 56;
+const PNPM_HASH: usize = 38;
 
 /// What Yarn writes next to the files of a package.
 const YARN_METADATA: &str = ".yarn-metadata.json";
@@ -170,7 +175,7 @@ impl Layout {
                     let is_pip = match name {
                         "http" | "http-v2" => is_pip_http(&dir, 5, cancel)?,
                         "wheels" => is_pip_wheels(&dir, 3, cancel)?,
-                        "selfcheck" => is_hashed(&dir, cancel)?,
+                        "selfcheck" => is_hashed(&dir, PIP_HASH, cancel)?,
                         _ => false,
                     };
                     is_marked |= is_pip;
@@ -234,13 +239,16 @@ fn is_pnpm_store(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Pr
             return Ok(PNPM_FILES.contains(&name));
         }
         has_files |= name == "files";
-        match name {
+        if matches!(name, "files" | "index") {
             // `00` to `ff`, each with files only.
-            "files" | "index" => {
-                folders(&open(dir, entry)?, 2, cancel, |dir| is_hashed(dir, cancel))
-            }
-            _ => Ok(PNPM_FOLDERS.contains(&name)),
+            return folders(&open(dir, entry)?, 2, cancel, |dir| {
+                is_hashed(dir, PNPM_HASH, cancel)
+            });
         }
+        Ok(PNPM_FOLDERS.contains(&name)
+            || each(&open(dir, entry)?, cancel, |entry, name| {
+                Ok(entry.metadata.kind == File && PNPM_PACKAGE_FILES.contains(&name))
+            })?)
     })?;
     Ok(is_used && has_files)
 }
@@ -248,7 +256,7 @@ fn is_pnpm_store(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Pr
 /// pip's answers from the network: `depth` levels of one hex digit, then files.
 fn is_pip_http(dir: &Directory, depth: u8, cancel: &CancellationToken) -> Result<bool, Problem> {
     match depth {
-        0 => is_hashed(dir, cancel),
+        0 => is_hashed(dir, PIP_HASH, cancel),
         _ => folders(dir, 1, cancel, |dir| is_pip_http(dir, depth - 1, cancel)),
     }
 }
@@ -257,7 +265,7 @@ fn is_pip_http(dir: &Directory, depth: u8, cancel: &CancellationToken) -> Result
 /// the other 50 digits of the hash.
 fn is_pip_wheels(dir: &Directory, depth: u8, cancel: &CancellationToken) -> Result<bool, Problem> {
     match depth {
-        0 => folders(dir, HASH - 6, cancel, |_| Ok(true)),
+        0 => folders(dir, PIP_HASH - 6, cancel, |_| Ok(true)),
         _ => folders(dir, 2, cancel, |dir| is_pip_wheels(dir, depth - 1, cancel)),
     }
 }
@@ -269,10 +277,22 @@ fn is_yarn_cache(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Pr
         if entry.metadata.kind != Folder {
             return Ok(false);
         }
-        let is_named = ["npm-", "yarn-", "unknown-"]
+        let package = ["npm-", "yarn-", "unknown-"]
             .iter()
-            .any(|registry| name.starts_with(registry));
-        Ok(name == ".tmp" || is_named && is_yarn_package(&open(dir, entry)?, cancel)?)
+            .find_map(|registry| name.strip_prefix(registry));
+        let Some(package) = package else {
+            return Ok(name == ".tmp");
+        };
+        let folder = open(dir, entry)?;
+        if is_yarn_package(&folder, cancel)? {
+            return Ok(true);
+        }
+        // `v1` and `v2` keep the slash of a name such as `@babel/core`.
+        Ok(package.starts_with('@')
+            && each(&folder, cancel, |entry, _| {
+                Ok(entry.metadata.kind == Folder
+                    && is_yarn_package(&open(&folder, entry)?, cancel)?)
+            })?)
     })
 }
 
@@ -285,10 +305,12 @@ fn is_yarn_package(dir: &Directory, cancel: &CancellationToken) -> Result<bool, 
     Ok(is_nested || has_file(dir, YARN_METADATA, cancel)?)
 }
 
-/// Whether `dir` holds only files that are named by a hash.
-fn is_hashed(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Problem> {
+/// Whether `dir` holds only files with a name that starts with this many hex
+/// digits.
+fn is_hashed(dir: &Directory, digits: usize, cancel: &CancellationToken) -> Result<bool, Problem> {
     each(dir, cancel, |entry, name| {
-        Ok(entry.metadata.kind == File && starts_with_hash(name))
+        let hash = name.get(..digits);
+        Ok(entry.metadata.kind == File && hash.is_some_and(|hash| is_hex(hash, digits)))
     })
 }
 
@@ -355,10 +377,6 @@ fn is_hex(text: &str, digits: usize) -> bool {
         && text
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn starts_with_hash(name: &str) -> bool {
-    name.get(..HASH).is_some_and(|hash| is_hex(hash, HASH))
 }
 
 /// A version of a layout. None of these tools is past two digits.

@@ -445,3 +445,29 @@ fn the_folder_is_looked_at_again_after_it_was_measured() {
         assert_eq!(fs::read_to_string(&case.setup.log).unwrap(), "", "{item}");
     }
 }
+
+#[test]
+fn a_cancel_during_the_last_look_starts_nothing() {
+    let case = Case::new("uv");
+    let rel = ["big", "cache"].map(std::ffi::OsString::from).to_vec();
+    let (env, cancel) = (case.setup.env(), CancellationToken::default());
+    let action = ToolAction::UvCachePrune;
+    let target = resolve_moved_tool_target(action, rel, &env, &cancel).unwrap();
+    fs::write(&case.setup.log, "").unwrap();
+    let looks = std::cell::Cell::new(0);
+    let report = run_with(
+        &evidence(target, action, "big/cache"),
+        &env,
+        || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 {
+                Ok(())
+            } else {
+                Err(PreRunStop::Cancelled)
+            }
+        },
+        measurements(vec![measured(8192, 1)]),
+    );
+    assert_eq!(report.outcome, CleanOutcome::Cancelled, "{report:?}");
+    assert_eq!(fs::read_to_string(&case.setup.log).unwrap(), "");
+}

@@ -52,6 +52,9 @@ impl Cache {
                 cache.write(&format!("v3/files/0a/{}-index.json", sha(126)), "x");
                 cache.write("v10/index.db", "x");
                 cache.write("v10/projects/x", "x");
+                // Without a checksum, or with an old one.
+                cache.write("v10/https+++git.example+a+b/integrity.json", "{}");
+                cache.write(&format!("v10/index/0b/{}-y.json", sha(38)), "x");
             }
             Layout::Pip => {
                 let hash = sha(56);
@@ -68,6 +71,8 @@ impl Cache {
                 // Before `v3`, without a `node_modules` of its own.
                 cache.write("v1/npm-chalk-2.4.1-x/package.json", "x");
                 cache.write("v1/npm-chalk-2.4.1-x/.yarn-metadata.json", "{}");
+                cache.write("v2/npm-@babel/core-7.0.0-x/package.json", "x");
+                cache.write("v2/npm-@babel/core-7.0.0-x/.yarn-metadata.json", "{}");
             }
         }
         cache.write(".DS_Store", "x");
@@ -260,6 +265,8 @@ fn files_of_others_inside_a_known_folder_refuse_it() {
         (Layout::Pnpm, "v10/files/0a/thesis.docx"),
         (Layout::Pnpm, "v10/files/0a/folder/x"),
         (Layout::Pnpm, "v10/index/0a/thesis.docx"),
+        (Layout::Pnpm, "v10/my-app/package.json"),
+        (Layout::Pnpm, "v10/https+++git.example+a+b/src/x"),
         (Layout::Pip, "http/0/notes/x"),
         (Layout::Pip, "http/a/b/site/index.html"),
         (Layout::Pip, "http/0/a/0/a/0/index.html"),
@@ -272,6 +279,13 @@ fn files_of_others_inside_a_known_folder_refuse_it() {
         (Layout::Yarn, "v6/npm-notes.txt"),
         (Layout::Yarn, "v6/npm-package/thesis.docx"),
         (Layout::Yarn, "v2/yarn-plugin/src/main.ts"),
+        (Layout::Yarn, "v1/npm-app/package.json"),
+        (Layout::Yarn, "v2/npm-@babel/notes.txt"),
+        (Layout::Yarn, "v2/npm-@babel/my-app/package.json"),
+        (
+            Layout::Yarn,
+            "v2/npm-scope/core-7.0.0-x/.yarn-metadata.json",
+        ),
     ] {
         let cache = Cache::of(layout);
         cache.write(other, "mine");

@@ -1771,6 +1771,35 @@ mod tests {
         );
     }
 
+    /// Another folder can take the place of the proved one before its roots
+    /// are bound.
+    #[test]
+    fn roots_are_bound_only_below_the_folder_that_was_proved() {
+        let id = FileIdentity::test_value;
+        let bind = |proved: &[&str], ids: &[u64]| {
+            let names = |parts: &[&str]| parts.iter().map(OsString::from).collect::<Vec<_>>();
+            let root = RootBinding::new(
+                names(&["big", "pip", "http"]),
+                vec![id(1), id(2), id(3)],
+                vec![None; 3],
+                EntryKind::Directory,
+                0,
+                false,
+            );
+            let proof = Proof {
+                chain: ChainBinding {
+                    components: names(proved),
+                    chain: ids.iter().copied().map(id).collect(),
+                },
+                layout: Layout::Pip,
+            };
+            ItemEvidence::new(vec![root], MAX_ROOTS_PER_ITEM, Some(proof)).is_some()
+        };
+        assert!(bind(&["big", "pip"], &[1, 2]));
+        assert!(!bind(&["big", "pip"], &[1, 9]));
+        assert!(!bind(&["big", "other"], &[1, 2]));
+    }
+
     #[test]
     fn non_filtered_items_still_refuse_more_than_eight_roots() {
         let root = || {

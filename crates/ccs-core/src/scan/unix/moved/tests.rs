@@ -429,8 +429,10 @@ fn a_file_that_the_tool_was_told_to_leave_alone_is_not_read() {
         let found = home.check(item, Platform::Linux, &[variable]);
         assert_eq!(found, None, "{item}");
     }
-    let found = home.check("uv", Platform::Linux, &[("UV_NO_CONFIG", "false")]);
-    assert!(found.is_some());
+    for no in ["false", "off", "0"] {
+        let found = home.check("uv", Platform::Linux, &[("UV_NO_CONFIG", no)]);
+        assert!(found.is_some(), "{no}");
+    }
 }
 
 #[test]
