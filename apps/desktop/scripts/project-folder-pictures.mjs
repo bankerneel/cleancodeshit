@@ -438,7 +438,7 @@ try {
     const box = menu.getBoundingClientRect();
     const found = [];
     if (box.bottom > innerHeight || box.left < 0 || box.right > innerWidth) found.push("the menu runs out of the window");
-    for (const part of menu.children) if (part.scrollWidth > part.clientWidth + 1) found.push("clipped: " + part.id);
+    for (const part of menu.querySelectorAll("[id^=updates-]")) if (part.scrollWidth > part.clientWidth + 1) found.push("clipped: " + part.id);
     return found;
   })()`;
 

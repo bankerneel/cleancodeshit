@@ -48,16 +48,26 @@ test("without an answer from the backend nothing shows and nothing is asked", as
 });
 
 test("the first start says what the app does and asks nothing", async () => {
-  const { api, updates, view } = setUp();
+  const { api, said, updates, view } = setUp();
   api.answer = { current: "2.0.0-alpha.2", daily: true, first: true };
   await updates.start();
   assert.deepEqual(api.calls, ["state"]);
   assert.equal(view()?.notice, "first");
   assert.match(view()!.noticeText, /once a day/);
+  assert.match(said.at(-1)!, /once a day/);
   await updates.setDaily(false);
   assert.equal(view()?.notice, null);
   assert.equal(view()?.daily, false);
   assert.deepEqual(api.calls, ["state", "off"]);
+});
+
+test("when a scan already runs, the menu has the message of the first start", async () => {
+  const { api, said, updates, view } = setUp(false);
+  api.answer = { current: "2.0.0-alpha.2", daily: true, first: true };
+  await updates.start();
+  assert.equal(view()?.notice, null);
+  assert.match(view()!.line, /once a day/);
+  assert.equal(said.length, 1);
 });
 
 test("switched off, a start asks nothing and the button still does", async () => {
@@ -114,7 +124,7 @@ test("a check by hand always says how it ended", async () => {
   assert.equal(view()?.newer, "2.0.0-alpha.3");
   api.found = async () => ({ outcome: "failed", version: null });
   await updates.checkNow();
-  assert.equal(view()?.line, "Could not reach GitHub. Try again later.");
+  assert.equal(view()?.line, "Could not check for a newer version. Try again later.");
   assert.equal(view()?.newer, "2.0.0-alpha.3");
   api.found = async () => ({ outcome: "skipped", version: null });
   await updates.checkNow();
@@ -122,7 +132,9 @@ test("a check by hand always says how it ended", async () => {
   api.found = async () => ({ outcome: "current", version: null });
   await updates.checkNow();
   assert.equal(view()?.newer, null);
-  assert.equal(said.length, 4);
+  // Each one is also said to a screen reader, the start of it too.
+  assert.equal(said.filter(text => text.startsWith("Looking")).length, 4);
+  assert.equal(said.length, 8);
 });
 
 test("a late daily answer does not replace the one asked for by hand", async () => {
@@ -135,8 +147,23 @@ test("a late daily answer does not replace the one asked for by hand", async () 
   await updates.checkNow();
   answer(await newer());
   await start;
-  assert.equal(view()?.line, "Could not reach GitHub. Try again later.");
+  assert.equal(view()?.line, "Could not check for a newer version. Try again later.");
   assert.equal(view()?.notice, null);
+});
+
+test("a press while the daily check runs does not lose its answer", async () => {
+  const { api, updates, view } = setUp();
+  let answer = (_: unknown) => {};
+  api.found = () => new Promise(done => { answer = done; });
+  const start = updates.start();
+  await new Promise(done => setTimeout(done));
+  api.found = async () => ({ outcome: "skipped", version: null });
+  await updates.checkNow();
+  assert.match(view()!.line, /still running/);
+  answer(await newer());
+  await start;
+  assert.equal(view()?.notice, "newer");
+  assert.match(view()!.line, /is out/);
 });
 
 test("quick switching is saved in order, and a failed save is told", async () => {
@@ -152,6 +179,7 @@ test("quick switching is saved in order, and a failed save is told", async () =>
   api.saves = async () => null;
   await updates.setDaily(false);
   assert.match(said.at(-1)!, /is off/);
+  assert.equal(view()?.line, "");
 });
 
 test("the release page opens from the bar, or the bar says where it is", async () => {

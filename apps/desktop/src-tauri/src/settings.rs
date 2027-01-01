@@ -25,6 +25,12 @@ pub(crate) fn read(folder: &Path, name: &str, max_bytes: u64) -> Option<String> 
     (bytes as u64 <= max_bytes).then_some(text)
 }
 
+/// Whether there is surely nothing at the setting. Not so in a closed folder.
+pub(crate) fn is_missing(folder: &Path, name: &str) -> bool {
+    fs::symlink_metadata(folder.join(name))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
 /// Writes a new file and renames it into place, so a link at the setting is
 /// replaced and never written through.
 pub(crate) fn write(folder: &Path, name: &str, text: &str) -> io::Result<()> {

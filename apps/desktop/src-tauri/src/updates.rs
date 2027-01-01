@@ -165,49 +165,67 @@ impl Check {
 #[derive(Default)]
 struct Memory {
     note: Option<Note>,
+    /// The app learned about updates in this run. Only later ones ask unasked.
+    first: bool,
+    /// The note could not be written, so what the file says is older.
+    unsaved: bool,
     checking: bool,
+    /// The newer version that the window was told about.
+    offer: Option<Version>,
 }
 
-/// The note as this run of the app knows it. It holds even when the file cannot
-/// be written, so a switch that was turned off stays off until the app closes.
+impl Memory {
+    /// The note as it stands now. Another running copy of the app may have
+    /// changed the file, for one turned the daily check off.
+    fn note(&mut self, folder: &Path) -> &mut Note {
+        if !self.unsaved {
+            if let Some(text) = settings::read(folder, FILE_NAME, MAX_FILE_BYTES) {
+                // A damaged note may have said `off`.
+                self.note = Some(Note::parse(&text).unwrap_or_else(|| Note::fresh(false)));
+            } else if !settings::is_missing(folder, FILE_NAME) {
+                self.note = Some(Note::fresh(false));
+            }
+        }
+        if self.note.is_none() {
+            let note = Note::fresh(true);
+            // Without a place for the note, "once a day" cannot be kept.
+            self.first = settings::write(folder, FILE_NAME, &note.text()).is_ok();
+            self.note = Some(if self.first { note } else { Note::fresh(false) });
+        }
+        self.note.get_or_insert_with(|| Note::fresh(false))
+    }
+
+    fn save(&mut self, folder: &Path) -> io::Result<()> {
+        let Some(note) = &self.note else {
+            return Ok(());
+        };
+        let saved = settings::write(folder, FILE_NAME, &note.text());
+        self.unsaved = saved.is_err();
+        saved
+    }
+}
+
+/// What this run of the app knows. A switch that could not be saved holds until
+/// the app closes.
 #[derive(Clone, Default)]
 pub(crate) struct Updates(Arc<Mutex<Memory>>);
 
-fn save(folder: &Path, note: &Note) -> io::Result<()> {
-    settings::write(folder, FILE_NAME, &note.text())
-}
-
 impl Updates {
-    /// The note, and whether the app has just started to look for updates. The
-    /// first start only says so, and a later one asks.
-    fn note(&self, folder: &Path) -> Option<(Note, bool)> {
+    /// Whether the daily check is on, and whether this is the first run.
+    fn daily(&self, folder: &Path) -> Option<(bool, bool)> {
         let mut memory = self.0.lock().ok()?;
-        if let Some(note) = &memory.note {
-            return Some((note.clone(), false));
-        }
-        let known =
-            settings::read(folder, FILE_NAME, MAX_FILE_BYTES).and_then(|text| Note::parse(&text));
-        let first = known.is_none();
-        let note = known.unwrap_or_else(|| {
-            let note = Note::fresh(true);
-            // Without a place for the note, "once a day" cannot be kept.
-            if save(folder, &note).is_ok() {
-                note
-            } else {
-                Note::fresh(false)
-            }
-        });
-        memory.note = Some(note.clone());
-        let first = first && note.daily;
-        Some((note, first))
+        let daily = memory.note(folder).daily;
+        Some((daily, memory.first && daily))
     }
 
     fn set_daily(&self, folder: &Path, daily: bool) -> Result<(), UpdateError> {
-        self.note(folder);
         let mut memory = self.0.lock().map_err(|_| UpdateError::WorkerFailed)?;
-        let note = memory.note.get_or_insert_with(|| Note::fresh(daily));
-        note.daily = daily;
-        save(folder, note).map_err(|_| UpdateError::NotSaved)
+        memory.note(folder).daily = daily;
+        memory.save(folder).map_err(|_| UpdateError::NotSaved)
+    }
+
+    fn offer(&self) -> Option<Version> {
+        self.0.lock().ok()?.offer.clone()
     }
 
     fn check(
@@ -218,7 +236,6 @@ impl Updates {
         now: u64,
         ask: impl FnOnce() -> Option<Vec<u8>>,
     ) -> Check {
-        self.note(folder);
         {
             let Ok(mut memory) = self.0.lock() else {
                 return Check::without(Outcome::Failed);
@@ -226,20 +243,20 @@ impl Updates {
             if memory.checking {
                 return Check::without(Outcome::Skipped);
             }
-            let Some(note) = memory.note.as_mut() else {
-                return Check::without(Outcome::Failed);
-            };
+            let note = memory.note(folder);
+            let (daily, due, known) = (note.daily, note.due(now), note.newer_than(current));
             if !by_hand {
-                if !note.daily {
+                if !daily || memory.first {
                     return Check::without(Outcome::Skipped);
                 }
-                if !note.due(now) {
-                    return Check::found(note.newer_than(current));
+                if !due {
+                    memory.offer.clone_from(&known);
+                    return Check::found(known);
                 }
             }
             // Noted before asking, so a check that fails counts for the day.
-            note.asked = now;
-            if save(folder, note).is_err() && !by_hand {
+            memory.note(folder).asked = now;
+            if memory.save(folder).is_err() && !by_hand {
                 return Check::without(Outcome::Skipped);
             }
             memory.checking = true;
@@ -249,15 +266,18 @@ impl Updates {
             return Check::without(Outcome::Failed);
         };
         memory.checking = false;
-        let (Some(newest), Some(note)) = (answer, memory.note.as_mut()) else {
+        let Some(newest) = answer else {
             return Check::without(Outcome::Failed);
         };
+        // Read again: it may have been turned off while the answer was coming.
+        let note = memory.note(folder);
         note.newest.clone_from(&newest);
-        let _ = save(folder, note);
-        // Turned off while the answer was on its way.
-        if !by_hand && !note.daily {
+        let daily = note.daily;
+        let _ = memory.save(folder);
+        if !by_hand && !daily {
             return Check::without(Outcome::Skipped);
         }
+        memory.offer.clone_from(&newest);
         Check::found(newest)
     }
 }
@@ -324,7 +344,7 @@ pub(crate) enum UpdateError {
 pub(crate) struct UpdateState {
     current: String,
     daily: bool,
-    /// True once, on the first start that knows about updates.
+    /// The first start that knows about updates. It only says so.
     first: bool,
 }
 
@@ -344,9 +364,9 @@ pub(crate) async fn update_state(
     let current = app.package_info().version.to_string();
     let updates = updates.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        updates.note(&folder).map(|(note, first)| UpdateState {
+        updates.daily(&folder).map(|(daily, first)| UpdateState {
             current,
-            daily: note.daily,
+            daily,
             first,
         })
     })
@@ -384,9 +404,13 @@ pub(crate) async fn check_for_updates(
 #[tauri::command]
 pub(crate) async fn set_daily_updates(
     app: AppHandle,
+    mode: State<'_, PreviewMode>,
     updates: State<'_, Updates>,
     daily: bool,
 ) -> Result<(), UpdateError> {
+    if *mode.inner() != PreviewMode::Live {
+        return Err(UpdateError::NotSaved);
+    }
     let folder = settings::folder(&app).ok_or(UpdateError::NotSaved)?;
     let updates = updates.inner().clone();
     tauri::async_runtime::spawn_blocking(move || updates.set_daily(&folder, daily))
@@ -397,18 +421,9 @@ pub(crate) async fn set_daily_updates(
 /// Opens the page of the version that the last check found. The window cannot
 /// name another one.
 #[tauri::command]
-pub(crate) async fn open_release_page(
-    app: AppHandle,
-    updates: State<'_, Updates>,
-) -> Result<(), UpdateError> {
-    let folder = settings::folder(&app).ok_or(UpdateError::NothingNewer)?;
-    let current = app.package_info().version.clone();
-    let updates = updates.inner().clone();
+pub(crate) async fn open_release_page(updates: State<'_, Updates>) -> Result<(), UpdateError> {
+    let version = updates.offer().ok_or(UpdateError::NothingNewer)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let version = updates
-            .note(&folder)
-            .and_then(|(note, _)| note.newer_than(&current))
-            .ok_or(UpdateError::NothingNewer)?;
         open::that_detached(format!("{RELEASE_PAGE}{version}")).map_err(|_| UpdateError::OpenFailed)
     })
     .await
@@ -559,14 +574,61 @@ mod tests {
     }
 
     #[test]
-    fn the_first_start_asks_nothing_and_says_so_once() {
+    fn the_first_run_says_so_and_asks_only_by_hand() {
         let folder = TestFolder::new("first");
+        let current = version("2.0.0-alpha.2");
         let updates = Updates::default();
-        let (note, first) = updates.note(&folder.0).unwrap();
-        assert!(note.daily && first);
+        // Twice, as after the page is loaded again.
+        for _ in 0..2 {
+            assert_eq!(updates.daily(&folder.0), Some((true, true)));
+            assert_eq!(
+                updates.check(&folder.0, &current, false, NOW, never),
+                Check::without(Outcome::Skipped)
+            );
+        }
         assert_eq!(folder.saved(), "on 0 -");
-        assert!(!updates.note(&folder.0).unwrap().1);
-        assert!(!Updates::default().note(&folder.0).unwrap().1);
+        assert_eq!(
+            updates.check(&folder.0, &current, true, NOW, || Some(list(&[]))),
+            Check::found(None)
+        );
+        assert_eq!(Updates::default().daily(&folder.0), Some((true, false)));
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_read_counts_as_off_and_stays() {
+        let folder = TestFolder::new("damaged");
+        let current = version("2.0.0-alpha.2");
+        let file = folder.0.join(FILE_NAME);
+        for bytes in [&b""[..], b"off\0", b"\xff\xfeo\0f\0f\0", &[b'o'; 200]] {
+            fs::write(&file, bytes).unwrap();
+            let updates = Updates::default();
+            assert_eq!(updates.daily(&folder.0), Some((false, false)));
+            assert_eq!(
+                updates.check(&folder.0, &current, false, NOW, never),
+                Check::without(Outcome::Skipped)
+            );
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_second_running_copy_keeps_the_switch_and_the_day() {
+        let folder = TestFolder::new("second");
+        folder.note("on 0 -");
+        let current = version("2.0.0-alpha.2");
+        let (one, two) = (Updates::default(), Updates::default());
+        one.daily(&folder.0);
+        two.daily(&folder.0);
+        // The day's check of one is enough for both.
+        one.check(&folder.0, &current, false, NOW, || Some(list(&[])));
+        two.check(&folder.0, &current, false, NOW + 5, never);
+        two.set_daily(&folder.0, false).unwrap();
+        one.check(&folder.0, &current, true, NOW + 9, || Some(list(&[])));
+        assert_eq!(folder.saved(), "off");
+        assert_eq!(
+            one.check(&folder.0, &current, false, NOW + DAY, never),
+            Check::without(Outcome::Skipped)
+        );
     }
 
     #[test]
@@ -640,6 +702,7 @@ mod tests {
                 updates.check(&folder.0, &current, true, NOW, || Some(answer)),
                 Check::found(Some(version("2.0.0")))
             );
+            assert_eq!(updates.offer(), Some(version("2.0.0")));
             assert_eq!(folder.saved(), "off");
         }
         Updates::default().set_daily(&folder.0, true).unwrap();
@@ -662,6 +725,7 @@ mod tests {
             Some(list(&[("desktop-v2.0.0", false, false)]))
         });
         assert_eq!(result, Check::without(Outcome::Skipped));
+        assert_eq!(updates.offer(), None);
         assert_eq!(folder.saved(), "off");
     }
 
@@ -673,12 +737,13 @@ mod tests {
         fs::write(&blocked, "").unwrap();
         let current = version("2.0.0-alpha.2");
         let updates = Updates::default();
-        let (note, first) = updates.note(&blocked).unwrap();
-        assert!(!note.daily && !first);
+        assert_eq!(updates.daily(&blocked), Some((false, false)));
         assert_eq!(
             updates.set_daily(&blocked, true),
             Err(UpdateError::NotSaved)
         );
+        // The choice holds in this run, and there is still no check unasked.
+        assert_eq!(updates.daily(&blocked), Some((true, false)));
         assert_eq!(
             updates.check(&blocked, &current, false, NOW, never),
             Check::without(Outcome::Skipped)

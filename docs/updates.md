@@ -69,10 +69,10 @@ The app can say that a newer version is out and open its release page in your br
 
 **When it asks.** Once a day at most, when the app starts, and whenever you choose **Check for updates** under More. The first start does not ask. It only says that later starts will. With nothing new, and when GitHub is out of reach, the daily check stays silent. The sample mode never asks.
 
-**What it sends.** One HTTPS request to `https://api.github.com/repos/bankerneel/cleancodeshit/releases`, made with the `curl` that comes with your system. It names itself `cleancodeshit`. It holds no version, no system, no item and no id. As with any request, GitHub sees your IP address. The project gets nothing. The window itself has no network access: it gets only the version number.
+**What it sends.** One HTTPS request to `https://api.github.com/repos/bankerneel/cleancodeshit/releases`, made with the `curl` of your system. Without one, there is no check. It names itself `cleancodeshit`. It holds no version, no system, no item and no id. As with any request, GitHub sees your IP address. The project gets nothing. The window itself has no network access: it gets only the version number.
 
 **What it offers.** The highest desktop version in that list that is newer than yours. A preview is offered only when you run a preview.
 
-**What is kept.** One small file, `updates`, in the app's configuration folder `app.cleancodeshit.desktop`: in `~/Library/Application Support` on macOS, `%APPDATA%` on Windows, and `~/.config` on Linux. It holds the time of the last check and the newest version, or only `off`. If it cannot be written, there is no daily check. A check that fails counts for that day.
+**What is kept.** One small file, `updates`, in the app's configuration folder `app.cleancodeshit.desktop`: in `~/Library/Application Support` on macOS, `%APPDATA%` on Windows, and `$XDG_CONFIG_HOME` (default `~/.config`) on Linux. It holds the time of the last check and the newest version, or only `off`. If it cannot be written, there is no daily check, and when it cannot be read, that counts as off. A check that fails counts for that day.
 
 **Turn it off.** Choose **Turn off** in the message of the first start, or clear **Look for updates daily** under More.

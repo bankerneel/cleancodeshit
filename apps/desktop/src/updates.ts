@@ -47,12 +47,16 @@ export function readUpdateCheck(value: unknown): UpdateCheck {
 
 const firstText = "This app now asks GitHub once a day if there is a newer version. It sends nothing about you and installs nothing.";
 
+const notSaved = "Could not save this choice. It holds until you close the app.";
+
 export class Updates {
   private current = "";
   private view: UpdateView = {
     known: false, daily: false, checking: false, newer: null, notice: null, noticeText: "", line: "",
   };
   private saving: Promise<void> = Promise.resolve();
+  // A check by hand got a real answer, which is later than the one at the start.
+  private answered = false;
   private readonly api: UpdateApi;
   private readonly render: (view: UpdateView) => void;
   private readonly announce: (text: string) => void;
@@ -85,26 +89,33 @@ export class Updates {
     this.show({ known: true, daily: state.daily });
     if (!state.daily) return;
     if (state.first) {
-      if (this.calm()) this.show({ notice: "first", noticeText: firstText });
+      this.tell("first", firstText);
       return;
     }
     const check = readUpdateCheck(await this.api.check(false).catch(() => null));
-    // Quiet unless there is something new. A check by hand may have begun or
-    // ended meanwhile, and its answer is the later one.
-    if (!check.version || this.view.checking || this.view.line) return;
-    const text = this.newerText(check.version);
-    this.show({ newer: check.version, line: text });
-    if (this.calm()) this.show({ notice: "newer", noticeText: text });
+    // Quiet unless there is something new.
+    if (!check.version || this.answered) return;
+    this.show({ newer: check.version });
+    this.tell("newer", this.newerText(check.version));
+  }
+
+  // In the bar, or in the menu when a bar would be in the way.
+  private tell(notice: UpdateNotice, text: string): void {
+    this.show(this.calm() ? { line: notice === "first" ? "" : text, notice, noticeText: text } : { line: text });
+    this.announce(text);
   }
 
   async checkNow(): Promise<void> {
     if (!this.view.known || this.view.checking) return;
-    this.show({ checking: true, line: "Looking for a newer version..." });
+    const looking = "Looking for a newer version...";
+    this.show({ checking: true, line: looking });
+    this.announce(looking);
     const check = readUpdateCheck(await this.api.check(true).catch(() => null));
     const line = check.version ? this.newerText(check.version)
       : check.outcome === "current" ? `You have the newest version, ${this.current}.`
       : check.outcome === "skipped" ? "Another check is still running. Try again in a moment."
-      : "Could not reach GitHub. Try again later.";
+      : "Could not check for a newer version. Try again later.";
+    if (check.outcome !== "skipped") this.answered = true;
     // A failed check does not take back what an earlier one found.
     const newer = check.outcome === "newer" || check.outcome === "current" ? check.version : this.view.newer;
     // What the bar said may no longer hold. The menu has the answer.
@@ -115,13 +126,14 @@ export class Updates {
 
   setDaily(daily: boolean): Promise<void> {
     this.show({ daily, notice: this.view.notice === "first" ? null : this.view.notice });
+    if (this.view.line === firstText) this.show({ line: "" });
     // One after the other, so the last choice is the one that stays.
     this.saving = this.saving.then(() => this.api.setDaily(daily)).then(() => {
+      if (this.view.line === notSaved) this.show({ line: "" });
       this.announce(daily ? "The daily check is on." : "The daily check is off. Check for updates is in the More menu.");
     }, () => {
-      const line = "Could not save this choice. It holds until you close the app.";
-      this.show({ line });
-      this.announce(line);
+      this.show({ line: notSaved });
+      this.announce(notSaved);
     });
     return this.saving;
   }
