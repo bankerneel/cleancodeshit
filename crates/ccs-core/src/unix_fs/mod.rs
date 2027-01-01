@@ -375,8 +375,8 @@ impl Drop for LockEntryGuard {
 }
 
 pub(crate) struct CleanLock {
-    _entry: LockEntryGuard,
     fd: OwnedFd,
+    _entry: LockEntryGuard,
 }
 
 impl Drop for CleanLock {

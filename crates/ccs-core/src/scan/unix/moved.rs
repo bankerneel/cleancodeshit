@@ -31,7 +31,8 @@
 //!   profile starts. Those are not seen from Finder.
 //! - Settings that only hold in one project, command line options and system-wide
 //!   settings files are not seen.
-//! - A profile that computes `XDG_CONFIG_HOME` hides where settings files are.
+//! - A profile that computes `XDG_CONFIG_HOME`, or gives it more than one value,
+//!   hides where settings files are. The usual place is read then.
 //! - fish's universal variables and the files in its `conf.d`.
 //! - pnpm's `PNPM_CONFIG_HOME`, and Puppeteer's settings in a `package.json`.
 //! - Ollama's Mac app keeps its models folder in a database, which is not read.
@@ -65,6 +66,8 @@ enum Source {
         label: &'static str,
         format: Format,
     },
+    /// A settings file, named by its label, whose place is not known.
+    UnknownFile(&'static str),
     /// A folder that a tool uses in place of the usual one when it exists.
     OlderFolder(&'static str),
 }
@@ -255,6 +258,7 @@ impl Settings<'_> {
                         Some(moved_by(&setting))
                     };
                 }
+                Source::UnknownFile(label) => return Some(unreadable(label)),
                 Source::OlderFolder(folder) => {
                     if self.home.join(folder).is_dir() {
                         return Some(OLDER_FOLDER.to_owned());
@@ -290,23 +294,36 @@ impl Settings<'_> {
     /// The folder that a variable names, also when only a profile sets it. It
     /// says where a settings file is, not where a cache is.
     fn folder(&self, name: &str) -> Option<PathBuf> {
-        let from_profile = || {
-            let value = self
-                .profiles
-                .iter()
-                .flat_map(|profile| assignments(&profile.text, name))
-                .flatten()
-                .next_back()?;
-            Some(match self.below_home(&value) {
-                Some(path) => path,
-                None => PathBuf::from(value),
-            })
-        };
+        self.own_variable(name)
+            .or_else(|| self.in_profiles(name).ok()?)
+            .filter(|path| path.is_absolute())
+    }
+
+    fn own_variable(&self, name: &str) -> Option<PathBuf> {
         (self.variable)(name)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .or_else(from_profile)
-            .filter(|path| path.is_absolute())
+    }
+
+    /// The one path that the profiles give a variable. An error when they give
+    /// it more than one, or a value that only a shell can work out.
+    fn in_profiles(&self, name: &str) -> Result<Option<PathBuf>, ()> {
+        let mut found = None;
+        for profile in self.profiles {
+            for value in assignments(&profile.text, name) {
+                let value = value.ok_or(())?;
+                let path = self
+                    .below_home(&value)
+                    .unwrap_or_else(|| PathBuf::from(value));
+                if found
+                    .replace(path.clone())
+                    .is_some_and(|other| other != path)
+                {
+                    return Err(());
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// `~/path` and `$HOME/path` as a path.
@@ -368,10 +385,6 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
     let either = |on_mac, elsewhere| if mac { on_mac } else { elsewhere };
     let home = |path: &str| settings.home.join(path);
     let config_home = settings.folder("XDG_CONFIG_HOME");
-    let own_npmrc = settings
-        .folder("npm_config_userconfig")
-        .or_else(|| settings.folder("NPM_CONFIG_USERCONFIG"));
-    let npmrc = own_npmrc.clone().unwrap_or_else(|| home(".npmrc"));
     let config = config_home.clone().unwrap_or_else(|| home(".config"));
     // Caches that follow `XDG_CACHE_HOME` on Linux and not on a Mac.
     let linux_cache = || (!mac).then(|| variable("XDG_CACHE_HOME", ".cache"));
@@ -382,8 +395,12 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
                 followed("npm_config_cache", ".npm"),
                 followed("NPM_CONFIG_CACHE", ".npm"),
             ];
-            // That npm is not told of a settings file with another name.
-            group.extend(own_npmrc.map(npm_file));
+            // That npm is not told of a settings file with another name, and
+            // reads the usual one by itself.
+            let usual = home(".npmrc");
+            group.extend(npm_files("cache", ".npm", settings).into_iter().filter(
+                |rule| !matches!(&rule.source, Source::File { path, .. } if *path == usual),
+            ));
             vec![group]
         }
         // https://pnpm.io/settings/store#storedir, https://pnpm.io/configuring
@@ -395,7 +412,7 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
             };
             let usual = either("Library/pnpm/store", ".local/share/pnpm/store");
             let key = "storeDir";
-            vec![vec![
+            let mut group = vec![
                 variable("pnpm_config_store_dir", usual),
                 variable("PNPM_CONFIG_STORE_DIR", usual),
                 variable("npm_config_store_dir", usual),
@@ -414,20 +431,17 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
                     Format::Npmrc("store-dir"),
                     usual,
                 ),
-                file(
-                    npmrc,
-                    "store-dir",
-                    ".npmrc",
-                    Format::Npmrc("store-dir"),
-                    usual,
-                ),
+            ];
+            group.extend(npm_files("store-dir", usual, settings));
+            group.extend([
                 followed("PNPM_HOME", either("Library/pnpm", ".local/share/pnpm")),
                 if mac {
                     variable("XDG_DATA_HOME", None)
                 } else {
                     followed("XDG_DATA_HOME", ".local/share")
                 },
-            ]]
+            ]);
+            vec![group]
         }
         // https://github.com/yarnpkg/yarn/blob/master/src/config.js
         "yarn" => {
@@ -588,8 +602,8 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
             let mut group = vec![
                 variable("npm_config_devdir", usual),
                 variable("NPM_CONFIG_DEVDIR", usual),
-                file(npmrc, "devdir", ".npmrc", Format::Npmrc("devdir"), usual),
             ];
+            group.extend(npm_files("devdir", usual, settings));
             group.extend(linux_cache());
             vec![group]
         }
@@ -710,11 +724,35 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
 
 /// The user's own npm settings, for when no npm could be asked.
 pub(super) fn check_npm_file(settings: &Settings<'_>, platform: Platform) -> Option<String> {
-    settings.first_moved(&[npm_file(settings.home.join(".npmrc"))], platform)
+    let path = settings.home.join(".npmrc");
+    settings.first_moved(&[npm_file(path, "cache", ".npm")], platform)
 }
 
-fn npm_file(path: PathBuf) -> Rule {
-    file(path, "cache", ".npmrc", Format::Npmrc("cache"), ".npm")
+fn npm_file(path: PathBuf, key: &'static str, usual: &'static str) -> Rule {
+    file(path, key, ".npmrc", Format::Npmrc(key), usual)
+}
+
+/// The settings files of the user that npm and the tools around it read.
+fn npm_files(key: &'static str, usual: &'static str, settings: &Settings<'_>) -> Vec<Rule> {
+    let names = ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"];
+    let at_home = settings.home.join(".npmrc");
+    if let Some(path) = names.iter().find_map(|name| settings.own_variable(name)) {
+        return vec![npm_file(path, key, usual)];
+    }
+    let mut rules = Vec::new();
+    for name in names {
+        match settings.in_profiles(name) {
+            Ok(None) => {}
+            Ok(Some(path)) => rules.push(npm_file(path, key, usual)),
+            Err(()) => rules.push(Rule {
+                source: Source::UnknownFile(".npmrc"),
+                usual: None,
+            }),
+        }
+    }
+    // A profile can name another file for one command only.
+    rules.push(npm_file(at_home, key, usual));
+    rules
 }
 
 impl Format {
@@ -848,7 +886,10 @@ fn assignments(text: &str, name: &str) -> Vec<Option<String>> {
                 continue;
             }
             // `${+NAME}` and `-v NAME` ask whether it is there.
-            let asks = before.trim_end().ends_with(" -v") && !before.contains("printf");
+            let asks = !rest.starts_with('=')
+                && ["[ -v ", "test -v "]
+                    .iter()
+                    .any(|test| before.ends_with(test));
             if is_comment(before) || before.ends_with("${+") || asks {
                 continue;
             }
@@ -859,7 +900,7 @@ fn assignments(text: &str, name: &str) -> Vec<Option<String>> {
                     .find_map(|sign| rest.strip_prefix(*sign))
                 {
                     let value = value.split_once('}').map(|(value, _)| value);
-                    found.push(value.and_then(|value| shell_word(value, name)));
+                    found.push(value.and_then(|value| default_value(value, name)));
                 }
                 continue;
             }
@@ -882,13 +923,11 @@ fn assignments(text: &str, name: &str) -> Vec<Option<String>> {
     found
 }
 
-/// Whether `before` ends inside a comment. With a quote in front of the `#`
-/// that is not known.
+/// Whether `before` ends inside a comment. With a quote, `\\` or `${` in the
+/// line that is not known.
 fn is_comment(before: &str) -> bool {
-    [" #", "\t#"]
-        .iter()
-        .filter_map(|sign| before.find(sign))
-        .any(|start| !before[..start].contains(['"', '\'']))
+    let is_plain = !before.contains(['"', '\'', '\\']) && !before.contains("${");
+    is_plain && [" #", "\t#"].iter().any(|sign| before.contains(sign))
 }
 
 enum Command {
@@ -948,10 +987,8 @@ fn shell_word(text: &str, name: &str) -> Option<String> {
                     let value = rest.strip_prefix(&format!("${{{name}{sign}"))?;
                     value.split_once('}')
                 });
-                if let Some((value, after)) = default
-                    && !value.contains("${")
-                {
-                    word = shell_word(value, name)?;
+                if let Some((value, after)) = default {
+                    word = default_value(value, name)?;
                     rest = after;
                     continue;
                 }
@@ -971,6 +1008,12 @@ fn shell_word(text: &str, name: &str) -> Option<String> {
         rest = &rest[c.len_utf8()..];
     }
     quote.is_none().then_some(word)
+}
+
+/// The default in `${NAME:-value}`, when it is one plain path.
+fn default_value(value: &str, name: &str) -> Option<String> {
+    let is_plain = !value.contains("${") && !value.contains([' ', '\t', ';', '&', ')']);
+    is_plain.then(|| shell_word(value, name))?
 }
 
 /// The names of the variables that [`rules`] looks at for an item.

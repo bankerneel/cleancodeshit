@@ -480,6 +480,10 @@ fn values_in_a_profile_are_read_only_when_they_are_plain() {
         ("export GOCACHE=\"${GOCACHE:-${HOME}/x}\"", "$HOME/x"),
         (": \"${GOCACHE:=${HOME}/x}\"", "$HOME/x"),
         (": ${GOCACHE::=/a}", "/a"),
+        ("exec env -v GOCACHE=/a zsh", "/a"),
+        ("v=${LINE% #*}; export GOCACHE=/a", "/a"),
+        ("echo \\ # ; export GOCACHE=/a", "/a"),
+        ("b # c\" GOCACHE=/a", "/a"),
         ("[[ -v GOCACHE ]] || export GOCACHE=/a", "/a"),
         ("(( ${+GOCACHE} )) || export GOCACHE=/a", "/a"),
         ("export GOCACHE=\"$HOME\"/x", "$HOME/x"),
@@ -525,6 +529,10 @@ fn values_in_a_profile_are_read_only_when_they_are_plain() {
         "export $(echo GOCACHE)=/a",
         "declare -n r=GOCACHE; r=/a",
         "echo ' #'; printf -v GOCACHE %s /a",
+        "print -v GOCACHE -r -- /a",
+        "exec env -x 'GOCACHE=/a' zsh",
+        "export GOCACHE=\"${GOCACHE:-${HOME}/a b}\"",
+        "export GOCACHE=\"${GOCACHE:-$HOME/a b}\"",
     ] {
         assert_eq!(plain(text), [None], "{text}");
     }
@@ -674,16 +682,47 @@ fn an_npmrc_with_another_name_is_read_for_everything_that_uses_it() {
             assert_eq!(found, moved(&format!("{setting} in .npmrc")), "{item}");
         }
     }
+    // From Finder only a profile says so, maybe for one command. Then both
+    // files count.
+    for (profile, usual) in [
+        (
+            "work() { NPM_CONFIG_USERCONFIG=~/npm/work npm \"$@\"; }",
+            "/x",
+        ),
+        ("export NPM_CONFIG_USERCONFIG=~/npm/rc", ""),
+    ] {
+        home.write(".zshrc", profile);
+        home.write(".npmrc", &format!("store-dir={usual}"));
+        let found = home.check_from_finder("pnpm");
+        assert_eq!(found, moved("store-dir in .npmrc"), "{profile}");
+    }
+    // A place that only a shell can work out.
+    home.write(
+        ".zshrc",
+        "export NPM_CONFIG_USERCONFIG=\"$XDG_CONFIG_HOME/npm/npmrc\"",
+    );
+    fs::remove_file(home.1.join(".npmrc")).unwrap();
+    for item in ["npm", "pnpm", "nodegyp"] {
+        let found = home.check_from_finder(item);
+        assert_eq!(found, Some(unreadable(".npmrc")), "{item}");
+    }
     // npm knows this variable.
     home.write("npm/rc", "cache=${HOME}/.npm\n");
     let named = [("NPM_CONFIG_USERCONFIG", "HOME/npm/rc")];
     assert_eq!(home.check("npm", Platform::Macos, &named), None);
-    home.write(
-        ".zshrc",
-        "export XDG_CONFIG_HOME=~/conf\n[ XDG_CONFIG_HOME ]",
-    );
-    home.write("conf/uv/uv.toml", "cache-dir = \"/x\"");
-    assert!(home.check_from_finder("uv").is_some());
+}
+
+#[test]
+fn an_unclear_folder_for_settings_files_leaves_the_usual_one() {
+    let home = Home::new();
+    home.write(".config/uv/uv.toml", "cache-dir = \"/x\"");
+    for profile in [
+        "t() { XDG_CONFIG_HOME=~/test nvim; }\nexport XDG_CONFIG_HOME=~/other",
+        "export XDG_CONFIG_HOME=~/old\nexport XDG_CONFIG_HOME=\"$(dirname ~/x)/.config\"",
+    ] {
+        home.write(".zshrc", profile);
+        assert!(home.check_from_finder("uv").is_some(), "{profile}");
+    }
 }
 
 #[test]
