@@ -265,6 +265,11 @@ fn files_of_others_inside_a_known_folder_refuse_it() {
         (Layout::Pnpm, "v10/files/0a/thesis.docx"),
         (Layout::Pnpm, "v10/files/0a/folder/x"),
         (Layout::Pnpm, "v10/index/0a/thesis.docx"),
+        // An object of Git is named like an old checksum.
+        (
+            Layout::Pnpm,
+            "v10/files/0a/0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        ),
         (Layout::Pnpm, "v10/my-app/package.json"),
         (Layout::Pnpm, "v10/https+++git.example+a+b/src/x"),
         (Layout::Pip, "http/0/notes/x"),
@@ -280,6 +285,7 @@ fn files_of_others_inside_a_known_folder_refuse_it() {
         (Layout::Yarn, "v6/npm-package/thesis.docx"),
         (Layout::Yarn, "v2/yarn-plugin/src/main.ts"),
         (Layout::Yarn, "v1/npm-app/package.json"),
+        (Layout::Yarn, "v6/npm-@me/app/node_modules/x"),
         (Layout::Yarn, "v2/npm-@babel/notes.txt"),
         (Layout::Yarn, "v2/npm-@babel/my-app/package.json"),
         (
