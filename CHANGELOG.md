@@ -20,6 +20,7 @@ All notable changes to Clean Code Shit are recorded here. The format follows [Ke
 
 ### Fixed
 
+- The admin retry of the Bash cleaner no longer offers to delete the whole pnpm store, uv cache, Go build cache or Homebrew cache. These tools keep a part of their folder when they clean it: packages that are still in use, what Go's fuzzing found, or Homebrew's index files. The result now names the folder that holds blocked files and leaves it alone.
 - Fixed a case where Ctrl+C during a cleaning step, or right after you confirmed, was sometimes ignored, and the cleaning went on until it was pressed again. With `--yes` the same could happen during the scan, and the cleaning then started. Now nothing is removed in that case.
 - The 2.0 core (and so the desktop app) finds uv, pnpm, npm and Go when the Mac app is opened from Finder or the Dock. It looks in the folders their installers use, after the system folders, and every program still has to pass the same checks. That includes the folders of n, fnm and nvm (the default version) and Bun's folder for global packages. Tools in Homebrew's default folders stay refused, because every administrator account can change them. On macOS and Linux the core refuses an npm that says it is older than version 5, because its `cache clean` removes everything in the cache folder and not only `_cacache`. npx and Docker still need the app to be started from Terminal. A tool it does not find is reported as not found, no longer as not installed.
 

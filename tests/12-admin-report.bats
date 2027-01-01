@@ -174,6 +174,62 @@ admin_fixture() {
   fi
 }
 
+@test "tools that keep a part of their folder never get an admin retry of the whole folder" {
+  admin_fixture success
+  export PNPM_HOME="$HOME/caches/pnpm" UV_CACHE_DIR="$HOME/caches/uv"
+  export GOCACHE="$HOME/caches/go-build" HOMEBREW_CACHE="$HOME/caches/brew"
+  local folder folders=("$HOME/caches/pnpm/store/v10" "$HOME/caches/uv" "$HOME/caches/go-build" "$HOME/caches/brew")
+  for folder in "${folders[@]}"; do
+    fixture "$folder/private/in-use"
+    restrict_dir "$folder/private" 555
+  done
+
+  run ccs_confirm $'y\ny' --select pnpm,uv,go,brew
+  [ "$status" -eq 1 ]
+  has "4 item(s) needs admin rights"
+  has "These folders, or some files in them, belong to another owner"
+  has "There is no admin retry here"
+  has "See 'Files owned by root' in the README"
+  lacks "Admin retry deletes"
+  lacks "Remove them with admin rights?"
+  for folder in "${folders[@]}"; do
+    has "     $folder"
+    [ -f "$folder/private/in-use" ]
+  done
+  no_sudo_called
+
+  run ccs_confirm y --select pnpm,uv,go,brew --yes
+  [ "$status" -eq 1 ]
+  has "There is no admin retry here"
+  lacks "Rerun interactively"
+  no_sudo_called
+}
+
+@test "an admin retry for one item leaves the folder of a tool that keeps a part alone" {
+  admin_fixture success
+  export UV_CACHE_DIR="$HOME/caches/uv"
+  fixture "$HOME/caches/uv/private/in-use"
+  restrict_dir "$HOME/caches/uv/private" 555
+
+  run ccs_confirm $'y\ny' --select npm,uv
+  [ "$status" -eq 1 ]
+  has "Admin retry deletes these paths in full"
+  has "1 item(s) needs admin rights"
+  [ ! -e "$HOME/.npm/_cacache" ]
+  [ -f "$HOME/caches/uv/private/in-use" ]
+  [ "$(grep -Fc $'sudo\t-n\t-u\troot\t--\t/bin/sh\t-c\t' "$CCS_CLEANUP_LOG")" -eq 1 ]
+  ! grep -F "admin retry removing $HOME/caches/uv" "$ADMIN_LOG_DIR"/cleancodeshit-*
+}
+
+# npm clears its whole folder. The others keep a part of it, and keeps_part_of_folder
+# names them. This list makes whoever adds a tool decide on which side it belongs.
+@test "every item that a tool cleans is known to clear its folder or to keep a part" {
+  tools=$(awk '/^clean_[a-z_]+\(\)/ { name = $1; sub(/^clean_/, "", name); sub(/\(.*/, "", name) }
+    /run_in_home_cache "/ { print name }' "$PRODUCT" | sort | paste -sd ' ' -)
+  [ "$tools" = "brew go npm pnpm uv" ]
+  grep -Fq 'pnpm|uv|go|brew) ;; *) return 1' "$PRODUCT"
+}
+
 @test "failed authentication does not run the removal shell and keeps needs admin" {
   admin_fixture auth-failure
   run ccs_confirm $'y\ny' --select npm
