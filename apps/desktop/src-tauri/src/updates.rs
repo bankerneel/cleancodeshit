@@ -167,7 +167,7 @@ struct Memory {
     note: Option<Note>,
     /// The app learned about updates in this run. Only later ones ask unasked.
     first: bool,
-    /// The note could not be written, so what the file says is older.
+    /// The switch could not be saved, so what the file says is older.
     unsaved: bool,
     checking: bool,
     /// The newer version that the window was told about.
@@ -181,7 +181,12 @@ impl Memory {
         if !self.unsaved {
             if let Some(text) = settings::read(folder, FILE_NAME, MAX_FILE_BYTES) {
                 // A damaged note may have said `off`.
-                self.note = Some(Note::parse(&text).unwrap_or_else(|| Note::fresh(false)));
+                let mut note = Note::parse(&text).unwrap_or_else(|| Note::fresh(false));
+                // `off` holds no time. Turned on again, the day still counts.
+                if let (false, Some(known)) = (note.daily, &self.note) {
+                    note.asked = known.asked;
+                }
+                self.note = Some(note);
             } else if !settings::is_missing(folder, FILE_NAME) {
                 self.note = Some(Note::fresh(false));
             }
@@ -200,7 +205,9 @@ impl Memory {
             return Ok(());
         };
         let saved = settings::write(folder, FILE_NAME, &note.text());
-        self.unsaved = saved.is_err();
+        if saved.is_ok() {
+            self.unsaved = false;
+        }
         saved
     }
 }
@@ -221,7 +228,9 @@ impl Updates {
     fn set_daily(&self, folder: &Path, daily: bool) -> Result<(), UpdateError> {
         let mut memory = self.0.lock().map_err(|_| UpdateError::WorkerFailed)?;
         memory.note(folder).daily = daily;
-        memory.save(folder).map_err(|_| UpdateError::NotSaved)
+        let saved = memory.save(folder);
+        memory.unsaved = saved.is_err();
+        saved.map_err(|_| UpdateError::NotSaved)
     }
 
     fn offer(&self) -> Option<Version> {
@@ -609,6 +618,42 @@ mod tests {
             );
             assert_eq!(fs::read(&file).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn off_and_on_again_does_not_ask_twice_a_day() {
+        let folder = TestFolder::new("again");
+        folder.note("on 0 -");
+        let current = version("2.0.0-alpha.2");
+        let updates = Updates::default();
+        updates.check(&folder.0, &current, false, NOW, || Some(list(&[])));
+        updates.set_daily(&folder.0, false).unwrap();
+        updates.set_daily(&folder.0, true).unwrap();
+        assert_eq!(folder.saved(), format!("on {NOW} -"));
+    }
+
+    #[test]
+    fn a_check_that_cannot_be_noted_does_not_hide_a_later_off() {
+        let folder = TestFolder::new("hidden");
+        folder.note("on 0 -");
+        let current = version("2.0.0-alpha.2");
+        let updates = Updates::default();
+        updates.daily(&folder.0);
+        // A folder in the way of the new file makes the write fail.
+        let way = folder.0.join("updates.new");
+        fs::create_dir(&way).unwrap();
+        assert_eq!(
+            updates.check(&folder.0, &current, false, NOW, never),
+            Check::without(Outcome::Skipped)
+        );
+        fs::remove_dir(&way).unwrap();
+        // Another copy of the app turns it off.
+        folder.note("off");
+        assert_eq!(
+            updates.check(&folder.0, &current, false, NOW + DAY, never),
+            Check::without(Outcome::Skipped)
+        );
+        assert_eq!(folder.saved(), "off");
     }
 
     #[test]

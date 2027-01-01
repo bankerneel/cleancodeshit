@@ -524,6 +524,8 @@ export class Desktop {
     }
   }
 
+  private updates: Updates | null = null;
+
   // Live windows only: the sample and measuring modes never use the network.
   setupUpdates(): void {
     const daily = byId<HTMLInputElement>("updates-daily");
@@ -557,7 +559,8 @@ export class Desktop {
       check: byHand => invoke("check_for_updates", { byHand }),
       setDaily: value => invoke("set_daily_updates", { daily: value }),
       openPage: () => invoke("open_release_page"),
-    }, render, text => setText(byId("announcer"), text), () => this.phase === "idle");
+    }, render, text => setText(byId("announcer"), text), () => this.phase === "idle" || this.phase === "result" || this.phase === "empty");
+    this.updates = updates;
     daily.addEventListener("change", () => void updates.setDaily(daily.checked));
     check.addEventListener("click", () => void updates.checkNow());
     open.addEventListener("click", () => void updates.openPage());
@@ -602,6 +605,7 @@ export class Desktop {
     document.body.dataset.phase = phase;
     if (render) this.renderScreen();
     if (phase === previous) return;
+    this.updates?.resume();
     if (phase === "ready") byId("ready-title").focus({ preventScroll: true });
     // Never to Stop: a held Enter that started the scan must not stop it.
     if (phase === "scan" || phase === "error" || phase === "result") {

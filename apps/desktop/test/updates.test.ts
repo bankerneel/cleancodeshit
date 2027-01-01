@@ -18,11 +18,12 @@ class FakeApi implements UpdateApi {
 }
 
 function setUp(calm = true) {
+  const screen = { calm };
   const api = new FakeApi();
   const views: UpdateView[] = [];
   const said: string[] = [];
-  const updates = new Updates(api, view => views.push(view), text => said.push(text), () => calm);
-  return { api, said, updates, view: () => views.at(-1) };
+  const updates = new Updates(api, view => views.push(view), text => said.push(text), () => screen.calm);
+  return { screen, api, said, updates, view: () => views.at(-1) };
 }
 
 const newer = async () => ({ outcome: "newer", version: "2.0.0-alpha.3" });
@@ -61,13 +62,39 @@ test("the first start says what the app does and asks nothing", async () => {
   assert.deepEqual(api.calls, ["state", "off"]);
 });
 
-test("when a scan already runs, the menu has the message of the first start", async () => {
-  const { api, said, updates, view } = setUp(false);
+test("when a scan already runs, the message of the first start waits for its end", async () => {
+  const { api, said, screen, updates, view } = setUp(false);
   api.answer = { current: "2.0.0-alpha.2", daily: true, first: true };
   await updates.start();
   assert.equal(view()?.notice, null);
   assert.match(view()!.line, /once a day/);
+  updates.resume();
+  assert.equal(view()?.notice, null);
+  screen.calm = true;
+  updates.resume();
+  assert.equal(view()?.notice, "first");
+  assert.equal(view()?.line, "");
   assert.equal(said.length, 1);
+  updates.dismiss();
+  updates.resume();
+  assert.equal(view()?.notice, null);
+});
+
+test("a message that waits goes away with the switch or a newer answer", async () => {
+  const first = setUp(false);
+  first.api.answer = { current: "2.0.0-alpha.2", daily: true, first: true };
+  await first.updates.start();
+  await first.updates.setDaily(false);
+  const later = setUp(false);
+  later.api.found = newer;
+  await later.updates.start();
+  later.api.found = async () => ({ outcome: "current", version: null });
+  await later.updates.checkNow();
+  for (const { screen, updates, view } of [first, later]) {
+    screen.calm = true;
+    updates.resume();
+    assert.equal(view()?.notice, null);
+  }
 });
 
 test("switched off, a start asks nothing and the button still does", async () => {
@@ -164,6 +191,19 @@ test("a press while the daily check runs does not lose its answer", async () => 
   await start;
   assert.equal(view()?.notice, "newer");
   assert.match(view()!.line, /is out/);
+});
+
+test("a press that came too early leaves no word behind when there is nothing new", async () => {
+  const { api, updates, view } = setUp();
+  let answer = (_: unknown) => {};
+  api.found = () => new Promise(done => { answer = done; });
+  const start = updates.start();
+  await new Promise(done => setTimeout(done));
+  api.found = async () => ({ outcome: "skipped", version: null });
+  await updates.checkNow();
+  answer({ outcome: "current", version: null });
+  await start;
+  assert.equal(view()?.line, "");
 });
 
 test("quick switching is saved in order, and a failed save is told", async () => {
