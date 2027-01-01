@@ -95,7 +95,29 @@ struct Probe {
 }
 
 impl Probe {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// The stores of other pnpm versions: a size and the reason why they stay,
+    /// without evidence for a clean.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn other_pnpm_stores(
+        totals: Totals,
+        problem: Option<String>,
+        children: Option<ChildSizes>,
+        reason: String,
+    ) -> Self {
+        let status = if problem.is_some() {
+            ItemStatus::Incomplete
+        } else {
+            ItemStatus::Complete
+        };
+        Self {
+            totals,
+            status,
+            children,
+            ..Self::unavailable(problem.unwrap_or(reason))
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn missing() -> Self {
         Self {
             status: ItemStatus::Missing,

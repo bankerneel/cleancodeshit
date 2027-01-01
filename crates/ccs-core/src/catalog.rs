@@ -251,6 +251,8 @@ pub enum ActionId {
     NugetClearHttpCache,
     NugetClearPluginsCache,
     NugetClearTemp,
+    /// Shows the stores of other pnpm versions. Nothing cleans them.
+    OtherPnpmStores,
     InventoryOnly,
     Unavailable,
 }
@@ -276,9 +278,18 @@ impl ActionId {
             Self::NugetClearHttpCache => "nuget_clear_http_cache",
             Self::NugetClearPluginsCache => "nuget_clear_plugins_cache",
             Self::NugetClearTemp => "nuget_clear_temp",
+            Self::OtherPnpmStores => "other_pnpm_stores",
             Self::InventoryOnly => "inventory_only",
             Self::Unavailable => "unavailable",
         }
+    }
+
+    /// Whether an item with this action is only shown, and only by the core.
+    /// The Bash cleaner does not have it, and the public item reference lists
+    /// what is cleaned, so the generator leaves it out of both.
+    #[must_use]
+    pub const fn is_shown_only(self) -> bool {
+        matches!(self, Self::OtherPnpmStores)
     }
 }
 

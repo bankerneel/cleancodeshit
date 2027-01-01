@@ -67,7 +67,7 @@ impl ChildTally {
     }
 
     /// Count a child that was measured on its own, outside a walk of its root.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(crate) fn note(&mut self, name: &OsStr, directory: bool, totals: Totals) {
         if directory {
             self.open_directory(name, totals);

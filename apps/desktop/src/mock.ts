@@ -39,7 +39,8 @@ const SAMPLE_CHILDREN: Readonly<Record<string, { share: number; names: readonly 
   typescript: { share: 0.95, names: ["5.7", "5.6", "5.4"] },
   precommit: { share: 0.9, names: ["repo1x9q2c3p", "repoa7k3mz1q", "repo5tq8wn2x", "repoh2d7v0ke"] },
   npm: { share: 0.99, names: ["_cacache", "_logs"] },
-  pnpm: { share: 0.99, names: ["v10", "v3"] },
+  pnpm: { share: 0.99, names: ["files", "index"] },
+  pnpm_other: { share: 1, names: ["v10"] },
   bun: { share: 0.7, names: [
     "next@15.1.0@@@1", "typescript@5.7.2@@@1", "@esbuild", "react-dom@19.0.0@@@1", "@swc", "prettier@3.4.2@@@1",
   ] },

@@ -96,6 +96,7 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["the scan did not bind verified target identities", () => SCAN_AGAIN_TEXT],
   ["next build", () => NOT_SUPPORTED_TEXT],
   ["pnpm through corepack is not supported yet", () => "pnpm from Corepack is not supported yet"],
+  ["pnpm only cleans the store of its own version", () => "Made by another pnpm version, which yours does not clean"],
   ["npm was refused: before version 5 it removes everything in its cache folder", () => "This npm is older than version 5 and would remove too much"],
   ["unavailable", opts => platformGenericText(opts.platform)],
   ["scan cancelled", () => "Scan was stopped"],
@@ -152,6 +153,20 @@ function movedText(text: string): { text: string; short?: string } | null {
   return null;
 }
 
+// Stores next to the one that pnpm uses, in the words of the core's tool.rs.
+const PNPM_MAKERS = "(?:pnpm 9 or older|pnpm 10|pnpm 11 or newer|another pnpm version)";
+const OTHER_PNPM = new RegExp(`^(${PNPM_MAKERS}(?: and ${PNPM_MAKERS})*) made (?:this store|these stores), and pnpm only cleans the store of its own version$`);
+
+function otherPnpmText(text: string): { text: string; short: string } | null {
+  const makers = OTHER_PNPM.exec(text)?.[1];
+  if (!makers) return null;
+  const short = `Made by ${makers}`;
+  return {
+    text: `${short}. pnpm only cleans the store of its own version`,
+    short: short.length <= 34 ? short : "Made by other pnpm versions",
+  };
+}
+
 // The core ends the reason for a tool that it found and does not use with the
 // folder (tool.rs, with_folder), before the line that says how to trust an
 // account on Windows. Only an absolute folder or one in the home, in characters
@@ -179,6 +194,8 @@ function mapSentence(raw: string | null | undefined, opts: ReasonOptions): Mappe
     const short = shortReasons.get(lower);
     return { text: exact(opts), hidden: false, known: true, ...(short ? { short } : {}) };
   }
+  const otherPnpm = otherPnpmText(text);
+  if (otherPnpm) return { ...otherPnpm, hidden: false, known: true };
   const moved = movedText(text);
   if (moved) {
     const elsewhere = moved.text.startsWith("Could not read") ? "Unknown" : "Moved";
@@ -187,6 +204,10 @@ function mapSentence(raw: string | null | undefined, opts: ReasonOptions): Mappe
   if (lower.startsWith("the scan was incomplete")) return { text: INCOMPLETE_TEXT, hidden: false, known: true };
   if (lower === "npx cache location is unknown: path holds only the system folders") {
     return { text: "Start the app from Terminal to check the npx cache", hidden: false, known: true };
+  }
+  // What follows can hold a path or an error of the system.
+  if (lower.startsWith("pnpm gave no usable store path: ")) {
+    return { text: "pnpm gave no clear answer about its store", hidden: false, known: true };
   }
   if (lower.startsWith("npx cache location is unknown")) {
     return { text: "npm did not clearly say where its cache is", hidden: false, known: true };

@@ -78,6 +78,26 @@ label = "store location"
 url = "https://pnpm.io/settings#store-dir"
 
 [[items]]
+id = "pnpm_other"
+group = "Package managers"
+risk = "caution"
+label = "Stores of other pnpm versions"
+action_id = "other_pnpm_stores"
+platforms = ["linux", "macos"]
+# No roots of its own: it is in the store root of the `pnpm` item, with its
+# settings.
+roots = []
+
+[items.docs]
+section = "Package managers"
+path = "The `v*` folders next to the store of the `pnpm` item"
+action = "Shown only. `pnpm store prune` cleans the store of its own version"
+
+[[items.docs.sources]]
+label = "pnpm store"
+url = "https://pnpm.io/cli/store"
+
+[[items]]
 id = "yarn"
 group = "Package managers"
 risk = "safe"
@@ -1038,6 +1058,23 @@ path = 'Verified result of pnpm store path. StoreDir can override the Windows st
 action = 'Run pnpm store prune against the same verified store'
 sources = [
   { label = "pnpm settings", url = "https://pnpm.io/settings#store-dir" },
+  { label = "pnpm store", url = "https://pnpm.io/cli/store" },
+]
+
+[[windows]]
+id = "pnpm_other"
+group = "Package managers"
+risk = "caution"
+label = "Stores of other pnpm versions"
+action_id = "other_pnpm_stores"
+status = "planned"
+roots = [{ root = "pnpm_store", path = "" }]
+
+[windows.docs]
+section = "Windows planning group: package, build and browser caches"
+path = 'The v* folders next to the store of the pnpm item'
+action = 'Shown only. pnpm store prune cleans the store of its own version'
+sources = [
   { label = "pnpm store", url = "https://pnpm.io/cli/store" },
 ]
 

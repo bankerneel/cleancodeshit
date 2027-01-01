@@ -61,7 +61,11 @@ fn generate(check: bool) -> Result<(), String> {
     let site_path = root.join("site").join("assets").join("app.js");
     let bash_path = root.join("cleancodeshit");
 
-    let catalog = ccs_core::Catalog::builtin().map_err(|error| error.to_string())?;
+    let mut catalog = ccs_core::Catalog::builtin().map_err(|error| error.to_string())?;
+    catalog.items.retain(|item| !item.action_id.is_shown_only());
+    catalog
+        .windows
+        .retain(|item| !item.action_id.is_shown_only());
     let docs_before = read_file(&docs_path)?;
     let site_before = read_file(&site_path)?;
     let bash_source = read_file(&bash_path)?;
