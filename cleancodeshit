@@ -2574,7 +2574,7 @@ if [ "$ASSUME_YES" = 0 ]; then
 fi
 
 for i in "${SELECTED[@]}"; do BEFORE[i]=${BYTES[i]}; done
-{ IFS= read -r DISK_BEFORE; IFS= read -r -d '' LOG; } < <(prepare_cleaning) ||
+{ IFS= read -r DISK_BEFORE && IFS= read -r -d '' LOG; } < <(prepare_cleaning) ||
   { fail "Could not create the cleanup log. Nothing changed."; exit 1; }
 
 section "Cleaning"
