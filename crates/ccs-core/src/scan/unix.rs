@@ -6,10 +6,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use super::{Candidate, Probe};
+use crate::cache_layout::{Layout, Problem};
 use crate::live::unix::{
     ChainBinding, Evidence, ItemEvidence, MAX_FILTERED_ROOTS, PROJECTS_ITEM, RootBinding,
     UnixToolBinding, join_display,
 };
+use crate::process::trust;
 use crate::protected::{is_git_bytes, is_unix_disk_image};
 use crate::run::{
     CancellationToken, Event, EventSink, ItemStatus, ProjectFolderList, ProjectRequest, RunError,
@@ -17,17 +19,57 @@ use crate::run::{
 };
 use crate::tool::docker::DockerAction;
 use crate::tool::{
-    TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, npx_cache_rel, resolve_tool_target,
+    TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, join_components, npx_cache_rel,
+    resolve_moved_tool_target, resolve_tool_target, validate_in_home_override,
 };
 use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::{Platform, RootKey};
 use filter::{Filter, SelectError};
-use moved::Settings;
+use moved::{Moved, Settings};
 
 mod filter;
 mod moved;
+
+/// The folder of a moved cache after it was proved to be that cache.
+struct Followed {
+    rel: Vec<OsString>,
+    layout: Layout,
+}
+
+impl Followed {
+    /// `paths`, which are below the usual folder of the item, below this one.
+    /// `None` when one is not.
+    fn replace(&self, id: &str, platform: Platform, paths: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
+        let usual = match (id, platform) {
+            ("pip", Platform::Macos) => "Library/Caches/pip",
+            ("pip", _) => ".cache/pip",
+            ("yarn", Platform::Macos) => "Library/Caches/Yarn",
+            ("yarn", _) => ".cache/yarn",
+            _ => return None,
+        };
+        let moved: PathBuf = self.rel.iter().collect();
+        paths
+            .into_iter()
+            .map(|path| {
+                let below = path.strip_prefix(usual).ok()?;
+                Some(if below.as_os_str().is_empty() {
+                    moved.clone()
+                } else {
+                    moved.join(below)
+                })
+            })
+            .collect()
+    }
+}
+
+/// Where the folders of an item are, below the home.
+struct Roots {
+    paths: Vec<PathBuf>,
+    /// Whether they are below the usual folder of the item.
+    is_usual: bool,
+}
 
 /// What a probe measured and bound across all of an item's roots.
 struct Gathered {
@@ -35,6 +77,8 @@ struct Gathered {
     /// At least one root (or selected entry) was found.
     found: bool,
     bindings: Vec<Option<RootBinding>>,
+    /// Whether the roots are below the usual folder of the item.
+    is_usual: bool,
 }
 
 pub(crate) struct Backend {
@@ -219,11 +263,15 @@ impl Backend {
             variable: &variable,
             profiles: self.profiles(),
         };
-        if let Some(reason) = moved::check(&candidate.info.id, self.platform, &settings) {
-            return Probe::unavailable(reason);
-        }
+        let followed = match moved::check(&candidate.info.id, self.platform, &settings) {
+            None => None,
+            Some(moved) => match self.follow(&candidate.info.id, &moved, cancel) {
+                Ok(followed) => Some(followed),
+                Err(probe) => return *probe,
+            },
+        };
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
-            return self.probe_tool(tool_action, &settings, cancel, progress);
+            return self.probe_tool(tool_action, &settings, followed, cancel, progress);
         }
         if let Some(action) = DockerAction::from_action_id(candidate.action) {
             return Probe::docker(action, &self.tool_env, cancel);
@@ -247,11 +295,19 @@ impl Backend {
                 Err(reason) => return Probe::unavailable(reason),
             }
         };
+        let paths = match &followed {
+            None => paths,
+            Some(followed) => match followed.replace(&candidate.info.id, self.platform, paths) {
+                Some(paths) => paths,
+                None => return Probe::unavailable("no verified catalog root for this platform"),
+            },
+        };
+        let is_usual = followed.is_none();
         if let Some(filter) = filter {
             return self.probe_filtered(
                 &candidate.info.id,
                 filter,
-                paths,
+                Roots { paths, is_usual },
                 direct,
                 cancel,
                 progress,
@@ -302,11 +358,53 @@ impl Backend {
                 report,
                 found,
                 bindings,
+                is_usual,
             },
             direct,
             cancel,
             crate::live::unix::MAX_ROOTS_PER_ITEM,
         )
+    }
+
+    /// Proves that the folder that a settings file names is the cache of the
+    /// item, by the rules under "Following a moved cache" in the design
+    /// document. An error is the finished probe of an item that stays as it is.
+    fn follow(
+        &self,
+        id: &str,
+        moved: &Moved,
+        cancel: &CancellationToken,
+    ) -> Result<Followed, Box<Probe>> {
+        let stop = |reason: &str| Box::new(Probe::unavailable(reason));
+        let (Some(named), Some(layout)) = (&moved.folder, Layout::for_item(id)) else {
+            return Err(stop(&moved.reason));
+        };
+        let refuse = || stop(&moved.reason);
+        if let Some(file) = &named.file {
+            trust::check_executable(file).map_err(|_| refuse())?;
+        }
+        let home = self.home.path();
+        let rel = validate_in_home_override(named.path.as_os_str(), home).map_err(|_| refuse())?;
+        if rel.len() > crate::live::unix::MAX_ROOT_DEPTH
+            || (self.platform == Platform::Macos && moved::is_guarded(&named.path, home))
+        {
+            return Err(refuse());
+        }
+        let dir = match resolve_chain(self.home.root(), &rel) {
+            Ok((dir, _)) => dir,
+            Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Box::new(Probe::missing()));
+            }
+            Err(_) => return Err(refuse()),
+        };
+        trust::check_directory(&join_components(home, &rel)).map_err(|_| refuse())?;
+        match layout.check(&dir, cancel) {
+            Ok(true) => Ok(Followed { rel, layout }),
+            Ok(false) => Err(Box::new(Probe::missing())),
+            Err(Problem::Foreign) => Err(stop(&moved.unproved())),
+            Err(Problem::Fs(FsError::Cancelled)) => Err(stop("scan cancelled")),
+            Err(Problem::Fs(_)) => Err(refuse()),
+        }
     }
 
     fn finish(
@@ -321,6 +419,7 @@ impl Backend {
             report,
             found,
             bindings,
+            is_usual,
         } = gathered;
         let status = if report.problem.is_some() {
             ItemStatus::Incomplete
@@ -329,7 +428,8 @@ impl Backend {
         } else {
             ItemStatus::Missing
         };
-        if status == ItemStatus::Complete && !cancel.is_cancelled() {
+        // The elevated helper knows only the usual folders.
+        if status == ItemStatus::Complete && is_usual && !cancel.is_cancelled() {
             self.note_elevation(id, cancel);
         }
         let evidence = (direct && status == ItemStatus::Complete)
@@ -366,11 +466,12 @@ impl Backend {
         &self,
         id: &str,
         filter: Filter,
-        paths: Vec<PathBuf>,
+        roots: Roots,
         direct: bool,
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
+        let Roots { paths, is_usual } = roots;
         let mut report = Report::default();
         let mut found = false;
         let mut bindings = Vec::new();
@@ -467,6 +568,7 @@ impl Backend {
                 report,
                 found,
                 bindings,
+                is_usual,
             },
             direct,
             cancel,
@@ -478,10 +580,18 @@ impl Backend {
         &self,
         tool_action: ToolAction,
         settings: &Settings<'_>,
+        followed: Option<Followed>,
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
-        let target = match resolve_tool_target(tool_action, self.platform, &self.tool_env, cancel) {
+        let layout = followed.as_ref().map(|followed| followed.layout);
+        let target = match followed {
+            None => resolve_tool_target(tool_action, self.platform, &self.tool_env, cancel),
+            Some(followed) => {
+                resolve_moved_tool_target(tool_action, followed.rel, &self.tool_env, cancel)
+            }
+        };
+        let target = match target {
             Ok(target) => target,
             Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
             Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
@@ -494,15 +604,7 @@ impl Backend {
         let (dir, measured_chain) = match resolve_chain(self.home.root(), &target.measured_rel) {
             Ok(found) => found,
             Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return Probe {
-                    totals: Totals::default(),
-                    status: ItemStatus::Missing,
-                    detail: Some("cache folder not found".to_owned()),
-                    children: None,
-                    evidence: None,
-                    tool_evidence: None,
-                    docker_evidence: None,
-                };
+                return Probe::missing();
             }
             Err(error) => return Probe::unavailable(error.to_string()),
         };
@@ -546,6 +648,7 @@ impl Backend {
                 spec,
                 arg_chain,
                 measured_chain,
+                layout,
             }),
             docker_evidence: None,
         }

@@ -40,6 +40,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use super::{Control, Elevation, ItemReport, LiveBackend};
+use crate::cache_layout::Layout;
 use crate::projects::{self, ProjectEvidence};
 use crate::protected::is_git_bytes;
 use crate::run::{CancellationToken, CleanOutcome, RunError, Totals};
@@ -59,7 +60,7 @@ pub(crate) const MAX_ROOTS_PER_ITEM: usize = 8;
 /// matches. Only filtered items may use this larger limit.
 pub(crate) const MAX_FILTERED_ROOTS: usize = 10_000;
 /// A bound root has at most this many components below the home.
-const MAX_ROOT_DEPTH: usize = 16;
+pub(crate) const MAX_ROOT_DEPTH: usize = 16;
 /// Directories deeper than this under a root are not entered.
 const MAX_TREE_DEPTH: u8 = 48;
 /// A directory is enumerated again after removals to confirm it is empty.
@@ -198,6 +199,9 @@ pub(crate) struct UnixToolBinding {
     pub spec: ToolEvidenceSpec,
     pub arg_chain: Option<ChainBinding>,
     pub measured_chain: ChainBinding,
+    /// What the folder must still look like before each run, when a settings
+    /// file named it. `None` for the usual folder.
+    pub layout: Option<Layout>,
 }
 
 /// A catalog-resolved root: each component's name, identity and creation time
@@ -413,7 +417,7 @@ impl LiveBackend for Unix {
     }
 }
 
-fn verify_chain(root: &Directory, binding: &ChainBinding) -> Result<(), PreRunStop> {
+fn verify_chain(root: &Directory, binding: &ChainBinding) -> Result<Directory, PreRunStop> {
     if binding.components.is_empty() || binding.components.len() != binding.chain.len() {
         return Err(PreRunStop::Skip(
             "the bound cache folder identity is invalid".to_owned(),
@@ -436,7 +440,7 @@ fn verify_chain(root: &Directory, binding: &ChainBinding) -> Result<(), PreRunSt
         }
         current = Some(dir);
     }
-    Ok(())
+    current.ok_or_else(|| PreRunStop::Skip("the bound cache folder identity is invalid".to_owned()))
 }
 
 enum Stop {
@@ -454,11 +458,19 @@ enum Measured {
 
 impl Unix {
     fn verify_pre_run(&self, binding: &UnixToolBinding) -> Result<(), PreRunStop> {
-        verify_chain(self.home.root(), &binding.measured_chain)?;
+        let mut folder = verify_chain(self.home.root(), &binding.measured_chain)?;
         if let Some(ref arg_chain) = binding.arg_chain {
-            verify_chain(self.home.root(), arg_chain)?;
+            folder = verify_chain(self.home.root(), arg_chain)?;
         }
-        Ok(())
+        let Some(layout) = binding.layout else {
+            return Ok(());
+        };
+        match layout.check(&folder, &CancellationToken::default()) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(PreRunStop::Skip(
+                "cache folder changed since the scan; scan again".to_owned(),
+            )),
+        }
     }
 
     fn measure_post_run(

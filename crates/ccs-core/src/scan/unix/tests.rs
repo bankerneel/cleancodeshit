@@ -269,7 +269,7 @@ fn filtered_items_resolve_their_bash_roots_and_are_live_on_both_systems() {
                 profiles: &[],
             };
             match moved::check(id, platform, &settings) {
-                Some(reason) => Err(reason),
+                Some(moved) => Err(moved.reason),
                 None => paths(item, platform).map_err(str::to_owned),
             }
         };
@@ -601,4 +601,48 @@ fn a_moved_cache_has_no_size_and_binds_nothing() {
     is_moved("npm", &terminal, "cache in .npmrc moves this item");
     fs::write(home.join(".npmrc"), "cache=~/.npm").unwrap();
     is_measured("npm", &terminal);
+}
+
+/// The elevated helper looks for what only root can remove in the usual folder.
+/// That is not the folder on the screen when the cache was moved.
+#[test]
+fn a_followed_cache_is_never_noted_for_the_elevated_helper() {
+    let (_space, home, _) = fixture();
+    let catalog = Catalog::builtin().unwrap();
+    let candidates = candidates(&catalog, Platform::Macos);
+    let noted = || {
+        let env = ToolEnv::for_test(home.clone()).with_var("PATH", "/nonexistent");
+        let backend = Backend::fixture_with_env(&home, Platform::Macos, 1, env).unwrap();
+        for id in ["pip", "yarn"] {
+            let item = candidates.iter().find(|item| item.info.id == id).unwrap();
+            let probe = backend.probe(item, true, &CancellationToken::default(), &mut |_| {});
+            assert_eq!(
+                probe.status,
+                ItemStatus::Complete,
+                "{id}: {:?}",
+                probe.detail
+            );
+            assert!(probe.evidence.is_some(), "{id}");
+        }
+        let elevation = backend.elevation.lock().unwrap();
+        elevation.keys().cloned().collect::<Vec<_>>()
+    };
+    for root in ["Library/Caches", "big"] {
+        for folder in ["pip/http/0/a", "Yarn/v6/npm-a"] {
+            fs::create_dir_all(home.join(root).join(folder)).unwrap();
+        }
+    }
+    let name = |folder: &str| home.join("big").join(folder).display().to_string();
+    fs::create_dir_all(home.join(".pip")).unwrap();
+    fs::write(
+        home.join(".pip/pip.conf"),
+        format!("cache-dir={}", name("pip")),
+    )
+    .unwrap();
+    fs::write(
+        home.join(".yarnrc"),
+        format!("cache-folder \"{}\"", name("Yarn")),
+    )
+    .unwrap();
+    assert_eq!(noted(), [""; 0]);
 }

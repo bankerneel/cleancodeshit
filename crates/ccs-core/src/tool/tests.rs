@@ -14,6 +14,8 @@ mod docker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod finder;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod moved;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod npx;
 
 const TAB: char = '\t';

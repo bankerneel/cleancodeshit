@@ -503,7 +503,9 @@ pub(crate) fn resolve_tool_target(
     }
     match action {
         ToolAction::NpmCacheClean => resolve_npm_target(platform, env, cancel),
-        ToolAction::PnpmStorePrune => resolve_pnpm_target(platform, env, cancel),
+        ToolAction::PnpmStorePrune => {
+            resolve_pnpm_target(pnpm_root_rel(platform, env)?, env, cancel)
+        }
         ToolAction::UvCachePrune => {
             resolve_simple_target(action, uv_cache_rel(platform, env)?, env)
         }
@@ -542,6 +544,29 @@ pub(crate) fn resolve_tool_target(
             }
             resolve_simple_target(action, nuget_temp_rel(env)?, env)
         }
+    }
+}
+
+/// The target of a tool whose cache is at `rel` below the home, because its
+/// settings file says so. The caller has proved what the folder is.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn resolve_moved_tool_target(
+    action: ToolAction,
+    rel: Vec<OsString>,
+    env: &ToolEnv,
+    cancel: &CancellationToken,
+) -> Result<ResolvedToolTarget, TargetError> {
+    if cancel.is_cancelled() {
+        return Err(TargetError::Cancelled);
+    }
+    match action {
+        ToolAction::UvCachePrune | ToolAction::GoCacheClean => {
+            resolve_simple_target(action, rel, env)
+        }
+        ToolAction::PnpmStorePrune => resolve_pnpm_target(rel, env, cancel),
+        _ => Err(TargetError::Unavailable(
+            "no verified catalog root for this platform".to_owned(),
+        )),
     }
 }
 
@@ -685,11 +710,10 @@ fn npm_logs_dir_arg(dir: &Path) -> OsString {
 }
 
 fn resolve_pnpm_target(
-    platform: Platform,
+    arg_rel: Vec<OsString>,
     env: &ToolEnv,
     cancel: &CancellationToken,
 ) -> Result<ResolvedToolTarget, TargetError> {
-    let arg_rel = pnpm_root_rel(platform, env)?;
     let abs_arg_path = join_components(env.home(), &arg_rel);
 
     let search = SearchPath::new(env, &[abs_arg_path.as_path()]);

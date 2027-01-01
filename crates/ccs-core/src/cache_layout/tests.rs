@@ -1,0 +1,267 @@
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::unix_fs::UnixHome;
+
+struct Cache {
+    _space: tempfile::TempDir,
+    home: PathBuf,
+}
+
+const ALL: [Layout; 5] = [
+    Layout::Go,
+    Layout::Pip,
+    Layout::Pnpm,
+    Layout::Uv,
+    Layout::Yarn,
+];
+
+impl Cache {
+    /// What the tool itself makes, with one entry of each kind.
+    fn of(layout: Layout) -> Self {
+        let cache = Self::empty();
+        let sha = |digits: usize| "0a".repeat(digits / 2);
+        match layout {
+            Layout::Uv => {
+                cache.write(
+                    "CACHEDIR.TAG",
+                    "Signature: 8a477f597d28d172789f06886806bc55\n",
+                );
+                cache.write(".gitignore", "*");
+                cache.write(".lock", "");
+                cache.write("wheels-v5/pypi/rich/x.msgpack", "x");
+                cache.write("archive-v0/abc/METADATA", "x");
+                cache.write("built-wheels-v3/x", "x");
+            }
+            Layout::Go => {
+                let readme = format!("{}\nRun ...\n", std::str::from_utf8(GO_README).unwrap());
+                cache.write("README", &readme);
+                cache.write("trim.txt", "1");
+                cache.write(&format!("0a/{}-d", sha(64)), "x");
+                cache.write(&format!("ff/{}-d/tool", sha(64)), "x");
+                cache.write("fuzz/example.com/x", "x");
+            }
+            Layout::Pnpm => {
+                cache.write(&format!("v10/files/0a/{}", sha(126)), "x");
+                cache.write(&format!("v10/files/0b/{}-exec", sha(126)), "x");
+                cache.write(&format!("v10/index/0a/{}-x.json", sha(62)), "x");
+                cache.write(&format!("v3/files/0a/{}-index.json", sha(126)), "x");
+                cache.write("v10/index.db", "x");
+                cache.write("v10/projects/x", "x");
+            }
+            Layout::Pip => {
+                let hash = sha(56);
+                cache.write(&format!("http-v2/0/a/0/a/0/{hash}.body"), "x");
+                cache.write(&format!("http/0/a/0/a/0/{hash}"), "x");
+                cache.write(&format!("wheels/0a/0a/0a/{hash}/x.whl"), "x");
+                cache.write(&format!("selfcheck/{hash}"), "{}");
+                cache.write("selfcheck.json", "{}");
+            }
+            Layout::Yarn => {
+                cache.write("v6/npm-left-pad-1.3.0-5b8a-integrity/node_modules/x", "x");
+                cache.write("v6/.tmp/x", "x");
+                cache.write("v4/npm-@babel-core-7.0.0-x/package.json", "x");
+            }
+        }
+        cache.write(".DS_Store", "x");
+        cache
+    }
+
+    fn empty() -> Self {
+        let space = tempfile::tempdir().unwrap();
+        let home = space.path().canonicalize().unwrap().join("home");
+        fs::create_dir_all(home.join("cache")).unwrap();
+        Self {
+            _space: space,
+            home,
+        }
+    }
+
+    fn path(&self, below: &str) -> PathBuf {
+        self.home.join("cache").join(below)
+    }
+
+    fn write(&self, below: &str, text: &str) {
+        let path = self.path(below);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn remove(&self, below: &str) {
+        let path = self.path(below);
+        if path.is_dir() && !path.is_symlink() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// `None` when it is refused.
+    fn check(&self, layout: Layout) -> Option<bool> {
+        let home = UnixHome::open(&self.home).unwrap();
+        let root = home.root().open_dir(OsStr::new("cache")).unwrap();
+        match layout.check(&root, &CancellationToken::default()) {
+            Ok(found) => Some(found),
+            Err(Problem::Foreign) => None,
+            Err(Problem::Fs(error)) => panic!("{error}"),
+        }
+    }
+}
+
+#[test]
+fn the_cache_of_each_tool_is_recognized_by_that_tool_only() {
+    for made in ALL {
+        let cache = Cache::of(made);
+        for asked in ALL {
+            let expected = (made == asked).then_some(true);
+            assert_eq!(cache.check(asked), expected, "{made:?} as {asked:?}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_folder_is_nothing_to_clean() {
+    let cache = Cache::empty();
+    for layout in ALL {
+        assert_eq!(cache.check(layout), Some(false), "{layout:?}");
+    }
+}
+
+/// One thing that the tool does not make is enough, wherever it may be.
+#[test]
+fn one_other_entry_refuses_the_folder() {
+    for layout in ALL {
+        let cache = Cache::of(layout);
+        for other in [
+            "notes.txt",
+            "photos/a.jpg",
+            "src/main.rs",
+            "v1/app.exe",
+            "00/report.pdf",
+            "wheels/car.jpg",
+            "wheels-v5.zip",
+            "wheels-vendor/x",
+            "V10/files/x",
+            "files-v0000000001/x",
+            "http/index.html",
+            "selfcheck/list.txt",
+            "node_modules/x",
+            "package.json",
+            ".env",
+        ] {
+            cache.write(other, "mine");
+            assert_eq!(cache.check(layout), None, "{layout:?}: {other}");
+            let first = Path::new(other).iter().next().unwrap().to_str().unwrap();
+            // Take away only what was added.
+            if Cache::of(layout).path(first).is_dir() {
+                cache.remove(other);
+            } else {
+                cache.remove(first);
+            }
+            assert_eq!(
+                cache.check(layout),
+                Some(true),
+                "{layout:?} without {other}"
+            );
+        }
+    }
+}
+
+/// The listing passes these over, so they have to be counted.
+#[test]
+fn links_git_and_disk_images_refuse_the_folder() {
+    for layout in ALL {
+        let cache = Cache::of(layout);
+        cache.write(".git/HEAD", "ref");
+        assert_eq!(cache.check(layout), None, "{layout:?}: .git");
+        cache.remove(".git");
+        cache.write("backup.dmg", "x");
+        assert_eq!(cache.check(layout), None, "{layout:?}: disk image");
+        cache.remove("backup.dmg");
+        let target = cache.home.join("elsewhere");
+        fs::create_dir(&target).unwrap();
+        for name in ["v6", "wheels-v9", "1f", "http-v2", "x"] {
+            let link = cache.path(name);
+            if link.exists() {
+                continue;
+            }
+            symlink(&target, &link).unwrap();
+            assert_eq!(cache.check(layout), None, "{layout:?}: link {name}");
+            fs::remove_file(link).unwrap();
+        }
+        assert_eq!(cache.check(layout), Some(true));
+    }
+}
+
+#[test]
+fn a_folder_without_the_mark_of_the_tool_is_refused() {
+    for (layout, mark) in [(Layout::Uv, "CACHEDIR.TAG"), (Layout::Go, "README")] {
+        let cache = Cache::of(layout);
+        cache.write(
+            mark,
+            "something else that is long enough to be compared with the mark",
+        );
+        assert_eq!(cache.check(layout), None, "{mark}");
+        cache.remove(mark);
+        assert_eq!(cache.check(layout), None, "{mark}");
+        // A folder with that name is no mark either.
+        fs::create_dir(cache.path(mark)).unwrap();
+        assert_eq!(cache.check(layout), None, "{mark}");
+    }
+    let cache = Cache::of(Layout::Pnpm);
+    cache.remove("v10/files");
+    assert_eq!(cache.check(Layout::Pnpm), None);
+    // The tag of another tool, such as Cargo in `target`.
+    let cache = Cache::empty();
+    cache.write(
+        "CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    );
+    for layout in ALL {
+        let expected = Some(false);
+        assert_eq!(cache.check(layout), expected, "only a tag: {layout:?}");
+    }
+    cache.write("debug/build/x", "x");
+    for layout in ALL {
+        assert_eq!(cache.check(layout), None, "{layout:?}");
+    }
+}
+
+/// The names one level down are looked at too: a clean removes them whole.
+#[test]
+fn files_of_others_inside_a_known_folder_refuse_it() {
+    for (layout, other) in [
+        (Layout::Go, "0a/thesis.docx"),
+        (Layout::Go, "0a/0a0a-d"),
+        (Layout::Pnpm, "v10/notes.txt"),
+        (Layout::Pnpm, "v10/files/readme.md"),
+        (Layout::Pnpm, "v10/files/0a/thesis.docx"),
+        (Layout::Pnpm, "v10/files/0a/folder/x"),
+        (Layout::Pip, "http/0/notes/x"),
+        (Layout::Pip, "wheels/0a/car/x"),
+        (Layout::Pip, "wheels/car.jpg"),
+        (Layout::Pip, "selfcheck/0a/x"),
+        (Layout::Yarn, "v6/my-app/x"),
+        (Layout::Yarn, "v6/npm-notes.txt"),
+    ] {
+        let cache = Cache::of(layout);
+        cache.write(other, "mine");
+        assert_eq!(cache.check(layout), None, "{layout:?}: {other}");
+    }
+}
+
+#[test]
+fn a_name_that_is_not_text_refuses_the_folder() {
+    use std::os::unix::ffi::OsStrExt;
+
+    for layout in ALL {
+        let cache = Cache::of(layout);
+        let path = cache.home.join("cache").join(OsStr::from_bytes(b"\xff"));
+        // macOS does not make such a name.
+        if fs::write(path, "x").is_ok() {
+            assert_eq!(cache.check(layout), None, "{layout:?}");
+        }
+    }
+}

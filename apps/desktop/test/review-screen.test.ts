@@ -945,8 +945,8 @@ test("result heading covers safe, custom, live, caution, risky, blocked and focu
   check(risky, "All of it is risky, so nothing is picked. Tick what you want gone.");
   check({ ...risky, picked: 10 * MB }, "10 MB picked.");
   const blocked = { ...risky, risky: 0, canBeFreed: 0 };
-  check(blocked, "90 MB was found. Each row says why.", "Nothing can be cleaned yet", "");
-  check({ ...blocked, focusedName: "Build" }, "90 MB was found. Each row says why.", "Build", "90 MB");
+  check(blocked, "90 MB was found. Point at a row to see why.", "Nothing can be cleaned yet", "");
+  check({ ...blocked, focusedName: "Build" }, "90 MB was found. Point at a row to see why.", "Build", "90 MB");
   check({ focusedName: "Build", live: true }, "30 MB of it is safe. Press SAFE to pick it." + more, "Build", "90 MB");
 });
 

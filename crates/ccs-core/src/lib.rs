@@ -5,6 +5,8 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod cache_layout;
 pub mod catalog;
 pub mod elevated_delete;
 mod live;

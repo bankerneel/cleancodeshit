@@ -20,8 +20,8 @@ export interface ReviewGroupItem {
   caution: boolean;
   danger: boolean;
   reasonText: string | null;
-  /** True when nothing was measured, so `bytes` says nothing. */
-  sizeUnknown?: boolean;
+  /** Said in place of a size when nothing was measured. */
+  sizeWord?: string;
   /**
    * The largest children, largest first. Whatever they leave of `bytes` is
    * the remainder. Absent when the scan did not measure children.
@@ -39,15 +39,19 @@ export interface ReviewGroup {
   canBeFreed: number;
 }
 
-export const UNKNOWN_SIZE = "Unknown";
-
 export function itemSize(item: ReviewGroupItem): string {
-  return item.sizeUnknown ? UNKNOWN_SIZE : formatByteSize(item.bytes);
+  return item.sizeWord ?? formatByteSize(item.bytes);
 }
 
 export function groupSize(group: ReviewGroup): string {
-  return group.items.length > 0 && group.items.every(item => item.sizeUnknown)
-    ? UNKNOWN_SIZE : formatByteSize(group.found);
+  return sizeWord(group) ?? formatByteSize(group.found);
+}
+
+// The word for a category in which nothing was measured.
+function sizeWord(group: ReviewGroup): string | undefined {
+  const words = new Set(group.items.map(item => item.sizeWord));
+  if (!words.size || words.has(undefined)) return undefined;
+  return words.size === 1 ? [...words][0] : "Unknown";
 }
 
 export type SliceFill = "category" | "selected" | "plain" | "hatch" | "hatch-danger";
@@ -315,7 +319,12 @@ export function captionFor(
   selectedIds: ReadonlySet<string> | null,
   focusCategory: string | null,
 ): Caption {
-  const idle: Caption = {
+  const shown = focusCategory ? groups.filter(group => group.categoryId === focusCategory) : groups;
+  const idle: Caption = shown.length && shown.every(group => group.found <= 0) ? {
+    name: "There is no map, because nothing was measured",
+    size: "",
+    detail: "",
+  } : {
     name: "Click a slice to pick it or leave it",
     size: "",
     detail: focusCategory ? "Hatched slices cannot be cleaned yet." : "",
@@ -327,7 +336,7 @@ export function captionFor(
     return {
       name: group.name,
       size: groupSize(group),
-      detail: groupSize(group) === UNKNOWN_SIZE ? "Click to zoom in."
+      detail: sizeWord(group) ? "Click to zoom in."
         : `${formatByteSize(group.canBeFreed)} can be cleaned. Click to zoom in.`,
     };
   }
