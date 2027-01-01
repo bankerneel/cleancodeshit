@@ -1510,3 +1510,13 @@ fn rename_probe(hosted: &Hosted) {
         std::env::consts::OS
     );
 }
+
+/// Every scope is a fixed folder. A cache that a settings file moved may be
+/// followed to another one, so an item is never in both lists.
+#[test]
+fn no_scope_is_of_an_item_that_the_scan_follows() {
+    for scope in SCOPES {
+        let layout = crate::cache_layout::Layout::for_item(scope.item_id);
+        assert_eq!(layout, None, "{}", scope.item_id);
+    }
+}

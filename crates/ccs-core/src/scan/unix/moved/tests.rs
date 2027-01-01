@@ -420,6 +420,20 @@ fn a_settings_file_that_cannot_be_read_makes_the_folder_unknown() {
 }
 
 #[test]
+fn a_file_that_the_tool_was_told_to_leave_alone_is_not_read() {
+    let home = Home::new();
+    home.write(".config/uv/uv.toml", "cache-dir = \"/x\"");
+    home.write(".config/go/env", "GOCACHE=/x");
+    for (item, variable) in [("uv", ("UV_NO_CONFIG", "1")), ("go", ("GOENV", "off"))] {
+        assert!(home.check(item, Platform::Linux, &[]).is_some(), "{item}");
+        let found = home.check(item, Platform::Linux, &[variable]);
+        assert_eq!(found, None, "{item}");
+    }
+    let found = home.check("uv", Platform::Linux, &[("UV_NO_CONFIG", "false")]);
+    assert!(found.is_some());
+}
+
+#[test]
 fn settings_files_are_looked_for_where_their_own_variable_says() {
     let home = Home::new();
     home.write("conf/uv/uv.toml", "cache-dir = \"/x\"");
@@ -901,7 +915,7 @@ fn a_variable_or_a_profile_is_never_handed_on() {
 }
 
 #[test]
-fn items_that_are_not_followed_hand_nothing_to_the_scan() {
+fn the_older_folder_of_uv_is_handed_to_the_scan() {
     let home = Home::new();
     fs::create_dir_all(home.1.join("Library/Caches/uv")).unwrap();
     let older = home.moved("uv", Platform::Macos, &[], &[]).unwrap();

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -8,7 +9,7 @@ use std::time::Instant;
 use super::{Candidate, Probe};
 use crate::cache_layout::{Layout, Problem};
 use crate::live::unix::{
-    ChainBinding, Evidence, ItemEvidence, MAX_FILTERED_ROOTS, PROJECTS_ITEM, RootBinding,
+    ChainBinding, Evidence, ItemEvidence, MAX_FILTERED_ROOTS, PROJECTS_ITEM, Proof, RootBinding,
     UnixToolBinding, join_display,
 };
 use crate::process::trust;
@@ -35,7 +36,7 @@ mod moved;
 /// The folder of a moved cache after it was proved to be that cache.
 struct Followed {
     rel: Vec<OsString>,
-    layout: Layout,
+    proof: Proof,
 }
 
 impl Followed {
@@ -67,8 +68,8 @@ impl Followed {
 /// Where the folders of an item are, below the home.
 struct Roots {
     paths: Vec<PathBuf>,
-    /// Whether they are below the usual folder of the item.
-    is_usual: bool,
+    /// What proved the folder that they are below, when it is not the usual one.
+    proof: Option<Proof>,
 }
 
 /// What a probe measured and bound across all of an item's roots.
@@ -77,8 +78,9 @@ struct Gathered {
     /// At least one root (or selected entry) was found.
     found: bool,
     bindings: Vec<Option<RootBinding>>,
-    /// Whether the roots are below the usual folder of the item.
-    is_usual: bool,
+    /// What proved the folder that the roots are below, when it is not the
+    /// usual one.
+    proof: Option<Proof>,
 }
 
 pub(crate) struct Backend {
@@ -302,12 +304,12 @@ impl Backend {
                 None => return Probe::unavailable("no verified catalog root for this platform"),
             },
         };
-        let is_usual = followed.is_none();
+        let proof = followed.map(|followed| followed.proof);
         if let Some(filter) = filter {
             return self.probe_filtered(
                 &candidate.info.id,
                 filter,
-                Roots { paths, is_usual },
+                Roots { paths, proof },
                 direct,
                 cancel,
                 progress,
@@ -358,7 +360,7 @@ impl Backend {
                 report,
                 found,
                 bindings,
-                is_usual,
+                proof,
             },
             direct,
             cancel,
@@ -384,22 +386,34 @@ impl Backend {
             trust::check_executable(file).map_err(|_| refuse())?;
         }
         let home = self.home.path();
+        // `Path` passes over a `.` in the middle.
+        let mut parts = named
+            .path
+            .as_os_str()
+            .as_bytes()
+            .split(|byte| *byte == b'/');
+        if parts.any(|part| part == b".") {
+            return Err(refuse());
+        }
         let rel = validate_in_home_override(named.path.as_os_str(), home).map_err(|_| refuse())?;
         if rel.len() > crate::live::unix::MAX_ROOT_DEPTH
             || (self.platform == Platform::Macos && moved::is_guarded(&named.path, home))
         {
             return Err(refuse());
         }
-        let dir = match resolve_chain(self.home.root(), &rel) {
-            Ok((dir, _)) => dir,
+        let (dir, chain) = match resolve_chain(self.home.root(), &rel) {
+            Ok(found) => found,
             Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Box::new(Probe::missing()));
+                return Err(stop(&moved.absent()));
             }
             Err(_) => return Err(refuse()),
         };
         trust::check_directory(&join_components(home, &rel)).map_err(|_| refuse())?;
         match layout.check(&dir, cancel) {
-            Ok(true) => Ok(Followed { rel, layout }),
+            Ok(true) => Ok(Followed {
+                rel,
+                proof: Proof { chain, layout },
+            }),
             Ok(false) => Err(Box::new(Probe::missing())),
             Err(Problem::Foreign) => Err(stop(&moved.unproved())),
             Err(Problem::Fs(FsError::Cancelled)) => Err(stop("scan cancelled")),
@@ -419,7 +433,7 @@ impl Backend {
             report,
             found,
             bindings,
-            is_usual,
+            proof,
         } = gathered;
         let status = if report.problem.is_some() {
             ItemStatus::Incomplete
@@ -429,11 +443,11 @@ impl Backend {
             ItemStatus::Missing
         };
         // The elevated helper knows only the usual folders.
-        if status == ItemStatus::Complete && is_usual && !cancel.is_cancelled() {
+        if status == ItemStatus::Complete && proof.is_none() && !cancel.is_cancelled() {
             self.note_elevation(id, cancel);
         }
         let evidence = (direct && status == ItemStatus::Complete)
-            .then(|| ItemEvidence::new(bindings, max_roots))
+            .then(|| ItemEvidence::new(bindings, max_roots, proof))
             .flatten();
         let detail = report.problem.or_else(|| {
             (status == ItemStatus::Complete)
@@ -471,7 +485,7 @@ impl Backend {
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
-        let Roots { paths, is_usual } = roots;
+        let Roots { paths, proof } = roots;
         let mut report = Report::default();
         let mut found = false;
         let mut bindings = Vec::new();
@@ -568,7 +582,7 @@ impl Backend {
                 report,
                 found,
                 bindings,
-                is_usual,
+                proof,
             },
             direct,
             cancel,
@@ -584,7 +598,7 @@ impl Backend {
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
-        let layout = followed.as_ref().map(|followed| followed.layout);
+        let layout = followed.as_ref().map(|followed| followed.proof.layout);
         let target = match followed {
             None => resolve_tool_target(tool_action, self.platform, &self.tool_env, cancel),
             Some(followed) => {

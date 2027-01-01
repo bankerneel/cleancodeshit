@@ -520,7 +520,13 @@ fn baseline_is_measured_after_the_pre_run_check_and_before_the_tool_starts() {
     assert_eq!(report.outcome, CleanOutcome::Cleaned, "{report:?}");
     assert_eq!(
         *order.borrow(),
-        vec!["verify", "measure-before", "progress", "measure-after"]
+        vec![
+            "verify",
+            "measure-before",
+            "progress",
+            "verify",
+            "measure-after"
+        ]
     );
 }
 
@@ -2097,15 +2103,15 @@ fn uv_force_retry_rechecks_the_sealed_cache_after_the_lock_wait() {
     .unwrap();
     let spec = evidence(target, ToolAction::UvCachePrune, ".cache/uv");
 
-    // The cache folders pass the check before the first launch and fail it
-    // after the wait, as if a parent had been swapped meanwhile.
+    // The cache folders pass the checks before the first launch and fail the next
+    // one after the wait, as if a parent had been swapped meanwhile.
     let calls = std::cell::Cell::new(0);
     let report = run_with(
         &spec,
         &env,
         || {
             calls.set(calls.get() + 1);
-            if calls.get() == 1 {
+            if calls.get() <= 2 {
                 Ok(())
             } else {
                 Err(PreRunStop::Skip(
@@ -2115,7 +2121,7 @@ fn uv_force_retry_rechecks_the_sealed_cache_after_the_lock_wait() {
         },
         measurements(vec![measured(8192, 1), measured(8192, 1)]),
     );
-    assert_eq!(calls.get(), 2);
+    assert_eq!(calls.get(), 3);
     assert_eq!(report.outcome, CleanOutcome::Failed, "{report:?}");
     let detail = report.detail.as_deref().unwrap_or_default();
     assert!(

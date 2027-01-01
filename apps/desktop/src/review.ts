@@ -110,14 +110,15 @@ const OPEN_FOLDER = /^([a-z0-9][a-z0-9.+\-_]*) was refused: it is only in a fold
 
 // A setting moved the cache, in the words of the core's scan/unix/moved.rs.
 // The setting is a name that the core wrote, never a value the user chose.
-const MOVED = /^([A-Za-z][A-Za-z0-9_.' -]{0,60}) moves this item; (?:its new folder is not checked yet|(start from a terminal to check it)|(its new folder also holds other things and stays as it is))$/;
+const MOVED = /^([A-Za-z][A-Za-z0-9_.' -]{0,60}) moves this item; (?:its new folder is not checked yet|(start from a terminal to check it)|(its new folder may hold other things too and stays as it is)|(its new folder does not exist))$/;
 const MOVED_UNREAD = /^([A-Za-z.][A-Za-z0-9_.' -]{0,40}) could not be read, so the folder of this item is unknown$/;
 
 function movedText(text: string): string | null {
   const moved = MOVED.exec(text);
   if (moved) {
     if (moved[2]) return `Moved by ${moved[1]}. Start the app from Terminal to check it`;
-    if (moved[3]) return `Moved by ${moved[1]}. That folder holds other files too, so it stays`;
+    if (moved[3]) return `Moved by ${moved[1]}. That folder may hold other files too, so it stays`;
+    if (moved[4]) return `Moved by ${moved[1]} to a folder that does not exist`;
     return `Moved by ${moved[1]}, not checked`;
   }
   const unread = MOVED_UNREAD.exec(text);

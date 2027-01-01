@@ -207,15 +207,22 @@ impl Moved {
         }
     }
 
-    /// The reason when the folder is not proved to be this cache.
+    /// The reason when the folder is not proved to be this cache and nothing
+    /// else.
     pub(super) fn unproved(&self) -> String {
+        self.with("its new folder may hold other things too and stays as it is")
+    }
+
+    /// The reason when nothing is at the path.
+    pub(super) fn absent(&self) -> String {
+        self.with("its new folder does not exist")
+    }
+
+    fn with(&self, text: &str) -> String {
         if self.setting.is_empty() {
             return self.reason.clone();
         }
-        format!(
-            "{} moves this item; its new folder also holds other things and stays as it is",
-            self.setting
-        )
+        format!("{} moves this item; {text}", self.setting)
     }
 }
 
@@ -592,18 +599,18 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
         // https://github.com/astral-sh/uv/blob/main/crates/uv-cache/src/cli.rs
         "uv" => {
             let usual = ".cache/uv";
-            let mut group = vec![
-                followed("UV_CACHE_DIR", usual),
-                file(
-                    settings
-                        .folder("UV_CONFIG_FILE")
-                        .unwrap_or_else(|| config.join("uv/uv.toml")),
-                    "cache-dir",
-                    "uv.toml",
-                    Format::Toml(&["cache-dir"]),
-                    usual,
-                ),
-            ];
+            let mut group = vec![followed("UV_CACHE_DIR", usual)];
+            // uv then reads no settings file at all.
+            let no_files = settings
+                .own_variable("UV_NO_CONFIG")
+                .is_some_and(|value| value != Path::new("0") && value != Path::new("false"));
+            if !no_files {
+                let path = settings
+                    .folder("UV_CONFIG_FILE")
+                    .unwrap_or_else(|| config.join("uv/uv.toml"));
+                let format = Format::Toml(&["cache-dir"]);
+                group.push(file(path, "cache-dir", "uv.toml", format, usual));
+            }
             if mac {
                 group.push(Rule {
                     source: Source::OlderFolder("Library/Caches/uv"),
@@ -663,16 +670,12 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
                     config.join("go/env")
                 }
             });
-            let mut group = vec![
-                followed("GOCACHE", usual),
-                file(
-                    path,
-                    "GOCACHE",
-                    "Go's env file",
-                    Format::Plain("GOCACHE"),
-                    usual,
-                ),
-            ];
+            let mut group = vec![followed("GOCACHE", usual)];
+            // Go then reads no settings file at all.
+            if settings.own_variable("GOENV").as_deref() != Some(Path::new("off")) {
+                let format = Format::Plain("GOCACHE");
+                group.push(file(path, "GOCACHE", "Go's env file", format, usual));
+            }
             if !mac {
                 group.push(followed("XDG_CACHE_HOME", ".cache"));
             }

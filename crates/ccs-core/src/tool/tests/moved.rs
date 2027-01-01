@@ -73,6 +73,8 @@ impl Case {
             "uv" => {
                 let tag = b"Signature: 8a477f597d28d172789f06886806bc55";
                 self.write(&format!("{root}/CACHEDIR.TAG"), tag);
+                self.write(&format!("{root}/.gitignore"), b"*");
+                self.write(&format!("{root}/sdists-v9/.gitignore"), b"");
                 write("wheels-v5/a", 100);
             }
             "go" => {
@@ -85,7 +87,7 @@ impl Case {
                 write(&format!("http-v2/0/a/0/a/0/{}", &hash[..56]), 90);
                 write(&format!("selfcheck/{}", &hash[..56]), 10);
             }
-            _ => write("v6/npm-a-1.0.0-x/a.js", 100),
+            _ => write("v6/npm-a-1.0.0-x/node_modules/a/index.js", 100),
         }
     }
 
@@ -192,11 +194,11 @@ fn a_cache_that_a_settings_file_moved_is_measured_and_cleaned_there() {
         let scanned = &snapshot.items()[0];
         let detail = &scanned.detail;
         assert_eq!(scanned.status, ItemStatus::Complete, "{item}: {detail:?}");
-        // The marks of uv and Go are in the folder too.
-        let marks = match item {
-            "uv" => 43,
-            "go" => 69,
-            _ => 0,
+        // The marks of uv and Go are in the folder too, and they stay.
+        let (marks, kept) = match item {
+            "uv" => (44, 3),
+            "go" => (69, 1),
+            _ => (0, 0),
         };
         assert_eq!(scanned.totals.logical_bytes, 100 + marks, "{item}");
         assert_eq!(snapshot.live_blockers(), [(item.to_owned(), None)]);
@@ -205,7 +207,7 @@ fn a_cache_that_a_settings_file_moved_is_measured_and_cleaned_there() {
         let detail = item_detail(&events, item);
         assert_eq!(outcome, CleanOutcome::Cleaned, "{item}: {detail}");
         let left = case.files("big/cache");
-        assert_eq!(left.len(), usize::from(marks > 0), "{item}: {left:?}");
+        assert_eq!(left.len(), kept, "{item}: {left:?}");
         case.assert_kept();
 
         let folder = case.path("big/cache").display().to_string();
@@ -227,7 +229,7 @@ fn a_folder_that_holds_anything_else_is_listed_and_not_cleaned() {
         let case = Case::new(item);
         case.write("big/cache/notes.txt", OTHER);
         let detail = case.assert_refused("another file");
-        assert!(detail.contains("also holds other things"), "{detail}");
+        assert!(detail.contains("may hold other things too"), "{detail}");
         fs::remove_file(case.path("big/cache/notes.txt")).unwrap();
         assert_eq!(case.scan().items()[0].status, ItemStatus::Complete);
 
@@ -255,6 +257,7 @@ fn a_folder_outside_the_rules_is_not_looked_at() {
             (outside.display().to_string(), "outside"),
             (format!("{home}/../outside"), "dots out"),
             (format!("{home}/big/x/../cache"), "dots inside"),
+            (format!("{home}/big/./cache"), "a dot inside"),
             (format!("{home}/.git/cache"), "a repository"),
             ("big/cache".to_owned(), "relative"),
         ] {
@@ -282,8 +285,11 @@ fn a_folder_outside_the_rules_is_not_looked_at() {
         }
         assert_eq!(case.scan().items()[0].status, ItemStatus::Complete);
 
+        // The item stays in the list, because the usual folder may still hold
+        // what was there before.
         case.point_to(&case.path("big/none").display().to_string());
-        assert_eq!(case.scan().items()[0].status, ItemStatus::Missing);
+        let detail = case.assert_refused("missing");
+        assert!(detail.contains("does not exist"), "{detail}");
     }
 }
 
@@ -323,11 +329,11 @@ fn a_cache_in_a_guarded_folder_is_not_looked_at_on_a_mac() {
     }
 }
 
-/// The tools decide by themselves what to remove, so the folder is looked at
-/// again right before they start.
+/// Only what is in the folder says what it is, so it is looked at again before
+/// anything is removed.
 #[test]
 fn a_change_between_the_scan_and_the_clean_stops_it() {
-    for item in ["uv", "go", "pnpm"] {
+    for item in ITEMS {
         let case = Case::new(item);
         let snapshot = case.scan();
         case.write("big/cache/notes.txt", OTHER);
@@ -341,6 +347,18 @@ fn a_change_between_the_scan_and_the_clean_stops_it() {
         );
         assert_eq!(fs::read_to_string(&case.setup.log).unwrap(), "", "{item}");
         assert_eq!(fs::read(case.path("big/cache/notes.txt")).unwrap(), OTHER);
+    }
+    // Inside a folder that is removed whole.
+    for (item, file) in [
+        ("pip", "selfcheck/list.txt"),
+        ("yarn", "v6/npm-app/main.ts"),
+    ] {
+        let case = Case::new(item);
+        let snapshot = case.scan();
+        case.write(&format!("big/cache/{file}"), OTHER);
+        let before = case.files("big/cache").len();
+        assert_eq!(case.clean(&snapshot).0, CleanOutcome::Skipped, "{item}");
+        assert_eq!(case.files("big/cache").len(), before, "{item}");
     }
     // Another folder in its place.
     for item in ITEMS {
@@ -388,4 +406,42 @@ fn the_older_folder_of_uv_is_followed_by_the_same_proof() {
     case.assert_kept();
     case.write("Library/Caches/uv/notes.txt", OTHER);
     case.assert_refused("another file in the older folder");
+}
+
+/// The walk that measures a large cache takes minutes, and a file can appear in
+/// that time. The last look is after it, right before each start of the tool.
+#[test]
+fn the_folder_is_looked_at_again_after_it_was_measured() {
+    for (item, action) in [
+        ("uv", ToolAction::UvCachePrune),
+        ("go", ToolAction::GoCacheClean),
+    ] {
+        let case = Case::new(item);
+        let rel = ["big", "cache"].map(std::ffi::OsString::from).to_vec();
+        let (env, cancel) = (case.setup.env(), CancellationToken::default());
+        let target = resolve_moved_tool_target(action, rel, &env, &cancel).unwrap();
+        let spec = evidence(target, action, "big/cache");
+        fs::write(&case.setup.log, "").unwrap();
+        let steps = std::cell::RefCell::new(Vec::new());
+        let report = run_with(
+            &spec,
+            &env,
+            || {
+                let mut steps = steps.borrow_mut();
+                steps.push("look");
+                if steps.contains(&"measure") {
+                    Err(PreRunStop::Skip("changed".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                steps.borrow_mut().push("measure");
+                measured(8192, 1)
+            },
+        );
+        assert_eq!(steps.into_inner(), ["look", "measure", "look"], "{item}");
+        assert_eq!(report.outcome, CleanOutcome::Skipped, "{item}: {report:?}");
+        assert_eq!(fs::read_to_string(&case.setup.log).unwrap(), "", "{item}");
+    }
 }

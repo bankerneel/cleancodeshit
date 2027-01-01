@@ -27,13 +27,15 @@ impl Cache {
             Layout::Uv => {
                 cache.write(
                     "CACHEDIR.TAG",
-                    "Signature: 8a477f597d28d172789f06886806bc55\n",
+                    "Signature: 8a477f597d28d172789f06886806bc55",
                 );
                 cache.write(".gitignore", "*");
                 cache.write(".lock", "");
                 cache.write("wheels-v5/pypi/rich/x.msgpack", "x");
                 cache.write("archive-v0/abc/METADATA", "x");
                 cache.write("built-wheels-v3/x", "x");
+                cache.write("sdists-v9/.gitignore", "");
+                cache.write("sdists-v9/.git", "");
             }
             Layout::Go => {
                 let readme = format!("{}\nRun ...\n", std::str::from_utf8(GO_README).unwrap());
@@ -55,14 +57,17 @@ impl Cache {
                 let hash = sha(56);
                 cache.write(&format!("http-v2/0/a/0/a/0/{hash}.body"), "x");
                 cache.write(&format!("http/0/a/0/a/0/{hash}"), "x");
-                cache.write(&format!("wheels/0a/0a/0a/{hash}/x.whl"), "x");
+                cache.write(&format!("wheels/0a/0a/0a/{}/x.whl", sha(50)), "x");
                 cache.write(&format!("selfcheck/{hash}"), "{}");
                 cache.write("selfcheck.json", "{}");
             }
             Layout::Yarn => {
                 cache.write("v6/npm-left-pad-1.3.0-5b8a-integrity/node_modules/x", "x");
                 cache.write("v6/.tmp/x", "x");
-                cache.write("v4/npm-@babel-core-7.0.0-x/package.json", "x");
+                cache.write("v4/npm-@babel-core-7.0.0-x/node_modules/@babel/core/x", "x");
+                // Before `v3`, without a `node_modules` of its own.
+                cache.write("v1/npm-chalk-2.4.1-x/package.json", "x");
+                cache.write("v1/npm-chalk-2.4.1-x/.yarn-metadata.json", "{}");
             }
         }
         cache.write(".DS_Store", "x");
@@ -145,6 +150,8 @@ fn one_other_entry_refuses_the_folder() {
             "wheels-vendor/x",
             "V10/files/x",
             "files-v0000000001/x",
+            "files-v6/thesis.docx",
+            "builds-v12/app.exe",
             "http/index.html",
             "selfcheck/list.txt",
             "node_modules/x",
@@ -197,7 +204,11 @@ fn links_git_and_disk_images_refuse_the_folder() {
 
 #[test]
 fn a_folder_without_the_mark_of_the_tool_is_refused() {
-    for (layout, mark) in [(Layout::Uv, "CACHEDIR.TAG"), (Layout::Go, "README")] {
+    for (layout, mark) in [
+        (Layout::Uv, "CACHEDIR.TAG"),
+        (Layout::Uv, ".gitignore"),
+        (Layout::Go, "README"),
+    ] {
         let cache = Cache::of(layout);
         cache.write(
             mark,
@@ -210,6 +221,15 @@ fn a_folder_without_the_mark_of_the_tool_is_refused() {
         fs::create_dir(cache.path(mark)).unwrap();
         assert_eq!(cache.check(layout), None, "{mark}");
     }
+    // uv's tag ends after the signature. Others write more into it.
+    let cache = Cache::of(Layout::Uv);
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# by another tool";
+    cache.write("CACHEDIR.TAG", tag);
+    assert_eq!(cache.check(Layout::Uv), None);
+    // Folders with the names of buckets, without what uv puts into one.
+    let cache = Cache::of(Layout::Uv);
+    cache.remove("sdists-v9/.gitignore");
+    assert_eq!(cache.check(Layout::Uv), None);
     let cache = Cache::of(Layout::Pnpm);
     cache.remove("v10/files");
     assert_eq!(cache.check(Layout::Pnpm), None);
@@ -239,12 +259,19 @@ fn files_of_others_inside_a_known_folder_refuse_it() {
         (Layout::Pnpm, "v10/files/readme.md"),
         (Layout::Pnpm, "v10/files/0a/thesis.docx"),
         (Layout::Pnpm, "v10/files/0a/folder/x"),
+        (Layout::Pnpm, "v10/index/0a/thesis.docx"),
         (Layout::Pip, "http/0/notes/x"),
+        (Layout::Pip, "http/a/b/site/index.html"),
+        (Layout::Pip, "http/0/a/0/a/0/index.html"),
+        (Layout::Pip, "wheels/20/21/car.jpg"),
+        (Layout::Pip, "wheels/20/21/22/car/x.jpg"),
         (Layout::Pip, "wheels/0a/car/x"),
         (Layout::Pip, "wheels/car.jpg"),
         (Layout::Pip, "selfcheck/0a/x"),
         (Layout::Yarn, "v6/my-app/x"),
         (Layout::Yarn, "v6/npm-notes.txt"),
+        (Layout::Yarn, "v6/npm-package/thesis.docx"),
+        (Layout::Yarn, "v2/yarn-plugin/src/main.ts"),
     ] {
         let cache = Cache::of(layout);
         cache.write(other, "mine");

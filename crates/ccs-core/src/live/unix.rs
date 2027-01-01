@@ -170,19 +170,42 @@ impl Evidence {
 #[derive(Debug)]
 pub(crate) struct ItemEvidence {
     roots: Vec<RootBinding>,
+    /// For roots below a folder that a settings file named.
+    proof: Option<Proof>,
 }
 
 impl ItemEvidence {
     /// `None` when any root could not be bound or the item has more roots
     /// than `max_roots`. Callers pass [`MAX_ROOTS_PER_ITEM`] for ordinary
-    /// items and [`MAX_FILTERED_ROOTS`] only for entry-filtered items.
-    pub(crate) fn new(roots: Vec<Option<RootBinding>>, max_roots: usize) -> Option<Self> {
+    /// items and [`MAX_FILTERED_ROOTS`] only for entry-filtered items. With a
+    /// `proof`, every root has to be below the very folder that was proved.
+    pub(crate) fn new(
+        roots: Vec<Option<RootBinding>>,
+        max_roots: usize,
+        proof: Option<Proof>,
+    ) -> Option<Self> {
         if roots.is_empty() || roots.len() > max_roots {
             return None;
         }
         let roots = roots.into_iter().collect::<Option<Vec<_>>>()?;
-        Some(Self { roots })
+        let is_proved = |proof: &Proof| {
+            roots.iter().all(|root| {
+                root.names.starts_with(&proof.chain.components)
+                    && root.identities.starts_with(&proof.chain.chain)
+            })
+        };
+        if !proof.as_ref().is_none_or(is_proved) {
+            return None;
+        }
+        Some(Self { roots, proof })
     }
+}
+
+/// A folder that is known to be a cache by what it holds, not by its path.
+#[derive(Debug)]
+pub(crate) struct Proof {
+    pub chain: ChainBinding,
+    pub layout: Layout,
 }
 
 /// A bound relative path below the user's home and the `(dev, ino)` identity
@@ -384,7 +407,7 @@ impl LiveBackend for Unix {
                 &self.tool_env,
                 &cancel,
                 &mut |entries, bytes| control.progress(entries, bytes),
-                || self.verify_pre_run(binding),
+                || self.verify_pre_run(binding, &cancel),
                 |walk_cancel| self.measure_post_run(binding, walk_cancel),
             );
         }
@@ -404,6 +427,20 @@ impl LiveBackend for Unix {
             return ItemReport::skipped("the scan did not bind verified target identities");
         };
         let mut state = ItemState::default();
+        // What is in the folder is all that says what it is, so it is looked
+        // at again before anything in it is removed.
+        if let Some(Proof { chain, layout }) = &item.proof {
+            let checked = verify_chain(self.home.root(), chain)
+                .and_then(|folder| verify_layout(*layout, &folder, control.cancel()));
+            match checked {
+                Ok(()) => {}
+                Err(PreRunStop::Cancelled) => state.cancelled = true,
+                Err(PreRunStop::Gone) => {
+                    return ItemReport::skipped("everything was already removed since the scan");
+                }
+                Err(PreRunStop::Skip(reason)) => return ItemReport::skipped(reason),
+            }
+        }
         for root in &item.roots {
             if control.cancelled() {
                 state.cancelled = true;
@@ -443,6 +480,22 @@ fn verify_chain(root: &Directory, binding: &ChainBinding) -> Result<Directory, P
     current.ok_or_else(|| PreRunStop::Skip("the bound cache folder identity is invalid".to_owned()))
 }
 
+/// A folder that a settings file named must still hold that cache and nothing
+/// else.
+fn verify_layout(
+    layout: Layout,
+    folder: &Directory,
+    cancel: &CancellationToken,
+) -> Result<(), PreRunStop> {
+    match layout.check(folder, cancel) {
+        Ok(_) => Ok(()),
+        Err(_) if cancel.is_cancelled() => Err(PreRunStop::Cancelled),
+        Err(_) => Err(PreRunStop::Skip(
+            "cache folder changed since the scan; scan again".to_owned(),
+        )),
+    }
+}
+
 enum Stop {
     Gone,
     Skip(String),
@@ -457,19 +510,18 @@ enum Measured {
 }
 
 impl Unix {
-    fn verify_pre_run(&self, binding: &UnixToolBinding) -> Result<(), PreRunStop> {
+    fn verify_pre_run(
+        &self,
+        binding: &UnixToolBinding,
+        cancel: &CancellationToken,
+    ) -> Result<(), PreRunStop> {
         let mut folder = verify_chain(self.home.root(), &binding.measured_chain)?;
         if let Some(ref arg_chain) = binding.arg_chain {
             folder = verify_chain(self.home.root(), arg_chain)?;
         }
-        let Some(layout) = binding.layout else {
-            return Ok(());
-        };
-        match layout.check(&folder, &CancellationToken::default()) {
-            Ok(_) => Ok(()),
-            Err(_) => Err(PreRunStop::Skip(
-                "cache folder changed since the scan; scan again".to_owned(),
-            )),
+        match binding.layout {
+            Some(layout) => verify_layout(layout, &folder, cancel),
+            None => Ok(()),
         }
     }
 
@@ -1706,13 +1758,14 @@ mod tests {
             .is_none()
         );
         let root = || make(&["a"]);
-        assert!(ItemEvidence::new(vec![root()], MAX_ROOTS_PER_ITEM).is_some());
-        assert!(ItemEvidence::new(vec![], MAX_ROOTS_PER_ITEM).is_none());
-        assert!(ItemEvidence::new(vec![root(), None], MAX_ROOTS_PER_ITEM).is_none());
+        assert!(ItemEvidence::new(vec![root()], MAX_ROOTS_PER_ITEM, None).is_some());
+        assert!(ItemEvidence::new(vec![], MAX_ROOTS_PER_ITEM, None).is_none());
+        assert!(ItemEvidence::new(vec![root(), None], MAX_ROOTS_PER_ITEM, None).is_none());
         assert!(
             ItemEvidence::new(
                 (0..=MAX_ROOTS_PER_ITEM).map(|_| root()).collect(),
-                MAX_ROOTS_PER_ITEM
+                MAX_ROOTS_PER_ITEM,
+                None
             )
             .is_none()
         );
@@ -1733,10 +1786,16 @@ mod tests {
         // Nine roots exceed the general limit of eight, so an ordinary item
         // stays unbound instead of gaining the filtered items' larger limit.
         assert_eq!(MAX_ROOTS_PER_ITEM, 8);
-        assert!(ItemEvidence::new((0..9).map(|_| root()).collect(), MAX_ROOTS_PER_ITEM).is_none());
-        assert!(ItemEvidence::new((0..8).map(|_| root()).collect(), MAX_ROOTS_PER_ITEM).is_some());
+        assert!(
+            ItemEvidence::new((0..9).map(|_| root()).collect(), MAX_ROOTS_PER_ITEM, None).is_none()
+        );
+        assert!(
+            ItemEvidence::new((0..8).map(|_| root()).collect(), MAX_ROOTS_PER_ITEM, None).is_some()
+        );
         // The larger limit exists only for entry-filtered items.
-        assert!(ItemEvidence::new((0..9).map(|_| root()).collect(), MAX_FILTERED_ROOTS).is_some());
+        assert!(
+            ItemEvidence::new((0..9).map(|_| root()).collect(), MAX_FILTERED_ROOTS, None).is_some()
+        );
     }
 
     #[test]
@@ -2963,7 +3022,7 @@ mod tests {
         let mut items = HashMap::new();
         items.insert(
             "bun".to_owned(),
-            ItemEvidence::new(vec![binding], MAX_ROOTS_PER_ITEM).unwrap(),
+            ItemEvidence::new(vec![binding], MAX_ROOTS_PER_ITEM, None).unwrap(),
         );
         let stale_evidence = Evidence::new(
             home.uid(),
@@ -3187,7 +3246,7 @@ mod tests {
             let mut items = HashMap::new();
             items.insert(
                 "bun".to_owned(),
-                ItemEvidence::new(vec![forged_binding], MAX_ROOTS_PER_ITEM).unwrap(),
+                ItemEvidence::new(vec![forged_binding], MAX_ROOTS_PER_ITEM, None).unwrap(),
             );
             let forged_evidence = Evidence::new(
                 opened_mount_home.uid(),

@@ -38,30 +38,34 @@ impl From<FsError> for Problem {
     }
 }
 
-/// Written by many tools into folders that a backup can leave out.
+/// Many tools write this file into folders that a backup can leave out. uv's
+/// holds the signature and nothing else.
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 const CACHE_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 /// The first line of the `README` in Go's build cache.
 const GO_README: &[u8] = b"This directory holds cached build artifacts from the Go build system.";
 
-/// The buckets of uv, each with `-v` and a number behind it.
-const UV_BUCKETS: [&str; 15] = [
-    "archive",
-    "archive-metadata",
-    "binaries",
-    "built-wheels",
-    "builds",
-    "environments",
-    "files",
-    "flat-index",
-    "git",
-    "interpreter",
-    "osv",
-    "python",
-    "sdists",
-    "simple",
-    "wheels",
+/// The buckets of uv, each with `-v` and a number behind it, and the highest
+/// number that is taken for uv's: five more than in the source at the time of
+/// writing. `uv cache prune` removes a bucket whole when its number is not the
+/// one that this uv uses.
+const UV_BUCKETS: [(&str, u16); 15] = [
+    ("archive", 5),
+    ("archive-metadata", 5),
+    ("binaries", 5),
+    ("builds", 5),
+    ("built-wheels", 8),
+    ("environments", 7),
+    ("files", 5),
+    ("flat-index", 12),
+    ("git", 7),
+    ("interpreter", 11),
+    ("osv", 6),
+    ("python", 6),
+    ("sdists", 16),
+    ("simple", 33),
+    ("wheels", 13),
 ];
 
 const GO_FILES: [&str; 8] = [
@@ -89,6 +93,9 @@ const PNPM_FILES: [&str; 3] = ["index.db", "index.db-shm", "index.db-wal"];
 /// The hex digits that a file named by a hash has at least.
 const HASH: usize = 56;
 
+/// What Yarn writes next to the files of a package.
+const YARN_METADATA: &str = ".yarn-metadata.json";
+
 use EntryKind::{Directory as Folder, File};
 
 impl Layout {
@@ -112,28 +119,41 @@ impl Layout {
     ) -> Result<bool, Problem> {
         let mut is_marked = false;
         let mut is_empty = true;
+        let mut uv = UvMarks::default();
         let is_used = each(root, cancel, |entry, name| {
             let kind = entry.metadata.kind;
-            if kind == File && matches!(name, CACHE_TAG | ".DS_Store") {
-                is_marked |= self == Self::Uv && name == CACHE_TAG && {
-                    let limit = CACHE_TAG_SIGNATURE.len() as u64;
-                    let head = root.read_head(&entry.name, entry.metadata.identity, limit)?;
-                    head == CACHE_TAG_SIGNATURE
-                };
+            let starts_with = |text: &[u8]| -> Result<bool, Problem> {
+                let limit = text.len() as u64;
+                Ok(root.read_head(&entry.name, entry.metadata.identity, limit)? == text)
+            };
+            let is_exactly = |text: &[u8]| -> Result<bool, Problem> {
+                let limit = text.len() as u64 + 1;
+                Ok(root.read_head(&entry.name, entry.metadata.identity, limit)? == text)
+            };
+            if kind == File && name == CACHE_TAG {
+                uv.has_tag = is_exactly(CACHE_TAG_SIGNATURE)?;
                 return Ok(true);
             }
             is_empty = false;
             let open = || open(root, entry);
             Ok(match (self, kind) {
-                (Self::Uv, File) => matches!(name, ".gitignore" | ".lock"),
-                (Self::Uv, Folder) => name.rsplit_once("-v").is_some_and(|(bucket, version)| {
-                    UV_BUCKETS.contains(&bucket) && is_number(version)
-                }),
+                (Self::Uv, File) => {
+                    if name == ".gitignore" {
+                        uv.has_ignore = is_exactly(b"*")?;
+                    }
+                    matches!(name, ".gitignore" | ".lock")
+                }
+                (Self::Uv, Folder) => {
+                    // uv puts this file into the bucket of source packages
+                    // each time it starts.
+                    if name.starts_with("sdists-v") || name.starts_with("built-wheels-v") {
+                        uv.has_sources |= has_file(&open()?, ".gitignore", cancel)?;
+                    }
+                    is_uv_bucket(name)
+                }
                 (Self::Go, File) => {
                     if name == "README" {
-                        let limit = GO_README.len() as u64;
-                        let head = root.read_head(&entry.name, entry.metadata.identity, limit)?;
-                        is_marked = head == GO_README;
+                        is_marked = starts_with(GO_README)?;
                     }
                     GO_FILES.contains(&name)
                 }
@@ -148,11 +168,9 @@ impl Layout {
                 (Self::Pip, Folder) => {
                     let dir = open()?;
                     let is_pip = match name {
-                        "http" | "http-v2" => is_nested(&dir, 1, cancel)?,
-                        "wheels" => is_nested(&dir, 2, cancel)?,
-                        "selfcheck" => each(&dir, cancel, |entry, name| {
-                            Ok(entry.metadata.kind == File && starts_with_hash(name))
-                        })?,
+                        "http" | "http-v2" => is_pip_http(&dir, 5, cancel)?,
+                        "wheels" => is_pip_wheels(&dir, 3, cancel)?,
+                        "selfcheck" => is_hashed(&dir, cancel)?,
                         _ => false,
                     };
                     is_marked |= is_pip;
@@ -161,19 +179,16 @@ impl Layout {
                 // The state of older versions of pip.
                 (Self::Pip, File) => name == "selfcheck.json",
                 (Self::Yarn, Folder) => {
-                    let is_cache = is_version(name)
-                        && each(&open()?, cancel, |entry, name| {
-                            let is_package = ["npm-", "yarn-", "unknown-"]
-                                .iter()
-                                .any(|registry| name.starts_with(registry));
-                            Ok(entry.metadata.kind == Folder && (is_package || name == ".tmp"))
-                        })?;
+                    let is_cache = is_version(name) && is_yarn_cache(&open()?, cancel)?;
                     is_marked |= is_cache;
                     is_cache
                 }
                 _ => false,
             })
         })?;
+        if self == Self::Uv {
+            is_marked = uv.has_tag && uv.has_ignore && uv.has_sources;
+        }
         if is_used && is_empty {
             Ok(false)
         } else if is_used && is_marked {
@@ -182,6 +197,23 @@ impl Layout {
             Err(Problem::Foreign)
         }
     }
+}
+
+/// What uv makes in its cache each time it starts. Each part alone could be of
+/// another tool.
+#[derive(Default)]
+struct UvMarks {
+    has_tag: bool,
+    has_ignore: bool,
+    has_sources: bool,
+}
+
+fn is_uv_bucket(name: &str) -> bool {
+    let Some((bucket, version)) = name.rsplit_once("-v") else {
+        return false;
+    };
+    let known = UV_BUCKETS.iter().find(|(known, _)| bucket == *known);
+    known.is_some_and(|(_, highest)| number(version).is_some_and(|version| version <= *highest))
 }
 
 /// `00` to `ff` in Go's cache: files, and folders for programs, named by a
@@ -201,31 +233,89 @@ fn is_pnpm_store(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Pr
         if entry.metadata.kind == File {
             return Ok(PNPM_FILES.contains(&name));
         }
-        if name != "files" {
-            return Ok(PNPM_FOLDERS.contains(&name));
+        has_files |= name == "files";
+        match name {
+            // `00` to `ff`, each with files only.
+            "files" | "index" => {
+                folders(&open(dir, entry)?, 2, cancel, |dir| is_hashed(dir, cancel))
+            }
+            _ => Ok(PNPM_FOLDERS.contains(&name)),
         }
-        has_files = true;
-        let files = open(dir, entry)?;
-        each(&files, cancel, |entry, name| {
-            Ok(entry.metadata.kind == Folder
-                && is_hex(name, 2)
-                && each(&open(&files, entry)?, cancel, |entry, name| {
-                    Ok(entry.metadata.kind == File && starts_with_hash(name))
-                })?)
-        })
     })?;
     Ok(is_used && has_files)
 }
 
-/// Two levels of folders with `digits` hex digits each, as pip nests by hash.
-fn is_nested(dir: &Directory, digits: usize, cancel: &CancellationToken) -> Result<bool, Problem> {
+/// pip's answers from the network: `depth` levels of one hex digit, then files.
+fn is_pip_http(dir: &Directory, depth: u8, cancel: &CancellationToken) -> Result<bool, Problem> {
+    match depth {
+        0 => is_hashed(dir, cancel),
+        _ => folders(dir, 1, cancel, |dir| is_pip_http(dir, depth - 1, cancel)),
+    }
+}
+
+/// pip's own wheels: `depth` levels of two hex digits, then a folder named by
+/// the other 50 digits of the hash.
+fn is_pip_wheels(dir: &Directory, depth: u8, cancel: &CancellationToken) -> Result<bool, Problem> {
+    match depth {
+        0 => folders(dir, HASH - 6, cancel, |_| Ok(true)),
+        _ => folders(dir, 2, cancel, |dir| is_pip_wheels(dir, depth - 1, cancel)),
+    }
+}
+
+/// Yarn's folder for one version of its layout: a folder for each package, and
+/// its own `.tmp`.
+fn is_yarn_cache(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Problem> {
     each(dir, cancel, |entry, name| {
-        Ok(entry.metadata.kind == Folder
-            && is_hex(name, digits)
-            && each(&open(dir, entry)?, cancel, |entry, name| {
-                Ok(entry.metadata.kind == Folder && is_hex(name, digits))
-            })?)
+        if entry.metadata.kind != Folder {
+            return Ok(false);
+        }
+        let is_named = ["npm-", "yarn-", "unknown-"]
+            .iter()
+            .any(|registry| name.starts_with(registry));
+        Ok(name == ".tmp" || is_named && is_yarn_package(&open(dir, entry)?, cancel)?)
     })
+}
+
+/// Since `v3` a package is in a `node_modules` of its own. `v1` and `v2` hold
+/// its files directly, with Yarn's note on where they came from.
+fn is_yarn_package(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Problem> {
+    let is_nested = each(dir, cancel, |entry, name| {
+        Ok(entry.metadata.kind == Folder && name == "node_modules")
+    })?;
+    Ok(is_nested || has_file(dir, YARN_METADATA, cancel)?)
+}
+
+/// Whether `dir` holds only files that are named by a hash.
+fn is_hashed(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Problem> {
+    each(dir, cancel, |entry, name| {
+        Ok(entry.metadata.kind == File && starts_with_hash(name))
+    })
+}
+
+/// Whether `dir` holds only folders with `digits` hex digits as their name, and
+/// `is_known` holds for each.
+fn folders(
+    dir: &Directory,
+    digits: usize,
+    cancel: &CancellationToken,
+    is_known: impl Fn(&Directory) -> Result<bool, Problem>,
+) -> Result<bool, Problem> {
+    each(dir, cancel, |entry, name| {
+        Ok(entry.metadata.kind == Folder && is_hex(name, digits) && is_known(&open(dir, entry)?)?)
+    })
+}
+
+/// Whether `dir` holds a regular file with this name, whatever else is there.
+fn has_file(dir: &Directory, file: &str, cancel: &CancellationToken) -> Result<bool, Problem> {
+    let mut entries = dir.scan_entries()?;
+    let stop = || cancel.is_cancelled();
+    while let Some(entry) = entries.next_checked(&stop) {
+        let entry = entry?;
+        if entry.name == *file && entry.metadata.kind == File {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `is_known` holds for every entry of `dir`, and the listing passed
@@ -271,13 +361,15 @@ fn starts_with_hash(name: &str) -> bool {
     name.get(..HASH).is_some_and(|hash| is_hex(hash, HASH))
 }
 
-fn is_number(text: &str) -> bool {
-    !text.is_empty() && text.len() <= 4 && text.bytes().all(|byte| byte.is_ascii_digit())
+/// A version of a layout. None of these tools is past two digits.
+fn number(text: &str) -> Option<u16> {
+    let is_plain = text.len() <= 3 && text.bytes().all(|byte| byte.is_ascii_digit());
+    is_plain.then(|| text.parse().ok()).flatten()
 }
 
 /// `v` and a number.
 fn is_version(name: &str) -> bool {
-    name.strip_prefix('v').is_some_and(is_number)
+    name.strip_prefix('v').and_then(number).is_some()
 }
 
 #[cfg(test)]

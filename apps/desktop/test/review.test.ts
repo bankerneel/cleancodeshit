@@ -245,8 +245,12 @@ test("a cache that a setting moved is listed without a size and never counted", 
     "Moved by GOCACHE in .zshrc. Start the app from Terminal to check it",
   );
   assert.equal(
-    text("cache-dir in uv.toml moves this item; its new folder also holds other things and stays as it is"),
-    "Moved by cache-dir in uv.toml. That folder holds other files too, so it stays",
+    text("cache-dir in uv.toml moves this item; its new folder may hold other things too and stays as it is"),
+    "Moved by cache-dir in uv.toml. That folder may hold other files too, so it stays",
+  );
+  assert.equal(
+    text("cache-dir in uv.toml moves this item; its new folder does not exist"),
+    "Moved by cache-dir in uv.toml to a folder that does not exist",
   );
   assert.equal(
     text(".npmrc could not be read, so the folder of this item is unknown"),
