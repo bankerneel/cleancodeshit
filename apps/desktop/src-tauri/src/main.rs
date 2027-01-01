@@ -18,6 +18,8 @@ mod elevated;
 mod manual_list;
 mod projects;
 mod scan;
+mod settings;
+mod updates;
 
 #[derive(Serialize)]
 struct SampleItem {
@@ -310,6 +312,7 @@ fn main() -> ExitCode {
         .manage(elevated::AppHelper::at_start(mode))
         .manage(elevated::LeftBehind::default())
         .manage(manual_list::ManualLists::default())
+        .manage(updates::Updates::default())
         .setup(|app| Ok(appearance::open_main_window(app.handle())?))
         .on_window_event(|window, event| match event {
             WindowEvent::Destroyed => {
@@ -341,7 +344,11 @@ fn main() -> ExitCode {
             finish_linux_gate,
             open_creator_website,
             appearance::theme_choice,
-            appearance::set_theme_choice
+            appearance::set_theme_choice,
+            updates::update_state,
+            updates::check_for_updates,
+            updates::set_daily_updates,
+            updates::open_release_page
         ])
         .run(tauri::generate_context!());
     match result {

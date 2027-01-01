@@ -62,6 +62,10 @@
             </div>
             <label class="toggle menu-item"><input id="simple" type="checkbox"> Simple rendering</label>
             <label class="toggle menu-item"><input id="flat-map" type="checkbox"> Flat map</label>
+            <label id="updates-daily-row" class="toggle menu-item" hidden><input id="updates-daily" type="checkbox"> Look for updates daily</label>
+            <button type="button" id="updates-check" class="menu-item" hidden>Check for updates</button>
+            <p id="updates-line" class="menu-line" hidden></p>
+            <button type="button" id="updates-open" class="menu-item menu-accent" hidden>Open the release page</button>
             <button type="button" id="about-open" class="menu-item" aria-expanded="false" aria-controls="about">About</button>
             <button type="button" id="scan-again" class="menu-item">Scan again</button>
             <p class="credit">Created by Neel Banker, based on real-life usage.</p>
@@ -69,6 +73,11 @@
         </div>
       </div>
     </header>
+    <section id="update-notice" class="update-notice" aria-label="Updates" hidden>
+      <p id="update-notice-text" role="status"></p>
+      <button type="button" id="update-notice-main" class="ghost"></button>
+      <button type="button" id="update-notice-close" class="ghost"></button>
+    </section>
     <section id="about" aria-labelledby="about-title" hidden>
       <h1 id="about-title" tabindex="-1">About Clean Code Shit</h1>
       <p>Created by Neel Banker, based on real-life usage.</p>

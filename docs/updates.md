@@ -1,6 +1,9 @@
-# Updates of the terminal cleaner
+# Updates
 
-This is about the Bash command `cleancodeshit` (short name `ccsh`) on macOS and Linux.
+- [The terminal cleaner](#the-terminal-cleaner): the Bash command `cleancodeshit` (short name `ccsh`) on macOS and Linux.
+- [The desktop app](#the-desktop-app): the 2.0 preview on macOS, Windows and Linux.
+
+# The terminal cleaner
 
 ## What it does
 
@@ -59,3 +62,17 @@ Then one rename replaces the old file. If anything fails, the old file stays as 
 ```sh
 gh attestation verify ~/.local/bin/cleancodeshit --repo bankerneel/cleancodeshit
 ```
+
+# The desktop app
+
+The app can say that a newer version is out and open its release page in your browser. It does not download or install anything by itself.
+
+**When it asks.** Once a day at most, when the app starts, and whenever you choose **Check for updates** under More. The first start does not ask. It only says that later starts will. With nothing new, and when GitHub is out of reach, the daily check stays silent. The sample mode never asks.
+
+**What it sends.** One HTTPS request to `https://api.github.com/repos/bankerneel/cleancodeshit/releases`, made with the `curl` that comes with your system. It names itself `cleancodeshit`. It holds no version, no system, no item and no id. As with any request, GitHub sees your IP address. The project gets nothing. The window itself has no network access: it gets only the version number.
+
+**What it offers.** The highest desktop version in that list that is newer than yours. A preview is offered only when you run a preview.
+
+**What is kept.** One small file, `updates`, in the app's configuration folder `app.cleancodeshit.desktop`: in `~/Library/Application Support` on macOS, `%APPDATA%` on Windows, and `~/.config` on Linux. It holds the time of the last check and the newest version, or only `off`. If it cannot be written, there is no daily check. A check that fails counts for that day.
+
+**Turn it off.** Choose **Turn off** in the message of the first start, or clear **Look for updates daily** under More.

@@ -124,7 +124,7 @@ jobs:
           set -eu
           npm ci
           npm test
-      - name: Check and picture the project folder panel with a stand-in backend
+      - name: Check and picture the project folder panel and the update notice with a stand-in backend
         if: runner.os == 'Linux'
         id: project-folders
         timeout-minutes: 6
