@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# No test may reach the internet. tests/17-update.bats puts its own curl before this.
+# shellcheck source=_log.sh
+. "$(dirname -- "$0")/_log.sh"
+ccs_shim_log curl "$@"
+exit 7

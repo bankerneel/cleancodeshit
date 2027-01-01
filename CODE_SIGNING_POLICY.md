@@ -31,7 +31,7 @@ Every person with access to this repository or to SignPath must use multi-factor
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
 
-The cleaner sends nothing anywhere. It reads local caches, reports their sizes, and deletes only the items the user confirms on the user's own machine. It has no telemetry, no accounts, and no update checks. Some cleanup items run the cache owner's own tool command on the same machine (for example `uv cache prune` or `npm cache clean`); those commands are the user's own installed tools, run locally at the user's request. The Windows and desktop installers do not phone home either. See [SECURITY.md](SECURITY.md) for what this project treats as security relevant.
+The Windows builds send nothing anywhere. They read local caches, report their sizes, and delete only the items the user confirms on the user's own machine. They have no telemetry, no accounts, and no update checks. The Bash command for macOS and Linux, which is not signed, asks GitHub at most once a day for the number of the latest version, and can be told not to. See [docs/updates.md](docs/updates.md). Some cleanup items run the cache owner's own tool command on the same machine (for example `uv cache prune` or `npm cache clean`); those commands are the user's own installed tools, run locally at the user's request. The Windows and desktop installers do not contact any server either. See [SECURITY.md](SECURITY.md) for what this project treats as security relevant.
 
 ## System changes and uninstall
 

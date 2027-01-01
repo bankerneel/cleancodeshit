@@ -35,7 +35,8 @@ Please give us a reasonable window to fix the issue before publishing details.
 - A removal that happens without the required confirmation, or a danger item that a preset or `--yes` can select.
 - Running as root, or any path that could remove another user's files.
 - A change that causes the command to write to a path outside the documented log directory.
-- Unintended network access from the command itself.
+- Unintended network access from the command itself. The Bash cleaner contacts only GitHub: for the daily version check, and when you run `update`. [docs/updates.md](docs/updates.md) says what is sent and how to turn the check off.
+- A way to make `update` install a file that is not a newer release of this repository.
 - Leakage of private paths or log contents into public documentation or sample output.
 
 ## What is out of scope
