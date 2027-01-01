@@ -8,6 +8,7 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 
 - On macOS and Linux, a cache that you moved with a setting is listed as "Moved", with the name of that setting. Before, the app could show what was left in the usual folder as if it were the whole cache, or leave the item out without a word.
 - For uv, Go, pnpm, pip and Yarn Classic, the app finds and cleans the cache where their own settings file says it is. It does so only when the folder is in your home and holds nothing but that cache. Otherwise it says so and leaves the folder alone.
+- On a Mac, the app opened from Finder also finds uv, pnpm, npm and Go from nodenv, Volta, asdf and mise, in the version that you use outside of a project.
 
 ## [2.0.0-alpha.2] - 2027-01-01
 

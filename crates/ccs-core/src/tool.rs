@@ -123,6 +123,8 @@ mod finder;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod managers;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod npx;
 #[cfg(test)]
 mod tests;
@@ -920,8 +922,8 @@ fn check_launchable(
 /// version 5 it empties the whole cache folder, `_npx` and anything else in it
 /// included. Late 4.x versions also remove npm's own logs when they start, so a
 /// scan does not ask an old npm anything. The version comes from npm's `package.json`, npm is not
-/// started. An npm behind a wrapper script, as pnpm and version managers make
-/// them, has none next to it and is used, as in the terminal.
+/// started. An npm behind a wrapper script without one next to it is used, as in
+/// the terminal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_npm_version(binary: &ResolvedBinary) -> Result<(), String> {
     if npm_major(&binary.canonical).is_some_and(|major| major < 5) {
@@ -933,18 +935,22 @@ fn check_npm_version(binary: &ResolvedBinary) -> Result<(), String> {
     Ok(())
 }
 
-/// The major version of the npm package that `program`, its `bin/npm-cli.js`,
-/// belongs to.
+/// The major version of the npm package that `program` belongs to: its own
+/// `bin/npm-cli.js`, or a launcher in place of the link that Node has for it, as
+/// mise makes one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn npm_major(program: &Path) -> Option<u64> {
-    let manifest = program.parent()?.parent()?.join("package.json");
-    let text = read_small_file(&manifest, 256 * 1024).ok()?;
-    let package: serde_json::Value = serde_json::from_str(&text).ok()?;
-    if package.get("name")?.as_str()? != "npm" {
-        return None;
-    }
-    let (major, _) = package.get("version")?.as_str()?.split_once('.')?;
-    major.parse().ok()
+    let root = program.parent()?.parent()?;
+    ["", "lib/node_modules/npm"].iter().find_map(|package| {
+        let manifest = root.join(package).join("package.json");
+        let text = read_small_file(&manifest, 256 * 1024).ok()?;
+        let package: serde_json::Value = serde_json::from_str(&text).ok()?;
+        if package.get("name")?.as_str()? != "npm" {
+            return None;
+        }
+        let (major, _) = package.get("version")?.as_str()?.split_once('.')?;
+        major.parse().ok()
+    })
 }
 
 /// The text of a regular file of at most `limit` bytes. A link in place of the
@@ -2222,7 +2228,7 @@ const MAX_INTERPRETER_DEPTH: usize = 4;
 /// the checked interpreter itself, so the launch plan is plain on Unix.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_interpreter(
-    _name: &str,
+    name: &str,
     binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
@@ -2232,7 +2238,54 @@ fn check_interpreter(
         |n| n.to_string_lossy().into_owned(),
     );
     check_script_chain(&program, &binary.canonical, env, search, 0)?;
+    if matches!(name, "npm" | "pnpm") {
+        check_wrapped_node(&program, binary, env, search)?;
+    }
     Ok(LaunchPlan::plain())
+}
+
+/// npm and pnpm behind a shell script, as Volta, mise and pnpm itself make them.
+/// The script starts a `node` next to it, or the first one on the `PATH` of the
+/// child, and which one is not read here. So each of them that is there has to
+/// pass the checks of an interpreter. Without any, the script fails or does not
+/// need one.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_wrapped_node(
+    program: &str,
+    binary: &ResolvedBinary,
+    env: &ToolEnv,
+    search: &SearchPath,
+) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let head = read_program_head(&binary.canonical)
+        .map_err(|_| format!("{program} cannot be read to check how it starts"))?;
+    let Ok(Shebang::Script { interpreter, arg }) = parse_shebang(&head) else {
+        return Ok(());
+    };
+    let interpreter = Path::new(std::ffi::OsStr::from_bytes(interpreter)).file_name();
+    let is_node = |name: &std::ffi::OsStr| name == "node";
+    if interpreter.is_some_and(is_node) || arg == Some(b"node") {
+        return Ok(());
+    }
+    let in_folder = |dir: &Path| match find_in_dir(dir, "node", search) {
+        Lookup::Found(node) => {
+            check_script_chain(program, &node.canonical, env, search, 1).map(|()| true)
+        }
+        Lookup::Refused(reason) => Err(format!("{program} needs node, but {reason}")),
+        Lookup::Absent => Ok(false),
+    };
+    for file in [&binary.path, &binary.canonical] {
+        if let Some(dir) = file.parent() {
+            in_folder(dir)?;
+        }
+    }
+    for dir in &search.dirs {
+        if in_folder(dir)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
