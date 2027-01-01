@@ -46,13 +46,16 @@
 //!   folder, or a shim that mentions Corepack) is blocked at scan with "pnpm
 //!   through Corepack is not supported yet" and is never launched, because
 //!   Corepack fetches and runs package manager versions the cleaner never
-//!   verified.
+//!   verified. Every package manager also gets `COREPACK_ENABLE_NETWORK=0`,
+//!   for a Corepack behind a script that does not mention it.
 //! - **Filtered `PATH`.** The child gets exactly the filtered `PATH` the
 //!   resolver searched, in the same order, so `env` shebang lookup sees the
 //!   folders the resolver saw. On Windows a recognised npm or pnpm `.cmd`
 //!   shim is never executed: the verified `node` it names (the `node.exe`
 //!   next to it, or the first match on the filtered `PATH`) is run directly
 //!   with the shim's script, and `NODE_PATH` is never passed to a child.
+//!   pnpm 12 and newer are a native program: for npm's shim of it the
+//!   verified `pnpm.exe` in the package is run directly, without `node`.
 //!   Any other `.cmd` or `.bat` tool is refused as a script wrapper this
 //!   version cannot check, and any program or `node.exe` with a sibling
 //!   `.shim` file is refused as a Scoop shim, which this version does not
@@ -427,7 +430,8 @@ pub(crate) struct ResolvedBinary {
 /// interpreter check. For most tools this is the binary itself. For a
 /// recognised npm or pnpm `.cmd` shim on Windows it is instead the
 /// verified `node` executable run directly with the shim's script as its
-/// first argument, so no `cmd.exe` shim runs and nothing it would set
+/// first argument, or the verified `pnpm.exe` of pnpm 12 and newer, so no
+/// `cmd.exe` shim runs and nothing it would set
 /// (`NODE_PATH`, a trimmed `PATHEXT`) enters the child environment. The
 /// shim file, interpreter and script are pinned by handle during the
 /// check (pin first, then the handle verdict) and those handles are held
@@ -439,7 +443,8 @@ struct LaunchPlan {
     // run is the whole purpose, and they close when the plan drops.
     #[allow(dead_code)]
     pins: Vec<std::sync::Arc<fs::File>>,
-    node: Option<(PathBuf, PathBuf)>,
+    /// What runs in place of the shim: a program and, for `node`, its script.
+    program: Option<(PathBuf, Option<PathBuf>)>,
 }
 
 impl LaunchPlan {
@@ -448,19 +453,19 @@ impl LaunchPlan {
     }
 
     /// The executable and arguments a launch actually runs for `binary`
-    /// with `args`: the node-and-script form for a recognised shim, the
-    /// binary itself otherwise.
+    /// with `args`: the program a recognised shim starts, the binary itself
+    /// otherwise.
     fn executable_and_args(
         &self,
         binary: &ResolvedBinary,
         args: Vec<OsString>,
     ) -> (PathBuf, Vec<OsString>) {
-        match &self.node {
-            Some((node, script)) => {
+        match &self.program {
+            Some((program, script)) => {
                 let mut out = Vec::with_capacity(args.len() + 1);
-                out.push(script.clone().into_os_string());
+                out.extend(script.clone().map(PathBuf::into_os_string));
                 out.extend(args);
-                (node.clone(), out)
+                (program.clone(), out)
             }
             None => (binary.path.clone(), args),
         }
@@ -1018,8 +1023,10 @@ fn is_corepack_shim(binary: &ResolvedBinary) -> bool {
         .any(|path| file_mentions_corepack(path))
 }
 
-/// Looks for the word in the first 64 KiB of a file. Shim scripts are tiny,
-/// and a native `pnpm` binary does not mention it.
+/// Looks for the word in the first 64 KiB of a file. Shim scripts are tiny, and
+/// the native program of pnpm 12 has the word only millions of bytes later. Its
+/// `bin/pnpm.mjs` starts with it: that file is for Corepack, downloads pnpm when
+/// it is not there, and a normal install does not link to it.
 fn file_mentions_corepack(path: &Path) -> bool {
     use std::io::Read;
 
@@ -1998,6 +2005,31 @@ fn parse_cmd_shim(text: &str) -> Result<ShimLaunch, &'static str> {
     Err("unrecognised command shim")
 }
 
+/// The program that the shim of [`is_pnpm_exe_shim`] starts, from its folder.
+#[cfg(any(windows, test))]
+const PNPM_EXE: &str = r"node_modules\pnpm\pnpm.exe";
+
+/// Whether `text` is the `.cmd` shim npm writes for a global pnpm 12 or newer,
+/// which is a native program and needs no `node`. The whole text has to match,
+/// the program included. Without its install script that package has only a
+/// placeholder, which can download pnpm. Its shim names `pnpm` without `.exe`
+/// and is refused. Lines end with CRLF, as npm writes them.
+#[cfg(any(windows, test))]
+fn is_pnpm_exe_shim(text: &str) -> bool {
+    const LINES: [&str; 9] = [
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        "\"%dp0%\\node_modules\\pnpm\\pnpm.exe\"   %*",
+    ];
+    text.strip_suffix("\r\n") == Some(LINES.join("\r\n").as_str())
+}
+
 /// Appends a validated relative remainder to the shim folder component by
 /// component, exactly as cmd.exe expands `%dp0%` followed by the remainder,
 /// and returns `None` when the result would escape the package root the
@@ -2132,7 +2164,15 @@ fn check_shim_interpreter(
             "{name} is too large to be a known npm or pnpm shim"
         ));
     }
-    let launch = parse_cmd_shim(&String::from_utf8_lossy(&head))
+    let text = String::from_utf8_lossy(&head);
+    let is_pnpm = binary
+        .path
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("pnpm"));
+    if is_pnpm && is_pnpm_exe_shim(&text) {
+        return plan_pnpm_exe(&name, &binary.path, shim_pin);
+    }
+    let launch = parse_cmd_shim(&text)
         .map_err(|why| format!("{name} was refused: its form is not supported ({why})"))?;
     // The script the shim hands to node runs with this launch, so it is
     // judged like an executable before any interpreter is accepted. It
@@ -2219,7 +2259,7 @@ fn check_shim_interpreter(
             std::sync::Arc::new(script_pin),
             std::sync::Arc::new(node_pin),
         ],
-        node: Some((node, script)),
+        program: Some((node, Some(script))),
     })
 }
 
@@ -2228,11 +2268,11 @@ fn check_shim_interpreter(
 ///
 /// Only the recognised npm and pnpm batch shims are supported as batch
 /// wrappers, and they are launched as a verified `node` run directly with
-/// their script (see `check_shim_interpreter`). Any other `.cmd` or `.bat`
-/// program is a script wrapper whose real program this check cannot name,
-/// so it is refused. Any program with a sibling `.shim` file is a Scoop
-/// shim, which this version does not support for any tool (see
-/// `scoop_refusal`).
+/// their script, or as the verified `pnpm.exe` of pnpm 12 and newer (see
+/// `check_shim_interpreter`). Any other `.cmd` or `.bat` program is a script
+/// wrapper whose real program this check cannot name, so it is refused. Any
+/// program with a sibling `.shim` file is a Scoop shim, which this version does
+/// not support for any tool (see `scoop_refusal`).
 #[cfg(windows)]
 fn check_interpreter(
     name: &str,
@@ -2264,6 +2304,31 @@ fn check_interpreter(
         return Err(format!("{} must be a .exe program", name));
     }
     Ok(LaunchPlan::plain())
+}
+
+/// The launch of the `pnpm.exe` that the shim at `shim` starts. Like the script
+/// of any other shim it must pass the trust policy, the file itself and every
+/// folder above it, and it is pinned before it is checked.
+#[cfg(windows)]
+fn plan_pnpm_exe(name: &str, shim: &Path, shim_pin: fs::File) -> Result<LaunchPlan, String> {
+    let program = shim
+        .parent()
+        .and_then(|dir| append_under_shim_dir(dir, PNPM_EXE))
+        .filter(|program| program.is_file())
+        .ok_or_else(|| {
+            format!("{name} was refused: the program it starts (pnpm.exe) does not exist")
+        })?;
+    let refused =
+        |reason: String| format!("the program pnpm.exe that {name} starts was refused: {reason}");
+    let pin = trust::pin_file(&program).map_err(refused)?;
+    if let Some(reason) = scoop_refusal(&program, "pnpm") {
+        return Err(reason);
+    }
+    trust::check_executable_pinned(&program, &pin).map_err(refused)?;
+    Ok(LaunchPlan {
+        pins: vec![std::sync::Arc::new(shim_pin), std::sync::Arc::new(pin)],
+        program: Some((program, None)),
+    })
 }
 
 /// The most interpreters followed from one program (a script whose
@@ -2637,6 +2702,11 @@ const NO_COMPILE_CACHE: (&str, &str) = ("NODE_DISABLE_COMPILE_CACHE", "1");
 /// keeps its files in the shared temp folder.
 const NO_V8_COMPILE_CACHE: (&str, &str) = ("DISABLE_V8_COMPILE_CACHE", "1");
 
+/// Corepack and the placeholder of a pnpm 12 whose install script did not run
+/// download pnpm. Both are refused where they are recognised, and behind a
+/// wrapper script this variable makes them stop instead.
+const NO_COREPACK_DOWNLOAD: (&str, &str) = ("COREPACK_ENABLE_NETWORK", "0");
+
 /// The `PATH` a child gets: the folders of the launch's [`SearchPath`] in their
 /// order, with the folder of a Windows shim's own interpreter first.
 fn minimal_child_env(
@@ -2661,7 +2731,7 @@ fn minimal_child_env(
     // `node` invocation (see `LaunchPlan`), so nothing a shim template
     // would set reaches the child either.
 
-    for (name, value) in [NO_COMPILE_CACHE, NO_V8_COMPILE_CACHE] {
+    for (name, value) in [NO_COMPILE_CACHE, NO_V8_COMPILE_CACHE, NO_COREPACK_DOWNLOAD] {
         push(name, OsString::from(value));
     }
 

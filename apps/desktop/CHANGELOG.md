@@ -11,6 +11,7 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 - On a Mac, the app opened from Finder also finds uv, pnpm, npm and Go from nodenv, Volta, asdf and mise, in the version that you use outside of a project.
 - The list says below the name of a cache in a few words why it cannot be cleaned or was not checked. Before, that line was there but out of sight. The words under the map have the whole sentence, with the setting that moved a cache.
 - When the app finds a tool and does not use it, it now names the folder of that tool where it can, so you can tell which copy is meant. The words under the map have the folder, and the list has it where there is room. It also says so when pnpm comes from Corepack or npm is too old, in place of a general sentence.
+- On Windows, the app finds and cleans the store of pnpm 12 when npm installed it. Before, it refused that pnpm because it is a program of its own and no longer a script for Node.
 
 ## [2.0.0-alpha.2] - 2027-01-01
 

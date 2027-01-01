@@ -170,6 +170,7 @@ fn npm_is_asked_with_the_real_environment_in_an_empty_private_folder() {
         .with_var("NODE_OPTIONS", "--require=/elsewhere/hook.js")
         .with_var("NODE_COMPILE_CACHE", "/elsewhere")
         .with_var("NODE_DISABLE_COMPILE_CACHE", "")
+        .with_var("COREPACK_ENABLE_NETWORK", "1")
         .with_var("LD_LIBRARY_PATH", "/elsewhere")
         .with_var("npm_config_onload_script", "/elsewhere/hook.js");
 
@@ -185,6 +186,8 @@ fn npm_is_asked_with_the_real_environment_in_an_empty_private_folder() {
     );
     assert!(!log.contains("/elsewhere"), "{log}");
     assert!(log.contains("ENV:NODE_DISABLE_COMPILE_CACHE=1"), "{log}");
+    assert!(log.contains("ENV:COREPACK_ENABLE_NETWORK=0"), "{log}");
+    assert!(!log.contains("ENV:COREPACK_ENABLE_NETWORK=1"), "{log}");
     assert!(log.contains("CWD_ENTRIES=0"), "{log}");
     let base = env.scratch_base().path();
     let cwd = log
@@ -523,6 +526,7 @@ fn variables_that_load_code_or_write_files_are_withheld() {
         "LD_PRELOAD",
         "DYLD_INSERT_LIBRARIES",
         "OPENSSL_CONF",
+        "COREPACK_ENABLE_NETWORK",
         "NODE_OPTIONS",
         "NODE_PATH",
         "NODE_COMPILE_CACHE",

@@ -16,6 +16,8 @@ param(
 # install from the committed lockfiles under cmd-shim/lockfiles with
 # `npm ci`, so their transitive dependencies are pinned too; the older
 # refused-form generators still install by version spec.
+# The case with a Program is the shim of a native program, as npm writes it
+# for pnpm 12.
 # cmd-shim 2.0.0 has no NODE_PATH shebang support, so it has no NODE_PATH
 # case.
 
@@ -45,6 +47,7 @@ if (-not (Get-Command $npm -ErrorAction SilentlyContinue)) {
 $cases = @(
     @{ Prefix = 'g9'; Package = 'cmd-shim@9.0.2'; Kind = 'npm'; GeneratorDir = 'g9\node_modules\cmd-shim'; NodePath = $false; File = 'cmd-shim-9.0.2.cmd'; LockDir = 'cmd-shim-9.0.2' },
     @{ Prefix = 'g9'; Package = 'cmd-shim@9.0.2'; Kind = 'npm'; GeneratorDir = 'g9\node_modules\cmd-shim'; NodePath = $true; File = 'cmd-shim-9.0.2-node-path.cmd'; LockDir = 'cmd-shim-9.0.2' },
+    @{ Prefix = 'g9'; Package = 'cmd-shim@9.0.2'; Kind = 'npm'; GeneratorDir = 'g9\node_modules\cmd-shim'; NodePath = $false; Program = 'pnpm'; File = 'cmd-shim-9.0.2-pnpm-exe.cmd'; LockDir = 'cmd-shim-9.0.2' },
     @{ Prefix = 'g4'; Package = 'cmd-shim@4.1.0'; Kind = 'npm'; GeneratorDir = 'g4\node_modules\cmd-shim'; NodePath = $false; File = 'cmd-shim-4.1.0.cmd' },
     @{ Prefix = 'g4'; Package = 'cmd-shim@4.1.0'; Kind = 'npm'; GeneratorDir = 'g4\node_modules\cmd-shim'; NodePath = $true; File = 'cmd-shim-4.1.0-node-path.cmd' },
     @{ Prefix = 'g2'; Package = 'cmd-shim@2.0.0'; Kind = 'npm'; GeneratorDir = 'g2\node_modules\cmd-shim'; NodePath = $false; File = 'cmd-shim-2.0.0.cmd' },
@@ -82,7 +85,11 @@ foreach ($case in $cases) {
     if ($case.NodePath) {
         $nodePath = $nodePathValue
     }
-    & node $generate --kind $case.Kind --generator $generatorDir --node-path $nodePath --work $workCase --out $outFile
+    $programArgs = @()
+    if ($case.ContainsKey('Program')) {
+        $programArgs = @('--program', $case.Program)
+    }
+    & node $generate --kind $case.Kind --generator $generatorDir --node-path $nodePath --work $workCase --out $outFile @programArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Generating $($case.File) failed with exit code $LASTEXITCODE."
     }

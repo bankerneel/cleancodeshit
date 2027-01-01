@@ -47,10 +47,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use super::{
-    NO_COMPILE_CACHE, ResolvedBinary, SearchPath, Shebang, TargetError, ToolEnv, can_execute,
-    check_interpreter, check_npm_version, finder, in_folder_of, is_inside_any, join_components,
-    npm_logs_dir_arg, parse_shebang, path_starts_with, read_program_head,
-    validate_in_home_override, with_folder,
+    NO_COMPILE_CACHE, NO_COREPACK_DOWNLOAD, ResolvedBinary, SearchPath, Shebang, TargetError,
+    ToolEnv, can_execute, check_interpreter, check_npm_version, finder, in_folder_of,
+    is_inside_any, join_components, npm_logs_dir_arg, parse_shebang, path_starts_with,
+    read_program_head, validate_in_home_override, with_folder,
 };
 use crate::process::{
     self, CapturedOutput, MAX_OUTPUT_BYTES, PrivateDir, ProcessExit, ProcessSpec,
@@ -163,6 +163,7 @@ pub(super) fn npm_setting(name: &OsStr) -> Option<String> {
 /// do neither. The two `NODE_PRESERVE_SYMLINKS` variables make Node start npm
 /// from beside its link instead of from the script that was checked.
 /// `onload-script` is a setting of npm 6 that runs a file.
+/// `COREPACK_ENABLE_NETWORK` gets a value of our own in [`child_env`].
 pub(super) fn is_withheld(name: &OsStr) -> bool {
     let text = name.to_string_lossy();
     ["LD_", "DYLD_", "OPENSSL_"]
@@ -170,7 +171,8 @@ pub(super) fn is_withheld(name: &OsStr) -> bool {
         .any(|prefix| text.starts_with(prefix))
         || matches!(
             &*text,
-            "NODE_OPTIONS"
+            "COREPACK_ENABLE_NETWORK"
+                | "NODE_OPTIONS"
                 | "NODE_PATH"
                 | "NODE_COMPILE_CACHE"
                 | "NODE_DISABLE_COMPILE_CACHE"
@@ -193,10 +195,9 @@ fn child_env(env: &ToolEnv, search: &SearchPath) -> Vec<(OsString, OsString)> {
     if let Some(path) = search.path_var() {
         vars.push((OsString::from("PATH"), path));
     }
-    vars.push((
-        OsString::from(NO_COMPILE_CACHE.0),
-        OsString::from(NO_COMPILE_CACHE.1),
-    ));
+    for (name, value) in [NO_COMPILE_CACHE, NO_COREPACK_DOWNLOAD] {
+        vars.push((OsString::from(name), OsString::from(value)));
+    }
     vars.push((
         OsString::from("HOME"),
         env.home().as_os_str().to_os_string(),
