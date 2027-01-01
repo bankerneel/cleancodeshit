@@ -25,7 +25,7 @@ export const OTHER_CATEGORY: Category = CATEGORIES[CATEGORIES.length - 1];
 const IDS_BY_CATEGORY: Readonly<Record<string, readonly string[]>> = {
   build: ["xcode", "go", "cargo", "nodegyp", "typescript", "gradle", "precommit"],
   packages: [
-    "npm", "npx", "pnpm", "yarn", "bun", "uv", "pip", "brew", "cocoapods",
+    "npm", "npx", "pnpm", "pnpm_other", "yarn", "bun", "uv", "pip", "brew", "cocoapods",
     "nuget_http", "nuget_plugins", "nuget_temp", "nuget_global_packages",
   ],
   containers: [

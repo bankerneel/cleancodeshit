@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::process::tests::{copy_fake_binary, fake_binary, temp_dir};
-use crate::run::{CancellationToken, CleanOutcome, Totals};
+use crate::run::{CancellationToken, CleanOutcome, ItemStatus, Totals};
 
 mod docker;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2477,6 +2477,140 @@ fn pnpm_target(env: &ToolEnv) -> ResolvedToolTarget {
         &CancellationToken::default(),
     )
     .unwrap()
+}
+
+/// Scans the pnpm item and the stores next to its own: the bytes, the status
+/// and the reason why a clean leaves each of them alone.
+fn scan_pnpm_stores(
+    setup: &FakeToolSetup,
+    item_ids: &[&str],
+) -> (
+    crate::run::ScanSnapshot,
+    Vec<(u64, ItemStatus, Option<String>)>,
+) {
+    let (snapshot, _) = e2e_scan(
+        &setup.home,
+        item_ids,
+        &setup.env(),
+        &CancellationToken::default(),
+    );
+    let found = snapshot
+        .items()
+        .iter()
+        .zip(snapshot.live_blockers())
+        .map(|(item, (id, blocker))| {
+            assert_eq!(item.info.id, id);
+            (item.totals.logical_bytes, item.status, blocker)
+        })
+        .collect();
+    (snapshot, found)
+}
+
+const ONLY_ITS_OWN: &str = "and pnpm only cleans the store of its own version";
+
+#[test]
+fn stores_of_other_pnpm_versions_are_shown_and_never_cleaned() {
+    let setup = FakeToolSetup::new();
+    let root = pnpm_store_root(&setup);
+    let missing = |reason: &str| (0, ItemStatus::Missing, Some(reason.to_owned()));
+    let no_store = missing("cache folder not found");
+    let no_other = missing("nothing was found at scan time");
+    let other = |bytes, made: &str| {
+        let reason = format!("{made}, {ONLY_ITS_OWN}");
+        (bytes, ItemStatus::Complete, Some(reason))
+    };
+    let both = ["pnpm", "pnpm_other"];
+    // The fake pnpm answers that it uses `v10`.
+    setup.install_fake("pnpm", &[("mode", "pnpm")]);
+    assert_eq!(
+        scan_pnpm_stores(&setup, &both).1,
+        [no_store.clone(), no_other]
+    );
+
+    // After an update of pnpm its own store can be missing or empty.
+    let oldest = populate_cache_file(&root.join("v3").join("files"), "a.bin", 300);
+    let old = other(300, "pnpm 9 or older made this store");
+    assert_eq!(scan_pnpm_stores(&setup, &both).1, [no_store, old.clone()]);
+
+    populate_cache_file(&root.join("v10"), "b.bin", 20);
+    let newer = populate_cache_file(&root.join("v11"), "c.bin", 1000);
+    let used = (20, ItemStatus::Complete, None);
+    assert_eq!(
+        scan_pnpm_stores(&setup, &["pnpm"]).1,
+        std::slice::from_ref(&used)
+    );
+    let (snapshot, found) = scan_pnpm_stores(&setup, &both);
+    let others = other(
+        1300,
+        "pnpm 9 or older and pnpm 11 or newer made these stores",
+    );
+    assert_eq!(found, [used, others.clone()]);
+    // Without the pnpm item pnpm is asked all the same.
+    assert_eq!(scan_pnpm_stores(&setup, &["pnpm_other"]).1, [others]);
+
+    // Nothing that is no store of pnpm counts.
+    populate_cache_file(&root.join("v11.old"), "d.bin", 7);
+    populate_cache_file(&root.join("v"), "e.bin", 7);
+    fs::write(root.join("v9"), [0; 7]).unwrap();
+    assert_eq!(scan_pnpm_stores(&setup, &both).1, found);
+
+    // A clean leaves them alone, also when it is asked for them by name.
+    fs::remove_file(&setup.log).unwrap();
+    let (result, events) = e2e_clean(
+        &setup.home,
+        &snapshot,
+        &setup.env(),
+        crate::run::Selection::Ids(vec!["pnpm_other".to_owned()]),
+        crate::run::Confirmation::Confirmed,
+        &CancellationToken::default(),
+    );
+    assert_eq!(result.unwrap().items[0].outcome, CleanOutcome::Skipped);
+    let detail = item_detail(&events, "pnpm_other");
+    assert!(detail.ends_with(ONLY_ITS_OWN), "{detail}");
+    assert!(oldest.exists() && newer.exists());
+    assert!(!setup.log.exists(), "pnpm was started");
+}
+
+#[test]
+fn a_pnpm_that_cannot_be_used_does_not_hide_the_stores() {
+    let setup = FakeToolSetup::new();
+    let root = pnpm_store_root(&setup);
+    populate_cache_file(&root.join("v3"), "a.bin", 300);
+    populate_cache_file(&root.join("v10"), "b.bin", 20);
+    let old = Some(format!("pnpm 9 or older made this store, {ONLY_ITS_OWN}"));
+    let both = ["pnpm", "pnpm_other"];
+
+    // The newest store counts as the one in use, by number and not by name.
+    let (_, found) = scan_pnpm_stores(&setup, &both);
+    let reason = Some("pnpm was not found".to_owned());
+    assert_eq!(found[0], (20, ItemStatus::Complete, reason));
+    assert_eq!(found[1], (300, ItemStatus::Complete, old.clone()));
+
+    // This one is found and does not say which store it uses.
+    setup.install_fake("pnpm", &[]);
+    let (_, found) = scan_pnpm_stores(&setup, &both);
+    let reason = found[0].2.as_deref().unwrap();
+    assert!(
+        reason.starts_with("pnpm store path did not report a store directory"),
+        "{reason}"
+    );
+    assert_eq!((found[0].0, found[0].1), (20, ItemStatus::Complete));
+    assert_eq!(found[1], (300, ItemStatus::Complete, old));
+}
+
+/// A link is not followed: what it leads to is no store of this root.
+#[cfg(unix)]
+#[test]
+fn a_link_in_the_store_root_is_no_store() {
+    let setup = FakeToolSetup::new();
+    let root = pnpm_store_root(&setup);
+    populate_cache_file(&root.join("v10"), "b.bin", 20);
+    let elsewhere = setup.home.join("projects");
+    populate_cache_file(&elsewhere, "mine.bin", 300);
+    std::os::unix::fs::symlink(&elsewhere, root.join("v3")).unwrap();
+    setup.install_fake("pnpm", &[("mode", "pnpm")]);
+    let (_, found) = scan_pnpm_stores(&setup, &["pnpm", "pnpm_other"]);
+    assert_eq!(found[1].1, ItemStatus::Missing);
 }
 
 #[test]

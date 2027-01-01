@@ -186,7 +186,12 @@ impl ToolAction {
     pub(crate) const fn probe_note(self) -> Option<&'static str> {
         match self {
             Self::PnpmStorePrune => {
-                Some("only packages no project uses are removed, so the saving can be small")
+                // Registry metadata and expired `dlx` downloads, and newer versions
+                // more, see https://pnpm.io/cli/store.
+                Some(
+                    "only packages no project uses are removed, so the saving can be small; also clears \
+                     downloads outside the store that pnpm fetches again when needed",
+                )
             }
             Self::UvCachePrune => {
                 Some("removes unused entries only; the size shown is the whole cache")
@@ -752,15 +757,22 @@ fn resolve_pnpm_target(
             &search,
         )
         .map(|(binary, _plan)| binary);
-        match checked {
+        // A pnpm that does not say which store it uses is not used either, and
+        // the store that is there is still shown.
+        let asked = match checked {
+            Err(reason) => Err(reason),
             Ok(binary) => {
-                let store_raw = discover_pnpm_store(&binary, &abs_arg_path, env, &search, cancel)?;
-                let store_rel = validate_in_home_override(&store_raw, env.home())?;
-                if !store_rel.starts_with(&arg_rel) {
-                    return Err(TargetError::Unavailable(
-                        "pnpm store path is outside the approved pnpm store root".to_owned(),
-                    ));
+                match pnpm_store_rel(&binary, &arg_rel, &abs_arg_path, env, &search, cancel) {
+                    Ok(store_rel) => Ok((binary, store_rel)),
+                    Err(TargetError::Unavailable(reason)) => {
+                        Err(in_folder_of(reason, &binary, env))
+                    }
+                    Err(TargetError::Cancelled) => return Err(TargetError::Cancelled),
                 }
+            }
+        };
+        match asked {
+            Ok((binary, store_rel)) => {
                 let abs_measured = join_components(env.home(), &store_rel);
                 if is_inside_any(&binary.path, &binary.canonical, &[abs_measured.as_path()]) {
                     (
@@ -795,6 +807,25 @@ fn resolve_pnpm_target(
         resolved_tool,
         note: ToolAction::PnpmStorePrune.probe_note().map(str::to_owned),
     })
+}
+
+/// The store that `binary` uses in the store root `arg_rel`, from the home.
+fn pnpm_store_rel(
+    binary: &ResolvedBinary,
+    arg_rel: &[OsString],
+    abs_arg_path: &Path,
+    env: &ToolEnv,
+    search: &SearchPath,
+    cancel: &CancellationToken,
+) -> Result<Vec<OsString>, TargetError> {
+    let store_raw = discover_pnpm_store(binary, abs_arg_path, env, search, cancel)?;
+    let store_rel = validate_in_home_override(&store_raw, env.home())?;
+    if !store_rel.starts_with(arg_rel) {
+        return Err(TargetError::Unavailable(
+            "pnpm store path is outside the approved pnpm store root".to_owned(),
+        ));
+    }
+    Ok(store_rel)
 }
 
 fn discover_pnpm_store(
@@ -852,28 +883,82 @@ fn discover_pnpm_store(
 }
 
 fn find_existing_pnpm_version_dir(arg_rel: &[OsString], abs_arg_path: &Path) -> Vec<OsString> {
-    let mut matches = Vec::new();
-    if let Ok(entries) = fs::read_dir(abs_arg_path) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(text) = name.to_str() else {
-                continue;
-            };
-            if text.starts_with('v')
-                && text.len() > 1
-                && text[1..].bytes().all(|b| b.is_ascii_digit())
-                && let Ok(meta) = fs::symlink_metadata(entry.path())
-                && !meta.file_type().is_symlink()
-                && meta.file_type().is_dir()
-            {
-                matches.push(name);
-            }
-        }
-    }
-    matches.sort();
+    let newest = pnpm_version_dirs(abs_arg_path).pop();
     let mut out = arg_rel.to_vec();
-    out.push(matches.pop().unwrap_or_else(|| OsString::from("v10")));
+    out.push(newest.map_or_else(|| OsString::from("v10"), |(_, name)| name));
     out
+}
+
+/// The stores in a pnpm store root, oldest first. Each major version of the
+/// store has a folder of its own, such as `v10`.
+fn pnpm_version_dirs(root: &Path) -> Vec<(u32, OsString)> {
+    let mut found: Vec<(u32, OsString)> = fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let digits = name.to_str()?.strip_prefix('v')?;
+            let is_number = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+            let version = is_number.then(|| digits.parse().ok()).flatten()?;
+            let meta = fs::symlink_metadata(entry.path()).ok()?;
+            meta.file_type().is_dir().then_some((version, name))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The stores next to the one that the pnpm item measures, for the item that
+/// only shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OtherPnpmStores {
+    /// From the home, oldest version first.
+    pub rels: Vec<Vec<OsString>>,
+    /// Who made them, and why pnpm leaves them.
+    pub reason: String,
+}
+
+impl OtherPnpmStores {
+    /// `None` when `pnpm`, the target of the pnpm item, has no store next to it.
+    pub(crate) fn next_to(pnpm: &ResolvedToolTarget) -> Option<Self> {
+        let root = pnpm.arg_rel.as_deref()?;
+        let [used] = pnpm.measured_rel.strip_prefix(root)? else {
+            return None;
+        };
+        let others: Vec<_> = pnpm_version_dirs(&pnpm.abs_arg_path)
+            .into_iter()
+            .filter(|(_, name)| name != used)
+            .collect();
+        let mut makers: Vec<&str> = others.iter().map(|(version, _)| maker(*version)).collect();
+        makers.dedup();
+        let these = match others.len() {
+            0 => return None,
+            1 => "this store",
+            _ => "these stores",
+        };
+        Some(Self {
+            reason: format!(
+                "{} made {these}, and pnpm only cleans the store of its own version",
+                makers.join(" and ")
+            ),
+            rels: others
+                .into_iter()
+                .map(|(_, name)| root.iter().cloned().chain([name]).collect())
+                .collect(),
+        })
+    }
+}
+
+/// The pnpm versions that use the store `v<version>`, by the constant in their
+/// packages: `v3` in pnpm 5 to 9, `v10` in pnpm 10, `v11` in pnpm 11 and 12.
+const fn maker(version: u32) -> &'static str {
+    match version {
+        0..=3 => "pnpm 9 or older",
+        10 => "pnpm 10",
+        11 => "pnpm 11 or newer",
+        _ => "another pnpm version",
+    }
 }
 
 fn first_nonempty_line(captured: &CapturedOutput) -> Option<OsString> {

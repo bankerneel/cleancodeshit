@@ -220,6 +220,9 @@ test("every reason the core can emit today is mapped (checked against the Rust s
   check("unsupported binding_blocker", literals(
     read("crates/ccs-core/src/live/unsupported.rs"), "fn binding_blocker", "\n    fn clean_item(",
   ));
+  check("pnpm's store", literals(
+    read("crates/ccs-core/src/tool.rs"), "fn pnpm_store_rel(", "\nfn find_existing_pnpm_version_dir",
+  ).filter(literal => literal.startsWith("pnpm store path")));
   check("npx on macOS and Linux", literals(
     read("crates/ccs-core/src/tool/npx.rs"), "fn unknown(", "\n/// The home-relative path of",
   ));
@@ -278,6 +281,32 @@ test("classification separates cleanable rows, explained rows and hidden rows", 
   assert.deepEqual(countReviewItems([item("ready"), blocked, missing], opts), {
     ready: 1, found: 2, notCleanable: 1,
   });
+});
+
+test("the stores of other pnpm versions are listed with their size and who made them", () => {
+  const after = "and pnpm only cleans the store of its own version";
+  const other = item("pnpm_other", { reason: `pnpm 9 or older made this store, ${after}` });
+  other.info.selectable = false;
+  const row = classifyReviewItem(other, opts);
+  assert.deepEqual(row, {
+    cleanable: false,
+    hidden: false,
+    reasonText: "Made by pnpm 9 or older. pnpm only cleans the store of its own version",
+    reasonShort: "Made by pnpm 9 or older",
+  });
+  assert.equal(reviewItemVisible(other, row), true);
+  assert.deepEqual(countReviewItems([other], opts), { ready: 0, found: 1, notCleanable: 1 });
+
+  const several = mapReason(`pnpm 9 or older and pnpm 10 made these stores, ${after}`);
+  assert.equal(several.text, "Made by pnpm 9 or older and pnpm 10. pnpm only cleans the store of its own version");
+  assert.equal(several.short, "Made by other pnpm versions");
+  // Only the core's own words for a version get through.
+  assert.equal(mapReason(`something else made this store, ${after}`).known, false);
+
+  // A pnpm that gives no clear answer is named with its folder, as a refused one is.
+  const unclear = mapReason("pnpm store path failed (exit 1) (in ~/.n/bin)");
+  assert.equal(unclear.text, "pnpm did not say which store it uses");
+  assert.equal(unclear.folder, "~/.n/bin");
 });
 
 test("a cache that a setting moved is listed without a size and never counted", () => {

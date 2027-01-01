@@ -803,7 +803,7 @@ probe_dir() { probe_target dir "$1"; }
 
 probe_npm()        { have npm || return 1; probe_dir "$NPM_CACHE/_cacache"; }
 probe_npx()        { probe_dir "$NPM_CACHE/_npx"; }
-probe_pnpm()       { have pnpm && probe_dir "$PNPM_CACHE" || return 1; PROBE_NOTE="only packages no project uses are removed, so the saving can be small"; }
+probe_pnpm()       { have pnpm && probe_dir "$PNPM_CACHE" || return 1; PROBE_NOTE="only packages no project uses are removed, so the saving can be small; also clears downloads outside the store that pnpm fetches again when needed"; }
 probe_yarn()       {
   home_path "$YARN_CACHE" && [ -d "$VALID_PATH" ] || return 1
   probe_dirs "$VALID_PATH"/v[0-9]*
