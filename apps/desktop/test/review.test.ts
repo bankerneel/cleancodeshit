@@ -114,6 +114,37 @@ test("backend reasons map to the plain words the owner was promised", () => {
   });
 });
 
+test("a refused tool keeps the folder it was found in beside the plain words", () => {
+  const failed = "was refused: it is only in a folder that failed a check: a folder above the program is writable by a shared group";
+  for (const [raw, text, folder] of [
+    [`pnpm ${failed} (in /opt/homebrew/bin)`, "pnpm is in a folder that other accounts can change", "/opt/homebrew/bin"],
+    [`pnpm needs node, but node ${failed} (in ~/.n/bin)`, "pnpm needs node, which is in a folder that other accounts can change", "~/.n/bin"],
+    ["uv was refused: it is inside the cache being cleaned (in ~/My Tools (old)/bin)", "uv could not be verified", "~/My Tools (old)/bin"],
+    ["uv was refused: the program file is owned by PC\\Ann (S-1-5-21) (in C:\\Tools)", "uv could not be verified", "C:\\Tools"],
+    ["uv was refused: the program file is owned by PC\\Ann (S-1-5-21)", "uv could not be verified", undefined],
+    ["pnpm through Corepack is not supported yet (in ~/.n/bin)", "pnpm from Corepack is not supported yet", "~/.n/bin"],
+    ["npm was refused: before version 5 it removes everything in its cache folder (in ~/.n/bin)", "npm is older than version 5, which would remove too much", "~/.n/bin"],
+    // Not a folder, or not in characters that show as they are.
+    ["uv was refused: it is inside the cache being cleaned (in the cache)", "uv could not be verified", undefined],
+    ["uv was refused: it is inside the cache being cleaned (in ~/a\u202eb)", "uv could not be verified", undefined],
+    // A sentence that nobody knows brings no folder along.
+    ["some brand new backend sentence (in ~/.n/bin)", "Not available on this computer", undefined],
+  ] as const) {
+    const mapped = mapReason(raw);
+    assert.equal(mapped.text, text, raw);
+    assert.equal(mapped.folder, folder, raw);
+  }
+  const row = classifyReviewItem(
+    item("pnpm_store", {
+      kind: "caution", reason: `pnpm ${failed} (in /opt/homebrew/bin)`,
+      info: { id: "pnpm_store", group: "Packages", label: "pnpm", risk: "caution", selectable: false },
+    }),
+    { interactive: true, includeStale: false },
+  );
+  assert.equal(row.reasonText, "pnpm is in a folder that other accounts can change");
+  assert.equal(row.reasonFolder, "/opt/homebrew/bin");
+});
+
 test("nothing-found reasons hide the row, and unknown reasons never leak raw text", () => {
   for (const raw of ["cache folder not found", "nothing was found at scan time"]) {
     const mapped = mapReason(raw);

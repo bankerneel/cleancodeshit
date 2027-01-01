@@ -48,8 +48,9 @@ use std::path::{Path, PathBuf};
 
 use super::{
     NO_COMPILE_CACHE, ResolvedBinary, SearchPath, Shebang, TargetError, ToolEnv, can_execute,
-    check_interpreter, check_npm_version, finder, is_inside_any, join_components, npm_logs_dir_arg,
-    parse_shebang, path_starts_with, read_program_head, validate_in_home_override,
+    check_interpreter, check_npm_version, finder, in_folder_of, is_inside_any, join_components,
+    npm_logs_dir_arg, parse_shebang, path_starts_with, read_program_head,
+    validate_in_home_override,
 };
 use crate::process::{
     self, CapturedOutput, MAX_OUTPUT_BYTES, PrivateDir, ProcessExit, ProcessSpec,
@@ -84,7 +85,7 @@ pub(crate) fn npx_cache_rel(
     if !finder::is_on_path(env, &npm.path) {
         return Err(unknown("PATH holds only the system folders"));
     }
-    check_npm_version(&npm).map_err(TargetError::Unavailable)?;
+    check_npm_version(&npm, env).map_err(TargetError::Unavailable)?;
     let node = npm_node(&npm, env, &search)?;
 
     let cache = ask_npm(&npm, env, &search, cancel)?;
@@ -96,9 +97,8 @@ pub(crate) fn npx_cache_rel(
     if is_inside_any(&npm.path, &npm.canonical, &[abs.as_path()])
         || is_inside_any(&node, &node, &[abs.as_path()])
     {
-        return Err(TargetError::Unavailable(
-            "npm was refused: it is inside the cache being cleaned".to_owned(),
-        ));
+        let reason = "npm was refused: it is inside the cache being cleaned".to_owned();
+        return Err(TargetError::Unavailable(in_folder_of(reason, &npm, env)));
     }
     rel.push(OsString::from(NPX_DIR));
     Ok(rel)

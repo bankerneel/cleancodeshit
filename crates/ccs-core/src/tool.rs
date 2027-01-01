@@ -617,7 +617,7 @@ fn resolve_npm_target(
         let npm = search.resolve("npm", env);
         // One that will be refused is not asked either.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let npm = npm.and_then(|npm| check_npm_version(&npm).map(|()| npm));
+        let npm = npm.and_then(|npm| check_npm_version(&npm, env).map(|()| npm));
         if let Ok(binary) = npm {
             match discover_npm_cache(&binary, env, &search, cancel)? {
                 Some(raw) => Some(validate_in_home_override(&raw, env.home())?),
@@ -760,7 +760,11 @@ fn resolve_pnpm_target(
                 if is_inside_any(&binary.path, &binary.canonical, &[abs_measured.as_path()]) {
                     (
                         store_rel,
-                        Err("pnpm was refused: it is inside the cache being cleaned".to_owned()),
+                        Err(in_folder_of(
+                            "pnpm was refused: it is inside the cache being cleaned".to_owned(),
+                            &binary,
+                            env,
+                        )),
                     )
                 } else {
                     (store_rel, Ok(binary))
@@ -902,11 +906,11 @@ fn check_launchable(
     search: &SearchPath,
 ) -> Result<(ResolvedBinary, LaunchPlan), String> {
     if action == ToolAction::PnpmStorePrune && is_corepack_shim(&binary) {
-        return Err(COREPACK_REASON.to_owned());
+        return Err(in_folder_of(COREPACK_REASON.to_owned(), &binary, env));
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if action == ToolAction::NpmCacheClean {
-        check_npm_version(&binary)?;
+        check_npm_version(&binary, env)?;
     }
     if is_batch_script(&binary.path) {
         let args = build_clean_args(action, abs_arg_path, false);
@@ -925,12 +929,10 @@ fn check_launchable(
 /// started. An npm behind a wrapper script without one next to it is used, as in
 /// the terminal.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn check_npm_version(binary: &ResolvedBinary) -> Result<(), String> {
+fn check_npm_version(binary: &ResolvedBinary, env: &ToolEnv) -> Result<(), String> {
     if npm_major(&binary.canonical).is_some_and(|major| major < 5) {
-        return Err(
-            "npm was refused: before version 5 it removes everything in its cache folder"
-                .to_owned(),
-        );
+        let reason = "npm was refused: before version 5 it removes everything in its cache folder";
+        return Err(in_folder_of(reason.to_owned(), binary, env));
     }
     Ok(())
 }
@@ -1467,7 +1469,7 @@ impl SearchPath {
     /// Resolves `binary` the way the child's own lookup will:
     /// - never searches the current working directory
     /// - walks these folders in order and takes the first candidate
-    /// - refuses, with a reason, when that first candidate fails the trust
+    /// - refuses, with a reason and the folder, when that first candidate fails the trust
     ///   policy or resolves into the cache being cleaned, instead of moving on
     ///   to a later one
     /// - reports why when the program exists only in a folder the filter left
@@ -1479,7 +1481,7 @@ impl SearchPath {
         for dir in &self.dirs {
             match find_in_dir(dir, binary, self) {
                 Lookup::Found(found) => return Ok(found),
-                Lookup::Refused(reason) => return Err(reason),
+                Lookup::Refused(reason) => return Err(with_folder(reason, dir, env)),
                 Lookup::Absent => {}
             }
         }
@@ -1492,15 +1494,15 @@ impl SearchPath {
                 continue;
             }
             if let Err(reason) = trust::check_directory(&dir) {
-                return Err(format!(
+                let reason = format!(
                     "{binary} was refused: it is only in a folder that failed a check: {reason}"
-                ));
+                );
+                return Err(with_folder(reason, &dir, env));
             }
             if fs::canonicalize(&dir).is_ok_and(|canonical| self.inside_forbidden(&dir, &canonical))
             {
-                return Err(format!(
-                    "{binary} was refused: it is inside the cache being cleaned"
-                ));
+                let reason = format!("{binary} was refused: it is inside the cache being cleaned");
+                return Err(with_folder(reason, &dir, env));
             }
         }
         Err(not_found(binary))
@@ -1538,6 +1540,55 @@ fn not_found(binary: &str) -> String {
 
 fn refusal(binary: &str, reason: &str) -> Lookup {
     Lookup::Refused(format!("{binary} was refused: {reason}"))
+}
+
+/// The reason for a program that was found and is not used, with the folder it
+/// was found in: `... (in ~/tools/bin)`. The folder is only there to be read by
+/// the user. Nothing is looked up or decided by it.
+fn with_folder(reason: String, dir: &Path, env: &ToolEnv) -> String {
+    match shown_folder(dir, env.home()) {
+        Some(folder) => format!("{reason}{IN_FOLDER}{folder})"),
+        None => reason,
+    }
+}
+
+/// [`with_folder`] for a program that was already found.
+fn in_folder_of(reason: String, binary: &ResolvedBinary, env: &ToolEnv) -> String {
+    match binary.path.parent() {
+        Some(dir) => with_folder(reason, dir, env),
+        None => reason,
+    }
+}
+
+/// Starts the folder at the end of a reason. The apps read it from the last one.
+const IN_FOLDER: &str = " (in ";
+
+/// A folder as a reason names it, with `~` for the home. A name can hold
+/// anything, so one with characters that could pass for other text, or a very
+/// long one, is left out.
+fn shown_folder(dir: &Path, home: &Path) -> Option<String> {
+    const MAX_CHARS: usize = 160;
+
+    let canonical_home = fs::canonicalize(home).ok();
+    let in_home = [Some(home), canonical_home.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|home| home.parent().is_some())
+        .find(|home| path_starts_with(dir, home));
+    let shown = match in_home {
+        Some(home) => {
+            let below: PathBuf = dir.components().skip(home.components().count()).collect();
+            Path::new("~").join(below)
+        }
+        None => dir.to_path_buf(),
+    };
+    let shown = shown.to_str()?.trim_end_matches(std::path::is_separator);
+    let is_plain = |c: char| c.is_alphanumeric() || c.is_ascii_punctuation() || c == ' ';
+    (!shown.is_empty()
+        && shown.chars().count() <= MAX_CHARS
+        && shown.chars().all(is_plain)
+        && !shown.contains(IN_FOLDER))
+    .then(|| shown.to_owned())
 }
 
 /// The file names tried for `binary` in one folder, in lookup order. On
@@ -2272,7 +2323,10 @@ fn check_wrapped_node(
         Lookup::Found(node) => {
             check_script_chain(program, &node.canonical, env, search, 1).map(|()| true)
         }
-        Lookup::Refused(reason) => Err(format!("{program} needs node, but {reason}")),
+        Lookup::Refused(reason) => {
+            let reason = with_folder(reason, dir, env);
+            Err(format!("{program} needs node, but {reason}"))
+        }
         Lookup::Absent => Ok(false),
     };
     for file in [&binary.path, &binary.canonical] {

@@ -350,9 +350,12 @@ fn an_old_npm_is_not_asked_for_its_cache() {
     let snapshot = scan_npx(&setup, &env);
     let item = &snapshot.items()[0];
     assert_eq!(item.status, ItemStatus::Unavailable, "{item:?}");
-    assert_eq!(
-        item.detail.as_deref(),
-        Some("npm was refused: before version 5 it removes everything in its cache folder")
+    let detail = item.detail.as_deref().unwrap();
+    assert!(
+        detail.starts_with(
+            "npm was refused: before version 5 it removes everything in its cache folder (in "
+        ),
+        "{detail}"
     );
     assert_eq!(npm_runs(&setup), 0);
 
@@ -382,7 +385,7 @@ fn an_npm_inside_the_reported_cache_is_refused() {
     assert_eq!(item.status, ItemStatus::Unavailable, "{item:?}");
     assert_eq!(
         item.detail.as_deref(),
-        Some("npm was refused: it is inside the cache being cleaned")
+        Some("npm was refused: it is inside the cache being cleaned (in ~/.npm/_npx/0a1b2c/bin)")
     );
 }
 

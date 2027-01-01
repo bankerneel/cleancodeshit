@@ -1242,6 +1242,7 @@ export class Desktop {
         caution: item.kind === "caution",
         danger: item.kind === "danger",
         reasonText: row.reasonText,
+        ...(row.reasonFolder ? { reasonFolder: row.reasonFolder } : {}),
         ...(row.elsewhere && !bytes ? { sizeWord: row.elsewhere } : {}),
         children: measuredChildren(item.totals, item.children),
       });

@@ -4,7 +4,7 @@ import { HATCH_IDS, hatchId, lookOf } from "../src/category-look.ts";
 import { arcPath, buildSegments, RINGS } from "../src/space-map.ts";
 import { ReviewScreen, resultHeading } from "../src/review-screen.ts";
 import type { ReviewElements, ReviewRenderState } from "../src/review-screen.ts";
-import type { ReviewGroup } from "../src/space-map.ts";
+import type { ReviewGroup, ReviewGroupItem } from "../src/space-map.ts";
 import { computeTotals } from "../src/totals.ts";
 import type { TotalRow } from "../src/totals.ts";
 
@@ -978,6 +978,41 @@ test("group tiles zoom and rows show tags and blocked reasons", () => {
   assert.equal(h.focus, "build");
   assert.equal(h.elements.sideSize.textContent, "2.9 GB");
   assert.equal(h.elements.sideSub.textContent, "The 776 MB that is safe to clear is already picked.");
+});
+
+test("a refused tool shows its folder in the row, the caption and the slice label", () => {
+  const h = makeScreen();
+  const why = "npm is in a folder that other accounts can change";
+  const render = (facts: Partial<ReviewGroupItem>) => h.render({
+    groups: makeGroups().map(group => ({
+      ...group, items: group.items.map(item => item.id === "npm" ? { ...item, ...facts } : item),
+    })),
+    hoverKey: "npm",
+  });
+  const pieces = () => {
+    const parts = h.rowByLabel("npm cache").querySelectorAll(".rv-reason");
+    return { reason: parts[0], folder: parts[1], whole: h.rowByLabel("npm cache").querySelector(".rv-blocked")! };
+  };
+  render({ cleanable: false, reasonText: why, reasonFolder: "/opt/homebrew/bin" });
+  assert.equal(pieces().reason.textContent, why);
+  assert.equal(pieces().folder.textContent, "/opt/homebrew/bin");
+  assert.equal(pieces().folder.hidden, false);
+  assert.equal(pieces().whole.getAttribute("title"), `${why}: /opt/homebrew/bin`);
+  assert.equal(h.elements.capDetail.textContent, `${why}: /opt/homebrew/bin`);
+
+  // A long folder is shortened where there is little room, and whole elsewhere.
+  const long = `~/${"tools/".repeat(12)}bin`;
+  render({ cleanable: false, reasonText: why, reasonFolder: long });
+  assert(pieces().folder.textContent!.length <= 40);
+  assert.equal(pieces().whole.getAttribute("title"), `${why}: ${long}`);
+  assert(h.sliceByItem("npm").getAttribute("aria-label")!.includes(long));
+
+  // A recycled row keeps nothing of it.
+  render({ cleanable: false, reasonText: "Could not find npm" });
+  assert.equal(pieces().folder.hidden, true);
+  assert.equal(pieces().folder.textContent, "");
+  assert.equal(pieces().whole.getAttribute("title"), null);
+  assert.equal(h.elements.capDetail.textContent, "Could not find npm");
 });
 
 test("hatches follow the theme, icons and rims are decorative, scanning uses plain colors", () => {

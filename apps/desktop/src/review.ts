@@ -42,6 +42,8 @@ export interface MappedReason {
   /** What to say in place of a size, when the cache is in a folder that the
    * scan did not check. */
   elsewhere?: string;
+  /** The folder in which a tool that is not used was found. */
+  folder?: string;
 }
 
 export interface ReasonOptions {
@@ -91,6 +93,8 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["scanned risk does not match the catalog; scan again", () => SCAN_AGAIN_TEXT],
   ["the scan did not bind verified target identities", () => SCAN_AGAIN_TEXT],
   ["next build", () => NOT_SUPPORTED_TEXT],
+  ["pnpm through corepack is not supported yet", () => "pnpm from Corepack is not supported yet"],
+  ["npm was refused: before version 5 it removes everything in its cache folder", () => "npm is older than version 5, which would remove too much"],
   ["unavailable", opts => platformGenericText(opts.platform)],
   ["scan cancelled", () => "Scan was stopped"],
 ]);
@@ -127,9 +131,22 @@ function movedText(text: string): string | null {
   return null;
 }
 
+// The core ends the reason for a tool that it found and does not use with the
+// folder (tool.rs, with_folder). Only an absolute folder or one in the home, in
+// characters that show as they are, is taken over.
+const IN_FOLDER = /^(.+) \(in ((?:~|\/|\\|[A-Za-z]:\\)[\p{L}\p{N}\x20-\x7e]{0,160})\)$/u;
+
 // Translate one backend reason into row text. Unknown reasons fall back to a
-// platform sentence; the raw text is never passed through.
+// platform sentence; the raw text is never passed through, apart from the
+// folder of a refused tool.
 export function mapReason(raw: string | null | undefined, opts: ReasonOptions = {}): MappedReason {
+  const found = raw ? IN_FOLDER.exec(raw.trim()) : null;
+  if (!found) return mapSentence(raw, opts);
+  const mapped = mapSentence(found[1], opts);
+  return mapped.known && !mapped.hidden ? { ...mapped, folder: found[2] } : mapped;
+}
+
+function mapSentence(raw: string | null | undefined, opts: ReasonOptions): MappedReason {
   const generic = platformGenericText(opts.platform);
   if (!raw) return { text: generic, hidden: false, known: false };
   const text = raw.trim();
@@ -228,6 +245,8 @@ export interface ClassifiedRow {
   /** What to say in place of a size, when the cache is in a folder that the
    * scan did not check. */
   elsewhere?: string;
+  /** The folder in which a tool that is not used was found. */
+  reasonFolder?: string;
 }
 
 export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions): ClassifiedRow {
@@ -253,6 +272,7 @@ export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions):
   return {
     cleanable: false, hidden: false, reasonText: mapped.text,
     ...(mapped.elsewhere && item.status === "unavailable" ? { elsewhere: mapped.elsewhere } : {}),
+    ...(mapped.folder ? { reasonFolder: mapped.folder } : {}),
   };
 }
 
