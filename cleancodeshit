@@ -2301,7 +2301,13 @@ target_identity() {
   stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null
 }
 
+# These tools clean a part of their folder and keep the rest on purpose: packages
+# that are still in use (pnpm, uv), and what Go's fuzzing found. The admin retry
+# removes a folder in full, so it is never for them.
+keeps_part_of_folder() { case "${IDS[${TARGET_ITEMS[$1]}]}" in pnpm|uv|go) ;; *) return 1 ;; esac; }
+
 admin_action_allowed() {
+  keeps_part_of_folder "$1" && return 1
   case "${IDS[${TARGET_ITEMS[$1]}]}" in
     stale) stale_is_eligible "${TARGET_PATHS[$1]}" ;;
     vscode) editor_closed 'VS Code' ;;
@@ -2490,7 +2496,7 @@ print_done() {
 
 report() {
   local i before after freed freed_text total=0 failed=0 status label
-  local admins=0 held=0 held_partial=0 unsure=0 admin_note
+  local admins=0 held=0 held_partial=0 unsure=0 admin_note j retry=0 kept=()
   section "Result"
   printf '   %s%-44s %10s %10s %10s%s\n' "$C_DIM" "" "before" "after" "freed" "$C_RESET"
   for i in "${SELECTED[@]}"; do
@@ -2537,8 +2543,16 @@ report() {
   [ "$failed" -gt 0 ] && warn "$failed item(s) failed. Details are in the log."
   if [ "$admins" -gt 0 ]; then
     warn "$(measured_size "$held" "$held_partial") in $admins item(s) needs admin rights (directory permissions or files owned by root, often from sudo npm)."
+    for j in "${!ADMIN_TARGETS[@]}"; do
+      if keeps_part_of_folder "$j"; then kept[${#kept[@]}]="$j"; else retry=1; fi
+    done
+    if [ "${#kept[@]}" -gt 0 ]; then
+      note "Some files in these folders belong to another owner, or you can't change them:"
+      for j in "${kept[@]}"; do printf '     %q\n' "${TARGET_PATHS[j]}"; done
+      note "There is no admin retry here, because it would also delete what the tool keeps."
+    fi
     if [ "$NO_SUDO" = 0 ]; then
-      if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ] || [ ! -t 1 ]; then
+      if [ "$retry" = 1 ] && { [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ] || [ ! -t 1 ]; }; then
         note "Rerun interactively to review an admin retry, or see 'Files owned by root' in the README."
       else
         note "See 'Files owned by root' in the README for manual recovery."
