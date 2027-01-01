@@ -363,6 +363,10 @@ fn nodenv_leads_to_the_version_in_its_file() {
     );
     write(&setup, ".node-version", "20.0.0");
     none();
+    write(&setup, ".node-version", "22.1.0");
+    set_mode(&setup.home.join(".node-version"), 0o666);
+    none();
+    set_mode(&setup.home.join(".node-version"), 0o644);
     write(&setup, ".node-version", "");
     assert_eq!(found(&env, "npm").unwrap(), npm);
     // Another account could choose the version.
@@ -418,6 +422,13 @@ fn volta_leads_to_its_default_platform_in_its_order() {
         write(&setup, platform, &text);
         assert!(found(&env, "pnpm").is_err(), "{version}");
     }
+    // pnpm from another package, such as Corepack.
+    write(&setup, platform, r#"{"node":{"runtime":"22.1.0"}}"#);
+    for package in [r#"{"package":"corepack"}"#, "{}", "[]", "{"] {
+        write(&setup, ".volta/tools/user/bins/pnpm.json", package);
+        assert!(found(&env, "pnpm").is_err(), "{package}");
+    }
+    fs::remove_file(setup.home.join(".volta/tools/user/bins/pnpm.json")).unwrap();
     fs::remove_file(inner).unwrap();
     // Without the Node of the platform nothing of it can start.
     write(
@@ -572,12 +583,28 @@ fn mise_leads_to_the_versions_of_its_global_file() {
         write(&setup, config, &format!("[tools]\nnode = \"24\"\n{line}"));
         assert!(found(&env, tool).is_err(), "{line}");
     }
+    write(&setup, config, "[tools]\nnode = \"24\"");
+    for line in ["npm:pnpm 9", "aqua:pnpm/pnpm 9.0.0", "npm:@pnpm/exe 9"] {
+        write(&setup, ".tool-versions", line);
+        assert!(found(&env, "pnpm").is_err(), "{line}");
+    }
+    fs::remove_file(setup.home.join(".tool-versions")).unwrap();
+    // Other programs, with a part of one of these names.
     write(
         &setup,
         config,
-        "[tools]\nnode = \"24\"\n\"npm:prettier\" = \"3\"",
+        "[settings]\nexperimental = true\nidiomatic_version_file_enable_tools = [\"node\"]\n\
+         [tools]\nnode = \"24\"\ngo = \"1.25.0\"\n\"npm:prettier\" = \"3\"\n\"npm:ts-node\" = \"1\"\n\
+         \"npm:@types/node\" = \"1\"\n\"go:golang.org/x/tools/gopls\" = \"1\"\ngo-task = \"3\"",
     );
-    assert!(found(&env, "npm").is_ok());
+    for tool in ["npm", "pnpm", "go"] {
+        assert!(found(&env, tool).is_ok(), "{tool}");
+    }
+    // mise then reads this file too.
+    write(&setup, ".nvmrc", "22");
+    assert!(found(&env, "npm").is_err());
+    assert!(found(&env, "go").is_ok());
+    fs::remove_file(setup.home.join(".nvmrc")).unwrap();
     write(&setup, config, "[tools]\nuv = \"0.9.1\"");
 
     // The link that newer versions of mise keep to what they use.
@@ -602,6 +629,7 @@ fn mise_leads_to_the_versions_of_its_global_file() {
         ".config/mise/miserc.toml",
         ".config/miserc.toml",
         ".mise/config.work.toml",
+        "mise/config.work.toml",
         ".config/mise/mise.lock",
         ".config/mise/conf.d/a.toml",
     ] {
@@ -613,6 +641,10 @@ fn mise_leads_to_the_versions_of_its_global_file() {
     write(&setup, ".config/mise/notes.toml", "");
     assert!(found(&env, "uv").is_ok());
     write(&setup, ".tool-versions", "uv 0.9.1");
+    write(&setup, config, "[tools]\nuv = \"0.9.1\"");
+    set_mode(&setup.home.join(config), 0o666);
+    assert!(found(&env, "uv").is_err());
+    set_mode(&setup.home.join(config), 0o644);
     write(&setup, config, "[tools");
     assert!(found(&env, "uv").is_err());
     fs::remove_file(setup.home.join(".tool-versions")).unwrap();

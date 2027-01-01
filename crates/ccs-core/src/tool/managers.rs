@@ -119,12 +119,17 @@ fn volta(home: &Path) -> Option<Vec<PathBuf>> {
         // Node's own npm is another version, so one that is missing ends this.
         found.push(folder("npm", &node["npm"], "npm")?);
     }
-    let package = json("bins/pnpm.json").map(|package| {
-        let package = package?;
-        let name = package["package"].as_str()?;
-        let is_pnpm = matches!(name, "pnpm" | "@pnpm/exe");
-        is_pnpm.then(|| tools.join("image/packages").join(name).join("bin"))
-    });
+    let package = match json("bins/pnpm.json") {
+        Ok(Some(package)) => match package["package"].as_str() {
+            Some(name @ ("pnpm" | "@pnpm/exe")) => {
+                Ok(Some(tools.join("image/packages").join(name).join("bin")))
+            }
+            // Another package has a pnpm, such as Corepack.
+            _ => Err(Unclear),
+        },
+        Ok(None) => Ok(None),
+        Err(Unclear) => Err(Unclear),
+    };
     let pnpm = match (&platform["pnpm"], package) {
         (serde_json::Value::Null, Ok(package)) => Ok(package),
         (version, Ok(None)) => folder("pnpm", version, "pnpm").map(Some).ok_or(Unclear),
@@ -238,26 +243,35 @@ impl Tool {
         Answer::Unclear
     }
 
-    /// Whether `key` in mise's file is this program under another name, such as
-    /// `npm:pnpm` or `aqua:astral-sh/uv`, and `npm` next to Node.
+    /// Whether `key` is this program under another name, such as `npm:pnpm` or
+    /// `aqua:astral-sh/uv`, and `npm` next to Node. It is then in a folder that
+    /// is not known here. `npm:ts-node` or `go:.../gopls` is another program.
     fn is_renamed(&self, key: &str) -> bool {
         let name = key.split_once(':').map_or(key, |(_, name)| name);
-        !self.names.contains(&key)
-            && name
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|word| word == self.program || self.names.contains(&word))
+        let name = name.split('[').next().unwrap_or_default();
+        let last = match name.strip_prefix('@') {
+            Some("pnpm/exe") => "pnpm",
+            // A scope is part of the name of a package.
+            Some(_) => name,
+            None => name.rsplit('/').next().unwrap_or_default(),
+        };
+        !self.names.contains(&key) && (last == self.program || self.names.contains(&last))
     }
 
     /// What `.tool-versions` says: on each line a name and its versions, the
-    /// first one first, up to a `#`.
+    /// first one first, up to a `#`. No version when the tool has another name.
     fn listed(&self, tool_versions: &str) -> Option<Vec<String>> {
-        tool_versions.lines().find_map(|line| {
-            let mut words = line.split('#').next()?.split_whitespace();
-            let name = words.next()?;
-            self.names
-                .contains(&name)
-                .then(|| words.map(str::to_owned).collect())
-        })
+        let words = |line: &str| -> Vec<String> {
+            let text = line.split('#').next().unwrap_or_default();
+            text.split_whitespace().map(str::to_owned).collect()
+        };
+        let lines: Vec<_> = tool_versions.lines().map(words).collect();
+        let mut named = lines.iter().filter_map(|words| words.split_first());
+        if named.clone().any(|(name, _)| self.is_renamed(name)) {
+            return Some(Vec::new());
+        }
+        let (_, versions) = named.find(|(name, _)| self.names.contains(&name.as_str()))?;
+        Some(versions.to_vec())
     }
 }
 
@@ -280,11 +294,6 @@ fn asdf_and_mise(home: &Path) -> Vec<PathBuf> {
         });
     let mut found: Vec<PathBuf> = Vec::new();
     let mut unclear = Vec::new();
-    let lists_npm = |line: &str| line.split_whitespace().next() == Some("npm");
-    if tool_versions.is_ok_and(|text| text.lines().any(lists_npm)) {
-        // An npm of its own, not the one of Node.
-        unclear.push("npm");
-    }
     for (answer, tool) in answers.zip(&MISE) {
         match answer {
             Answer::Silent => {}
@@ -342,8 +351,8 @@ fn mise(home: &Path, tool_versions: Result<&str, Unclear>) -> [Answer; 4] {
         let named = tools.and_then(|tools| tool.names.iter().find_map(|name| tools.get(*name)));
         let is_renamed = |tools: &toml::Table| tools.keys().any(|key| tool.is_renamed(key));
         let versions = match named {
-            // It is then in a folder that is not known here.
             _ if tools.is_some_and(is_renamed) => None,
+            _ if is_in_other_files(home, &config, tool) => None,
             Some(value) => mise_versions(value),
             None => match tool_versions.map(|text| tool.listed(text)) {
                 Ok(None) => return Answer::Silent,
@@ -367,17 +376,33 @@ fn changes_the_choice(config: &toml::Table) -> bool {
     let has = |table: &toml::Table, keys: &[&str]| keys.iter().any(|key| table.contains_key(*key));
     let settings = config.get("settings").and_then(toml::Value::as_table);
     has(config, &["include", "alias", "tool_alias"])
-        || settings.is_some_and(|settings| {
-            has(
-                settings,
-                &[
-                    "disable_tools",
-                    "enable_tools",
-                    "idiomatic_version_file",
-                    "idiomatic_version_file_enable_tools",
-                ],
-            )
+        || settings.is_some_and(|settings| has(settings, &["disable_tools", "enable_tools"]))
+}
+
+/// Whether mise may take the version of `tool` from a file of another program
+/// in the home, such as `.nvmrc`. It does so for the tools in a setting.
+fn is_in_other_files(home: &Path, config: &toml::Table, tool: &Tool) -> bool {
+    let setting = config
+        .get("settings")
+        .and_then(|settings| settings.get("idiomatic_version_file_enable_tools"));
+    let is_listed = setting.is_some_and(|setting| {
+        setting.as_array().is_none_or(|tools| {
+            let mut names = tools.iter().filter_map(toml::Value::as_str);
+            names.any(|name| tool.names.contains(&name))
         })
+    });
+    is_listed
+        && [
+            ".node-version",
+            ".nvmrc",
+            ".go-version",
+            "go.mod",
+            "package.json",
+            "pyproject.toml",
+            "uv.toml",
+        ]
+        .iter()
+        .any(|file| home.join(file).symlink_metadata().is_ok())
 }
 
 /// Settings of mise besides the global file: `mise.toml`, `.mise.local.toml`,
