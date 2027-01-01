@@ -162,7 +162,7 @@ both_caches_kept() {
 @test "a step stopped by its time limit prints no job message" {
   setup_interrupt
   fixture "$XDG_CACHE_HOME/uv/fixture"
-  export CCS_UV_LOCK="$CASE_ROOT/uv.lock" CLEANCODESHIT_UV_LOCK_TIMEOUT=1
+  export CCS_UV_LOCK="$CASE_ROOT/uv.lock" CLEANCODESHIT_UV_LOCK_TIMEOUT=2
   fixture "$CCS_UV_LOCK"
   run terminal_run -- --select uv --yes
   [ "$output" = 'exit 0' ]

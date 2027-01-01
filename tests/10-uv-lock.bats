@@ -6,7 +6,9 @@ uv_calls() { awk -F '\t' '$1 == "uv"' "$CCS_CLEANUP_LOG"; }
 
 locked_uv() {
   fixture "$XDG_CACHE_HOME/uv/fixture"
-  export CCS_UV_LOCK="$CASE_ROOT/uv.lock" CLEANCODESHIT_UV_LOCK_TIMEOUT=1
+  # Bash counts whole seconds of the clock, so a limit of 1 can end right after
+  # the start, before uv ran at all.
+  export CCS_UV_LOCK="$CASE_ROOT/uv.lock" CLEANCODESHIT_UV_LOCK_TIMEOUT=2
   fixture "$CCS_UV_LOCK"
 }
 
@@ -25,7 +27,7 @@ locked_uv() {
   run ccs --select uv --yes
   [ "$status" -eq 0 ]
   [ "$(uv_calls)" = "$(printf 'uv\t--cache-dir\t%s\tcache\tprune\nuv\tcache\tprune\t--help\nuv\t--cache-dir\t%s\tcache\tprune\t--force' "$XDG_CACHE_HOME/uv" "$XDG_CACHE_HOME/uv")" ]
-  has "the 1-second lock wait limit"
+  has "the 2-second lock wait limit"
   has "Retrying once with uv cache prune --force."
   has "Force skips the in-use check and can disturb a running uv process."
   result="${output#*> Result}"
