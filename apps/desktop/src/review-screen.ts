@@ -849,10 +849,17 @@ export class ReviewScreen {
     status.hidden = true;
     const size = document.createElement("span");
     size.className = "num rv-size";
-    // Its own piece, so a narrow row drops the folder and keeps the reason.
+    // The folder is a piece of its own: without room for it the row keeps the
+    // reason alone. Screen readers get the whole sentence instead.
     const reasonFolder = document.createElement("span");
-    reasonFolder.className = "rv-reason";
-    blocked.append(blockedName, reason, reasonFolder);
+    reasonFolder.className = "rv-folder";
+    const whyLine = document.createElement("span");
+    whyLine.className = "rv-why";
+    whyLine.setAttribute("aria-hidden", "true");
+    whyLine.append(reason, reasonFolder);
+    const whySpoken = document.createElement("span");
+    whySpoken.className = "sr-only";
+    blocked.append(blockedName, whyLine, whySpoken);
     itemWrap.append(checkLabel, hatch, blocked, tag, status, size);
     node.append(header, itemWrap);
 
@@ -934,11 +941,14 @@ export class ReviewScreen {
         tag.textContent = tag.hidden ? "" : item.danger ? "Risky" : "Caution";
         blocked.hidden = item.cleanable && !statusText;
         const why = !item.cleanable && !statusText ? item.reasonText : null;
-        reason.textContent = why ?? "";
+        reason.textContent = why ? item.reasonShort ?? why : "";
         reasonFolder.hidden = !why || !item.reasonFolder;
         reasonFolder.textContent = why && item.reasonFolder ? shortFolder(item.reasonFolder) : "";
-        // The whole folder, for a row that had to shorten or drop it.
-        if (why && item.reasonFolder) blocked.setAttribute("title", reasonWithFolder(item));
+        whyLine.hidden = !why;
+        whySpoken.textContent = why ? reasonWithFolder(item) : "";
+        blocked.classList.toggle("has-why", !!why);
+        // The whole sentence, for a row that had to shorten it.
+        if (why) blocked.setAttribute("title", reasonWithFolder(item));
         else blocked.removeAttribute("title");
         hatch.hidden = item.cleanable || !!statusText;
         blockedName.hidden = item.cleanable && !statusText;

@@ -138,6 +138,8 @@ test("a refused tool keeps the folder it was found in beside the plain words", (
     const mapped = mapReason(raw);
     assert.equal(mapped.text, text, raw);
     assert.equal(mapped.folder, folder, raw);
+    // What the list shows has to fit beside the size in a small window.
+    if (mapped.short) assert(mapped.short.length <= 34, mapped.short);
   }
   const row = classifyReviewItem(
     item("pnpm_store", {
@@ -148,6 +150,13 @@ test("a refused tool keeps the folder it was found in beside the plain words", (
   );
   assert.equal(row.reasonText, "pnpm is in or below a folder that other accounts can change");
   assert.equal(row.reasonFolder, "/opt/homebrew/bin");
+  assert.equal(row.reasonShort, "Others can change pnpm's folder");
+  for (const [raw, short] of [
+    [`pnpm needs node, but node ${failed} (in ~/.n/bin)`, "Others can change node's folder"],
+    ["pnpm needs node, but node was not found", "Could not find node"],
+    ["pnpm needs node, but node was refused: the program file is marked setuid or setgid", "node could not be verified"],
+    ["uv was not found", undefined],
+  ] as const) assert.equal(mapReason(raw).short, short, raw);
 });
 
 test("nothing-found reasons hide the row, and unknown reasons never leak raw text", () => {

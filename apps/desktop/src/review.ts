@@ -44,6 +44,8 @@ export interface MappedReason {
   elsewhere?: string;
   /** The folder in which a tool that is not used was found. */
   folder?: string;
+  /** The reason in few words, for a row of the list in a small window. */
+  short?: string;
 }
 
 export interface ReasonOptions {
@@ -111,6 +113,8 @@ export const KNOWN_RAW_REASONS: readonly string[] = [
 // the words of the core's trust policy. Folders that could not be read stay
 // with the general sentence.
 const OPEN_FOLDER = /^([a-z0-9][a-z0-9.+\-_]*) was refused: it is only in a folder that failed a check: .*\b(?:owned by(?! no one)|writable by|changed by|lets another|lets a group)\b/i;
+
+const openFolderShort = (tool: string): string => `Others can change ${tool}'s folder`;
 
 // A setting moved the cache, in the words of the core's scan/unix/moved.rs.
 // The setting is a name that the core wrote, never a value the user chose.
@@ -186,7 +190,10 @@ function mapSentence(raw: string | null | undefined, opts: ReasonOptions): Mappe
     const why = / was not found$/i.test(needs[3]) ? "could not be found"
       : OPEN_FOLDER.test(needs[3]) ? "is in or below a folder that other accounts can change"
       : "could not be verified";
-    return { text: `${needs[1]} needs ${needs[2]}, which ${why}`, hidden: false, known: true };
+    const short = / was not found$/i.test(needs[3]) ? `Could not find ${needs[2]}`
+      : OPEN_FOLDER.test(needs[3]) ? openFolderShort(needs[2])
+      : `${needs[2]} could not be verified`;
+    return { text: `${needs[1]} needs ${needs[2]}, which ${why}`, hidden: false, known: true, short };
   }
   // The core could not check whether the editor is open. Only catalog app
   // names can reach this branch, and it must come before the open branch
@@ -204,7 +211,10 @@ function mapSentence(raw: string | null | undefined, opts: ReasonOptions): Mappe
   }
   const openFolder = OPEN_FOLDER.exec(text);
   if (openFolder) {
-    return { text: `${openFolder[1]} is in or below a folder that other accounts can change`, hidden: false, known: true };
+    return {
+      text: `${openFolder[1]} is in or below a folder that other accounts can change`,
+      hidden: false, known: true, short: openFolderShort(openFolder[1]),
+    };
   }
   const refused = /^([a-z0-9][a-z0-9.+\-_]*) was refused\b/i.exec(text);
   if (refused) return { text: `${refused[1]} could not be verified`, hidden: false, known: true };
@@ -248,6 +258,8 @@ export interface ClassifiedRow {
   elsewhere?: string;
   /** The folder in which a tool that is not used was found. */
   reasonFolder?: string;
+  /** The reason in few words, for the row. */
+  reasonShort?: string;
 }
 
 export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions): ClassifiedRow {
@@ -274,6 +286,7 @@ export function classifyReviewItem(item: ReviewItemLike, opts: ClassifyOptions):
     cleanable: false, hidden: false, reasonText: mapped.text,
     ...(mapped.elsewhere && item.status === "unavailable" ? { elsewhere: mapped.elsewhere } : {}),
     ...(mapped.folder ? { reasonFolder: mapped.folder } : {}),
+    ...(mapped.short ? { reasonShort: mapped.short } : {}),
   };
 }
 

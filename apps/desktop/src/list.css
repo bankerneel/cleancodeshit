@@ -94,20 +94,30 @@
 }
 .rv-check input[type="checkbox"]:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .rv-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; flex: 1; }
-/* A reason that cannot fit wraps as a unit below the visible line. */
+/* The name, and below it why the item cannot be cleaned. */
 .rv-blocked {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   line-height: 20px;
-  height: 20px;
-  overflow: hidden;
   color: var(--muted);
 }
-.rv-blocked-name { flex: 0 1 auto; max-width: 100%; text-overflow: ellipsis; color: var(--text); }
-.rv-reason { flex: none; font-size: 12px; white-space: nowrap; }
+.rv-blocked.has-why { line-height: 18px; }
+.rv-blocked-name { color: var(--text); }
+/* A folder that does not fit wraps as a unit below the visible line. */
+.rv-why {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  height: 16px;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.rv-reason { flex: 0 1 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.rv-folder { flex: none; }
 .rv-row.is-blocked .rv-name { color: var(--muted); }
 .rv-status { flex: none; font-size: 12px; font-weight: 650; color: var(--muted); white-space: nowrap; }
 .rv-caution, .rv-risky {

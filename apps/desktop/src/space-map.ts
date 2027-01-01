@@ -22,6 +22,8 @@ export interface ReviewGroupItem {
   reasonText: string | null;
   /** The folder in which a tool that is not used was found. */
   reasonFolder?: string;
+  /** The reason in few words, for a row of the list in a small window. */
+  reasonShort?: string;
   /** Said in place of a size when nothing was measured. */
   sizeWord?: string;
   /**
