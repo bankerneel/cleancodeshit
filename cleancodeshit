@@ -117,29 +117,33 @@ done
 # The system answers that, so nothing depends on what this shell does at that moment.
 KEY_WATCH=""
 
-# Prints the process id of a sleep and, once that has ended, its exit status.
+# Prints the process id of a sleep and, once that has ended, "ended" and its status.
 # The sleep ends by itself after a day if this shell is killed and cannot end it.
 watch_for_ctrl_c() {
   trap : INT
   /bin/sh -c 'echo "$$"; exec sleep 86400 >/dev/null'
-  echo "$?"
+  echo "ended $?"
+}
+
+# Not TERM: the program that started the cleaner may have set that to be ignored.
+end_key_watch() {
+  [ -z "$KEY_WATCH" ] || kill -VTALRM "$KEY_WATCH" 2>/dev/null
 }
 
 # Succeeds if the run must not go on.
 run_was_stopped() {
-  local rc=""
-  # A Ctrl+C that came before this TERM ends the sleep first.
-  kill "$KEY_WATCH" 2>/dev/null
-  IFS= read -r rc <&9
+  local status=""
+  # A Ctrl+C that came before this signal ends the sleep first.
+  end_key_watch
+  IFS= read -r status <&9
   exec 9<&-
   KEY_WATCH=""
-  [ "$rc" != 130 ] || on_interrupt
-  [ "$rc" != 143 ]
+  # 128 and the number of the signal: 2 is INT, 26 is VTALRM.
+  [ "$status" != "ended 130" ] || on_interrupt
+  [ "$status" != "ended 154" ]
 }
 
 if [ "$ASSUME_YES" = 1 ] && [ "$DRY_RUN" = 0 ] && [ "$MODE" != list ]; then
-  trap 'exit 130' INT TERM
-  trap '[ -z "$KEY_WATCH" ] || kill "$KEY_WATCH" 2>/dev/null' EXIT
   # Without monitor mode a process that Bash starts beside itself ignores Ctrl+C, and
   # in Bash 3.2 nothing can undo that. A process substitution stays in the process
   # group of this shell in monitor mode too, and the terminal sends the key there.
@@ -150,9 +154,13 @@ if [ "$ASSUME_YES" = 1 ] && [ "$DRY_RUN" = 0 ] && [ "$MODE" != list ]; then
   case "$KEY_WATCH" in
     ''|*[!0-9]*) KEY_WATCH=""; echo "$PROG: could not watch for Ctrl+C. Nothing changed." >&2; exit 1 ;;
   esac
+  # Only now: Bash 5.2 can lose a key that comes while it starts a process
+  # substitution and a trap is set. Until here Ctrl+C just ends the cleaner.
+  trap 'exit 130' INT TERM
+  trap end_key_watch EXIT
 fi
 
-if [ "$(id -u)" -eq 0 ]; then
+if [ "$(id -u)" = 0 ]; then
   echo "$PROG: do not run this as root; it cleans the caches of the user running it." >&2
   exit 1
 fi
@@ -2117,7 +2125,7 @@ on_interrupt() {
   exit 130
 }
 trap on_interrupt INT TERM
-trap 'stop_ticker; [ -z "$KEY_WATCH" ] || kill "$KEY_WATCH" 2>/dev/null; [ -n "$C_RESET" ] && tput cnorm 2>/dev/null' EXIT
+trap 'stop_ticker; end_key_watch; [ -n "$C_RESET" ] && tput cnorm 2>/dev/null' EXIT
 
 start_log() {
   local old i limit logs=() LC_ALL=C
@@ -2616,18 +2624,25 @@ if [ "$ASSUME_YES" = 0 ]; then
 fi
 
 for i in "${SELECTED[@]}"; do BEFORE[i]=${BYTES[i]}; done
-# From here on no Ctrl+C is forgotten, see ITEM_SECONDS.
+{ IFS= read -r DISK_BEFORE && IFS= read -r -d '' LOG; } < <(prepare_cleaning) ||
+  { fail "Could not create the cleanup log. Nothing changed."; exit 1; }
+LEADS=()
+for (( step=1; step<=${#SELECTED[@]}; step++ )); do
+  step_lead "$step" "${#SELECTED[@]}"
+  LEADS[step]="$PROGRESS_LEAD"
+done
+
+# The last thing before the cleaning. What follows starts no substitution in this
+# shell, so from here on Bash itself notices each Ctrl+C.
 if [ -n "$KEY_WATCH" ] && run_was_stopped; then
   fail "Could not tell if Ctrl+C was pressed. Nothing changed."
   exit 1
 fi
-{ IFS= read -r DISK_BEFORE && IFS= read -r -d '' LOG; } < <(prepare_cleaning) ||
-  { fail "Could not create the cleanup log. Nothing changed."; exit 1; }
 
 section "Cleaning"
 step=0
 for i in "${SELECTED[@]}"; do
-  step=$((step + 1)); step_lead "$step" "${#SELECTED[@]}"
+  step=$((step + 1)); PROGRESS_LEAD="${LEADS[step]}"
   run_item "$i"
 done
 PROGRESS_LEAD=""
