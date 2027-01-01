@@ -464,6 +464,29 @@ make_prefix() {
     look
     console_lacks "Version $NEW is out"
   done
+  # A configuration that cannot be read may hold the switch, so it counts as off.
+  printf 'update_check=off\n' > "$config"
+  local closed
+  for closed in "$config" "${config%/*}" "$XDG_CONFIG_HOME"; do
+    chmod 000 "$closed"
+    look
+    chmod 700 "$closed"
+    console_lacks "Version $NEW is out"
+  done
+  rm -- "$config"
+  for closed in missing "$CASE_ROOT"; do
+    ln -s "$closed" "$config"
+    look
+    rm -- "$config"
+    console_lacks "Version $NEW is out"
+  done
+  if [ "$CCS_REAL_UNAME" = Linux ] && ! cat /proc/1/maps >/dev/null 2>&1 && [ -r /proc/1/maps ]; then
+    # This one looks readable, and the system still refuses it.
+    ln -s /proc/1/maps "$config"
+    look
+    rm -- "$config"
+    console_lacks "Version $NEW is out"
+  fi
   sleep 1
   [ "$(cat "$STATE")" = "1 $NEW" ]
   [ "$(requests)" = 0 ]
