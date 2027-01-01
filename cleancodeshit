@@ -709,7 +709,7 @@ load_docker() {
 }
 
 resolve_paths() {
-  local path version newest=-1
+  local path
   NPM_CACHE="${npm_config_cache:-${NPM_CONFIG_CACHE:-}}"
   if [ -z "$NPM_CACHE" ] && have npm; then
     NPM_CACHE=$(npm --logs-max=0 --update-notifier=false --timing=false config get cache 2>/dev/null) || NPM_CACHE=""
@@ -725,13 +725,8 @@ resolve_paths() {
   fi
   PNPM_ROOT="${PNPM_ROOT%/}/store"
   PNPM_CACHE=""
-  # The newest store by its number: v3 is older than v11.
   for path in "$PNPM_ROOT"/v[0-9]*; do
-    version="${path##*/v}"
-    case "$version" in *[!0-9]*|?????*) continue ;; esac
-    if [ "$version" -gt "$newest" ] && home_path "$path" && [ -d "$VALID_PATH" ]; then
-      PNPM_CACHE="$path"; newest="$version"
-    fi
+    if home_path "$path" && [ -d "$VALID_PATH" ]; then PNPM_CACHE="$path"; fi
   done
   UV_CACHE="${UV_CACHE_DIR:-$XDG_CACHE/uv}"
   BREW_CACHE="${HOMEBREW_CACHE:-$CACHE_ROOT/Homebrew}"

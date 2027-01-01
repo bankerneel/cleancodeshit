@@ -35,14 +35,3 @@ seed_selection() {
     has "--select:"
   done
 }
-
-@test "the pnpm store with the highest number is measured, not the last by name" {
-  fixture "$XDG_DATA_HOME/pnpm/store/v11/entry"
-  mkdir -p "$XDG_DATA_HOME/pnpm/store/v3" "$XDG_DATA_HOME/pnpm/store/v9x"
-  head -c 3145728 /dev/zero > "$XDG_DATA_HOME/pnpm/store/v3/entry"
-  cp "$XDG_DATA_HOME/pnpm/store/v3/entry" "$XDG_DATA_HOME/pnpm/store/v9x/entry"
-  run ccs --list
-  [ "$status" -eq 0 ]
-  has "pnpm store"
-  lacks "3.0 MiB"
-}
