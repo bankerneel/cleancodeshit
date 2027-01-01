@@ -6,6 +6,7 @@ usage: pty-run.py CONSOLE [--pids FILE] [STEP...] -- COMMAND [ARG...]
 Steps run in order:
   --text TEXT    wait until TEXT is printed after the previous match
   --file FILE    wait until FILE exists and is not empty
+  --match F=RE   wait until the file F holds text that matches RE
   --keys KEYS    type KEYS; ^C stands for Ctrl+C and ^M for Enter
   --signal NAME  send a signal to the command alone, such as TERM
 
@@ -16,6 +17,7 @@ running when the command ends. Those processes are then killed.
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -79,6 +81,10 @@ def main():
                     break
                 # Lets the animation draw, so the signal lands in the middle of it.
                 time.sleep(0.5)
+            elif name == "--match":
+                path, _, pattern = value.partition("=")
+                if not (os.path.isfile(path) and re.search(pattern, open(path).read())):
+                    break
             elif name == "--keys":
                 keys = value.replace("^C", "\x03").replace("^M", "\r")
                 os.write(terminal, keys.encode())

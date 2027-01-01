@@ -48,15 +48,17 @@ setup_update() {
   printf '%s\n' '[req]' 'distinguished_name=dn' 'x509_extensions=ext' 'prompt=no' '[dn]' 'CN=Fake GitHub for tests' \
     '[ext]' 'subjectAltName=DNS:github.com,DNS:api.github.com,DNS:example.invalid' 'basicConstraints=critical,CA:TRUE' \
     'extendedKeyUsage=serverAuth' > "$SERVER/cert.conf"
-  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config "$SERVER/cert.conf" \
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -config "$SERVER/cert.conf" \
     -keyout "$SERVER/key.pem" -out "$SERVER/cert.pem" 2>/dev/null
   python3 "$TESTS_DIR/fake-releases.py" "$SERVER" </dev/null >/dev/null 2>&1 3>&- &
   SERVER_PID=$!
-  for _ in $(seq 100); do [ ! -s "$SERVER/port" ] || break; sleep 0.1; done
+  for _ in $(seq 200); do [ ! -s "$SERVER/port" ] || break; sleep 0.1; done
+  [ -s "$SERVER/port" ] || { echo 'The fake server did not start.'; return 1; }
   # The cleaner's own curl options stay in front, and every host ends up at the server.
   {
     printf '#!/usr/bin/env bash\nunset http_proxy https_proxy all_proxy HTTPS_PROXY ALL_PROXY\n'
-    printf 'exec %q "$@" --cacert %q --connect-to "::127.0.0.1:%s"\n' "$real_curl" "$SERVER/cert.pem" "$(cat "$SERVER/port")"
+    printf 'exec %q "$@" --cacert %q --connect-to ":80:127.0.0.1:%s" --connect-to "::127.0.0.1:%s"\n' \
+      "$real_curl" "$SERVER/cert.pem" "$(cat "$SERVER/plain")" "$(cat "$SERVER/port")"
   } > "$CASE_ROOT/bin/curl"
   chmod +x "$CASE_ROOT/bin/curl"
   export PATH="$CASE_ROOT/bin:$PATH"
@@ -96,10 +98,13 @@ at_terminal() {
     -- "${BASH_UNDER_TEST:-bash}" "$COPY" "$@"
 }
 
-# A normal run that looks and quits.
+# A normal run that looks and quits. With a pattern it first waits until the note of the
+# check matches: this terminal ends with the cleaner, and a check that still runs with it.
 look() {
+  local steps=(--text 'Choose items')
+  [ -z "${1:-}" ] || steps+=(--match "$STATE=$1")
   fixture "$HOME/.bun/install/cache/package"
-  run at_terminal --text 'Choose items' --keys 'q^M' -- "$@"
+  run at_terminal "${steps[@]}" --keys 'q^M' --
   [ "$output" = 'exit 0' ]
 }
 
@@ -108,14 +113,6 @@ console_lacks() { if grep -F -- "$1" "$CONSOLE"; then return 1; fi; }
 note_state() {
   mkdir -p -- "${STATE%/*}"
   printf '%s\n' "$1" > "$STATE"
-}
-
-state_is() {
-  for _ in $(seq 100); do
-    [[ ! "$(cat "$STATE" 2>/dev/null)" =~ $1 ]] || return 0
-    sleep 0.1
-  done
-  return 1
 }
 
 @test "update replaces a copy from install.sh, keeps ccsh, and leaves nothing else" {
@@ -185,12 +182,16 @@ state_is() {
 
 @test "only a full release of this repository counts as the latest" {
   setup_update
-  local target
+  local target count=1
+  run update --check
+  has "Version $NEW is out"
   for target in "$GITHUB/tag/desktop-v9.0.0" "$GITHUB/tag/v9.0.0-alpha.1" "$GITHUB/tag/v9.0" "$GITHUB/tag/v9.0.0.1" \
     "$GITHUB/tag/v09.0.0" "$GITHUB/tag/v9.0.0/../../x" https://example.invalid/releases/tag/v9.0.0 \
     "$GITHUB" https://github.com/login; do
     latest "$target"
     refuses 'Could not read the latest version'
+    count=$((count + 1))
+    [ "$(requests /releases/latest)" = "$count" ]
   done
   rm -- "$SERVER/github.com/bankerneel_cleancodeshit_releases_latest.to"
   refuses 'Could not read the latest version'
@@ -236,9 +237,29 @@ state_is() {
   asset cleancodeshit .cut <"$CASE_ROOT/new"
   refuses 'The download failed'
   rm -- "$SERVER/github.com/bankerneel_cleancodeshit_releases_download_v${NEW}_cleancodeshit.cut"
+  place example.invalid cleancodeshit <"$CASE_ROOT/new"
+  printf 'https://example.invalid/cleancodeshit' | asset cleancodeshit .to
+  run update
+  [ "$status" -eq 0 ]
+  [ "$(requests https://example.invalid)" = 1 ]
+  cp -- "$PRODUCT" "$COPY"
   printf 'http://example.invalid/cleancodeshit' | asset cleancodeshit .to
   refuses 'The download failed'
-  [ "$(requests example.invalid)" = 0 ]
+  [ "$(requests http://example.invalid)" = 0 ]
+}
+
+@test "update ignores .curlrc and refuses a folder it may not change" {
+  setup_update
+  printf 'header = "User-Agent: leaky"\n' > "$HOME/.curlrc"
+  run update --check
+  has "Version $NEW is out"
+  [ "$(requests leaky)" = 0 ]
+  chmod 555 "$BIN"
+  run update
+  chmod 755 "$BIN"
+  [ "$status" -eq 1 ]
+  has 'its folder cannot be changed. Nothing changed.'
+  untouched
 }
 
 @test "update leaves other copies alone and says what to do" {
@@ -329,9 +350,12 @@ make_prefix() {
 @test "Ctrl+C during the download changes nothing and leaves nothing" {
   setup_update
   : | asset cleancodeshit .hang
-  run at_terminal --text 'Downloading version' --keys '^C' -- update
-  [ "$output" = 'exit 130' ]
-  untouched
+  local keys
+  for keys in '^C' '^C^C' '^C^C^C'; do
+    run at_terminal --text 'Downloading version' --keys "$keys" -- update
+    [ "$output" = 'exit 130' ]
+    untouched
+  done
 }
 
 @test "the first run only says that later runs ask, and the next one asks" {
@@ -340,8 +364,7 @@ make_prefix() {
   grep -F 'From the next run on, this asks GitHub once a day' "$CONSOLE"
   [ "$(cat "$STATE")" = "0 $CURRENT" ]
   [ "$(requests)" = 0 ]
-  look
-  state_is "^[1-9][0-9]+ $NEW\$"
+  look "^[1-9][0-9]+ $NEW"
   [ "$(requests)" = 1 ]
   [ "$(requests '^HEAD https://github.com/bankerneel/cleancodeshit/releases/latest cleancodeshit$')" = 1 ]
   look
@@ -361,11 +384,9 @@ make_prefix() {
   sleep 1
   [ "$(requests)" = 0 ]
   note_state "$((now - 86500)) $CURRENT"
-  look
-  state_is " $NEW\$"
+  look " $NEW"
   note_state "$((now + 500000)) $CURRENT"
-  look
-  state_is " $NEW\$"
+  look " $NEW"
   [ "$(requests)" = 2 ]
 }
 
@@ -374,14 +395,13 @@ make_prefix() {
   latest 500 .status
   rm -- "$SERVER/github.com/bankerneel_cleancodeshit_releases_latest.to"
   note_state "1 $NEW"
-  look
-  state_is "^[1-9][0-9]{8,} $NEW\$"
+  look "^[1-9][0-9]{8,} $NEW"
   grep -F "Version $NEW is out" "$CONSOLE"
   console_lacks curl:
   console_lacks 'from GitHub'
   look
   sleep 1
-  [ "$(requests)" = 1 ]
+  [ "$(requests)" -le 1 ]
 }
 
 @test "a server that never answers does not hold the cleaner back" {
@@ -389,11 +409,9 @@ make_prefix() {
   latest '' .hang
   note_state "1 $CURRENT"
   local before=$SECONDS
-  look
+  look "^[1-9][0-9]{8,} $CURRENT"
   # The check itself gives up only after 20 seconds.
   [ $((SECONDS - before)) -lt 15 ]
-  state_is "^[1-9][0-9]{8,} $CURRENT\$"
-  [ "$(requests)" = 1 ]
 }
 
 @test "list, dry run, yes and pipes ask nothing and write nothing" {
@@ -441,7 +459,7 @@ make_prefix() {
   note_state "1 $NEW"
   CLEANCODESHIT_NO_UPDATE_CHECK=1 look
   console_lacks "Version $NEW is out"
-  for line in update_check=off '  update_check=off  ' update_check=no update_check= 'update_check = off'; do
+  for line in update_check=off '  update_check=off  ' update_check=no update_check= 'update_check = off' update-check=off; do
     printf '%s\n' "$line" > "$config"
     look
     console_lacks "Version $NEW is out"

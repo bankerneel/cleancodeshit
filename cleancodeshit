@@ -2635,7 +2635,11 @@ ask_latest() {
 update_check_on() {
   local config="${XDG_CONFIG%/}/cleancodeshit/config" line
   [ "${CLEANCODESHIT_NO_UPDATE_CHECK:-0}" = 0 ] || return 1
-  [ -e "$config" ] || return 0
+  if [ ! -e "$config" ] && [ ! -L "$config" ]; then
+    # In a closed folder nobody can tell whether the file is there.
+    [ ! -d "${config%/*}" ] || [ -x "${config%/*}" ]
+    return
+  fi
   [ -f "$config" ] && [ -r "$config" ] || return 1
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
@@ -2644,7 +2648,7 @@ update_check_on() {
     case "$line" in
       update_check=on) ;;
       # Anything else that was meant for this switch counts as off.
-      update_check*) return 1 ;;
+      update[_-]check*) return 1 ;;
     esac
   done <"$config"
   return 0
@@ -2726,7 +2730,9 @@ find_self() {
   SELF="${dir%/}/${path##*/}"
 }
 
+# Runs at the end, when a second Ctrl+C must not stop it halfway.
 drop_update_stage() {
+  trap '' INT TERM
   [ -n "$UPDATE_STAGE" ] || return 0
   rm -f -- "$UPDATE_STAGE/cleancodeshit" "$UPDATE_STAGE/cleancodeshit.sha256" "$UPDATE_STAGE/record"
   rmdir -- "$UPDATE_STAGE" 2>/dev/null
@@ -2761,9 +2767,9 @@ replace_copy() {
   [ "${actual%%[[:blank:]]*}" = "$expected" ] ||
     { fail "The download does not match its checksum. Nothing changed."; return 1; }
 
-  # The checksum comes from the same place as the file, so it only finds damage. Only a
-  # workflow run of the repository can add a build record, not somebody who can merely
-  # change the files of a release.
+  # The checksum comes from the same place as the file, so it only finds damage. Somebody
+  # who can merely change the files of a release cannot store a build record for them. The
+  # signature in the record is not checked, because that needs another tool.
   code=$(fetch --max-time 30 --max-filesize 10000000 --header 'Accept: application/vnd.github+json' \
     --output "$UPDATE_STAGE/record" --write-out '%{http_code}' \
     "https://api.github.com/repos/$REPO/attestations/sha256:$expected?per_page=1" 2>/dev/null)
@@ -2772,7 +2778,7 @@ replace_copy() {
     403|429) fail "GitHub takes no more questions from this network for now. Try again in an hour. Nothing changed."; return 1 ;;
     *) fail "Could not ask GitHub for the build record of this file. Nothing changed."; return 1 ;;
   esac
-  if [ "$code" = 404 ] || ! grep -Eq "\"repository_id\": *$REPO_ID[,}[:space:]]" "$UPDATE_STAGE/record"; then
+  if [ "$code" = 404 ] || ! grep -Eq "\"repository_id\": *${REPO_ID}[,}[:space:]]" "$UPDATE_STAGE/record"; then
     fail "GitHub has no build record for this file. Right after a release, try again in a few minutes. Nothing changed."
     return 1
   fi
