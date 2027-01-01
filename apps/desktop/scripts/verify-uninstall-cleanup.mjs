@@ -805,7 +805,8 @@ function verifyFixture(installer) {
       .filter((entry) => probe(join(perUserOwned, entry))?.isSymbolicLink());
     runAsPerUser(join(installDir, "uninstall.exe"), [...flags, "/CurrentUser", `_?=${installDir}`], `${name}: uninstall`);
     need(!existsSync(exe) && !existsSync(elevateExe), `${name}: the uninstaller did not run to its end`);
-    if (regExistsPerUser() !== expectRegistryKept) {
+    const isKept = expectRegistryKept ? perUserKeyPresent() : regExistsPerUser();
+    if (isKept !== expectRegistryKept) {
       need(
         false,
         `${name}: expected ${perUserRegKey()} to be ${expectRegistryKept ? "kept" : "removed"}; disposable hive dump:\n${perUserHiveDump()}`,
