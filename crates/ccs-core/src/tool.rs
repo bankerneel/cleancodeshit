@@ -935,18 +935,22 @@ fn check_npm_version(binary: &ResolvedBinary) -> Result<(), String> {
     Ok(())
 }
 
-/// The major version of the npm package that `program`, its `bin/npm-cli.js`,
-/// belongs to.
+/// The major version of the npm package that `program` belongs to: its own
+/// `bin/npm-cli.js`, or a launcher in place of the link that Node has for it, as
+/// mise makes one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn npm_major(program: &Path) -> Option<u64> {
-    let manifest = program.parent()?.parent()?.join("package.json");
-    let text = read_small_file(&manifest, 256 * 1024).ok()?;
-    let package: serde_json::Value = serde_json::from_str(&text).ok()?;
-    if package.get("name")?.as_str()? != "npm" {
-        return None;
-    }
-    let (major, _) = package.get("version")?.as_str()?.split_once('.')?;
-    major.parse().ok()
+    let root = program.parent()?.parent()?;
+    ["", "lib/node_modules/npm"].iter().find_map(|package| {
+        let manifest = root.join(package).join("package.json");
+        let text = read_small_file(&manifest, 256 * 1024).ok()?;
+        let package: serde_json::Value = serde_json::from_str(&text).ok()?;
+        if package.get("name")?.as_str()? != "npm" {
+            return None;
+        }
+        let (major, _) = package.get("version")?.as_str()?.split_once('.')?;
+        major.parse().ok()
+    })
 }
 
 /// The text of a regular file of at most `limit` bytes. A link in place of the
@@ -2235,25 +2239,26 @@ fn check_interpreter(
     );
     check_script_chain(&program, &binary.canonical, env, search, 0)?;
     if matches!(name, "npm" | "pnpm") {
-        check_wrapped_node(&program, &binary.canonical, env, search)?;
+        check_wrapped_node(&program, binary, env, search)?;
     }
     Ok(LaunchPlan::plain())
 }
 
-/// npm and pnpm behind a shell script, as Volta and pnpm itself make them: the
-/// script starts the first `node` on the `PATH` of the child, so that one has to
-/// pass the checks of an interpreter too. Without a `node` in those folders the
-/// script has its own next to it, or fails.
+/// npm and pnpm behind a shell script, as Volta, mise and pnpm itself make them.
+/// The script starts a `node` next to it, or the first one on the `PATH` of the
+/// child, and which one is not read here. So each of them that is there has to
+/// pass the checks of an interpreter. Without any, the script fails or does not
+/// need one.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_wrapped_node(
     program: &str,
-    script: &Path,
+    binary: &ResolvedBinary,
     env: &ToolEnv,
     search: &SearchPath,
 ) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
 
-    let head = read_program_head(script)
+    let head = read_program_head(&binary.canonical)
         .map_err(|_| format!("{program} cannot be read to check how it starts"))?;
     let Ok(Shebang::Script { interpreter, arg }) = parse_shebang(&head) else {
         return Ok(());
@@ -2263,13 +2268,21 @@ fn check_wrapped_node(
     if interpreter.is_some_and(is_node) || arg == Some(b"node") {
         return Ok(());
     }
+    let in_folder = |dir: &Path| match find_in_dir(dir, "node", search) {
+        Lookup::Found(node) => {
+            check_script_chain(program, &node.canonical, env, search, 1).map(|()| true)
+        }
+        Lookup::Refused(reason) => Err(format!("{program} needs node, but {reason}")),
+        Lookup::Absent => Ok(false),
+    };
+    for file in [&binary.path, &binary.canonical] {
+        if let Some(dir) = file.parent() {
+            in_folder(dir)?;
+        }
+    }
     for dir in &search.dirs {
-        match find_in_dir(dir, "node", search) {
-            Lookup::Found(node) => {
-                return check_script_chain(program, &node.canonical, env, search, 1);
-            }
-            Lookup::Refused(reason) => return Err(format!("{program} needs node, but {reason}")),
-            Lookup::Absent => {}
+        if in_folder(dir)? {
+            break;
         }
     }
     Ok(())
