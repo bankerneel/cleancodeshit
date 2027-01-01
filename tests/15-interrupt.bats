@@ -172,6 +172,29 @@ both_caches_kept() {
   [ ! -s "$CCS_CLEANUP_LOG" ] || [ "$(step_calls 'cache clean')" -eq 0 ]
 }
 
+# With --yes nothing is asked before the first step, so a key that Bash forgets at any
+# time before it must still stop the run. This uname closes its output and then takes
+# its time, and the key comes meanwhile.
+@test "Ctrl+C before the first step is not forgotten with --yes" {
+  local marker="$CASE_ROOT/started" color
+  setup_interrupt
+  unset CCS_INTERRUPT_PIDS
+  {
+    printf '#!/usr/bin/env bash\n[ "$*" = -s ] && [ ! -e %q ] || exec %q "$@"\n' "$marker" "$(command -v uname)"
+    printf 'trap "" INT\n%q "$@"\necho started > %q\nexec >&-\nsleep 2\n' "$(command -v uname)" "$marker"
+  } > "$CASE_ROOT/bin/uname"
+  chmod +x "$CASE_ROOT/bin/uname"
+  for color in no yes; do
+    [ "$color" = no ] || color_terminal
+    run terminal_run --file "$marker" --keys ^C -- --select npm,nodegyp --yes
+    stopped_cleanly 'could be freed'
+    both_caches_kept
+    if grep -aF Cleaning "$CONSOLE"; then return 1; fi
+    rm -f -- "$marker"
+  done
+  [ ! -s "$CCS_CLEANUP_LOG" ] || [ "$(step_calls 'cache clean')" -eq 0 ]
+}
+
 # The same for the moments around a step. Only calls after the log exists count.
 @test "a cleaning step starts no date of its own" {
   setup_interrupt
