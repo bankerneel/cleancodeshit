@@ -25,6 +25,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Backend) {
         tool_env: ToolEnv::for_test(home.clone()),
         child_sizes: false,
         profiles: OnceLock::new(),
+        other_pnpm: OnceLock::new(),
         elevation: std::sync::Mutex::default(),
     };
     (space, home, backend)

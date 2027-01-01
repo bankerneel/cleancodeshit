@@ -2,18 +2,21 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::{Candidate, Probe};
 use crate::live::windows::{Evidence, ItemEvidence, RootBinding, ToolBinding};
 use crate::run::{CancellationToken, ItemStatus, RunError, Totals};
 use crate::tool::docker::DockerAction;
-use crate::tool::{TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target};
+use crate::tool::{
+    OtherPnpmStores, TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, resolve_tool_target,
+};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
 use crate::windows_fs::{
     Directory, DirectoryEntry, Entries, EntryKind, FileIdentity, FsError, WindowsHome,
     current_principal,
 };
-use crate::{Platform, RootKey};
+use crate::{ActionId, Platform, RootKey};
 
 pub(crate) struct Backend {
     home: WindowsHome,
@@ -21,6 +24,8 @@ pub(crate) struct Backend {
     tool_env: ToolEnv,
     /// Whether walks also tally the largest direct children of each root.
     child_sizes: bool,
+    /// What the pnpm item found next to its store, once it was scanned.
+    other_pnpm: OnceLock<Option<OtherPnpmStores>>,
     /// Fixtures ignore ambient tool overrides so results do not depend on the
     /// machine running them. Production builds have no such switch.
     #[cfg(test)]
@@ -39,6 +44,7 @@ impl Backend {
             workers,
             tool_env,
             child_sizes: false,
+            other_pnpm: OnceLock::new(),
             #[cfg(test)]
             hermetic: false,
         })
@@ -73,6 +79,7 @@ impl Backend {
             workers,
             tool_env,
             child_sizes: false,
+            other_pnpm: OnceLock::new(),
             hermetic: true,
         })
     }
@@ -88,6 +95,7 @@ impl Backend {
             workers,
             tool_env,
             child_sizes: false,
+            other_pnpm: OnceLock::new(),
             hermetic: true,
         })
     }
@@ -114,6 +122,9 @@ impl Backend {
         cancel: &CancellationToken,
         progress: &mut dyn FnMut(Totals),
     ) -> Probe {
+        if candidate.action == ActionId::OtherPnpmStores {
+            return self.probe_other_pnpm_stores(cancel, progress);
+        }
         if let Some(tool_action) = ToolAction::from_action_id(candidate.action) {
             return self.probe_tool(tool_action, cancel, progress);
         }
@@ -222,6 +233,55 @@ impl Backend {
         }
     }
 
+    /// Measures the stores next to the one of the pnpm item and binds nothing:
+    /// no clean can take them.
+    fn probe_other_pnpm_stores(
+        &self,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+    ) -> Probe {
+        let found = match self.other_pnpm.get() {
+            Some(found) => found.clone(),
+            // The pnpm item was not scanned.
+            None => match resolve_tool_target(
+                ToolAction::PnpmStorePrune,
+                Platform::Windows,
+                &self.tool_env,
+                cancel,
+            ) {
+                Ok(target) => OtherPnpmStores::next_to(&target),
+                Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
+                Err(TargetError::Unavailable(_)) => None,
+            },
+        };
+        let Some(stores) = found else {
+            return Probe::missing();
+        };
+        let mut report = Report::default();
+        for rel in &stores.rels {
+            match resolve(self.home.root(), &components_to_path(rel)) {
+                Ok((Target::Directory(dir), _)) => {
+                    let walked = self.walk(dir, cancel, |current| {
+                        progress(walker::sum(report.totals, current));
+                    });
+                    report.add(walked.totals);
+                    if let Some(name) = rel.last().filter(|_| self.child_sizes) {
+                        report.children.note(name, true, walked.totals);
+                    }
+                    if let Some(problem) = walked.problem {
+                        report.note(problem);
+                    }
+                }
+                Ok((Target::File(_), _)) => {}
+                Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => report.note(error),
+            }
+            progress(report.totals);
+        }
+        let children = report.children.finish(report.totals);
+        Probe::other_pnpm_stores(report.totals, report.problem, children, stores.reason)
+    }
+
     fn probe_tool(
         &self,
         tool_action: ToolAction,
@@ -238,6 +298,9 @@ impl Backend {
             Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
             Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
         };
+        if tool_action == ToolAction::PnpmStorePrune {
+            let _ = self.other_pnpm.set(OtherPnpmStores::next_to(&target));
+        }
         let measured_path = components_to_path(&target.measured_rel);
         let (measured_target, measured_binding) = match resolve(self.home.root(), &measured_path) {
             Ok(found) => found,

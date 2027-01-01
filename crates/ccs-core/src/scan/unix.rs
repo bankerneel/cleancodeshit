@@ -20,13 +20,14 @@ use crate::run::{
 };
 use crate::tool::docker::DockerAction;
 use crate::tool::{
-    TargetError, ToolAction, ToolEnv, ToolEvidenceSpec, join_components, npx_cache_rel,
-    resolve_moved_tool_target, resolve_tool_target, validate_in_home_override,
+    OtherPnpmStores, ResolvedToolTarget, TargetError, ToolAction, ToolEnv, ToolEvidenceSpec,
+    join_components, npx_cache_rel, resolve_moved_tool_target, resolve_tool_target,
+    validate_in_home_override,
 };
 use crate::unix_fs::elevated::{Candidates, UnixEvidence};
 use crate::unix_fs::{Directory, DirectoryEntry, Entries, EntryKind, FsError, UnixHome};
 use crate::walker::{self, Kind, Report, WalkDirectory, WalkEntries};
-use crate::{Platform, RootKey};
+use crate::{ActionId, Platform, RootKey};
 use filter::{Filter, SelectError};
 use moved::{Moved, Settings};
 
@@ -92,6 +93,8 @@ pub(crate) struct Backend {
     child_sizes: bool,
     /// The shell profiles, read once, in an app that did not get what they set.
     profiles: OnceLock<Vec<moved::Profile>>,
+    /// What the pnpm item found next to its store, once it was scanned.
+    other_pnpm: OnceLock<Option<OtherPnpmStores>>,
     /// For each completed approved item, the entries that only root can remove.
     elevation: Mutex<BTreeMap<String, Candidates>>,
 }
@@ -110,6 +113,7 @@ impl Backend {
             tool_env,
             child_sizes: false,
             profiles: OnceLock::new(),
+            other_pnpm: OnceLock::new(),
             elevation: Mutex::default(),
         })
     }
@@ -175,6 +179,7 @@ impl Backend {
             tool_env,
             child_sizes: false,
             profiles: OnceLock::new(),
+            other_pnpm: OnceLock::new(),
             elevation: Mutex::default(),
         })
     }
@@ -265,6 +270,9 @@ impl Backend {
             variable: &variable,
             profiles: self.profiles(),
         };
+        if candidate.action == ActionId::OtherPnpmStores {
+            return self.probe_other_pnpm_stores(&settings, cancel, progress);
+        }
         let followed = match moved::check(&candidate.info.id, self.platform, &settings) {
             None => None,
             Some(moved) => match self.follow(&candidate.info.id, &moved, cancel) {
@@ -590,6 +598,66 @@ impl Backend {
         )
     }
 
+    /// Measures the stores next to the one of the pnpm item and binds nothing:
+    /// no clean can take them.
+    fn probe_other_pnpm_stores(
+        &self,
+        settings: &Settings<'_>,
+        cancel: &CancellationToken,
+        progress: &mut dyn FnMut(Totals),
+    ) -> Probe {
+        let found = match self.other_pnpm.get() {
+            Some(found) => found.clone(),
+            // The pnpm item was not scanned, or its store is somewhere else.
+            None => match self.pnpm_target(settings, cancel) {
+                Ok(target) => OtherPnpmStores::next_to(&target),
+                Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
+                Err(TargetError::Unavailable(_)) => None,
+            },
+        };
+        let Some(stores) = found else {
+            return Probe::missing();
+        };
+        let mut report = Report::default();
+        for rel in &stores.rels {
+            match resolve_chain(self.home.root(), rel) {
+                Ok((dir, _)) => {
+                    let walked = self.walk(dir, cancel, |current| {
+                        progress(walker::sum(report.totals, current));
+                    });
+                    report.add(walked.totals);
+                    if let Some(name) = rel.last().filter(|_| self.child_sizes) {
+                        report.children.note(name, true, walked.totals);
+                    }
+                    if let Some(problem) = walked.problem {
+                        report.note(problem);
+                    }
+                }
+                Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => report.note(error),
+            }
+            progress(report.totals);
+        }
+        let children = report.children.finish(report.totals);
+        Probe::other_pnpm_stores(report.totals, report.problem, children, stores.reason)
+    }
+
+    /// The target of the pnpm item, where its settings say that it is.
+    fn pnpm_target(
+        &self,
+        settings: &Settings<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<ResolvedToolTarget, TargetError> {
+        let action = ToolAction::PnpmStorePrune;
+        match moved::check("pnpm", self.platform, settings) {
+            None => resolve_tool_target(action, self.platform, &self.tool_env, cancel),
+            Some(moved) => match self.follow("pnpm", &moved, cancel) {
+                Ok(found) => resolve_moved_tool_target(action, found.rel, &self.tool_env, cancel),
+                Err(probe) => Err(TargetError::Unavailable(probe.detail.unwrap_or_default())),
+            },
+        }
+    }
+
     fn probe_tool(
         &self,
         tool_action: ToolAction,
@@ -610,6 +678,9 @@ impl Backend {
             Err(TargetError::Cancelled) => return Probe::unavailable("scan cancelled"),
             Err(TargetError::Unavailable(reason)) => return Probe::unavailable(reason),
         };
+        if tool_action == ToolAction::PnpmStorePrune {
+            let _ = self.other_pnpm.set(OtherPnpmStores::next_to(&target));
+        }
         if !target.is_named
             && let Some(reason) = moved::check_npm_file(settings, self.platform)
         {

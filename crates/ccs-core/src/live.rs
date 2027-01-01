@@ -472,6 +472,9 @@ pub(crate) fn skip_reason(
                 None
             }
         }
+        ActionId::OtherPnpmStores => {
+            Some("pnpm only cleans the store of its own version".to_owned())
+        }
         ActionId::InventoryOnly => Some("inventory only".to_owned()),
         ActionId::Unavailable => Some("no verified catalog action".to_owned()),
     }
@@ -702,7 +705,11 @@ fn decide(
         }
     }
     if let Some(reason) = skip_reason(platform, &item.info.id, rule.action, rule.must_close) {
-        return Some(reason);
+        // The scan knows which pnpm versions made the stores.
+        let named = item.detail.clone();
+        return named
+            .filter(|_| rule.action.is_shown_only())
+            .or(Some(reason));
     }
     binding_blocker
 }
@@ -1249,6 +1256,7 @@ mod tests {
                 );
             }
             for (action, id) in [
+                (ActionId::OtherPnpmStores, "pnpm_other"),
                 (ActionId::InventoryOnly, "nuget_global_packages"),
                 (ActionId::Unavailable, "cursor"),
             ] {
