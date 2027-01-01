@@ -45,6 +45,7 @@ setup() {
   export CCS_CLEANUP_LOG CCS_PS_OUTPUT_FILE CCS_OLLAMA_LIST_FILE CCS_DOCKER_ENDPOINT_FILE
   export CCS_FAKE_UNAME CCS_DOCKER_ENABLED
   export PATH="$TESTS_DIR/shims:$PATH" NO_COLOR=1 TERM=dumb CLEANCODESHIT_ASCII=1
+  export CLEANCODESHIT_NO_UPDATE_CHECK=1
   [ "$(command -v sudo)" = "$TESTS_DIR/shims/sudo" ] || return 1
   assert_fake_home
 }

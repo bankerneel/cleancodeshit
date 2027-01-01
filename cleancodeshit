@@ -27,7 +27,8 @@ PROG="${0##*/}"
 # Options
 # ----------------------------------------------------------------------------
 
-MODE="interactive"      # interactive | list
+MODE="interactive"      # interactive | list | update
+UPDATE_CHECK_ONLY=0
 DRY_RUN=0
 ASSUME_YES=0
 NO_SUDO=0
@@ -50,6 +51,8 @@ Usage:
   $PROG --dry-run             go through the whole flow but run nothing
   $PROG --select ITEMS        preselect items and skip the picker
   $PROG --select ITEMS --yes  clean without any prompt (safe and caution items only)
+  $PROG update                install the latest version, if there is a newer one
+  $PROG update --check        only look for a newer version
 
 ITEMS is a list of numbers, ranges, item names or presets, separated by
 spaces or commas, for example "1 3 5-7", "npm,uv,dk_build" or "safe".
@@ -79,10 +82,29 @@ Risk levels:
 uv cache prune waits up to CLEANCODESHIT_UV_LOCK_TIMEOUT whole seconds
 (default: 30), then tries --force once if supported. Force can disturb a
 running uv process because it bypasses the in-use check.
+
+In a terminal, a normal run asks GitHub at most once a day if a newer version is
+out. It sends nothing about you or this computer and installs nothing. To turn
+this off, put update_check=off in ~/.config/cleancodeshit/config, or set
+CLEANCODESHIT_NO_UPDATE_CHECK=1.
 EOF
 }
 
 ASCII_ONLY="${CLEANCODESHIT_ASCII:-0}"
+if [ "${1:-}" = update ]; then
+  MODE="update"
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --check) UPDATE_CHECK_ONLY=1 ;;
+      --no-color) USE_COLOR=0 ;;
+      --ascii) ASCII_ONLY=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "$PROG: unknown option '$1' for update (try --help)" >&2; exit 2 ;;
+    esac
+    shift
+  done
+fi
 while [ $# -gt 0 ]; do
   case "$1" in
     -l|--list) MODE="list" ;;
@@ -640,6 +662,7 @@ load_docker_patterns() {
         docker_images=*)
           [ "$seen" = 0 ] || { warn "Ignoring Docker image patterns: repeated docker_images key."; return; }
           value="${line#*=}"; seen=1 ;;
+        update_check=*) ;;
         *) warn "Ignoring Docker image patterns: invalid configuration line."; return ;;
       esac
     done <"$config"
@@ -2038,7 +2061,7 @@ ask_selection() {
     printf '  %s%s%s ' "$C_YELLOW" "$G_ARROW" "$C_RESET"
     if ! IFS= read -r answer; then echo; exit 0; fi
     case "$answer" in
-      q|Q|quit|exit) note "Nothing changed."; exit 0 ;;
+      q|Q|quit|exit) note "Nothing changed."; update_notice; exit 0 ;;
       "") continue ;;
     esac
     if parse_selection "$answer"; then return 0; fi
@@ -2127,15 +2150,20 @@ on_interrupt() {
 trap on_interrupt INT TERM
 trap 'stop_ticker; end_key_watch; [ -n "$C_RESET" ] && tput cnorm 2>/dev/null' EXIT
 
-start_log() {
-  local old i limit logs=() LC_ALL=C
+# Makes the private log folder. Refuses links on the way to it.
+ready_log_dir() {
   if home_path "$LOG_DIR"; then
     LOG_DIR="$VALID_PATH"
   else
     stale_normalize_physical "$LOG_DIR" || return 1
     LOG_DIR="$STALE_NORMALIZED"
   fi
-  (umask 077; mkdir -p -- "$LOG_DIR") || return 1
+  (umask 077; mkdir -p -- "$LOG_DIR")
+}
+
+start_log() {
+  local old i limit logs=() LC_ALL=C
+  ready_log_dir || return 1
   LOG=$(umask 077; mktemp "$LOG_DIR/cleancodeshit-$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1
   {
     echo "cleancodeshit $VERSION run at $(date)"
@@ -2566,6 +2594,287 @@ report() {
 }
 
 # ----------------------------------------------------------------------------
+# Updates
+#
+# A normal run on a terminal asks GitHub in the background, at most once a day, for
+# the latest version, and a line at the end says when that is newer. Only the command
+# "update" ever installs something. docs/updates.md has the rules and their reasons.
+# ----------------------------------------------------------------------------
+
+REPO="bankerneel/cleancodeshit"
+REPO_ID=1473641879       # GitHub's number for the repository
+RELEASES="https://github.com/$REPO/releases"
+LATEST=""                # the latest version, once GitHub told it
+SEEN_AT=0                # when GitHub was last asked, in seconds since 1970
+SEEN_VERSION=""          # what it answered
+SELF=""                  # the real file of this program
+UPDATE_STAGE=""          # the folder that holds a download
+
+# Accepts X.Y.Z only, so never a pre-release.
+is_version() {
+  local form='^(0|[1-9][0-9]{0,5})[.](0|[1-9][0-9]{0,5})[.](0|[1-9][0-9]{0,5})$'
+  [[ "$1" =~ $form ]]
+}
+
+# Succeeds if version $1 is newer than version $2.
+version_newer() {
+  local a="$1." b="$2."
+  is_version "$1" && is_version "$2" || return 1
+  while [ -n "$a" ]; do
+    [ "${a%%.*}" -eq "${b%%.*}" ] || { [ "${a%%.*}" -gt "${b%%.*}" ]; return; }
+    a="${a#*.}"; b="${b#*.}"
+  done
+  return 1
+}
+
+# curl without the user's .curlrc, over HTTPS only, also after a redirect. The fixed
+# name replaces curl's own, which would tell its version.
+fetch() {
+  curl -q --silent --show-error --fail --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --connect-timeout 10 --user-agent cleancodeshit "$@"
+}
+
+# Sets LATEST within $1 seconds. This address redirects to the latest full release.
+# Desktop versions are pre-releases with other tags, so they never match.
+ask_latest() {
+  local target
+  LATEST=""
+  target=$(fetch --max-time "$1" --head --output /dev/null --write-out '%{redirect_url}' "$RELEASES/latest") || return 1
+  case "$target" in "$RELEASES/tag/v"*) ;; *) return 1 ;; esac
+  target="${target#"$RELEASES/tag/v"}"
+  is_version "$target" || return 1
+  LATEST="$target"
+}
+
+update_check_on() {
+  local config="${XDG_CONFIG%/}/cleancodeshit/config" line
+  [ "${CLEANCODESHIT_NO_UPDATE_CHECK:-0}" = 0 ] || return 1
+  if [ ! -e "$config" ] && [ ! -L "$config" ]; then
+    # Without a way into the folders nobody can tell whether the file is there.
+    for line in "${XDG_CONFIG%/}" "${config%/*}"; do
+      [ -e "$line" ] || [ -L "$line" ] || return 0
+      [ -d "$line" ] && [ -x "$line" ] || return 1
+    done
+    return 0
+  fi
+  [ -f "$config" ] && [ -r "$config" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:blank:]]*}"}"
+    line="${line%"${line##*[![:blank:]]}"}"
+    case "$line" in
+      update_check=on) ;;
+      # Anything else that was meant for this switch counts as off.
+      update[_-]check*) return 1 ;;
+    esac
+  # The system can refuse a file that looks readable. What cannot be read means off.
+  done 2>/dev/null <"$config" || return 1
+  return 0
+}
+
+# Reads what an earlier check noted. Fails if there is nothing usable.
+read_update_state() {
+  local file="${LOG_DIR%/}/update-check" line="" form='^(0|[1-9][0-9]{0,11}) ([0-9.]+)$'
+  [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || return 1
+  IFS= read -r -n 80 line <"$file"
+  [[ "$line" =~ $form ]] && is_version "${BASH_REMATCH[2]}" || return 1
+  SEEN_AT="${line% *}"; SEEN_VERSION="${line#* }"
+}
+
+write_update_state() {
+  local stage
+  ready_log_dir || return 1
+  stage=$(umask 077; mktemp "$LOG_DIR/.update-check.XXXXXX") || return 1
+  # A folder in the way would take the file in, so it is refused.
+  if printf '%s %s\n' "$1" "$2" >"$stage" && [ ! -d "$LOG_DIR/update-check" ] &&
+     mv -f -- "$stage" "$LOG_DIR/update-check"; then
+    return 0
+  fi
+  rm -f -- "$stage"
+  return 1
+}
+
+# Only a person at a terminal hears about updates. Scripts read the other outputs.
+update_lines_wanted() {
+  [ "$ASSUME_YES" = 0 ] && [ -t 0 ] && [ -t 1 ] && have curl && update_check_on
+}
+
+# --list and --dry-run promise to change nothing, so they note nothing and ask nothing.
+update_state_allowed() { [ "$MODE" = interactive ] && [ "$DRY_RUN" = 0 ]; }
+
+check_for_update() {
+  local now
+  now=$(date +%s) || return 1
+  [ "$now" -lt "$SEEN_AT" ] || [ $((now - SEEN_AT)) -ge 86400 ] || return 0
+  # Noted before asking, so a check that fails or never ends is not repeated today.
+  write_update_state "$now" "$SEEN_VERSION" || return 1
+  ask_latest 20 && write_update_state "$now" "$LATEST"
+}
+
+# Starts the check and does not wait for it. The inner shell belongs to nobody, so
+# the cleaner never meets it again, and it holds none of the cleaner's outputs.
+start_update_check() {
+  update_state_allowed && update_lines_wanted && read_update_state || return 0
+  ( ( check_for_update ) </dev/null >/dev/null 2>&1 3>&- & )
+}
+
+# One line at the end of a run. The first run that may ask only says so, and the
+# next one asks.
+update_notice() {
+  update_lines_wanted || return 0
+  if read_update_state; then
+    if version_newer "$SEEN_VERSION" "$VERSION"; then
+      echo
+      info "Version $SEEN_VERSION is out, this is $VERSION. To install it, run: $PROG update"
+    fi
+  elif update_state_allowed && write_update_state 0 "$VERSION" 2>/dev/null; then
+    echo
+    note "From the next run on, this asks GitHub once a day for a newer version."
+    note "It only tells you. To turn it off, see: $PROG --help"
+  fi
+  return 0
+}
+
+# Sets SELF to the file behind every link that led here.
+find_self() {
+  local path="${BASH_SOURCE[0]}" target dir hops=0
+  case "$path" in */*) ;; *) path="./$path" ;; esac
+  while [ -L "$path" ]; do
+    hops=$((hops + 1))
+    [ "$hops" -le 40 ] && target=$(readlink -- "$path") && [ -n "$target" ] || return 1
+    case "$target" in /*) path="$target" ;; *) path="${path%/*}/$target" ;; esac
+  done
+  [ -f "$path" ] && dir=$(CDPATH='' cd -P -- "${path%/*}/" && pwd -P) || return 1
+  SELF="${dir%/}/${path##*/}"
+}
+
+# Runs at the end, when a second Ctrl+C must not stop it halfway.
+drop_update_stage() {
+  trap '' INT TERM
+  [ -n "$UPDATE_STAGE" ] || return 0
+  rm -f -- "$UPDATE_STAGE/cleancodeshit" "$UPDATE_STAGE/cleancodeshit.sha256" "$UPDATE_STAGE/record"
+  rmdir -- "$UPDATE_STAGE" 2>/dev/null
+  UPDATE_STAGE=""
+}
+
+# Replaces $SELF, the copy that install.sh made. Every check runs on the downloaded
+# file in a private folder. The rename at the end is the only change.
+replace_copy() {
+  local dir="${SELF%/*}" from="$RELEASES/download/v$LATEST" expected actual code
+  local form='^[0-9a-fA-F]{64}[[:blank:]][[:blank:]]cleancodeshit$'
+  have sha256sum || have shasum || { fail "Install sha256sum or shasum to check the download. Nothing changed."; return 1; }
+  [ -O "$SELF" ] && [ -O "$dir" ] && [ -w "$dir" ] ||
+    { fail "$SELF does not belong to you, or its folder cannot be changed. Nothing changed."; return 1; }
+  UPDATE_STAGE=$(umask 077; mktemp -d "$dir/.cleancodeshit.XXXXXX") ||
+    { UPDATE_STAGE=""; fail "Could not make a folder for the download in $dir. Nothing changed."; return 1; }
+
+  info "Downloading version $LATEST"
+  if ! fetch --location --max-redirs 5 --max-time 20 --max-filesize 1000 \
+         --output "$UPDATE_STAGE/cleancodeshit.sha256" "$from/cleancodeshit.sha256" ||
+     ! fetch --location --max-redirs 5 --max-time 120 --max-filesize 5000000 \
+         --output "$UPDATE_STAGE/cleancodeshit" "$from/cleancodeshit"; then
+    fail "The download failed. Nothing changed."
+    return 1
+  fi
+
+  expected=$(cat -- "$UPDATE_STAGE/cleancodeshit.sha256")
+  [[ "$expected" =~ $form ]] || { fail "The published checksum is damaged. Nothing changed."; return 1; }
+  expected=$(printf '%s' "${expected%%[[:blank:]]*}" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+  if have sha256sum; then actual=$(sha256sum <"$UPDATE_STAGE/cleancodeshit")
+  else actual=$(shasum -a 256 <"$UPDATE_STAGE/cleancodeshit"); fi
+  [ "${actual%%[[:blank:]]*}" = "$expected" ] ||
+    { fail "The download does not match its checksum. Nothing changed."; return 1; }
+
+  # The checksum comes from the same place as the file, so it only finds damage. Somebody
+  # who can merely change the files of a release cannot store a build record for them. The
+  # signature in the record is not checked, because that needs another tool.
+  code=$(fetch --max-time 30 --max-filesize 10000000 --header 'Accept: application/vnd.github+json' \
+    --output "$UPDATE_STAGE/record" --write-out '%{http_code}' \
+    "https://api.github.com/repos/$REPO/attestations/sha256:$expected?per_page=1" 2>/dev/null)
+  case "$code" in
+    200|404) ;;
+    403|429) fail "GitHub takes no more questions from this network for now. Try again in an hour. Nothing changed."; return 1 ;;
+    *) fail "Could not ask GitHub for the build record of this file. Nothing changed."; return 1 ;;
+  esac
+  if [ "$code" = 404 ] || ! grep -Eq "\"repository_id\": *${REPO_ID}[,}[:space:]]" "$UPDATE_STAGE/record"; then
+    fail "GitHub has no build record for this file. Right after a release, try again in a few minutes. Nothing changed."
+    return 1
+  fi
+  # The record does not name the release, so an old file could stand under a new one.
+  grep -Fxq "VERSION=\"$LATEST\"" "$UPDATE_STAGE/cleancodeshit" ||
+    { fail "The download is not version $LATEST. Nothing changed."; return 1; }
+
+  if ! chmod 755 "$UPDATE_STAGE/cleancodeshit" || [ ! -f "$SELF" ] || [ -L "$SELF" ] ||
+     [ "$(CDPATH='' cd -P -- "$dir" && pwd -P)" != "$dir" ] ||
+     ! mv -f -- "$UPDATE_STAGE/cleancodeshit" "$SELF"; then
+    fail "Could not replace $SELF. Nothing changed."
+    return 1
+  fi
+  info "Updated $SELF to version $LATEST."
+  note "Checked its SHA-256, and that GitHub has a build record of it from $REPO."
+}
+
+# Runs the brew that owns this copy, and then asks the new copy what it is.
+update_with_brew() {
+  local prefix="$1" now
+  if [ ! -x "$prefix/bin/brew" ]; then
+    fail "This copy comes from Homebrew, but brew is not in $prefix/bin. Run: brew upgrade cleancodeshit"
+    return 1
+  fi
+  info "This copy comes from Homebrew, so Homebrew updates it."
+  if ! "$prefix/bin/brew" update ||
+     ! HOMEBREW_NO_AUTO_UPDATE=1 "$prefix/bin/brew" upgrade bankerneel/tap/cleancodeshit; then
+    fail "Homebrew could not finish. Its message is above."
+    return 1
+  fi
+  now=$("$prefix/bin/cleancodeshit" --version 2>/dev/null)
+  if version_newer "${now#cleancodeshit }" "$VERSION"; then
+    info "Homebrew updated cleancodeshit to version ${now#cleancodeshit }."
+    return 0
+  fi
+  fail "Homebrew did not install a newer version. Right after a release, try again in a few minutes."
+  return 1
+}
+
+run_update() {
+  # Ctrl+C has nothing to report here but must not leave the download behind.
+  # A signal can come before the EXIT trap has begun to ignore it, and Bash runs that
+  # trap only once, so this one cleans up too.
+  trap drop_update_stage EXIT
+  trap 'drop_update_stage; exit 130' INT TERM
+  have curl || { fail "update needs curl. New versions are at $RELEASES"; return 1; }
+  info "Asking GitHub for the latest version"
+  ask_latest 30 || { fail "Could not read the latest version from GitHub. Nothing changed."; return 1; }
+  if ! version_newer "$LATEST" "$VERSION"; then
+    if [ "$LATEST" = "$VERSION" ]; then info "Version $VERSION is the latest."
+    else info "This is version $VERSION. The latest release is $LATEST, which is older."; fi
+    return 0
+  fi
+  info "Version $LATEST is out, and this is $VERSION."
+  note "What is new: $RELEASES/tag/v$LATEST"
+  if [ "$UPDATE_CHECK_ONLY" = 1 ]; then info "To install it, run: $PROG update"; return 0; fi
+
+  find_self || { fail "Could not tell where this copy is. Nothing changed."; return 1; }
+  case "$SELF" in
+    */Cellar/cleancodeshit/*/bin/cleancodeshit)
+      update_with_brew "${SELF%/Cellar/cleancodeshit/*}"
+      return ;;
+    "$HOME_PHYSICAL/.local/bin/cleancodeshit")
+      replace_copy
+      return ;;
+  esac
+  if have pacman && pacman -Qqo -- "$SELF" >/dev/null 2>&1; then
+    fail "This copy belongs to an Arch package, so this command leaves it alone."
+    info "In an empty folder, get the new PKGBUILD, read it, and run makepkg -si:"
+    info "curl -fsSLO $RELEASES/download/v$LATEST/PKGBUILD"
+  else
+    fail "This command only updates copies from Homebrew or install.sh, and this one is $SELF"
+    info "Get the new version at $RELEASES/tag/v$LATEST"
+  fi
+  return 1
+}
+
+# ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 
@@ -2577,18 +2886,25 @@ elif [ "$STALE_DAYS_SET" = 1 ]; then
   exit 2
 fi
 
+if [ "$MODE" = update ]; then
+  run_update
+  exit $?
+fi
+
 [ -z "$C_RESET" ] || measure_cols
+start_update_check
 banner
 scan
 print_table
 
-[ "$MODE" = "list" ] && exit 0
+if [ "$MODE" = list ]; then update_notice; exit 0; fi
 if [ "${#AVAIL_IDX[@]}" -eq 0 ]; then
   case "$PRESELECT" in
     ''|s|safe|a|all) ;;
     *) fail "--select: no items are available"; exit 2 ;;
   esac
   [ "$DRY_RUN" = 0 ] || note "Dry run: nothing was changed."
+  update_notice
   exit 0
 fi
 
@@ -2619,6 +2935,7 @@ fi
 if [ "$DRY_RUN" = 1 ]; then
   echo
   note "Dry run: nothing was changed."
+  update_notice
   exit 0
 fi
 
@@ -2634,7 +2951,7 @@ progress_done
 
 if [ "$ASSUME_YES" = 0 ]; then
   [ -t 0 ] || { fail "No terminal to confirm on. Add --yes to run without a prompt."; exit 2; }
-  if ! confirm; then note "Cancelled. Nothing changed."; exit 0; fi
+  if ! confirm; then note "Cancelled. Nothing changed."; update_notice; exit 0; fi
 fi
 
 for i in "${SELECTED[@]}"; do BEFORE[i]=${BYTES[i]}; done
@@ -2676,4 +2993,6 @@ retry_admin
 for i in "${SELECTED[@]}"; do print_cleanup_status "$i"; done
 
 report
-exit $?
+RESULT=$?
+update_notice
+exit "$RESULT"
