@@ -112,28 +112,44 @@ done
 
 # With --yes the cleaning starts right after the scan. Bash forgets a Ctrl+C that
 # comes while it waits for the end of a command substitution, and the scan is full
-# of them. So a sleep starts here that Ctrl+C ends like any other program of this
+# of them. So a sleep runs here that Ctrl+C ends like any other program of this
 # terminal job, and run_was_stopped asks before anything is removed what ended it.
-# The system answers that, so nothing depends on what Bash does at that moment.
+# The system answers that, so nothing depends on what this shell does at that moment.
 KEY_WATCH=""
+
+# Prints the process id of a sleep and, once that has ended, its exit status.
+# The sleep ends by itself after a day if this shell is killed and cannot end it.
+watch_for_ctrl_c() {
+  trap : INT
+  /bin/sh -c 'echo "$$"; exec sleep 86400 >/dev/null'
+  echo "$?"
+}
 
 # Succeeds if the run must not go on.
 run_was_stopped() {
-  local rc
+  local rc=""
   # A Ctrl+C that came before this TERM ends the sleep first.
-  { kill "$KEY_WATCH"; wait "$KEY_WATCH"; rc=$?; } 2>/dev/null
+  kill "$KEY_WATCH" 2>/dev/null
+  IFS= read -r rc <&9
+  exec 9<&-
   KEY_WATCH=""
-  [ "$rc" -ne 130 ] || on_interrupt
-  [ "$rc" -ne 143 ]
+  [ "$rc" != 130 ] || on_interrupt
+  [ "$rc" != 143 ]
 }
 
 if [ "$ASSUME_YES" = 1 ] && [ "$DRY_RUN" = 0 ] && [ "$MODE" != list ]; then
-  # Bash lets a background process ignore Ctrl+C. The trap undoes that, and a program
-  # that is started after it has the default again.
-  # The sleep ends by itself after a day if this shell is killed and cannot end it.
-  (trap 'exit 130' INT; exec sleep 86400) </dev/null >/dev/null 2>&1 3>&- &
-  KEY_WATCH=$!
-  trap 'kill "$KEY_WATCH" 2>/dev/null' EXIT
+  trap 'exit 130' INT TERM
+  trap '[ -z "$KEY_WATCH" ] || kill "$KEY_WATCH" 2>/dev/null' EXIT
+  # Without monitor mode a process that Bash starts beside itself ignores Ctrl+C, and
+  # in Bash 3.2 nothing can undo that. A process substitution stays in the process
+  # group of this shell in monitor mode too, and the terminal sends the key there.
+  set -m
+  exec 9< <(watch_for_ctrl_c </dev/null 2>/dev/null 3>&-)
+  set +m
+  IFS= read -r KEY_WATCH <&9
+  case "$KEY_WATCH" in
+    ''|*[!0-9]*) KEY_WATCH=""; echo "$PROG: could not watch for Ctrl+C. Nothing changed." >&2; exit 1 ;;
+  esac
 fi
 
 if [ "$(id -u)" -eq 0 ]; then
