@@ -3778,12 +3778,14 @@ fn only_the_whole_shim_of_a_native_pnpm_is_accepted() {
     assert_eq!(parse_cmd_shim(&text), Err("unrecognised command shim"));
 
     let lines: Vec<&str> = text.lines().collect();
+    let whole = |lines: &[&str]| format!("{}\r\n", lines.join("\r\n"));
+    assert!(is_pnpm_exe_shim(&whole(&lines)));
     for index in 0..lines.len() {
         let mut edited = lines.clone();
         edited[index] = "REM edited line";
-        assert!(!is_pnpm_exe_shim(&edited.join("\r\n")), "line {index}");
+        assert!(!is_pnpm_exe_shim(&whole(&edited)), "line {index}");
         edited.remove(index);
-        assert!(!is_pnpm_exe_shim(&edited.join("\r\n")), "line {index}");
+        assert!(!is_pnpm_exe_shim(&whole(&edited)), "line {index}");
     }
     for (from, to) in [
         // The placeholder of a pnpm without its install script.

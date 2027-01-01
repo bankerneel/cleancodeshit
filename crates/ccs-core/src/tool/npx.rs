@@ -163,6 +163,7 @@ pub(super) fn npm_setting(name: &OsStr) -> Option<String> {
 /// do neither. The two `NODE_PRESERVE_SYMLINKS` variables make Node start npm
 /// from beside its link instead of from the script that was checked.
 /// `onload-script` is a setting of npm 6 that runs a file.
+/// `COREPACK_ENABLE_NETWORK` gets a value of our own in [`child_env`].
 pub(super) fn is_withheld(name: &OsStr) -> bool {
     let text = name.to_string_lossy();
     ["LD_", "DYLD_", "OPENSSL_"]
