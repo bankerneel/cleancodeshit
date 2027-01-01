@@ -2102,9 +2102,15 @@ start_log() {
   return 0
 }
 
+# The seconds that all attempts of the current item took. Nothing from run_item to
+# the end of an item may use a command substitution outside of the attempt: Bash
+# forgets a Ctrl+C that comes while it waits for the end of one, and the cleaning
+# would go on. step_lead still has one between two items, which starts no program.
+ITEM_SECONDS=0
+
 run_item_attempt() {
-  local i="$1" start="$2" limit="$3" label rc frame=0
-  shift 3
+  local i="$1" limit="$2" label rc frame=0 before="$ITEM_SECONDS"
+  shift 2
   label="${LABEL[i]}"
   ATTEMPT_TIMED_OUT=0
   # A local declaration would shadow Bash's elapsed-time counter.
@@ -2137,7 +2143,7 @@ run_item_attempt() {
         break
       fi
       if [ -n "$C_RESET" ]; then
-        printf '\r\033[K\033[?7l   %s%s%s %s%s %s(%ss)%s\033[?7h' "$C_YELLOW" "${FRAMES[frame]}" "$C_RESET" "$PROGRESS_LEAD" "$label" "$C_DIM" "$(( $(date +%s) - start ))" "$C_RESET"
+        printf '\r\033[K\033[?7l   %s%s%s %s%s %s(%ss)%s\033[?7h' "$C_YELLOW" "${FRAMES[frame]}" "$C_RESET" "$PROGRESS_LEAD" "$label" "$C_DIM" "$((before + SECONDS))" "$C_RESET"
         frame=$(( (frame + 1) % ${#FRAMES[@]} ))
       fi
       sleep 0.1
@@ -2153,6 +2159,7 @@ run_item_attempt() {
     wait "$CURRENT_PID"; rc=$?
   fi
   CURRENT_PID=""
+  ITEM_SECONDS=$((before + SECONDS))
   return "$rc"
 }
 
@@ -2168,19 +2175,19 @@ uv_message() {
 }
 
 run_uv_item() {
-  local i="$1" start="$2" rc
+  local i="$1" rc
   if [[ "$UV_LOCK_TIMEOUT" = *[!0-9]* ]] || ! [ "$UV_LOCK_TIMEOUT" -gt 0 ] 2>/dev/null; then
     uv_message "CLEANCODESHIT_UV_LOCK_TIMEOUT must be a positive number of whole seconds."
     return 1
   fi
   if [ "$UV_FORCE" != 1 ]; then
-    run_item_attempt "$i" "$start" "$UV_LOCK_TIMEOUT" clean_uv
+    run_item_attempt "$i" "$UV_LOCK_TIMEOUT" clean_uv
     rc=$?
     [ "$ATTEMPT_TIMED_OUT" = 1 ] || return "$rc"
     uv_message "uv cache prune did not finish within the $UV_LOCK_TIMEOUT-second lock wait limit."
   fi
 
-  if ! run_item_attempt "$i" "$start" "$UV_LOCK_TIMEOUT" uv_force_supported; then
+  if ! run_item_attempt "$i" "$UV_LOCK_TIMEOUT" uv_force_supported; then
     uv_message "uv cache prune --force is unavailable. Close other uv processes, or update uv, then run again."
     return 1
   fi
@@ -2193,20 +2200,20 @@ run_uv_item() {
   fi
   uv_message "Force skips the in-use check and can disturb a running uv process."
   printf '%s\n' "$UV_FORCE_RESULT" >>"$LOG"
-  run_item_attempt "$i" "$start" 0 clean_uv --force
+  run_item_attempt "$i" 0 clean_uv --force
 }
 
 run_item() {
-  local i="$1" label start rc
+  local i="$1" label rc
   label="${LABEL[i]}"
-  start=$(date +%s)
+  ITEM_SECONDS=0
   printf '\n===== %s (%s) =====\n' "$label" "${IDS[i]}" >>"$LOG"
   if [ "${IDS[i]}" = uv ]; then
-    run_uv_item "$i" "$start"; rc=$?
+    run_uv_item "$i"; rc=$?
   else
-    run_item_attempt "$i" "$start" 0 "clean_${IDS[i]}"; rc=$?
+    run_item_attempt "$i" 0 "clean_${IDS[i]}"; rc=$?
   fi
-  RC[i]=$rc; DUR[i]=$(( $(date +%s) - start ))
+  RC[i]=$rc; DUR[i]=$ITEM_SECONDS
   echo "exit $rc after ${DUR[i]}s" >>"$LOG"
 }
 
