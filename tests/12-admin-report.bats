@@ -176,17 +176,18 @@ admin_fixture() {
 
 @test "tools that keep a part of their folder never get an admin retry of the whole folder" {
   admin_fixture success
-  export PNPM_HOME="$HOME/caches/pnpm" UV_CACHE_DIR="$HOME/caches/uv" GOCACHE="$HOME/caches/go-build"
-  local folder folders=("$HOME/caches/pnpm/store/v10" "$HOME/caches/uv" "$HOME/caches/go-build")
+  export PNPM_HOME="$HOME/caches/pnpm" UV_CACHE_DIR="$HOME/caches/uv"
+  export GOCACHE="$HOME/caches/go-build" HOMEBREW_CACHE="$HOME/caches/brew"
+  local folder folders=("$HOME/caches/pnpm/store/v10" "$HOME/caches/uv" "$HOME/caches/go-build" "$HOME/caches/brew")
   for folder in "${folders[@]}"; do
     fixture "$folder/private/in-use"
     restrict_dir "$folder/private" 555
   done
 
-  run ccs_confirm $'y\ny' --select pnpm,uv,go
+  run ccs_confirm $'y\ny' --select pnpm,uv,go,brew
   [ "$status" -eq 1 ]
-  has "3 item(s) needs admin rights"
-  has "Some files in these folders belong to another owner"
+  has "4 item(s) needs admin rights"
+  has "These folders, or some files in them, belong to another owner"
   has "There is no admin retry here"
   has "See 'Files owned by root' in the README"
   lacks "Admin retry deletes"
@@ -197,7 +198,7 @@ admin_fixture() {
   done
   no_sudo_called
 
-  run ccs_confirm y --select pnpm,uv,go --yes
+  run ccs_confirm y --select pnpm,uv,go,brew --yes
   [ "$status" -eq 1 ]
   has "There is no admin retry here"
   lacks "Rerun interactively"
@@ -220,13 +221,13 @@ admin_fixture() {
   ! grep -F "admin retry removing $HOME/caches/uv" "$ADMIN_LOG_DIR"/cleancodeshit-*
 }
 
-# npm and brew clear their whole folder. pnpm, uv and go keep a part of it, and
-# keeps_part_of_folder names them. A new tool has to go in one of the two groups.
+# npm clears its whole folder. The others keep a part of it, and keeps_part_of_folder
+# names them. This list makes whoever adds a tool decide on which side it belongs.
 @test "every item that a tool cleans is known to clear its folder or to keep a part" {
   tools=$(awk '/^clean_[a-z_]+\(\)/ { name = $1; sub(/^clean_/, "", name); sub(/\(.*/, "", name) }
     /run_in_home_cache "/ { print name }' "$PRODUCT" | sort | paste -sd ' ' -)
   [ "$tools" = "brew go npm pnpm uv" ]
-  grep -Fq 'pnpm|uv|go) ;; *) return 1' "$PRODUCT"
+  grep -Fq 'pnpm|uv|go|brew) ;; *) return 1' "$PRODUCT"
 }
 
 @test "failed authentication does not run the removal shell and keeps needs admin" {
