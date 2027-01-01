@@ -17,7 +17,6 @@ export const DOCKER_TEXT = "Docker containers, images and volumes come in a late
 export const STALE_TEXT = "Choose a project folder first";
 export const SCAN_AGAIN_TEXT = "Scan again to clean this item";
 export const INCOMPLETE_TEXT = "Scanning did not finish for this item";
-const NO_PNPM_STORE_TEXT = "pnpm did not say which store it uses";
 
 export function platformGenericText(platform: ReasonPlatform | undefined): string {
   if (platform === "macos") return "Not available on this Mac";
@@ -97,9 +96,6 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["the scan did not bind verified target identities", () => SCAN_AGAIN_TEXT],
   ["next build", () => NOT_SUPPORTED_TEXT],
   ["pnpm through corepack is not supported yet", () => "pnpm from Corepack is not supported yet"],
-  ["pnpm store path timed out", () => NO_PNPM_STORE_TEXT],
-  ["pnpm store path did not report a store directory", () => NO_PNPM_STORE_TEXT],
-  ["pnpm store path is outside the approved pnpm store root", () => NO_PNPM_STORE_TEXT],
   ["pnpm only cleans the store of its own version", () => "Made by another pnpm version, which yours does not clean"],
   ["npm was refused: before version 5 it removes everything in its cache folder", () => "This npm is older than version 5 and would remove too much"],
   ["unavailable", opts => platformGenericText(opts.platform)],
@@ -209,8 +205,9 @@ function mapSentence(raw: string | null | undefined, opts: ReasonOptions): Mappe
   if (lower === "npx cache location is unknown: path holds only the system folders") {
     return { text: "Start the app from Terminal to check the npx cache", hidden: false, known: true };
   }
-  if (/^pnpm store path (?:failed|was stopped)\b/.test(lower)) {
-    return { text: NO_PNPM_STORE_TEXT, hidden: false, known: true };
+  // What follows can hold a path or an error of the system.
+  if (lower.startsWith("pnpm gave no usable store path: ")) {
+    return { text: "pnpm gave no clear answer about its store", hidden: false, known: true };
   }
   if (lower.startsWith("npx cache location is unknown")) {
     return { text: "npm did not clearly say where its cache is", hidden: false, known: true };

@@ -2586,16 +2586,27 @@ fn a_pnpm_that_cannot_be_used_does_not_hide_the_stores() {
     assert_eq!(found[0], (20, ItemStatus::Complete, reason));
     assert_eq!(found[1], (300, ItemStatus::Complete, old.clone()));
 
-    // This one is found and does not say which store it uses.
-    setup.install_fake("pnpm", &[]);
-    let (_, found) = scan_pnpm_stores(&setup, &both);
-    let reason = found[0].2.as_deref().unwrap();
-    assert!(
-        reason.starts_with("pnpm store path did not report a store directory"),
-        "{reason}"
-    );
-    assert_eq!((found[0].0, found[0].1), (20, ItemStatus::Complete));
-    assert_eq!(found[1], (300, ItemStatus::Complete, old));
+    // These are found and do not say which store they use.
+    let outside = setup.home.join("elsewhere");
+    for (answer, why) in [
+        (vec![], "it did not report a store directory"),
+        (
+            vec![("stdout", " WARN  something")],
+            "configured cache location",
+        ),
+        (
+            vec![("stdout", outside.to_str().unwrap())],
+            "it is outside the approved pnpm store root",
+        ),
+    ] {
+        setup.install_fake("pnpm", &answer);
+        let (_, found) = scan_pnpm_stores(&setup, &both);
+        let reason = found[0].2.as_deref().unwrap();
+        let start = format!("pnpm gave no usable store path: {why}");
+        assert!(reason.starts_with(&start), "{reason}");
+        assert_eq!((found[0].0, found[0].1), (20, ItemStatus::Complete));
+        assert_eq!(found[1], (300, ItemStatus::Complete, old.clone()));
+    }
 }
 
 /// A link is not followed: what it leads to is no store of this root.

@@ -221,8 +221,8 @@ test("every reason the core can emit today is mapped (checked against the Rust s
     read("crates/ccs-core/src/live/unsupported.rs"), "fn binding_blocker", "\n    fn clean_item(",
   ));
   check("pnpm's store", literals(
-    read("crates/ccs-core/src/tool.rs"), "fn pnpm_store_rel(", "\nfn find_existing_pnpm_version_dir",
-  ).filter(literal => literal.startsWith("pnpm store path")));
+    read("crates/ccs-core/src/tool.rs"), "pnpm_store_rel(&binary, ", "\n        match asked {",
+  ));
   check("npx on macOS and Linux", literals(
     read("crates/ccs-core/src/tool/npx.rs"), "fn unknown(", "\n/// The home-relative path of",
   ));
@@ -304,9 +304,11 @@ test("the stores of other pnpm versions are listed with their size and who made 
   assert.equal(mapReason(`something else made this store, ${after}`).known, false);
 
   // A pnpm that gives no clear answer is named with its folder, as a refused one is.
-  const unclear = mapReason("pnpm store path failed (exit 1) (in ~/.n/bin)");
-  assert.equal(unclear.text, "pnpm did not say which store it uses");
-  assert.equal(unclear.folder, "~/.n/bin");
+  for (const why of ["it failed with exit code 1", "could not start tool process: Bad CPU type (os error 86)"]) {
+    const unclear = mapReason(`pnpm gave no usable store path: ${why} (in ~/.n/bin)`);
+    assert.equal(unclear.text, "pnpm gave no clear answer about its store");
+    assert.equal(unclear.folder, "~/.n/bin");
+  }
 });
 
 test("a cache that a setting moved is listed without a size and never counted", () => {

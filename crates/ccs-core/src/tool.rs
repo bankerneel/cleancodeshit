@@ -764,9 +764,11 @@ fn resolve_pnpm_target(
             Ok(binary) => {
                 match pnpm_store_rel(&binary, &arg_rel, &abs_arg_path, env, &search, cancel) {
                     Ok(store_rel) => Ok((binary, store_rel)),
-                    Err(TargetError::Unavailable(reason)) => {
-                        Err(in_folder_of(reason, &binary, env))
-                    }
+                    Err(TargetError::Unavailable(reason)) => Err(in_folder_of(
+                        format!("pnpm gave no usable store path: {reason}"),
+                        &binary,
+                        env,
+                    )),
                     Err(TargetError::Cancelled) => return Err(TargetError::Cancelled),
                 }
             }
@@ -822,7 +824,7 @@ fn pnpm_store_rel(
     let store_rel = validate_in_home_override(&store_raw, env.home())?;
     if !store_rel.starts_with(arg_rel) {
         return Err(TargetError::Unavailable(
-            "pnpm store path is outside the approved pnpm store root".to_owned(),
+            "it is outside the approved pnpm store root".to_owned(),
         ));
     }
     Ok(store_rel)
@@ -862,20 +864,20 @@ fn discover_pnpm_store(
     match process::run(&spec, cancel) {
         Ok(ProcessExit::Cancelled) => Err(TargetError::Cancelled),
         Ok(ProcessExit::TimedOut) => Err(TargetError::Unavailable(
-            "pnpm store path timed out".to_owned(),
+            "it did not answer in time".to_owned(),
         )),
         Ok(ProcessExit::Exited {
             code: Some(0),
             stdout,
             ..
         }) => first_nonempty_line(&stdout).ok_or_else(|| {
-            TargetError::Unavailable("pnpm store path did not report a store directory".to_owned())
+            TargetError::Unavailable("it did not report a store directory".to_owned())
         }),
         Ok(ProcessExit::Exited { code, signal, .. }) => {
             Err(TargetError::Unavailable(match (code, signal) {
-                (Some(code), _) => format!("pnpm store path failed (exit {code})"),
-                (None, Some(signal)) => format!("pnpm store path was stopped by signal {signal}"),
-                (None, None) => "pnpm store path failed".to_owned(),
+                (Some(code), _) => format!("it failed with exit code {code}"),
+                (None, Some(signal)) => format!("it was stopped by signal {signal}"),
+                (None, None) => "it failed".to_owned(),
             }))
         }
         Err(error) => Err(TargetError::Unavailable(error.to_string())),
@@ -950,8 +952,9 @@ impl OtherPnpmStores {
     }
 }
 
-/// The pnpm versions that use the store `v<version>`, by the constant in their
-/// packages: `v3` in pnpm 5 to 9, `v10` in pnpm 10, `v11` in pnpm 11 and 12.
+/// The pnpm versions that use the store `v<version>`, by the constant in the
+/// packages of pnpm 5 to 11: `v3` up to pnpm 9, `v10` and `v11`. pnpm 12 uses
+/// the store of pnpm 11.
 const fn maker(version: u32) -> &'static str {
     match version {
         0..=3 => "pnpm 9 or older",
