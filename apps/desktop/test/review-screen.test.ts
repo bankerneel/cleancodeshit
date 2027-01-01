@@ -4,7 +4,7 @@ import { HATCH_IDS, hatchId, lookOf } from "../src/category-look.ts";
 import { arcPath, buildSegments, RINGS } from "../src/space-map.ts";
 import { ReviewScreen, resultHeading } from "../src/review-screen.ts";
 import type { ReviewElements, ReviewRenderState } from "../src/review-screen.ts";
-import type { ReviewGroup } from "../src/space-map.ts";
+import type { ReviewGroup, ReviewGroupItem } from "../src/space-map.ts";
 import { computeTotals } from "../src/totals.ts";
 import type { TotalRow } from "../src/totals.ts";
 
@@ -978,6 +978,60 @@ test("group tiles zoom and rows show tags and blocked reasons", () => {
   assert.equal(h.focus, "build");
   assert.equal(h.elements.sideSize.textContent, "2.9 GB");
   assert.equal(h.elements.sideSub.textContent, "The 776 MB that is safe to clear is already picked.");
+});
+
+test("a blocked row says why below its name, and the whole sentence elsewhere", () => {
+  const h = makeScreen();
+  const why = "npm is in or below a folder that other accounts can change";
+  const render = (facts: Partial<ReviewGroupItem>, extra: Partial<ReviewRenderState> = {}) => h.render({
+    groups: makeGroups().map(group => ({
+      ...group, items: group.items.map(item => item.id === "npm" ? { ...item, ...facts } : item),
+    })),
+    hoverKey: "npm",
+    ...extra,
+  });
+  const row = () => {
+    const find = (part: string) => h.rowByLabel("npm cache").querySelector(part)!;
+    return { blocked: find(".rv-blocked"), why: find(".rv-why"), reason: find(".rv-reason"), folder: find(".rv-folder"), spoken: find(".sr-only") };
+  };
+  const refused = { cleanable: false, reasonText: why, reasonShort: "Others can change npm's folder" };
+  render({ ...refused, reasonFolder: "/opt/homebrew/bin" });
+  assert.equal(row().blocked.classList.contains("has-why"), true);
+  assert.equal(row().reason.textContent, "Others can change npm's folder");
+  assert.equal(row().folder.textContent, "/opt/homebrew/bin");
+  assert.equal(row().folder.hidden, false);
+  assert.equal(row().why.hidden, false);
+  // The short line is for the eyes only. A screen reader gets the sentence once.
+  assert.equal(row().why.getAttribute("aria-hidden"), "true");
+  for (const text of [row().spoken.textContent, row().blocked.getAttribute("title"), h.elements.capDetail.textContent]) {
+    assert.equal(text, `${why}: /opt/homebrew/bin`);
+  }
+
+  // A long folder is shortened where there is little room, and whole elsewhere.
+  const long = `~/${"tools/".repeat(12)}bin`;
+  render({ ...refused, reasonFolder: long });
+  assert(row().folder.textContent.length <= 40);
+  assert.equal(row().blocked.getAttribute("title"), `${why}: ${long}`);
+  assert(h.sliceByItem("npm").getAttribute("aria-label")!.includes(long));
+
+  // A moved cache has no folder and no shorter words. Nothing of before is left.
+  const moved = "Moved by npm_config_cache, not checked";
+  render({ cleanable: false, reasonText: moved, sizeWord: "Moved" });
+  assert.equal(row().reason.textContent, moved);
+  assert.equal(row().folder.hidden, true);
+  assert.equal(row().folder.textContent, "");
+  assert.equal(row().spoken.textContent, moved);
+  assert.equal(row().blocked.getAttribute("title"), moved);
+
+  // While it cleans, and when it can be cleaned, a row has its name alone.
+  const status = { interactiveList: false, rowStatus: new Map([["npm", "Done"]]) };
+  for (const [facts, extra] of [[refused, status], [{}, status], [{}, {}]] as const) {
+    render(facts, extra);
+    assert.equal(row().blocked.classList.contains("has-why"), false);
+    assert.equal(row().why.hidden, true);
+    assert.equal(row().reason.textContent + row().folder.textContent + row().spoken.textContent, "");
+    assert.equal(row().blocked.getAttribute("title"), null);
+  }
 });
 
 test("hatches follow the theme, icons and rims are decorative, scanning uses plain colors", () => {

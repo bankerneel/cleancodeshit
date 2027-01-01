@@ -115,6 +115,10 @@ pub(crate) fn own_folder_problem(owner: u32, gid: u32, mode: u32) -> Option<&'st
     unix::own_folder_problem(owner, gid, mode)
 }
 
+/// Starts the advice at the end of a Windows reason, a line to copy into
+/// PowerShell. Nothing may follow that line.
+pub(crate) const HOW_TO_TRUST: &str = "to trust it, run this in PowerShell";
+
 /// Why a folder one level of a path walk cannot be trusted: owned by root or
 /// the invoking user, not world-writable, and not group-writable unless the
 /// group is the user's private one. Used for every folder above a private

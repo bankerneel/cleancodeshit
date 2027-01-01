@@ -195,8 +195,110 @@ fn a_tool_inside_the_cache_is_refused_from_finder_too() {
     let reason = resolve_tool_executable("uv", &finder_env(&setup), &[bin.as_path()]).unwrap_err();
     assert_eq!(
         reason,
-        "uv was refused: it is inside the cache being cleaned"
+        "uv was refused: it is inside the cache being cleaned (in ~/.local/bin)"
     );
+}
+
+/// The folder is named as the user knows it: written out, with `~` for the home.
+#[test]
+fn a_refused_tool_comes_with_the_folder_it_was_found_in() {
+    let setup = FakeToolSetup::new();
+    let env = finder_env(&setup);
+    let homebrew = root(&setup).join("opt/homebrew/bin");
+    setup.install_fake_in(&homebrew, "uv", &[]);
+    set_mode(&homebrew, 0o777);
+    let reason = found(&env, "uv").unwrap_err();
+    let folder = format!(" (in {})", homebrew.display());
+    assert!(reason.ends_with(&folder), "{reason}");
+
+    // The first folder of the list that holds it is the one that is named.
+    let local = setup.home.join(".local/bin");
+    setup.install_fake_in(&local, "uv", &[]);
+    set_mode(&local.join("uv"), 0o777);
+    let reason = found(&env, "uv").unwrap_err();
+    assert!(reason.ends_with(" (in ~/.local/bin)"), "{reason}");
+    assert!(reason.contains("the program file is writable"), "{reason}");
+
+    // A tool that is found nowhere has none.
+    assert_eq!(found(&env, "go").unwrap_err(), "go was not found");
+}
+
+/// The refused program is `node` here, so the folder is the one of `node`.
+#[test]
+fn a_refused_interpreter_comes_with_its_own_folder() {
+    let setup = FakeToolSetup::new();
+    let env = finder_env(&setup);
+    fs::create_dir_all(pnpm_store_root(&setup).join("v10")).unwrap();
+    let local = setup.home.join(".local/bin");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("pnpm"), "#!/usr/bin/env node\n").unwrap();
+    set_mode(&local.join("pnpm"), 0o755);
+    let node = root(&setup).join("usr/local/bin");
+    setup.install_fake_in(&node, "node", &[]);
+    set_mode(&node, 0o777);
+    let reason = pnpm_target(&env).resolved_tool.unwrap_err();
+    assert!(
+        reason.starts_with("pnpm needs node, but node was refused:"),
+        "{reason}"
+    );
+    let folder = format!(" (in {})", node.display());
+    assert!(reason.ends_with(&folder), "{reason}");
+    assert_eq!(reason.matches(" (in ").count(), 1, "{reason}");
+}
+
+#[test]
+fn a_folder_is_only_named_when_its_name_is_plain() {
+    let home = Path::new("/home/neel");
+    for (folder, shown) in [
+        ("/opt/homebrew/bin", Some("/opt/homebrew/bin")),
+        ("/home/neel", Some("~")),
+        ("/home/neel/.n/bin", Some("~/.n/bin")),
+        (
+            "/home/neel/My Tools (old)/bin",
+            Some("~/My Tools (old)/bin"),
+        ),
+        (
+            "/home/neel/werkzeug/\u{fc}ber",
+            Some("~/werkzeug/\u{fc}ber"),
+        ),
+        ("/home/neelam/bin", Some("/home/neelam/bin")),
+        ("/home/neel/a\nb", None),
+        ("/home/neel/a\u{1b}[31m", None),
+        ("/home/neel/a\u{202e}b", None),
+        ("/home/neel/x (in y)/bin", None),
+    ] {
+        let found = shown_folder(Path::new(folder), home);
+        assert_eq!(found.as_deref(), shown, "{folder:?}");
+    }
+    let long = format!("/opt/{}", "a".repeat(200));
+    assert_eq!(shown_folder(Path::new(&long), home), None);
+    // With a home of `/`, nothing is in the home.
+    let found = shown_folder(Path::new("/usr/local/bin"), Path::new("/"));
+    assert_eq!(found.as_deref(), Some("/usr/local/bin"));
+}
+
+/// On Windows a reason can end with a line to copy. The folder goes before it.
+#[test]
+fn the_line_that_trusts_an_account_stays_last() {
+    let env = ToolEnv::for_test(PathBuf::from("/home/neel"));
+    let line = format!("; {}: [Environment]::Set('X', 'User')", trust::HOW_TO_TRUST);
+    let reason = with_folder(
+        format!("uv was refused: it is open{line}"),
+        Path::new("/opt/bin"),
+        &env,
+    );
+    let wanted = format!("uv was refused: it is open (in /opt/bin){line}");
+    assert_eq!(reason, wanted);
+}
+
+#[test]
+fn a_home_behind_a_link_is_shortened_too() {
+    let setup = FakeToolSetup::new();
+    let link = setup.home.with_file_name("link");
+    symlink(&setup.home, &link).unwrap();
+    for folder in [link.join("bin"), setup.home.join("bin")] {
+        assert_eq!(shown_folder(&folder, &link).as_deref(), Some("~/bin"));
+    }
 }
 
 /// A global npm package as `npm install -g pnpm` leaves it below `prefix`: a link
@@ -272,7 +374,7 @@ fn a_corepack_pnpm_from_n_is_refused_and_no_later_pnpm_replaces_it() {
     let target = pnpm_target(&finder_env(&setup));
     assert_eq!(
         target.resolved_tool.unwrap_err(),
-        "pnpm through Corepack is not supported yet"
+        "pnpm through Corepack is not supported yet (in ~/.n/bin)"
     );
     assert!(!setup.log.exists(), "no pnpm must be started");
 }
@@ -886,7 +988,8 @@ fn install_npm(setup: &FakeToolSetup, prefix: &Path, manifest: Option<&str>) {
 
 #[test]
 fn an_npm_that_would_empty_its_whole_cache_folder_is_refused_and_not_started() {
-    let old = "npm was refused: before version 5 it removes everything in its cache folder";
+    let old =
+        "npm was refused: before version 5 it removes everything in its cache folder (in ~/.n/bin)";
     // What `package.json` holds. A wrapper script has none next to it.
     for (manifest, reason) in [
         (Some(r#"{"name":"npm","version":"4.6.1"}"#), Some(old)),
@@ -965,7 +1068,11 @@ fn an_old_npm_behind_the_launcher_of_mise_is_refused_too() {
         );
         let binary = resolve_tool_executable("npm", &env, &[]).unwrap();
         assert_eq!(binary.path, script);
-        assert_eq!(check_npm_version(&binary).is_err(), is_old, "{version}");
+        assert_eq!(
+            check_npm_version(&binary, &env).is_err(),
+            is_old,
+            "{version}"
+        );
     }
 }
 

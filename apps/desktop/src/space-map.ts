@@ -20,6 +20,10 @@ export interface ReviewGroupItem {
   caution: boolean;
   danger: boolean;
   reasonText: string | null;
+  /** The folder in which a tool that is not used was found. */
+  reasonFolder?: string;
+  /** The reason in few words, for a row of the list in a small window. */
+  reasonShort?: string;
   /** Said in place of a size when nothing was measured. */
   sizeWord?: string;
   /**
@@ -305,6 +309,19 @@ function itemSpan(
   return spansForGroups(visible)[index] ?? 0;
 }
 
+// The words keep to one line under the chart and in a row, so the middle of a
+// long folder is left out there.
+export const shortFolder = (folder: string): string => shortenMiddle(folder, 40);
+
+// Why an item cannot be cleaned and, for a tool that is not used, where it is.
+export function reasonWithFolder(
+  item: Pick<ReviewGroupItem, "reasonText" | "reasonFolder">,
+  show: (folder: string) => string = folder => folder,
+): string {
+  const text = item.reasonText ?? "Not cleanable yet";
+  return item.reasonFolder ? `${text}: ${show(item.reasonFolder)}` : text;
+}
+
 export interface Caption {
   name: string;
   size: string;
@@ -347,7 +364,7 @@ export function captionFor(
     if (!item) continue;
     const picked = selectedIds?.has(item.id) ?? false;
     const detail = !item.cleanable
-      ? (item.reasonText ?? "Not cleanable yet")
+      ? reasonWithFolder(item, shortFolder)
       : (picked ? "Picked. Click to leave it." : "Click to pick it.")
         + (item.caution ? " Downloads again when needed." : "");
     if (!owner) return { name: item.label, size: itemSize(item), detail };

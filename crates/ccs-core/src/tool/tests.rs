@@ -2489,9 +2489,10 @@ fn pnpm_under_a_corepack_folder_is_blocked_and_never_launched() {
     let env = ToolEnv::for_test(setup.home.clone()).with_var("PATH", path_of(&[&corepack]));
 
     let target = pnpm_target(&env);
-    assert_eq!(
-        target.resolved_tool.as_ref().unwrap_err(),
-        "pnpm through Corepack is not supported yet"
+    let reason = target.resolved_tool.as_ref().unwrap_err();
+    assert!(
+        reason.starts_with("pnpm through Corepack is not supported yet (in "),
+        "{reason}"
     );
     assert!(!setup.log.exists(), "the Corepack shim was launched");
 }
@@ -2520,9 +2521,10 @@ fn pnpm_script_that_references_corepack_is_blocked_and_never_launched() {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let target = pnpm_target(&setup.env());
-    assert_eq!(
-        target.resolved_tool.as_ref().unwrap_err(),
-        "pnpm through Corepack is not supported yet"
+    let reason = target.resolved_tool.as_ref().unwrap_err();
+    assert!(
+        reason.starts_with("pnpm through Corepack is not supported yet (in "),
+        "{reason}"
     );
     assert!(!setup.log.exists());
 }
