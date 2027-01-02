@@ -150,6 +150,29 @@ sudo chown -R "$(id -u):$(id -g)" ~/.npm
 cleancodeshit --select npm
 ```
 
+#### pnpm, uv, Go and Homebrew
+
+There is no admin retry for `pnpm`, `uv`, `go` and `brew`. Their own cleanup keeps a part of the folder, and the retry would delete all of it. The result names the blocked folder instead. Version 1.5.0 still offers the retry for these four. Answer N there.
+
+Such a folder is usually blocked because the tool ran with `sudo` once, so some files belong to root. Paste the path from the result and list what is not yours or not writable:
+
+```sh
+folder=/path/from/the/result
+find "$folder" \( ! -user "$(id -un)" -o -type d ! -perm -700 \) -exec ls -ld {} +
+```
+
+The third column is the owner. If it is another person's account, ask them first. If nothing is listed, the folder above it is the blocked one, and the commands below do not help.
+
+If the owner is `root` and the folder is your own cache, take back only the files in it that are not yours:
+
+```sh
+sudo find "$folder" -xdev ! -user "$(id -un)" -exec chown -h "$(id -u):$(id -g)" {} +
+```
+
+This stays on the same disk and does not follow links out of the folder. pnpm and uv can share a file with your projects through hard links. That is one file with two names, so its owner changes in both places.
+
+If the files are yours but not writable, `chmod -R u+rwX "$folder"` is enough, without `sudo`. Then run the cleanup again as your regular user.
+
 On macOS, you can enable Touch ID for your own `sudo` commands. If `/etc/pam.d/sudo_local` is absent, copy `/etc/pam.d/sudo_local.template` to that path with admin rights. Then use `sudoedit /etc/pam.d/sudo_local` to uncomment `auth sufficient pam_tid.so`.
 
 ## Items
