@@ -52,6 +52,7 @@ function standIn(mode, longName, updates) {
   const done = run_id => ({ type: "done", run_id, operation: "scan", disk_free_before: null, disk_free_after: null, freed_bytes: null });
   let projects = null;
   let stop = () => {};
+  let stopInstall = null;
   const calls = window.standInCalls = [];
   const answers = {
     preview_catalog: () => ({
@@ -113,9 +114,16 @@ function standIn(mode, longName, updates) {
       once();
     },
     clean: () => new Promise(() => {}),
+    // The first try loads until somebody stops it, the next one is refused.
+    install_update({ progress }) {
+      if (stopInstall) throw "refused";
+      callbacks.get(progress.id)({ index: 0, message: { stage: "download", percent: 41 } });
+      return new Promise((_, fail) => { stopInstall = () => fail("cancelled"); });
+    },
+    cancel_update: () => stopInstall(),
     update_state: () => updates && { current: "2.0.0-alpha.2", daily: true, first: updates === "first" },
-    check_for_updates: ({ byHand }) => updates === "newer"
-      ? { outcome: "newer", version: "2.0.0-alpha.3" }
+    check_for_updates: ({ byHand }) => updates === "newer" || updates === "installable"
+      ? { outcome: "newer", version: "2.0.0-alpha.3", installable: updates === "installable" }
       : { outcome: byHand ? "current" : "failed", version: null },
   };
   const callbacks = new Map();
@@ -470,6 +478,41 @@ try {
   await pressId("update-notice-main");
   await until("document.getElementById('update-notice').hidden");
   assert.deepEqual(await calls("open_release_page"), [{}]);
+  assert.deepEqual(await calls("install_update"), []);
+
+  // One that the app can install. Only the button starts it, the dialog holds
+  // the whole window, and the download can be stopped.
+  const dialog = `(() => {
+    const found = [];
+    const dialog = document.getElementById("update-dialog");
+    const box = dialog.getBoundingClientRect();
+    if (!dialog.matches(":modal")) found.push("the dialog is not modal");
+    if (box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight) found.push("the dialog runs out of the window");
+    for (const part of dialog.querySelectorAll("*")) {
+      const place = part.getBoundingClientRect();
+      if (place.width && (place.left < box.left || place.right > box.right || place.bottom > box.bottom)) found.push("outside the dialog: " + part.id);
+    }
+    return found;
+  })()`;
+  await open("live", undefined, "installable");
+  await shows("update-notice-main", "Install and restart");
+  await picture("updates-installable", bar, "#update-notice");
+  await pressId("more-open");
+  await picture("updates-installable-menu", menu, "#more-menu");
+  assert.deepEqual(await calls("install_update"), []);
+  await pressId("updates-install");
+  await until("document.getElementById('update-dialog-bar').value === 41", "the download");
+  await picture("updates-loading", dialog, "#update-dialog");
+  await pressId("update-dialog-close");
+  await until("!document.getElementById('update-dialog').open", "the end of the download");
+  assert.equal((await calls("cancel_update")).length, 1);
+  await pressId("update-notice-main");
+  await shows("update-dialog-text", "right signature");
+  assert.equal(await evaluate("document.getElementById('update-dialog-page').hidden"), true);
+  await picture("updates-refused", dialog, "#update-dialog");
+  await pressId("update-dialog-close");
+  await until("!document.getElementById('update-dialog').open", "the closed dialog");
+  assert.equal((await calls("install_update")).length, 2);
 
   assert.deepEqual(problems, []);
   console.log(`${pictures} pictures, nothing clipped or overlapping.`);
