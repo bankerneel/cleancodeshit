@@ -2,22 +2,25 @@
 //!
 //! At most once a day, and when the person asks. Only the window's wish comes
 //! in and only a version number goes out: the addresses are fixed here, and the
-//! page itself stays offline. Nothing in this module downloads or installs.
+//! page itself stays offline. Nothing in this module downloads or installs: that
+//! is `install.rs`, after another press.
 //!
-//! The request is made by the system's own curl, so the app needs no network
-//! code of its own. It names itself `cleancodeshit` and says nothing about the
-//! person, the computer, the scan or the version in use.
+//! The request is made by the system's own curl. It names itself
+//! `cleancodeshit` and says nothing about the person, the computer, the scan or
+//! the version in use.
 
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ccs_core::run::CancellationToken;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
+use crate::fetch::{Request, system_curl};
+use crate::install::{self, Kind};
 use crate::{PreviewMode, settings};
 
 const RELEASES: &str =
@@ -32,12 +35,21 @@ const MAX_ANSWER_BYTES: u64 = 8_000_000;
 const DAY: u64 = 24 * 60 * 60;
 
 /// What the app remembers between starts: `off`, or `on`, when it last asked in
-/// seconds since 1970, and the newest version it was told about or `-`.
+/// seconds since 1970, and the newest version it was told about or `-`. The size
+/// of its file follows when that version can be installed from inside the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Note {
     daily: bool,
     asked: u64,
-    newest: Option<Version>,
+    newest: Option<Offer>,
+}
+
+/// A newer version, and the size of the signed file for this copy of the app if
+/// its release has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Offer {
+    pub(crate) version: Version,
+    pub(crate) bytes: Option<u64>,
 }
 
 impl Note {
@@ -53,12 +65,20 @@ impl Note {
         let words: Vec<&str> = text.split_whitespace().collect();
         match words[..] {
             ["off"] => Some(Self::fresh(false)),
-            ["on", asked, newest] => Some(Self {
+            ["on", asked, ref newest @ ..] => Some(Self {
                 daily: true,
                 asked: asked.parse().ok()?,
-                newest: match newest {
-                    "-" => None,
-                    version => Some(version_number(version)?),
+                newest: match *newest {
+                    ["-"] => None,
+                    [version] => Some(Offer {
+                        version: version_number(version)?,
+                        bytes: None,
+                    }),
+                    [version, bytes] => Some(Offer {
+                        version: version_number(version)?,
+                        bytes: Some(bytes.parse().ok()?),
+                    }),
+                    _ => return None,
                 },
             }),
             _ => None,
@@ -69,10 +89,13 @@ impl Note {
         if !self.daily {
             return "off".to_owned();
         }
-        let newest = self
-            .newest
-            .as_ref()
-            .map_or_else(|| "-".to_owned(), Version::to_string);
+        let newest = match &self.newest {
+            None => "-".to_owned(),
+            Some(Offer { version, bytes }) => match bytes {
+                None => version.to_string(),
+                Some(bytes) => format!("{version} {bytes}"),
+            },
+        };
         format!("on {} {newest}", self.asked)
     }
 
@@ -81,10 +104,10 @@ impl Note {
         now.checked_sub(self.asked).is_none_or(|since| since >= DAY)
     }
 
-    fn newer_than(&self, current: &Version) -> Option<Version> {
+    fn newer_than(&self, current: &Version) -> Option<Offer> {
         self.newest
             .clone()
-            .filter(|version| is_offered(version, current))
+            .filter(|offer| is_offered(&offer.version, current))
     }
 }
 
@@ -107,20 +130,48 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+}
+
+impl Release {
+    /// The size of the file for this kind of copy. `None` without a signature
+    /// beside it, as in every release from before the project had a key.
+    fn installable(&self, version: &Version, kind: Option<Kind>) -> Option<u64> {
+        let file = kind?.file(version)?;
+        let signature = format!("{file}.sig");
+        self.assets.iter().find(|asset| asset.name == signature)?;
+        let asset = self.assets.iter().find(|asset| asset.name == file)?;
+        (1..=install::MAX_BYTES)
+            .contains(&asset.size)
+            .then_some(asset.size)
+    }
 }
 
 /// The highest version in GitHub's list that this app may be offered. `None`
 /// outside means that the answer was not such a list.
-fn newest_offer(answer: &[u8], current: &Version) -> Option<Option<Version>> {
+fn newest_offer(answer: &[u8], current: &Version, kind: Option<Kind>) -> Option<Option<Offer>> {
     let releases: Vec<Release> = serde_json::from_slice(answer).ok()?;
     Some(
         releases
             .iter()
             .filter(|release| !release.draft)
             .filter(|release| !release.prerelease || !current.pre.is_empty())
-            .filter_map(|release| version_number(release.tag_name.strip_prefix(TAG_PREFIX)?))
-            .filter(|version| is_offered(version, current))
-            .max(),
+            .filter_map(|release| {
+                let version = version_number(release.tag_name.strip_prefix(TAG_PREFIX)?)?;
+                is_offered(&version, current).then_some((version, release))
+            })
+            .max_by(|one, other| one.0.cmp(&other.0))
+            .map(|(version, release)| Offer {
+                bytes: release.installable(&version, kind),
+                version,
+            }),
     )
 }
 
@@ -140,6 +191,8 @@ enum Outcome {
 pub(crate) struct Check {
     outcome: Outcome,
     version: Option<String>,
+    /// Whether the app can install it. Otherwise there is only its page.
+    installable: bool,
 }
 
 impl Check {
@@ -147,17 +200,19 @@ impl Check {
         Self {
             outcome,
             version: None,
+            installable: false,
         }
     }
 
-    fn found(newer: Option<Version>) -> Self {
+    fn found(newer: Option<Offer>) -> Self {
         Self {
             outcome: if newer.is_some() {
                 Outcome::Newer
             } else {
                 Outcome::Current
             },
-            version: newer.map(|version| version.to_string()),
+            installable: newer.as_ref().is_some_and(|offer| offer.bytes.is_some()),
+            version: newer.map(|offer| offer.version.to_string()),
         }
     }
 }
@@ -171,7 +226,7 @@ struct Memory {
     unsaved: bool,
     checking: bool,
     /// The newer version that the window was told about.
-    offer: Option<Version>,
+    offer: Option<Offer>,
 }
 
 impl Memory {
@@ -233,7 +288,7 @@ impl Updates {
         saved.map_err(|_| UpdateError::NotSaved)
     }
 
-    fn offer(&self) -> Option<Version> {
+    pub(crate) fn offer(&self) -> Option<Offer> {
         self.0.lock().ok()?.offer.clone()
     }
 
@@ -241,6 +296,7 @@ impl Updates {
         &self,
         folder: &Path,
         current: &Version,
+        kind: Option<Kind>,
         by_hand: bool,
         now: u64,
         ask: impl FnOnce() -> Option<Vec<u8>>,
@@ -253,7 +309,12 @@ impl Updates {
                 return Check::without(Outcome::Skipped);
             }
             let note = memory.note(folder);
-            let (daily, due, known) = (note.daily, note.due(now), note.newer_than(current));
+            let (daily, due) = (note.daily, note.due(now));
+            // The note may be from a copy that was installed in another way.
+            let known = note.newer_than(current).map(|offer| Offer {
+                bytes: offer.bytes.filter(|_| kind.is_some()),
+                ..offer
+            });
             if !by_hand {
                 if !daily || memory.first {
                     return Check::without(Outcome::Skipped);
@@ -270,7 +331,7 @@ impl Updates {
             }
             memory.checking = true;
         }
-        let answer = ask().and_then(|answer| newest_offer(&answer, current));
+        let answer = ask().and_then(|answer| newest_offer(&answer, current, kind));
         let Ok(mut memory) = self.0.lock() else {
             return Check::without(Outcome::Failed);
         };
@@ -289,55 +350,6 @@ impl Updates {
         memory.offer.clone_from(&newest);
         Check::found(newest)
     }
-}
-
-/// The curl that comes with the system. Never one from `PATH`.
-fn system_curl() -> Option<PathBuf> {
-    let places = if cfg!(windows) {
-        let windows = std::env::var_os("SystemRoot").map(PathBuf::from)?;
-        vec![windows.join("System32").join("curl.exe")]
-    } else {
-        vec![PathBuf::from("/usr/bin/curl"), PathBuf::from("/bin/curl")]
-    };
-    places
-        .into_iter()
-        .find(|place| place.is_absolute() && place.is_file())
-}
-
-/// The content at a fixed address. HTTPS only, no redirect, with limits on time
-/// and size, and without the person's own curl settings.
-fn fetch(curl: &Path, address: &str) -> Option<Vec<u8>> {
-    let mut command = Command::new(curl);
-    command
-        .args(["-q", "--silent", "--fail", "--proto", "=https", "--tlsv1.2"])
-        .args(["--connect-timeout", "10", "--max-time", "30"])
-        .args(["--user-agent", "cleancodeshit"])
-        .args(["--header", "Accept: application/vnd.github+json"])
-        .arg(address)
-        // An AppImage points these at its own libraries.
-        .env_remove("LD_LIBRARY_PATH")
-        .env_remove("LD_PRELOAD")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console flashes up.
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command.spawn().ok()?;
-    let mut answer = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .map(|output| output.take(MAX_ANSWER_BYTES + 1).read_to_end(&mut answer));
-    if !matches!(read, Some(Ok(_))) || answer.len() as u64 > MAX_ANSWER_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    child.wait().ok()?.success().then_some(answer)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -397,13 +409,21 @@ pub(crate) async fn check_for_updates(
         return Ok(Check::without(Outcome::Failed));
     };
     let current = app.package_info().version.clone();
+    // Without a key no update can be checked, so none is offered for install.
+    let kind = install::public_key(app.config()).and_then(|_| Kind::of_this_copy());
     let updates = updates.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        updates.check(&folder, &current, by_hand, now, || {
-            fetch(&system_curl()?, RELEASES)
+        updates.check(&folder, &current, kind, by_hand, now, || {
+            let request = Request {
+                address: RELEASES.to_owned(),
+                max_bytes: MAX_ANSWER_BYTES,
+                seconds: 30,
+                redirects: false,
+            };
+            request.run(&system_curl()?, &CancellationToken::default(), |_| {})
         })
     })
     .await
@@ -431,7 +451,7 @@ pub(crate) async fn set_daily_updates(
 /// name another one.
 #[tauri::command]
 pub(crate) async fn open_release_page(updates: State<'_, Updates>) -> Result<(), UpdateError> {
-    let version = updates.offer().ok_or(UpdateError::NothingNewer)?;
+    let version = updates.offer().ok_or(UpdateError::NothingNewer)?.version;
     tauri::async_runtime::spawn_blocking(move || {
         open::that_detached(format!("{RELEASE_PAGE}{version}")).map_err(|_| UpdateError::OpenFailed)
     })
@@ -442,6 +462,7 @@ pub(crate) async fn open_release_page(updates: State<'_, Updates>) -> Result<(),
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
     use super::*;
 
@@ -475,6 +496,13 @@ mod tests {
         Version::parse(text).unwrap()
     }
 
+    fn offer(text: &str, bytes: Option<u64>) -> Offer {
+        Offer {
+            version: version(text),
+            bytes,
+        }
+    }
+
     fn list(releases: &[(&str, bool, bool)]) -> Vec<u8> {
         let rows: Vec<_> = releases
             .iter()
@@ -498,9 +526,9 @@ mod tests {
     fn a_preview_is_offered_the_highest_later_version() {
         let current = version("2.0.0-alpha.2");
         let offer = |rows: &[(&str, bool, bool)]| {
-            newest_offer(&list(rows), &current)
+            newest_offer(&list(rows), &current, None)
                 .unwrap()
-                .map(|version| version.to_string())
+                .map(|offer| offer.version.to_string())
         };
         assert_eq!(
             offer(&[
@@ -551,9 +579,57 @@ mod tests {
             ("desktop-v2.0.1", false, false),
         ]);
         assert_eq!(
-            newest_offer(&answer, &current),
-            Some(Some(version("2.0.1")))
+            newest_offer(&answer, &current, None),
+            Some(Some(offer("2.0.1", None)))
         );
+    }
+
+    #[test]
+    fn only_a_signed_file_for_this_copy_can_be_installed() {
+        let current = version("2.0.0-alpha.2");
+        let newer = version("2.0.0-alpha.3");
+        let file = |kind: Kind| kind.file(&newer).unwrap();
+        let ask = |kind: Option<Kind>, assets: &[(&str, u64)]| {
+            let assets: Vec<_> = assets
+                .iter()
+                .map(|(name, size)| serde_json::json!({ "name": name, "size": size }))
+                .collect();
+            let answer = serde_json::json!([{
+                "tag_name": "desktop-v2.0.0-alpha.3", "draft": false, "prerelease": true,
+                "assets": assets,
+            }]);
+            newest_offer(&serde_json::to_vec(&answer).unwrap(), &current, kind)
+                .unwrap()
+                .unwrap()
+                .bytes
+        };
+        // The build machines are all of a kind that has a download.
+        let kinds: Vec<Kind> = [Kind::Mac, Kind::Windows, Kind::AppImage]
+            .into_iter()
+            .filter(|kind| kind.file(&newer).is_some())
+            .collect();
+        assert!(!kinds.is_empty());
+        for kind in kinds {
+            let (file, signature) = (file(kind), format!("{}.sig", file(kind)));
+            let both = [(file.as_str(), 9000), (signature.as_str(), 400)];
+            assert_eq!(ask(Some(kind), &both), Some(9000));
+            assert_eq!(ask(None, &both), None);
+            assert_eq!(ask(Some(kind), &both[..1]), None);
+            assert_eq!(ask(Some(kind), &both[1..]), None);
+            for size in [0, install::MAX_BYTES + 1] {
+                let odd = [(file.as_str(), size), (signature.as_str(), 400)];
+                assert_eq!(ask(Some(kind), &odd), None);
+            }
+            // The size stays known that day, but not for a copy from a package.
+            let folder = TestFolder::new("installable");
+            folder.note(&format!("on {NOW} 2.0.0-alpha.3 9000"));
+            for (kind, installable) in [(Some(kind), true), (None, false)] {
+                let updates = Updates::default();
+                let check = updates.check(&folder.0, &current, kind, false, NOW + 1, never);
+                assert_eq!(check.installable, installable);
+                assert_eq!(updates.offer().unwrap().bytes.is_some(), installable);
+            }
+        }
     }
 
     #[test]
@@ -566,17 +642,34 @@ mod tests {
             b"[{\"tag_name\":1}]",
             b"[{\"tag_name\":\"desktop-v3.0.0\"}",
         ] {
-            assert_eq!(newest_offer(answer, &current), None);
+            assert_eq!(newest_offer(answer, &current, None), None);
         }
     }
 
     #[test]
     fn notes_survive_and_damaged_ones_do_not_count() {
-        for text in ["off", "on 0 -", "on 1800000000 2.0.0-alpha.3"] {
+        for text in [
+            "off",
+            "on 0 -",
+            "on 1800000000 2.0.0-alpha.3",
+            "on 1800000000 2.0.0-alpha.3 9000",
+        ] {
             assert_eq!(Note::parse(text).unwrap().text(), text);
         }
         for text in [
-            "", "on", "on -1 -", "on 1", "on 1 x", "on 1 - -", "ON 1 -", "off 1", "on 1 2.0",
+            "",
+            "on",
+            "on -1 -",
+            "on 1",
+            "on 1 x",
+            "on 1 - -",
+            "ON 1 -",
+            "off 1",
+            "on 1 2.0",
+            "on 1 2.0.0 x",
+            "on 1 2.0.0 -1",
+            "on 1 2.0.0 1 1",
+            "on 1 - 1",
         ] {
             assert_eq!(Note::parse(text), None, "{text}");
         }
@@ -591,13 +684,13 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(updates.daily(&folder.0), Some((true, true)));
             assert_eq!(
-                updates.check(&folder.0, &current, false, NOW, never),
+                updates.check(&folder.0, &current, None, false, NOW, never),
                 Check::without(Outcome::Skipped)
             );
         }
         assert_eq!(folder.saved(), "on 0 -");
         assert_eq!(
-            updates.check(&folder.0, &current, true, NOW, || Some(list(&[]))),
+            updates.check(&folder.0, &current, None, true, NOW, || Some(list(&[]))),
             Check::found(None)
         );
         assert_eq!(Updates::default().daily(&folder.0), Some((true, false)));
@@ -613,7 +706,7 @@ mod tests {
             let updates = Updates::default();
             assert_eq!(updates.daily(&folder.0), Some((false, false)));
             assert_eq!(
-                updates.check(&folder.0, &current, false, NOW, never),
+                updates.check(&folder.0, &current, None, false, NOW, never),
                 Check::without(Outcome::Skipped)
             );
             assert_eq!(fs::read(&file).unwrap(), bytes);
@@ -626,7 +719,7 @@ mod tests {
         folder.note("on 0 -");
         let current = version("2.0.0-alpha.2");
         let updates = Updates::default();
-        updates.check(&folder.0, &current, false, NOW, || Some(list(&[])));
+        updates.check(&folder.0, &current, None, false, NOW, || Some(list(&[])));
         updates.set_daily(&folder.0, false).unwrap();
         updates.set_daily(&folder.0, true).unwrap();
         assert_eq!(folder.saved(), format!("on {NOW} -"));
@@ -643,14 +736,14 @@ mod tests {
         let way = folder.0.join("updates.new");
         fs::create_dir(&way).unwrap();
         assert_eq!(
-            updates.check(&folder.0, &current, false, NOW, never),
+            updates.check(&folder.0, &current, None, false, NOW, never),
             Check::without(Outcome::Skipped)
         );
         fs::remove_dir(&way).unwrap();
         // Another copy of the app turns it off.
         folder.note("off");
         assert_eq!(
-            updates.check(&folder.0, &current, false, NOW + DAY, never),
+            updates.check(&folder.0, &current, None, false, NOW + DAY, never),
             Check::without(Outcome::Skipped)
         );
         assert_eq!(folder.saved(), "off");
@@ -665,13 +758,13 @@ mod tests {
         one.daily(&folder.0);
         two.daily(&folder.0);
         // The day's check of one is enough for both.
-        one.check(&folder.0, &current, false, NOW, || Some(list(&[])));
-        two.check(&folder.0, &current, false, NOW + 5, never);
+        one.check(&folder.0, &current, None, false, NOW, || Some(list(&[])));
+        two.check(&folder.0, &current, None, false, NOW + 5, never);
         two.set_daily(&folder.0, false).unwrap();
-        one.check(&folder.0, &current, true, NOW + 9, || Some(list(&[])));
+        one.check(&folder.0, &current, None, true, NOW + 9, || Some(list(&[])));
         assert_eq!(folder.saved(), "off");
         assert_eq!(
-            one.check(&folder.0, &current, false, NOW + DAY, never),
+            one.check(&folder.0, &current, None, false, NOW + DAY, never),
             Check::without(Outcome::Skipped)
         );
     }
@@ -681,30 +774,30 @@ mod tests {
         let folder = TestFolder::new("daily");
         folder.note("on 0 -");
         let current = version("2.0.0-alpha.2");
-        let newer = Check::found(Some(version("2.0.0-alpha.3")));
+        let newer = Check::found(Some(offer("2.0.0-alpha.3", None)));
         let updates = Updates::default();
         let answer = list(&[("desktop-v2.0.0-alpha.3", false, true)]);
         assert_eq!(
-            updates.check(&folder.0, &current, false, NOW, || Some(answer)),
+            updates.check(&folder.0, &current, None, false, NOW, || Some(answer)),
             newer
         );
         assert_eq!(folder.saved(), format!("on {NOW} 2.0.0-alpha.3"));
         // Later that day, also after a restart, the answer is known.
         for updates in [updates, Updates::default()] {
-            let again = updates.check(&folder.0, &current, false, NOW + DAY - 1, never);
+            let again = updates.check(&folder.0, &current, None, false, NOW + DAY - 1, never);
             assert_eq!(again, newer);
         }
         // The app is that version now.
         let updated = version("2.0.0-alpha.3");
         assert_eq!(
-            Updates::default().check(&folder.0, &updated, false, NOW + 1, never),
+            Updates::default().check(&folder.0, &updated, None, false, NOW + 1, never),
             Check::found(None)
         );
         // A day later, and with a clock that went back, it asks again.
         for now in [NOW + DAY, NOW - 1] {
             folder.note(&format!("on {NOW} 2.0.0-alpha.3"));
             let mut asked = false;
-            Updates::default().check(&folder.0, &current, false, now, || {
+            Updates::default().check(&folder.0, &current, None, false, now, || {
                 asked = true;
                 Some(list(&[]))
             });
@@ -720,13 +813,13 @@ mod tests {
         let current = version("2.0.0-alpha.2");
         let updates = Updates::default();
         assert_eq!(
-            updates.check(&folder.0, &current, false, NOW, || None),
+            updates.check(&folder.0, &current, None, false, NOW, || None),
             Check::without(Outcome::Failed)
         );
         assert_eq!(folder.saved(), format!("on {NOW} 2.0.0-alpha.3"));
         assert_eq!(
-            updates.check(&folder.0, &current, false, NOW + 60, never),
-            Check::found(Some(version("2.0.0-alpha.3")))
+            updates.check(&folder.0, &current, None, false, NOW + 60, never),
+            Check::found(Some(offer("2.0.0-alpha.3", None)))
         );
     }
 
@@ -739,15 +832,15 @@ mod tests {
         assert_eq!(folder.saved(), "off");
         for updates in [updates, Updates::default()] {
             assert_eq!(
-                updates.check(&folder.0, &current, false, NOW, never),
+                updates.check(&folder.0, &current, None, false, NOW, never),
                 Check::without(Outcome::Skipped)
             );
             let answer = list(&[("desktop-v2.0.0", false, false)]);
             assert_eq!(
-                updates.check(&folder.0, &current, true, NOW, || Some(answer)),
-                Check::found(Some(version("2.0.0")))
+                updates.check(&folder.0, &current, None, true, NOW, || Some(answer)),
+                Check::found(Some(offer("2.0.0", None)))
             );
-            assert_eq!(updates.offer(), Some(version("2.0.0")));
+            assert_eq!(updates.offer(), Some(offer("2.0.0", None)));
             assert_eq!(folder.saved(), "off");
         }
         Updates::default().set_daily(&folder.0, true).unwrap();
@@ -760,10 +853,10 @@ mod tests {
         folder.note("on 0 -");
         let current = version("2.0.0-alpha.2");
         let updates = Updates::default();
-        let result = updates.check(&folder.0, &current, false, NOW, || {
+        let result = updates.check(&folder.0, &current, None, false, NOW, || {
             // A second check does not wait for the first one.
             assert_eq!(
-                updates.check(&folder.0, &current, true, NOW, never),
+                updates.check(&folder.0, &current, None, true, NOW, never),
                 Check::without(Outcome::Skipped)
             );
             updates.set_daily(&folder.0, false).unwrap();
@@ -790,69 +883,12 @@ mod tests {
         // The choice holds in this run, and there is still no check unasked.
         assert_eq!(updates.daily(&blocked), Some((true, false)));
         assert_eq!(
-            updates.check(&blocked, &current, false, NOW, never),
+            updates.check(&blocked, &current, None, false, NOW, never),
             Check::without(Outcome::Skipped)
         );
         assert_eq!(
-            updates.check(&blocked, &current, true, NOW, || Some(list(&[]))),
+            updates.check(&blocked, &current, None, true, NOW, || Some(list(&[]))),
             Check::found(None)
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failing_an_endless_and_a_missing_curl_end_in_no_answer() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let folder = TestFolder::new("curl");
-        let script = |name: &str, body: &str| {
-            let path = folder.0.join(name);
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-            // A write handle that another test's child holds for a moment makes
-            // the system refuse to start the file.
-            for _ in 0..50 {
-                match Command::new(&path)
-                    .arg("--probe")
-                    .stdout(Stdio::null())
-                    .spawn()
-                {
-                    Ok(mut child) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                }
-            }
-            path
-        };
-        let echo = script("echo", "printf '%s\\n' \"$@\"");
-        let seen = String::from_utf8(fetch(&echo, RELEASES).unwrap()).unwrap();
-        let seen: Vec<&str> = seen.lines().collect();
-        assert_eq!(seen.first(), Some(&"-q"));
-        assert_eq!(seen.last(), Some(&RELEASES));
-        assert!(seen.windows(2).any(|pair| pair == ["--proto", "=https"]));
-        assert!(
-            seen.windows(2)
-                .any(|pair| pair == ["--user-agent", "cleancodeshit"])
-        );
-        assert!(!seen.iter().any(|word| word.contains("location")));
-        let fails = script("fails", "echo '[]'; exit 22");
-        assert_eq!(fetch(&fails, RELEASES), None);
-        let endless = script("endless", "exec yes");
-        assert_eq!(fetch(&endless, RELEASES), None);
-        assert_eq!(fetch(&folder.0.join("missing"), RELEASES), None);
-    }
-
-    /// The real curl, if there is one, never speaks to an address without TLS.
-    #[test]
-    fn plain_http_is_never_contacted() {
-        let Some(curl) = system_curl() else { return };
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        server.set_nonblocking(true).unwrap();
-        let address = format!("http://{}/", server.local_addr().unwrap());
-        assert_eq!(fetch(&curl, &address), None);
-        assert!(server.accept().is_err());
     }
 }

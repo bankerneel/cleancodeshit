@@ -170,6 +170,8 @@ jobs:
           helper="$bundle/Contents/MacOS/ccs-elevate"
           codesign --verify --strict "$helper"
           test "$(lipo -archs "$helper")" = "$expected"
+          # An update unpacks this archive and puts the app in place.
+          apps/desktop/scripts/pack-mac-update.sh "$bundle" "$RUNNER_TEMP/ccs-update/app.tar.gz"
       - name: Verify Windows application and installer icon resources
         if: runner.os == 'Windows'
         shell: bash
@@ -261,15 +263,16 @@ jobs:
         shell: bash
         run: |
           cargo clippy --locked --release --all-targets -p ccs-desktop \
-            --features desktop-runtime --target "$CCS_TARGET" -- -D warnings
+            --features mock-app --target "$CCS_TARGET" -- -D warnings
       - name: Test enabled desktop runtime
-        # The cleanup tests use a fake scan and cannot delete. The x64 macOS job
+        # The cleanup tests use a fake scan and cannot delete. The updater tests
+        # replace a file in a temporary folder, with a key made for this run. The x64 macOS job
         # builds on an Arm runner, so it skips this native test run.
         if: matrix.label != 'macos-x64'
         shell: bash
         run: |
           cargo test --locked --release -p ccs-desktop \
-            --features desktop-runtime --target "$CCS_TARGET"
+            --features mock-app --target "$CCS_TARGET"
       - name: Verify Windows uninstall safety on the disposable runner
         if: runner.os == 'Windows' && steps.package.outcome == 'success' && !cancelled()
         shell: bash

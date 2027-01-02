@@ -65,6 +65,7 @@
             <label id="updates-daily-row" class="toggle menu-item" hidden><input id="updates-daily" type="checkbox"> Look for updates daily</label>
             <button type="button" id="updates-check" class="menu-item" hidden>Check for updates</button>
             <p id="updates-line" class="menu-line" hidden></p>
+            <button type="button" id="updates-install" class="menu-item menu-accent" hidden>Install and restart</button>
             <button type="button" id="updates-open" class="menu-item menu-accent" hidden>Open the release page</button>
             <button type="button" id="about-open" class="menu-item" aria-expanded="false" aria-controls="about">About</button>
             <button type="button" id="scan-again" class="menu-item">Scan again</button>
@@ -75,6 +76,7 @@
     </header>
     <section id="update-notice" class="update-notice" aria-label="Updates" hidden>
       <p id="update-notice-text"></p>
+      <button type="button" id="update-notice-page" class="ghost">Open the release page</button>
       <button type="button" id="update-notice-main" class="ghost"></button>
       <button type="button" id="update-notice-close" class="ghost"></button>
     </section>
@@ -307,6 +309,15 @@
         <div id="term-summary" class="term__summary" hidden></div>
       </aside>
     </main>
+    <dialog id="update-dialog" class="update-dialog" aria-labelledby="update-dialog-title" aria-describedby="update-dialog-text">
+      <h2 id="update-dialog-title" tabindex="-1"></h2>
+      <p id="update-dialog-text" role="status"></p>
+      <progress id="update-dialog-bar" max="100" aria-label="Download"></progress>
+      <div class="update-dialog-actions">
+        <button type="button" id="update-dialog-page" class="ghost">Open the release page</button>
+        <button type="button" id="update-dialog-close" class="ghost"></button>
+      </div>
+    </dialog>
     <p id="announcer" class="sr-only" role="status" aria-atomic="true"></p>
     <script type="module" src="/src/main.ts"></script>
   </body>

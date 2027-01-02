@@ -1,7 +1,8 @@
-// What the window shows about newer versions. The backend asks GitHub; this
-// side only gets a version number and never an address.
+// What the window shows about newer versions. The backend asks GitHub, loads
+// and checks the file. This side only gets a version number and how far it is,
+// and never an address.
 export type UpdateOutcome = "newer" | "current" | "failed" | "skipped";
-export type UpdateCheck = { outcome: UpdateOutcome; version: string | null };
+export type UpdateCheck = { outcome: UpdateOutcome; version: string | null; installable: boolean };
 export type UpdateState = { current: string; daily: boolean; first: boolean };
 
 export type UpdateApi = {
@@ -9,6 +10,8 @@ export type UpdateApi = {
   check(byHand: boolean): Promise<unknown>;
   setDaily(daily: boolean): Promise<unknown>;
   openPage(): Promise<unknown>;
+  install(progress: (value: unknown) => void): Promise<unknown>;
+  cancelInstall(): Promise<unknown>;
 };
 
 // The bar under the header. "first" says once that the app looks for updates.
@@ -22,6 +25,19 @@ export type UpdateView = {
   noticeText: string;
   // The line under the button in the More menu.
   line: string;
+  // Whether the app can install the newer version. Otherwise it has its page.
+  installable: boolean;
+  install: InstallView | null;
+};
+
+// The dialog over the whole window, so nothing else starts meanwhile.
+export type InstallView = {
+  stage: "download" | "install" | "failed";
+  title: string;
+  text: string;
+  percent: number | null;
+  // Whether to offer the release page. Not for a file with a wrong signature.
+  page: boolean;
 };
 
 const versionShape = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -39,13 +55,29 @@ export function readUpdateState(value: unknown): UpdateState | null {
 export function readUpdateCheck(value: unknown): UpdateCheck {
   const check = value as UpdateCheck | null | undefined;
   if (check?.outcome === "newer" && isVersion(check.version)) {
-    return { outcome: "newer", version: check.version };
+    return { outcome: "newer", version: check.version, installable: check.installable === true };
   }
   const outcome = check?.outcome === "current" || check?.outcome === "skipped" ? check.outcome : "failed";
-  return { outcome, version: null };
+  return { outcome, version: null, installable: false };
 }
 
-const firstText = "This app now asks GitHub once a day if there is a newer version. It sends nothing about you and installs nothing.";
+// What went wrong, by the word from the backend.
+const installErrors: Record<string, string> = {
+  busy: "A scan or a flush is still running. Try again when it has ended.",
+  nothing_newer: "There is nothing newer to install.",
+  download_failed: "The download did not finish. Check your connection and try again.",
+  refused: "The file does not carry the right signature for this version, so it was not installed. Do not install it by hand either. Please report this on GitHub.",
+  cannot_replace: "This copy of the app cannot be replaced from here. Download the new version from its release page instead.",
+};
+const installFailed = "The new version could not be put in place. You can download it from its release page instead.";
+
+function installError(error: unknown): string {
+  if (typeof error === "string") return (Object.hasOwn(installErrors, error) && installErrors[error]) || installFailed;
+  const kept = (error as { old_app_moved?: unknown } | null)?.old_app_moved;
+  return typeof kept === "string" ? `${installFailed} Your old app is now at ${kept}.` : installFailed;
+}
+
+const firstText = "This app now asks GitHub once a day if there is a newer version. It sends nothing about you and installs nothing by itself.";
 
 const stillRunning = "Another check is still running. Try again in a moment.";
 const notSaved = "Could not save this choice. It holds until you close the app.";
@@ -54,10 +86,12 @@ export class Updates {
   private current = "";
   private view: UpdateView = {
     known: false, daily: false, checking: false, newer: null, notice: null, noticeText: "", line: "",
+    installable: false, install: null,
   };
   private saving: Promise<void> = Promise.resolve();
   // A check by hand got a real answer, which is later than the one at the start.
   private answered = false;
+  private installing = false;
   // A message whose bar waits for a better moment.
   private waiting: { notice: UpdateNotice; text: string } | null = null;
   private readonly api: UpdateApi;
@@ -101,7 +135,7 @@ export class Updates {
       if (this.view.line === stillRunning) this.show({ line: "" });
       return;
     }
-    this.show({ newer: check.version });
+    this.show({ newer: check.version, installable: check.installable });
     this.tell("newer", this.newerText(check.version));
   }
 
@@ -137,7 +171,8 @@ export class Updates {
     // What the bar said may no longer hold. The menu has the answer.
     const notice = this.view.notice === "newer" ? null : this.view.notice;
     if (this.waiting?.notice === "newer") this.waiting = null;
-    this.show({ checking: false, line, newer, notice });
+    const installable = check.outcome === "newer" ? check.installable : newer !== null && this.view.installable;
+    this.show({ checking: false, line, newer, notice, installable });
     this.announce(line);
   }
 
@@ -162,9 +197,55 @@ export class Updates {
       this.show({ notice: null });
     } catch {
       const line = "Could not open your browser. The new version is on the project's GitHub releases page.";
-      this.show({ line, noticeText: line });
+      const install = this.view.install && { ...this.view.install, text: line };
+      this.show({ line, noticeText: line, install });
       this.announce(line);
     }
+  }
+
+  // Loads, checks and installs the newer version. The app then restarts, so
+  // this only comes back when something went wrong or somebody stopped it.
+  async install(): Promise<void> {
+    const version = this.view.newer;
+    if (!version || !this.view.installable || this.installing) return;
+    this.installing = true;
+    const title = `Updating to version ${version}`;
+    const download = (percent: number): InstallView => ({
+      stage: "download", title, percent, page: false, text: "Loading it from GitHub. Nothing has changed yet.",
+    });
+    this.show({ install: download(0) });
+    this.announce(`${title}. Loading it from GitHub.`);
+    try {
+      await this.api.install(value => {
+        const progress = value as { stage?: unknown; percent?: unknown } | null;
+        if (!this.installing) return;
+        if (progress?.stage === "download" && typeof progress.percent === "number") {
+          this.show({ install: download(Math.min(100, Math.max(0, progress.percent))) });
+        } else if (progress?.stage === "install") {
+          const text = "The signature is being checked and the new version put in place. The app then closes and opens again. If it stays closed, open it yourself.";
+          this.show({ install: { stage: "install", title, percent: null, page: false, text } });
+          this.announce(text);
+        }
+      });
+      this.installing = false;
+    } catch (error) {
+      this.installing = false;
+      if (error === "cancelled") {
+        this.show({ install: null });
+        this.announce("The update was stopped. Nothing has changed.");
+        return;
+      }
+      const text = installError(error);
+      this.show({ install: { stage: "failed", title: "The app was not updated", percent: null, page: error !== "refused" && error !== "busy", text } });
+      this.announce(text);
+    }
+  }
+
+  // Stops a download, or closes the message that it failed.
+  leaveInstall(): void {
+    const stage = this.view.install?.stage;
+    if (stage === "failed") this.show({ install: null });
+    else if (stage === "download") void this.api.cancelInstall().catch(() => undefined);
   }
 
   dismiss(): void {

@@ -11,7 +11,9 @@ Only these artifacts are submitted for signing:
 - The Windows terminal cleaner executables, `cleancodeshit.exe` for x86_64 and for aarch64. These files ship inside the Windows preview ZIP files from pre-release tags.
 - The Windows desktop installer, the NSIS setup executable produced by the Desktop release workflow for a `desktop-v*` tag.
 
-Nothing else is signed. The Bash command for macOS and Linux, the Homebrew bottle, the Arch package files, and the macOS and Linux desktop packages are not Authenticode signed. macOS desktop builds are ad-hoc signed only, because this project has no paid Apple Developer Program account.
+Nothing else is code signed. The Bash command for macOS and Linux, the Homebrew bottle, the Arch package files, and the macOS and Linux desktop packages are not Authenticode signed. macOS desktop builds are ad-hoc signed only, because this project has no paid Apple Developer Program account.
+
+Apart from code signing, a desktop release can hold `.sig` files. The app checks them before it updates itself. They are made with the project's own update key, which has nothing to do with the SignPath Foundation certificate. See [docs/updates.md](docs/updates.md#the-update-key-for-the-maintainer).
 
 ## Where signed artifacts come from
 
@@ -29,7 +31,7 @@ Every person with access to this repository or to SignPath must use multi-factor
 
 ## Privacy
 
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. The one exception is the check for a newer version described below, which can be turned off.
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. The one exception is the check for a newer version described below, which can be turned off. A newer version is downloaded only when the user asks for it.
 
 The programs read local caches, report their sizes, and delete only the items the user confirms on the user's own machine. They have no telemetry and no accounts. The Windows command line program sends nothing anywhere. The desktop app, and the Bash command for macOS and Linux, which is not signed, ask GitHub at most once a day which versions are out. The first start only says so, and the check can be turned off. The request holds nothing about the user, the computer or the caches. See [docs/updates.md](docs/updates.md) for what is asked, what is kept and how to turn it off. Some cleanup items run the cache owner's own tool command on the same machine (for example `uv cache prune` or `npm cache clean`); those commands are the user's own installed tools, run locally at the user's request. The Windows and desktop installers do not contact any server. See [SECURITY.md](SECURITY.md) for what this project treats as security relevant.
 

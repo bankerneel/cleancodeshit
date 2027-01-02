@@ -253,7 +253,7 @@ impl CleanRuns {
         })
     }
 
-    fn cancel(&self, id: Option<&str>) {
+    pub(crate) fn cancel(&self, id: Option<&str>) {
         if let Ok(active) = self.0.lock()
             && let Some(run) = active
                 .as_ref()
