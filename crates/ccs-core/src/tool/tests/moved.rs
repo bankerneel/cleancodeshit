@@ -7,7 +7,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use super::*;
 use crate::run::{Event, ItemStatus, ScanSnapshot};
 
-const ITEMS: [&str; 5] = ["uv", "go", "pnpm", "pip", "yarn"];
+const ITEMS: [&str; 6] = ["uv", "go", "go_modules", "pnpm", "pip", "yarn"];
 const MAC: bool = cfg!(target_os = "macos");
 const OTHER: &[u8] = b"not of this cache";
 
@@ -33,6 +33,7 @@ impl Case {
             "pnpm" => case.install("pnpm", "big/cache/v10/files"),
             "uv" => case.install("uv", "big/cache/wheels-v5"),
             "go" => case.install("go", "big/cache/0a"),
+            "go_modules" => case.install_go(),
             _ => {}
         }
         case
@@ -42,6 +43,12 @@ impl Case {
         let emptied = self.path(emptied).display().to_string();
         let lines = [("mode", tool), ("empty_dir", &emptied)];
         self.setup.install_fake(tool, &lines);
+    }
+
+    /// `go clean -modcache` removes the folder that it is told to use.
+    fn install_go(&self) {
+        let lines = [("mode", "go"), ("delete_env", "GOMODCACHE")];
+        self.setup.install_fake("go", &lines);
     }
 
     fn path(&self, below: &str) -> PathBuf {
@@ -58,6 +65,8 @@ impl Case {
         let (mac, linux) = match self.item {
             "uv" => (".cache/uv", ".cache/uv"),
             "go" => ("Library/Caches/go-build", ".cache/go-build"),
+            "go_modules" => ("go/pkg/mod", "go/pkg/mod"),
+            "yarn_berry" => (".yarn/berry/cache", ".yarn/berry/cache"),
             "pnpm" => ("Library/pnpm/store", ".local/share/pnpm/store"),
             "pip" => ("Library/Caches/pip", ".cache/pip"),
             _ => ("Library/Caches/Yarn", ".cache/yarn"),
@@ -82,6 +91,11 @@ impl Case {
                 self.write(&format!("{root}/README"), text);
                 write(&format!("0a/{}-d", &hash[..64]), 100);
             }
+            "go_modules" => {
+                write("cache/download/example.com/a/@v/v1.0.0.zip", 90);
+                write("example.com/a@v1.0.0/a.go", 10);
+            }
+            "yarn_berry" => write("a-npm-1.0.0-0a0a0a0a0a-10c0.zip", 100),
             "pnpm" => write(&format!("v10/files/0a/{}", &hash[..126]), 100),
             "pip" => {
                 write(&format!("http-v2/0/a/0/a/0/{}", &hash[..56]), 90);
@@ -94,7 +108,7 @@ impl Case {
     fn settings_file(&self) -> &'static str {
         let (mac, linux) = match self.item {
             "uv" => (".config/uv/uv.toml", ".config/uv/uv.toml"),
-            "go" => ("Library/Application Support/go/env", ".config/go/env"),
+            "go" | "go_modules" => ("Library/Application Support/go/env", ".config/go/env"),
             "pnpm" => (
                 "Library/Preferences/pnpm/config.yaml",
                 ".config/pnpm/config.yaml",
@@ -112,6 +126,7 @@ impl Case {
         let text = match self.item {
             "uv" => format!("cache-dir = \"{folder}\""),
             "go" => format!("GOCACHE={folder}"),
+            "go_modules" => format!("GOMODCACHE={folder}"),
             "pnpm" => format!("storeDir: {folder}"),
             "pip" => format!("[global]\ncache-dir = {folder}"),
             _ => format!("cache-folder \"{folder}\""),
@@ -119,16 +134,37 @@ impl Case {
         self.write(self.settings_file(), text.as_bytes());
     }
 
+    /// The cache is in its usual folder and nothing says otherwise.
+    fn usual_only(item: &'static str) -> Self {
+        let case = Self {
+            setup: FakeToolSetup::new(),
+            item,
+        };
+        case.fill(case.usual());
+        if item == "go_modules" {
+            case.install_go();
+        }
+        case
+    }
+
     fn scan(&self) -> ScanSnapshot {
+        self.scan_in(&self.setup.env())
+    }
+
+    fn scan_in(&self, env: &ToolEnv) -> ScanSnapshot {
         let cancel = CancellationToken::default();
-        e2e_scan(&self.setup.home, &[self.item], &self.setup.env(), &cancel).0
+        e2e_scan(&self.setup.home, &[self.item], env, &cancel).0
     }
 
     fn clean(&self, snapshot: &ScanSnapshot) -> (CleanOutcome, Vec<Event>) {
+        self.clean_in(snapshot, &self.setup.env())
+    }
+
+    fn clean_in(&self, snapshot: &ScanSnapshot, env: &ToolEnv) -> (CleanOutcome, Vec<Event>) {
         let (result, events) = e2e_clean(
             &self.setup.home,
             snapshot,
-            &self.setup.env(),
+            env,
             crate::run::Selection::Ids(vec![self.item.to_owned()]),
             crate::run::Confirmation::Confirmed,
             &CancellationToken::default(),
@@ -215,6 +251,7 @@ fn a_cache_that_a_settings_file_moved_is_measured_and_cleaned_there() {
         let named = match item {
             "uv" => format!("--cache-dir{TAB}{folder}{TAB}cache{TAB}prune"),
             "go" => format!("GOCACHE={folder}"),
+            "go_modules" => format!("GOMODCACHE={folder}"),
             "pnpm" => format!("--store-dir{TAB}{folder}{TAB}store{TAB}prune"),
             _ => String::new(),
         };
@@ -415,6 +452,7 @@ fn the_folder_is_looked_at_again_after_it_was_measured() {
     for (item, action) in [
         ("uv", ToolAction::UvCachePrune),
         ("go", ToolAction::GoCacheClean),
+        ("go_modules", ToolAction::GoModCacheClean),
     ] {
         let case = Case::new(item);
         let rel = ["big", "cache"].map(std::ffi::OsString::from).to_vec();
@@ -470,4 +508,186 @@ fn a_cancel_during_the_last_look_starts_nothing() {
     );
     assert_eq!(report.outcome, CleanOutcome::Cancelled, "{report:?}");
     assert_eq!(fs::read_to_string(&case.setup.log).unwrap(), "");
+}
+
+/// Nothing is measured and nothing can be cleaned, with this in the reason.
+fn assert_stays(case: &Case, env: &ToolEnv, reason: &str) {
+    let before = case.files("");
+    let snapshot = case.scan_in(env);
+    let item = &snapshot.items()[0];
+    let detail = item.detail.clone().unwrap_or_default();
+    assert_eq!(item.status, ItemStatus::Unavailable, "{reason}: {detail}");
+    assert_eq!(item.totals, Totals::default(), "{reason}");
+    assert!(detail.contains(reason), "{reason}: {detail}");
+    let (outcome, _) = case.clean_in(&snapshot, env);
+    assert_eq!(outcome, CleanOutcome::Skipped, "{reason}");
+    assert_eq!(case.files("").len(), before.len(), "{reason}");
+}
+
+const NOT_CLEARLY: &str = "not clearly a cache and nothing else";
+
+/// These two are removed whole, so their usual folder has to prove itself too.
+#[test]
+fn a_usual_folder_that_is_removed_whole_has_to_hold_only_that_cache() {
+    for item in ["go_modules", "yarn_berry"] {
+        let case = Case::usual_only(item);
+        // Next to the cache, and never part of it.
+        let around: &[&str] = if item == "go_modules" {
+            &["go/src/app/main.go", "go/bin/tool", "go/pkg/linux/a.a"]
+        } else {
+            &[
+                ".yarn/berry/metadata/npm/a.json",
+                ".yarn/berry/index/a",
+                ".yarn/cache/a-npm-1.0.0-0a0a0a0a0a-10c0.zip",
+                "app/.yarn/cache/a-npm-1.0.0-0a0a0a0a0a-10c0.zip",
+            ]
+        };
+        for file in around {
+            case.write(file, OTHER);
+        }
+        let other = format!("{}/notes.txt", case.usual());
+        case.write(&other, OTHER);
+        assert_stays(&case, &case.setup.env(), NOT_CLEARLY);
+        fs::remove_file(case.path(&other)).unwrap();
+
+        // It is looked at again before anything is removed.
+        let snapshot = case.scan();
+        assert_eq!(snapshot.items()[0].status, ItemStatus::Complete, "{item}");
+        assert_eq!(snapshot.items()[0].totals.logical_bytes, 100, "{item}");
+        case.write(&other, OTHER);
+        assert_eq!(case.clean(&snapshot).0, CleanOutcome::Skipped, "{item}");
+        assert_eq!(
+            case.files(case.usual()).len(),
+            if item == "go_modules" { 3 } else { 2 }
+        );
+        fs::remove_file(case.path(&other)).unwrap();
+
+        let (outcome, events) = case.clean(&case.scan());
+        let detail = item_detail(&events, item);
+        assert_eq!(outcome, CleanOutcome::Cleaned, "{item}: {detail}");
+        assert!(!case.path(case.usual()).exists(), "{item}");
+        for file in around {
+            assert_eq!(fs::read(case.path(file)).unwrap(), OTHER, "{item}: {file}");
+        }
+
+        // Nothing there, an empty folder, and a link in its place.
+        assert_eq!(case.scan().items()[0].status, ItemStatus::Missing, "{item}");
+        fs::create_dir_all(case.path(case.usual())).unwrap();
+        assert_eq!(case.scan().items()[0].status, ItemStatus::Missing, "{item}");
+        fs::remove_dir(case.path(case.usual())).unwrap();
+        case.fill("elsewhere");
+        symlink(case.path("elsewhere"), case.path(case.usual())).unwrap();
+        assert_stays(&case, &case.setup.env(), "");
+    }
+}
+
+#[test]
+fn go_is_told_which_module_cache_and_reads_no_settings_of_its_own() {
+    let case = Case::usual_only("go_modules");
+    let env = case
+        .setup
+        .env()
+        .with_var("GOTOOLCHAIN", "go1.99.0")
+        .with_var("GOWORK", "/elsewhere/go.work");
+    let (outcome, _) = case.clean_in(&case.scan_in(&env), &env);
+    assert_eq!(outcome, CleanOutcome::Cleaned);
+    let log = fs::read_to_string(&case.setup.log).unwrap();
+    let home = case.setup.home.display();
+    for line in [
+        format!("ENV:GOMODCACHE={home}/go/pkg/mod"),
+        // For a Go that does not know the variable above.
+        format!("ENV:GOPATH={home}/go"),
+        "ENV:GOENV=off".to_owned(),
+        "ENV:GOWORK=off".to_owned(),
+        "ENV:GOTOOLCHAIN=local".to_owned(),
+    ] {
+        assert!(log.lines().any(|found| found == line), "{line}: {log}");
+    }
+    assert!(log.contains(&format!("clean{TAB}-modcache")), "{log}");
+}
+
+#[test]
+fn the_variables_of_go_lead_to_the_module_cache_when_they_name_one_folder() {
+    let usual = || Case::usual_only("go_modules");
+    for (name, value, cache) in [
+        ("GOMODCACHE", "big/mods", "big/mods"),
+        ("GOPATH", "big", "big/pkg/mod"),
+    ] {
+        let case = usual();
+        case.fill(cache);
+        case.write("big/src/main.go", OTHER);
+        let set = |value: String| case.setup.env().with_var(name, value);
+        let env = set(case.path(value).display().to_string());
+        let snapshot = case.scan_in(&env);
+        let item = &snapshot.items()[0];
+        assert_eq!(
+            item.status,
+            ItemStatus::Complete,
+            "{name}: {:?}",
+            item.detail
+        );
+        assert_eq!(case.clean_in(&snapshot, &env).0, CleanOutcome::Cleaned);
+        assert!(!case.path(cache).exists(), "{name}");
+        // For a Go that does not know `GOMODCACHE`. It takes `pkg/mod` in this,
+        // so it finds the same folder or none.
+        let gopath = format!("ENV:GOPATH={}", case.path(value).display());
+        let log = fs::read_to_string(&case.setup.log).unwrap();
+        assert!(log.lines().any(|line| line == gopath), "{gopath}: {log}");
+        assert_eq!(fs::read(case.path("big/src/main.go")).unwrap(), OTHER);
+        assert_eq!(case.files("go/pkg/mod").len(), 2, "{name}");
+
+        // A list of folders, another kind of text, and a folder outside.
+        let home = case.setup.home.display();
+        for value in [
+            format!("{home}/big:{home}/go"),
+            format!("{home}/big/../go/pkg/mod"),
+            format!("{home}/./{value}"),
+            "big".to_owned(),
+            "/opt/go".to_owned(),
+            home.to_string(),
+            format!("{home}/.git/go"),
+        ] {
+            assert_stays(&case, &set(value), &format!("{name} moves this item"));
+        }
+        // Of more than the cache.
+        case.fill(cache);
+        case.write(&format!("{cache}/notes.txt"), OTHER);
+        assert_stays(&case, &env, &format!("{name} moves this item"));
+    }
+    // `GOMODCACHE` goes before `GOPATH`, and a variable before Go's own file.
+    let case = usual();
+    case.fill("big/pkg/mod");
+    case.fill("mods");
+    case.point_to(&case.path("mods").display().to_string());
+    let env = case.setup.env().with_var("GOPATH", case.path("big"));
+    assert_eq!(
+        case.clean_in(&case.scan_in(&env), &env).0,
+        CleanOutcome::Cleaned
+    );
+    assert!(!case.path("mods").exists());
+    assert_eq!(case.files("big").len(), 2);
+}
+
+/// A folder of the user's choice can be the cache of one project, which people
+/// keep in their repository.
+#[test]
+fn a_yarn_cache_that_a_setting_moved_is_only_listed() {
+    let case = Case::usual_only("yarn_berry");
+    case.fill("app/.yarn/berry/cache");
+    let folder = case.path("app/.yarn/berry");
+    let yarnrc = format!("globalFolder: {}\n", folder.display());
+    case.write(".yarnrc.yml", yarnrc.as_bytes());
+    assert_stays(
+        &case,
+        &case.setup.env(),
+        "globalFolder in .yarnrc.yml moves this item",
+    );
+    fs::remove_file(case.path(".yarnrc.yml")).unwrap();
+    for name in ["YARN_GLOBAL_FOLDER", "XDG_DATA_HOME"] {
+        let env = case.setup.env().with_var(name, folder.as_os_str());
+        assert_stays(&case, &env, &format!("{name} moves this item"));
+    }
+    // Where its projects have their own cache, the shared one is still Yarn's.
+    case.write(".yarnrc.yml", b"enableGlobalCache: false\n");
+    assert_eq!(case.scan().items()[0].status, ItemStatus::Complete);
 }

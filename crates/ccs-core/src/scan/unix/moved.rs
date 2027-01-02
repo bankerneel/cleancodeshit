@@ -41,6 +41,7 @@
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::Platform;
@@ -55,6 +56,10 @@ struct Rule {
     /// What the setting holds when it changes nothing, below the home. `None`
     /// when any value moves the cache.
     usual: Option<&'static str>,
+    /// Where the cache is below the folder that the setting names, when that
+    /// folder can be followed from a variable too. The order in which the tool
+    /// looks is then the same in all its versions.
+    below: Option<&'static str>,
 }
 
 enum Source {
@@ -247,8 +252,54 @@ pub(super) fn check(item: &str, platform: Platform, settings: &Settings<'_>) -> 
     };
     let folder = moved
         .folder
+        // A folder of the user's choice can be the `.yarn/cache` of a project, which
+        // can be part of its repository.
+        .filter(|_| item != "yarn_berry")
         .filter(|named| groups.len() == 1 && named.file.as_ref().is_none_or(is_usual_file));
     Some(Moved { folder, ..moved })
+}
+
+impl Rule {
+    fn with_cache_in(self, below: &'static str) -> Self {
+        Self {
+            below: Some(below),
+            ..self
+        }
+    }
+
+    /// The cache when this setting names `folder`. `None` for a list of folders
+    /// and for a rule that is not followed this way.
+    fn cache_in(&self, folder: &Path) -> Option<PathBuf> {
+        let below = self.below?;
+        let is_one = folder.is_absolute() && !folder.as_os_str().as_bytes().contains(&b':');
+        // A dot in it has to stay, because the scan refuses such a folder.
+        is_one.then(|| match below {
+            "" => folder.to_path_buf(),
+            below => folder.join(below),
+        })
+    }
+}
+
+/// The cache that all projects of Yarn 2 and later share.
+pub(super) const YARN_BERRY: &str = ".yarn/berry/cache";
+
+/// The usual folder of an item that is removed whole, tool or not, in a place
+/// where the user may keep other things. It has to prove what it is too.
+pub(super) fn usual_to_prove(item: &str, home: &Path) -> Option<Moved> {
+    let usual = match item {
+        "go_modules" => "go/pkg/mod",
+        "yarn_berry" => YARN_BERRY,
+        _ => return None,
+    };
+    Some(Moved {
+        folder: Some(Named {
+            path: home.join(usual),
+            file: None,
+        }),
+        ..Moved::because(
+            "this folder is not clearly a cache and nothing else, and stays as it is".to_owned(),
+        )
+    })
 }
 
 impl Settings<'_> {
@@ -278,7 +329,13 @@ impl Settings<'_> {
                         if self.is_usual(Path::new(&value), rule.usual) {
                             return usual_by(name);
                         }
-                        return Some(Moved::by(name));
+                        let folder = rule
+                            .cache_in(Path::new(&value))
+                            .map(|path| Named { path, file: None });
+                        return Some(Moved {
+                            folder,
+                            ..Moved::by(name)
+                        });
                     }
                     let mut found = None;
                     for profile in self.profiles {
@@ -340,7 +397,13 @@ impl Settings<'_> {
                     } else {
                         let folder = format
                             .one_folder(&values, self.home)
-                            .filter(|folder| self.agree(&group[index + 1..], folder, platform))
+                            .and_then(|folder| {
+                                if rule.below.is_some() {
+                                    return rule.cache_in(&folder);
+                                }
+                                self.agree(&group[index + 1..], &folder, platform)
+                                    .then_some(folder)
+                            })
                             .map(|folder| Named {
                                 path: folder,
                                 file: Some(path.clone()),
@@ -469,6 +532,7 @@ fn variable(name: &'static str, usual: impl Into<Option<&'static str>>) -> Rule 
     Rule {
         source: Source::Variable(name),
         usual: usual.into(),
+        below: None,
     }
 }
 
@@ -476,6 +540,7 @@ fn followed(name: &'static str, usual: impl Into<Option<&'static str>>) -> Rule 
     Rule {
         source: Source::Followed(name),
         usual: usual.into(),
+        below: None,
     }
 }
 
@@ -494,6 +559,7 @@ fn file(
             format,
         },
         usual: usual.into(),
+        below: None,
     }
 }
 
@@ -507,6 +573,17 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
     let config = config_home.clone().unwrap_or_else(|| home(".config"));
     // Caches that follow `XDG_CACHE_HOME` on Linux and not on a Mac.
     let linux_cache = || (!mac).then(|| variable("XDG_CACHE_HOME", ".cache"));
+    let go_env = || {
+        settings.folder("GOENV").unwrap_or_else(|| {
+            if mac {
+                home("Library/Application Support/go/env")
+            } else {
+                config.join("go/env")
+            }
+        })
+    };
+    // With this value Go reads no settings file at all.
+    let go_reads_env = settings.own_variable("GOENV").as_deref() != Some(Path::new("off"));
     match item {
         // The npm that is found is asked, see `check_npm_file` for the rest.
         "npm" => {
@@ -617,6 +694,7 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
                 group.push(Rule {
                     source: Source::OlderFolder("Library/Caches/uv"),
                     usual: None,
+                    below: None,
                 });
             }
             group.push(followed("XDG_CACHE_HOME", ".cache"));
@@ -665,16 +743,9 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
         // https://pkg.go.dev/cmd/go#hdr-Print_Go_environment_information
         "go" => {
             let usual = either("Library/Caches/go-build", ".cache/go-build");
-            let path = settings.folder("GOENV").unwrap_or_else(|| {
-                if mac {
-                    home("Library/Application Support/go/env")
-                } else {
-                    config.join("go/env")
-                }
-            });
+            let path = go_env();
             let mut group = vec![followed("GOCACHE", usual)];
-            // Go then reads no settings file at all.
-            if settings.own_variable("GOENV").as_deref() != Some(Path::new("off")) {
+            if go_reads_env {
                 let format = Format::Plain("GOCACHE");
                 group.push(file(path, "GOCACHE", "Go's env file", format, usual));
             }
@@ -683,6 +754,36 @@ fn rules(item: &str, platform: Platform, settings: &Settings<'_>) -> Vec<Vec<Rul
             }
             vec![group]
         }
+        // https://go.dev/ref/mod#environment-variables
+        "go_modules" => {
+            let mut group = Vec::new();
+            for (name, usual, below) in [
+                ("GOMODCACHE", "go/pkg/mod", ""),
+                ("GOPATH", "go", "pkg/mod"),
+            ] {
+                group.push(variable(name, usual).with_cache_in(below));
+                if go_reads_env {
+                    let format = Format::Plain(name);
+                    let rule = file(go_env(), name, "Go's env file", format, usual);
+                    group.push(rule.with_cache_in(below));
+                }
+            }
+            vec![group]
+        }
+        // https://yarnpkg.com/configuration/yarnrc. Since version 4 every project
+        // uses this cache, and before that it is where packages come from.
+        "yarn_berry" => vec![vec![
+            variable("YARN_GLOBAL_FOLDER", ".yarn/berry"),
+            variable("YARN_RC_FILENAME", None),
+            file(
+                home(".yarnrc.yml"),
+                "globalFolder",
+                ".yarnrc.yml",
+                Format::Yaml("globalFolder"),
+                ".yarn/berry",
+            ),
+            variable("XDG_DATA_HOME", None),
+        ]],
         // The key is there only when a custom folder was chosen.
         "xcode" => vec![vec![file(
             home("Library/Preferences/com.apple.dt.Xcode.plist"),
@@ -869,6 +970,7 @@ fn npm_files(key: &'static str, usual: &'static str, settings: &Settings<'_>) ->
             Err(()) => rules.push(Rule {
                 source: Source::UnknownFile(".npmrc"),
                 usual: None,
+                below: None,
             }),
         }
     }

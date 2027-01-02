@@ -232,6 +232,9 @@ test("every reason the core can emit today is mapped (checked against the Rust s
   check("moved caches", literals(
     read("crates/ccs-core/src/scan/unix/moved.rs"), "const OLDER_FOLDER", "\nfn variable(",
   ));
+  check("usual folders to prove", literals(
+    read("crates/ccs-core/src/scan/unix/moved.rs"), "Moved::because(\n            \"this", "\nimpl Settings",
+  ));
   check("scan availability", literals(read("crates/ccs-core/src/scan.rs"), "fn unavailable_action", "\nstruct Throttle"));
   check("desktop sample availability", literals(
     read("apps/desktop/src-tauri/src/main.rs"), "fn availability(action: ActionId)", "\n#[tauri::command]",

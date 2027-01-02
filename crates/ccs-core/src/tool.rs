@@ -149,6 +149,7 @@ pub(crate) enum ToolAction {
     PnpmStorePrune,
     UvCachePrune,
     GoCacheClean,
+    GoModCacheClean,
     BrewCleanup,
     NugetClearHttpCache,
     NugetClearPluginsCache,
@@ -162,6 +163,7 @@ impl ToolAction {
             ActionId::PnpmStorePrune => Some(Self::PnpmStorePrune),
             ActionId::UvCachePrune => Some(Self::UvCachePrune),
             ActionId::GoCacheClean => Some(Self::GoCacheClean),
+            ActionId::GoModCacheClean => Some(Self::GoModCacheClean),
             ActionId::BrewCleanup => Some(Self::BrewCleanup),
             ActionId::NugetClearHttpCache => Some(Self::NugetClearHttpCache),
             ActionId::NugetClearPluginsCache => Some(Self::NugetClearPluginsCache),
@@ -175,7 +177,7 @@ impl ToolAction {
             Self::NpmCacheClean => "npm",
             Self::PnpmStorePrune => "pnpm",
             Self::UvCachePrune => "uv",
-            Self::GoCacheClean => "go",
+            Self::GoCacheClean | Self::GoModCacheClean => "go",
             Self::BrewCleanup => "brew",
             Self::NugetClearHttpCache | Self::NugetClearPluginsCache | Self::NugetClearTemp => {
                 "dotnet"
@@ -196,6 +198,9 @@ impl ToolAction {
             Self::UvCachePrune => {
                 Some("removes unused entries only; the size shown is the whole cache")
             }
+            Self::GoModCacheClean => Some(
+                "modules are downloaded again when a build needs them; private or removed ones may not come back",
+            ),
             Self::BrewCleanup => Some(
                 "removes the download cache and also old versions of installed formulae                  from the Cellar; only the cache is measured, so the Cellar savings are                  not in the size shown",
             ),
@@ -524,6 +529,10 @@ pub(crate) fn resolve_tool_target(
         ToolAction::GoCacheClean => {
             resolve_simple_target(action, go_cache_rel(platform, env)?, env)
         }
+        // The scan names the folder after it proved that it is this cache.
+        ToolAction::GoModCacheClean => Err(TargetError::Unavailable(
+            "no verified catalog root for this platform".to_owned(),
+        )),
         ToolAction::BrewCleanup => {
             if platform == Platform::Windows {
                 return Err(TargetError::Unavailable(
@@ -572,7 +581,7 @@ pub(crate) fn resolve_moved_tool_target(
         return Err(TargetError::Cancelled);
     }
     match action {
-        ToolAction::UvCachePrune | ToolAction::GoCacheClean => {
+        ToolAction::UvCachePrune | ToolAction::GoCacheClean | ToolAction::GoModCacheClean => {
             resolve_simple_target(action, rel, env)
         }
         ToolAction::PnpmStorePrune => resolve_pnpm_target(rel, env, cancel),
@@ -2757,6 +2766,9 @@ pub(crate) fn build_clean_args(
             args
         }
         ToolAction::GoCacheClean => vec![OsString::from("clean"), OsString::from("-cache")],
+        ToolAction::GoModCacheClean => {
+            vec![OsString::from("clean"), OsString::from("-modcache")]
+        }
         ToolAction::BrewCleanup => vec![OsString::from("cleanup"), OsString::from("--prune=all")],
         ToolAction::NugetClearHttpCache => vec![
             OsString::from("nuget"),
@@ -2905,6 +2917,25 @@ fn minimal_child_env(
             }
             ToolAction::UvCachePrune => push("UV_CACHE_DIR", arg),
             ToolAction::GoCacheClean => push("GOCACHE", arg),
+            // `go clean -modcache` removes the whole folder that it takes for the
+            // module cache, so nothing else may have a say in which one it is.
+            ToolAction::GoModCacheClean => {
+                // Before version 1.15 Go does not know `GOMODCACHE` and takes
+                // `pkg/mod` in `GOPATH`. In a moved cache there is no such folder,
+                // and that Go then removes nothing.
+                let gopath = arg_path
+                    .parent()
+                    .filter(|_| arg_path.ends_with("pkg/mod"))
+                    .and_then(Path::parent)
+                    .unwrap_or(arg_path);
+                push("GOPATH", gopath.as_os_str().to_os_string());
+                push("GOMODCACHE", arg);
+                // No settings file, no workspace, and no other version of Go,
+                // which would come from that cache or be downloaded into it.
+                push("GOENV", OsString::from("off"));
+                push("GOWORK", OsString::from("off"));
+                push("GOTOOLCHAIN", OsString::from("local"));
+            }
             ToolAction::BrewCleanup => {
                 push("HOMEBREW_NO_AUTO_UPDATE", OsString::from("1"));
                 push("HOMEBREW_CACHE", arg);

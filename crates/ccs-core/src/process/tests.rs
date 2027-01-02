@@ -161,6 +161,11 @@ fn log_invocation(cfg: &HashMap<String, String>) {
             "HOME",
             "USERPROFILE",
             "GOCACHE",
+            "GOENV",
+            "GOMODCACHE",
+            "GOPATH",
+            "GOTOOLCHAIN",
+            "GOWORK",
             "HOMEBREW_CACHE",
             "HOMEBREW_NO_AUTO_UPDATE",
             "npm_config_cache",
@@ -260,6 +265,10 @@ fn clear_target(cfg: &HashMap<String, String>) {
         if p.exists() {
             let _ = fs::remove_dir_all(&p);
         }
+    }
+    // As a tool that removes the folder that it was told to use.
+    if let Some(dir) = cfg.get("delete_env").and_then(env::var_os) {
+        fs::remove_dir_all(dir).unwrap();
     }
     if let Some(dir) = cfg.get("empty_dir") {
         let p = PathBuf::from(dir);

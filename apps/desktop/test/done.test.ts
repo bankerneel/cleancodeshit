@@ -128,6 +128,10 @@ test("ready list is the complete bin, safest first, with scope notes", () => {
   assert.equal(ready.rows[0].note, null);
   assert.match(ready.rows[1].note ?? "", /old versions of installed formulae/);
   assert.equal(ready.rows[2].risk, "danger");
+  // What it costs to get these back stands next to them before consent.
+  const costly = readyRowsFor(["go_modules", "yarn_berry"].map(id => ({ ...brew, id, label: id })));
+  assert.match(costly.rows[0].note ?? "", /may not come back/);
+  assert.match(costly.rows[1].note ?? "", /need yarn install/);
   // No truncation to a first few: every candidate is listed.
   const many = readyRowsFor(Array.from({ length: 30 }, (_, index) => ({
     id: `item-${index}`, label: `Item ${index}`, group: "G", risk: "safe" as const, bytes: (index + 1) * MB,

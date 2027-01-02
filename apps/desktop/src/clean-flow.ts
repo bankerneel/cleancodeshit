@@ -86,11 +86,13 @@ export function failureFrom(error: unknown): CleanFailure {
 
 export interface CleanCandidate { id: string; label: string; group: string; risk: Risk; bytes: number; note?: string }
 
-// What a tool-driven item removes beyond the folder the scan measured. It is
-// shown next to the item before consent, so the size on the row is not read as
-// the whole effect.
+// What the size on the row does not say: what an item removes beyond the folder
+// the scan measured, and what it costs to get the folder back. It is shown next
+// to the item before consent.
 export const scopeNotes: Readonly<Record<string, string>> = {
   brew: "Also removes old versions of installed formulae from the Cellar. Only the download cache is measured, so the size shown leaves them out.",
+  go_modules: "Go downloads modules again when a build needs them. Private modules, or ones removed from the internet, may not come back.",
+  yarn_berry: "Yarn downloads packages again. Private packages, or ones removed from the internet, may not come back. Projects that use Plug'n'Play need yarn install before they run again.",
 };
 
 export interface ConfirmPlan {

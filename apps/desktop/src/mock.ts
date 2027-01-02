@@ -34,6 +34,7 @@ const SAMPLE_CHILDREN: Readonly<Record<string, { share: number; names: readonly 
     "Previews-ekqjvlrdtsfaoxbmnzgyhwipcu",
   ] },
   go: { share: 0.06, names: ["3f", "a1", "c7", "0b", "e4", "9d", "52", "7a"] },
+  go_modules: { share: 0.95, names: ["cache", "github.com", "golang.org", "google.golang.org", "gopkg.in"] },
   cargo: { share: 0.97, names: ["index.crates.io-1949cf8c6b5b557f", "github.com-1ecc6299db9ec823"] },
   nodegyp: { share: 0.98, names: ["22.11.0", "20.18.1", "18.20.5"] },
   typescript: { share: 0.95, names: ["5.7", "5.6", "5.4"] },
@@ -41,6 +42,10 @@ const SAMPLE_CHILDREN: Readonly<Record<string, { share: number; names: readonly 
   npm: { share: 0.99, names: ["_cacache", "_logs"] },
   pnpm: { share: 0.99, names: ["files", "index"] },
   pnpm_other: { share: 1, names: ["v10"] },
+  yarn_berry: { share: 0.4, names: [
+    "typescript-patch-4f2b8c91d7-10c0.zip", "next-npm-15.1.0-8a7d3e5f21-10c0.zip",
+    "esbuild-npm-0.24.0-0b6c9d4e7a-10c0.zip", "react-dom-npm-19.0.0-5e1f8a2c3b-10c0.zip",
+  ] },
   bun: { share: 0.7, names: [
     "next@15.1.0@@@1", "typescript@5.7.2@@@1", "@esbuild", "react-dom@19.0.0@@@1", "@swc", "prettier@3.4.2@@@1",
   ] },
