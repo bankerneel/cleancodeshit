@@ -305,10 +305,24 @@ fn files_of_others_inside_a_known_folder_refuse_it() {
         (Layout::GoModules, "github.com/me/app/.git/HEAD"),
         (Layout::GoModules, "github.com/me/app/.idea/x"),
         (Layout::GoModules, "github.com/me@vienna/app.go"),
+        (Layout::GoModules, "github.com/me@v2/thesis.docx"),
+        (Layout::GoModules, "github.com/me@v2024 photos/a.jpg"),
+        (Layout::GoModules, "github.com/me@v1.0/a.go"),
+        (Layout::GoModules, "github.com/@v1.0.0/a.go"),
+        (Layout::GoModules, "github.com/me/@v/a.jpg"),
+        (
+            Layout::GoModules,
+            "cache/download/example.com/a@v1.0.0/a.go",
+        ),
         (Layout::GoModules, "my.photos/2024/a.jpg"),
         // Never in a module, and Go would remove it.
         (Layout::GoModules, "github.com/a/b/v2@v2.0.0/.git/HEAD"),
         (Layout::GoModules, "cache/vcs/0a0a/.git/HEAD"),
+        // Passed over like another volume, which Go would empty.
+        (
+            Layout::GoModules,
+            "github.com/a/b/v2@v2.0.0/a.sparsebundle/x",
+        ),
         (Layout::GoModules, "go.mod"),
         (Layout::GoModules, "github.com.txt"),
         (Layout::GoModules, "My.App/x"),
@@ -374,5 +388,22 @@ fn a_name_that_is_not_text_refuses_the_folder() {
         if fs::write(path, "x").is_ok() {
             assert_eq!(cache.check(layout), None, "{layout:?}");
         }
+    }
+}
+
+#[test]
+fn a_link_below_a_module_or_a_download_refuses_the_folder() {
+    for folder in [
+        "github.com/a/b/v2@v2.0.0/testdata",
+        "cache/download/rsc.io/@v",
+        "cache/download/sumdb/sum.golang.org",
+        "cache/vcs/0a0a",
+    ] {
+        let cache = Cache::of(Layout::GoModules);
+        fs::create_dir(cache.home.join("mine")).unwrap();
+        symlink(cache.home.join("mine"), cache.path(folder).join("link")).unwrap();
+        assert_eq!(cache.check(Layout::GoModules), None, "{folder}");
+        cache.remove(&format!("{folder}/link"));
+        assert_eq!(cache.check(Layout::GoModules), Some(true), "{folder}");
     }
 }

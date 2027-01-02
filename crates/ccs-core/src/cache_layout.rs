@@ -8,7 +8,8 @@
 //! the design document under "Following a moved cache".
 //!
 //! Only names, kinds and a few short files are read. Links, special files, mount
-//! points, `.git` and disk images are never an entry of these caches.
+//! points, `.git` and disk images are never an entry of these caches, except for
+//! disk images in the test data of a Go module.
 
 use std::ffi::OsStr;
 
@@ -176,7 +177,7 @@ impl Layout {
                         is_marked = is_go_downloads(&open()?, cancel)?;
                         is_marked
                     } else {
-                        is_module_host(name) && is_go_tree(name, &open()?, 0, cancel)?
+                        is_module_host(name) && GoTree::Modules.holds(name, &open()?, 0, cancel)?
                     }
                 }
                 (Self::YarnBerry, File) => {
@@ -263,10 +264,14 @@ fn is_go_downloads(dir: &Directory, cancel: &CancellationToken) -> Result<bool, 
             "download" => {
                 has_downloads = true;
                 each(&opened, cancel, |entry, name| {
-                    let is_known = name == "sumdb" || is_module_host(name);
-                    Ok(entry.metadata.kind == Folder
-                        && is_known
-                        && is_go_tree(name, &open(&opened, entry)?, 0, cancel)?)
+                    if entry.metadata.kind != Folder {
+                        return Ok(false);
+                    }
+                    let dir = open(&opened, entry)?;
+                    if name == "sumdb" {
+                        return holds_no_way_out(&dir, 0, cancel);
+                    }
+                    Ok(is_module_host(name) && GoTree::Downloads.holds(name, &dir, 0, cancel)?)
                 })
             }
             _ => Ok(false),
@@ -291,32 +296,51 @@ fn is_module_host(name: &str) -> bool {
 /// Folders deeper than this are not Go's.
 const GO_DEPTH: usize = 100;
 
-/// A folder in Go's module cache called `name`. On the way to a module there are
-/// only folders, which is what tells a project of the user from a module. The
-/// files are in a folder with a version (`toml@v1.4.0`), and below `download` in
-/// `@v` and in `sumdb`.
-fn is_go_tree(
-    name: &str,
-    dir: &Directory,
-    depth: usize,
-    cancel: &CancellationToken,
-) -> Result<bool, Problem> {
-    let has_version = name.split_once("@v").is_some_and(|(module, version)| {
-        module.is_empty() == version.is_empty()
-            && version
-                .bytes()
-                .next()
-                .is_none_or(|byte| byte.is_ascii_digit())
-    });
-    if has_version || depth == 0 && name == "sumdb" {
-        return holds_no_way_out(dir, depth, cancel);
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GoTree {
+    Modules,
+    Downloads,
+}
+
+impl GoTree {
+    /// Whether Go keeps files in a folder of this name: in a module, whose folder
+    /// has its whole version (`toml@v1.4.0`), and in `@v` of the downloads.
+    fn has_files(self, name: &str) -> bool {
+        if self == Self::Downloads {
+            return name == "@v";
+        }
+        let Some((module, version)) = name.split_once("@v") else {
+            return false;
+        };
+        let mut parts = version.splitn(3, '.');
+        let mut is_next = |is_part: fn(&str) -> bool| parts.next().is_some_and(is_part);
+        let is_number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        !module.is_empty()
+            && is_next(is_number)
+            && is_next(is_number)
+            && is_next(|part| part.starts_with(|first: char| first.is_ascii_digit()))
     }
-    each(dir, cancel, |entry, name| {
-        Ok(entry.metadata.kind == Folder
-            && depth < GO_DEPTH
-            && !name.starts_with('.')
-            && is_go_tree(name, &open(dir, entry)?, depth + 1, cancel)?)
-    })
+
+    /// Whether `dir`, called `name`, holds only what Go makes. On the way to a
+    /// module there are only folders, which is what tells it from a project of
+    /// the user.
+    fn holds(
+        self,
+        name: &str,
+        dir: &Directory,
+        depth: usize,
+        cancel: &CancellationToken,
+    ) -> Result<bool, Problem> {
+        if self.has_files(name) {
+            return holds_no_way_out(dir, depth, cancel);
+        }
+        each(dir, cancel, |entry, name| {
+            Ok(entry.metadata.kind == Folder
+                && depth < GO_DEPTH
+                && !name.starts_with('.')
+                && self.holds(name, &open(dir, entry)?, depth + 1, cancel)?)
+        })
+    }
 }
 
 /// Whether there are only files and folders in `dir`, however deep: no link, no
