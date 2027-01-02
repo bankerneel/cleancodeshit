@@ -160,10 +160,22 @@ fn app_image_is_replaceable(file: &Path) -> bool {
         && file.parent().is_some_and(may_write)
 }
 
-fn replaceable(kind: Kind, app_image: Option<PathBuf>) -> bool {
+/// The file that runs, when this copy is an AppImage.
+fn app_image(app: &AppHandle) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let file = app.env().appimage.map(PathBuf::from);
+    #[cfg(not(target_os = "linux"))]
+    let file = {
+        let _ = app;
+        None
+    };
+    file
+}
+
+fn replaceable(kind: Kind, app_image: Option<&Path>) -> bool {
     match kind {
         Kind::Mac => std::env::current_exe().is_ok_and(|program| mac_app_is_replaceable(&program)),
-        Kind::AppImage => app_image.is_some_and(|file| app_image_is_replaceable(&file)),
+        Kind::AppImage => app_image.is_some_and(app_image_is_replaceable),
         // The installer finds its folder and asks Windows for approval itself.
         Kind::Windows => true,
     }
@@ -285,7 +297,8 @@ pub(crate) async fn install_update(
     let replacing = replacing.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _scan = scan;
-        let here = || replaceable(kind, app.env().appimage.map(PathBuf::from));
+        let image = app_image(&app);
+        let here = || replaceable(kind, image.as_deref());
         if !here() {
             return Err(InstallError::CannotReplace);
         }
