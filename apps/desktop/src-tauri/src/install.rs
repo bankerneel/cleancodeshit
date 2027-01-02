@@ -18,7 +18,7 @@ use semver::Version;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::utils::config::BundleType;
-use tauri::{AppHandle, Config, Manager, Runtime, State, Url};
+use tauri::{AppHandle, Config, Runtime, State, Url};
 use tauri_plugin_updater::UpdaterExt;
 
 use crate::PreviewMode;
@@ -163,7 +163,7 @@ fn app_image_is_replaceable(file: &Path) -> bool {
 /// The file that runs, when this copy is an AppImage.
 fn app_image(app: &AppHandle) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
-    let file = app.env().appimage.map(PathBuf::from);
+    let file = tauri::Manager::env(app).appimage.map(PathBuf::from);
     #[cfg(not(target_os = "linux"))]
     let file = {
         let _ = app;
