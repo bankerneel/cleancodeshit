@@ -9,6 +9,8 @@ on:
       - '.github/workflows/desktop-release.yml'
       - 'apps/desktop/CHANGELOG.md'
       - 'apps/desktop/scripts/release-metadata.mjs'
+      - 'apps/desktop/scripts/sign-updates.mjs'
+      - 'apps/desktop/scripts/pack-mac-update.sh'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -93,12 +95,16 @@ jobs:
             label: macos-arm64
             target: aarch64-apple-darwin
             bundles: app,dmg
-            artifact: 'target/aarch64-apple-darwin/release/bundle/dmg/*.dmg'
+            artifact: |
+              target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+              target/aarch64-apple-darwin/release/bundle/update/*.app.tar.gz
           - os: macos-15
             label: macos-x64
             target: x86_64-apple-darwin
             bundles: app,dmg
-            artifact: 'target/x86_64-apple-darwin/release/bundle/dmg/*.dmg'
+            artifact: |
+              target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+              target/x86_64-apple-darwin/release/bundle/update/*.app.tar.gz
           - os: ubuntu-24.04
             label: linux-x64
             target: x86_64-unknown-linux-gnu
@@ -191,6 +197,11 @@ jobs:
           helper="$bundle/Contents/MacOS/ccs-elevate"
           codesign --verify --strict "$helper"
           test "$(lipo -archs "$helper")" = "$expected"
+          # An installed app updates itself with this archive.
+          name=x64
+          if [ "$CCS_TARGET" = aarch64-apple-darwin ]; then name=aarch64; fi
+          apps/desktop/scripts/pack-mac-update.sh "$bundle" \
+            "target/$CCS_TARGET/release/bundle/update/$name.app.tar.gz"
       - name: Verify Windows application and installer icon resources
         if: runner.os == 'Windows'
         shell: bash
@@ -392,16 +403,22 @@ jobs:
           win=(raw/**/*.exe)
           mac_arm=(raw/**/*_aarch64.dmg)
           mac_x64=(raw/**/*_x64.dmg)
+          mac_arm_update=(raw/**/aarch64.app.tar.gz)
+          mac_x64_update=(raw/**/x64.app.tar.gz)
           lin_app=(raw/**/*.AppImage)
           lin_deb=(raw/**/*.deb)
           test "${#win[@]}" -eq 1
           test "${#mac_arm[@]}" -eq 1
           test "${#mac_x64[@]}" -eq 1
+          test "${#mac_arm_update[@]}" -eq 1
+          test "${#mac_x64_update[@]}" -eq 1
           test "${#lin_app[@]}" -eq 1
           test "${#lin_deb[@]}" -eq 1
           cp "${win[0]}" "dist/Clean-Code-Shit_${VERSION}_x64-setup.exe"
           cp "${mac_arm[0]}" "dist/Clean-Code-Shit_${VERSION}_aarch64.dmg"
           cp "${mac_x64[0]}" "dist/Clean-Code-Shit_${VERSION}_x64.dmg"
+          cp "${mac_arm_update[0]}" "dist/Clean-Code-Shit_${VERSION}_aarch64.app.tar.gz"
+          cp "${mac_x64_update[0]}" "dist/Clean-Code-Shit_${VERSION}_x64.app.tar.gz"
           cp "${lin_app[0]}" "dist/Clean-Code-Shit_${VERSION}_amd64.AppImage"
           cp "${lin_deb[0]}" "dist/Clean-Code-Shit_${VERSION}_amd64.deb"
           node apps/desktop/scripts/release-metadata.mjs manifest "$VERSION" dist
@@ -425,9 +442,52 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The only job that sees the update key. It runs for a tag, after the files
+  # have their final names and after any Windows signing. Without a public key
+  # in tauri.conf.json it signs nothing and the release goes on.
+  sign-updates:
+    name: Sign the files for the updater
+    needs: [prepare, package-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install the pinned Tauri CLI
+        working-directory: apps/desktop
+        run: npm ci --ignore-scripts
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-release-assets
+          path: dist
+      - name: Sign and check every file that the app can update itself with
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/desktop/scripts/sign-updates.mjs "$VERSION" dist | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload the signatures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-release-signatures
+          path: dist/*.sig
+          if-no-files-found: ignore
+          retention-days: 14
+
   attest:
     name: Attest desktop release assets
-    needs: [prepare, package-release]
+    needs: [prepare, package-release, sign-updates]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -436,10 +496,12 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download release assets
+      - name: Download release assets and their signatures
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: desktop-release-assets
+          # There are no signatures while the app has no update key.
+          pattern: desktop-release-{assets,signatures}
+          merge-multiple: true
           path: dist
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -451,17 +513,19 @@ jobs:
 
   publish:
     name: Publish desktop pre-release
-    needs: [prepare, package-release, attest]
+    needs: [prepare, package-release, sign-updates, attest]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Download release assets
+      - name: Download release assets and their signatures
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: desktop-release-assets
+          # There are no signatures while the app has no update key.
+          pattern: desktop-release-{assets,signatures}
+          merge-multiple: true
           path: dist
       - name: Download release notes
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

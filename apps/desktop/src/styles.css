@@ -187,6 +187,21 @@ body:has(> .update-notice:not([hidden])) { grid-template-rows: auto auto minmax(
 }
 .update-notice p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .update-notice .ghost { flex: none; }
+.update-notice .ghost.primary { border-color: var(--yellow); background: var(--yellow); color: #111216; font-weight: 600; }
+.update-dialog {
+  width: min(440px, calc(100vw - 48px));
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 16px 40px var(--shade);
+}
+.update-dialog::backdrop { background: rgb(0 0 0 / 50%); }
+.update-dialog h2 { font-size: 16px; }
+.update-dialog h2:focus { outline: none; }
+.update-dialog p { margin: 8px 0 16px; font-size: 13px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.update-dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; min-height: 32px; margin-top: 16px; }
 .theme-row {
   display: flex;
   align-items: center;

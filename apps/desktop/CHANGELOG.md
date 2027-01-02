@@ -7,7 +7,8 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 ### Added
 
 - The app can tell you about a newer version. Once a day, when it starts, it asks GitHub for the list of releases and shows one line if there is a newer one, with a button that opens the release page in your browser. **Check for updates** under More asks at once.
-- The first start only says that later starts will ask. **Turn off** there, or **Look for updates daily** under More, stops it. The request says nothing about you, your computer or the version you have. The app still downloads and installs nothing by itself.
+- The first start only says that later starts will ask. **Turn off** there, or **Look for updates daily** under More, stops it. The request says nothing about you, your computer or the version you have. The app downloads and installs nothing by itself.
+- **Install and restart** loads the newer version, checks its signature and puts it in place, on a Mac, on Windows and for the Linux AppImage. It needs a release that is signed for this. Until there is one, and for the `.deb`, the app opens the release page instead.
 
 ### Fixed
 

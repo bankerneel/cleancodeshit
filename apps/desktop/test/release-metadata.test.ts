@@ -90,7 +90,7 @@ test("resolveDesktopRelease fails when tag or config versions mismatch", () => {
   );
 });
 
-test("buildManifest records version, file, size, and sha256 for all five assets", () => {
+test("buildManifest records version, file, size, and sha256 for every asset", () => {
   const dir = mkdtempSync(join(tmpdir(), "ccs-desktop-manifest-"));
   try {
     const version = "2.0.0-alpha.2";
@@ -100,7 +100,7 @@ test("buildManifest records version, file, size, and sha256 for all five assets"
     const manifest = buildManifest(version, dir);
     assert.equal(manifest.version, version);
     assert.equal(manifest.prerelease, true);
-    assert.equal(manifest.files.length, 5);
+    assert.equal(manifest.files.length, 7);
     for (const entry of manifest.files) {
       assert.equal(entry.version, version);
       assert.equal(typeof entry.file, "string");

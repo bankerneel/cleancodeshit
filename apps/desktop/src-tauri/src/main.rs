@@ -15,6 +15,8 @@ use tauri::{AppHandle, Manager, State, WindowEvent};
 mod appearance;
 mod clean;
 mod elevated;
+mod fetch;
+mod install;
 mod manual_list;
 mod projects;
 mod scan;
@@ -313,8 +315,17 @@ fn main() -> ExitCode {
         .manage(elevated::LeftBehind::default())
         .manage(manual_list::ManualLists::default())
         .manage(updates::Updates::default())
+        .manage(install::Replacing::default())
+        // Registered for the backend alone: no capability lets the page call it.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| Ok(appearance::open_main_window(app.handle())?))
         .on_window_event(|window, event| match event {
+            // For the moment in which the new version takes the old one's place.
+            WindowEvent::CloseRequested { api, .. } => {
+                if window.state::<install::Replacing>().now() {
+                    api.prevent_close();
+                }
+            }
             WindowEvent::Destroyed => {
                 window.state::<scan::ScanRuns>().cancel_active();
                 window.state::<clean::CleanRuns>().cancel_active();
@@ -348,7 +359,9 @@ fn main() -> ExitCode {
             updates::update_state,
             updates::check_for_updates,
             updates::set_daily_updates,
-            updates::open_release_page
+            updates::open_release_page,
+            install::install_update,
+            install::cancel_update
         ])
         .run(tauri::generate_context!());
     match result {

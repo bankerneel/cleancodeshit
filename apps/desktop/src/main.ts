@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type { ChildSizes, RunEvent } from "./events.ts";
 import { LiveClean } from "./clean.ts";
 import type { LoadedPlan } from "./clean.ts";
@@ -531,10 +531,36 @@ export class Desktop {
     const daily = byId<HTMLInputElement>("updates-daily");
     const check = byId<HTMLButtonElement>("updates-check");
     const open = byId("updates-open");
+    const install = byId("updates-install");
+    const page = byId("update-notice-page");
+    const dialog = byId<HTMLDialogElement>("update-dialog");
+    const bar = byId<HTMLProgressElement>("update-dialog-bar");
+    const leave = byId("update-dialog-close");
     const notice = byId("update-notice");
     const main = byId("update-notice-main");
     const close = byId("update-notice-close");
     let shownNotice: UpdateView["notice"] = null;
+    let installs = false;
+    const renderInstall = (view: UpdateView["install"]) => {
+      if (!view) {
+        if (dialog.open) dialog.close();
+        return;
+      }
+      setText(byId("update-dialog-title"), view.title);
+      setText(byId("update-dialog-text"), view.text);
+      bar.hidden = view.stage === "failed";
+      // Without a value the bar only says that something is going on.
+      if (view.percent === null) bar.removeAttribute("value");
+      else bar.value = view.percent;
+      byId("update-dialog-page").hidden = !view.page;
+      leave.hidden = view.stage === "install";
+      setText(leave, view.stage === "failed" ? "Close" : "Cancel");
+      if (!dialog.open) {
+        this.setMoreOpen(false);
+        dialog.showModal();
+        byId("update-dialog-title").focus({ preventScroll: true });
+      }
+    };
     const render = (view: UpdateView) => {
       byId("updates-daily-row").hidden = !view.known;
       daily.checked = view.daily;
@@ -543,6 +569,8 @@ export class Desktop {
       byId("updates-line").hidden = !view.line;
       setText(byId("updates-line"), view.line);
       open.hidden = !view.newer;
+      install.hidden = !view.newer || !view.installable;
+      renderInstall(view.install);
       shownNotice = view.notice;
       const focused = notice.contains(document.activeElement);
       notice.hidden = !view.notice;
@@ -551,7 +579,10 @@ export class Desktop {
         return;
       }
       setText(byId("update-notice-text"), view.noticeText);
-      setText(main, view.notice === "first" ? "Turn off" : "Open the release page");
+      installs = view.notice === "newer" && view.installable;
+      page.hidden = !installs;
+      main.classList.toggle("primary", installs);
+      setText(main, view.notice === "first" ? "Turn off" : installs ? "Install and restart" : "Open the release page");
       setText(close, view.notice === "first" ? "OK" : "Not now");
     };
     const updates = new Updates({
@@ -559,12 +590,34 @@ export class Desktop {
       check: byHand => invoke("check_for_updates", { byHand }),
       setDaily: value => invoke("set_daily_updates", { daily: value }),
       openPage: () => invoke("open_release_page"),
+      install: progress => {
+        const channel = new Channel<unknown>();
+        channel.onmessage = progress;
+        return invoke("install_update", { progress: channel });
+      },
+      cancelInstall: () => invoke("cancel_update"),
     }, render, text => setText(byId("announcer"), text), () => this.phase === "idle" || this.phase === "result" || this.phase === "empty");
     this.updates = updates;
     daily.addEventListener("change", () => void updates.setDaily(daily.checked));
     check.addEventListener("click", () => void updates.checkNow());
     open.addEventListener("click", () => void updates.openPage());
-    main.addEventListener("click", () => void (shownNotice === "first" ? updates.setDaily(false) : updates.openPage()));
+    const startInstall = () => {
+      // A flush that was about to start would be refused behind the dialog.
+      if (this.countdown.active) this.stopCountdownToReview();
+      return updates.install();
+    };
+    main.addEventListener("click", () => void (
+      shownNotice === "first" ? updates.setDaily(false) : installs ? startInstall() : updates.openPage()
+    ));
+    install.addEventListener("click", () => void startInstall());
+    page.addEventListener("click", () => void updates.openPage());
+    byId("update-dialog-page").addEventListener("click", () => void updates.openPage());
+    leave.addEventListener("click", () => updates.leaveInstall());
+    // Escape does the same as the button, and nothing while files are replaced.
+    dialog.addEventListener("cancel", event => {
+      event.preventDefault();
+      updates.leaveInstall();
+    });
     close.addEventListener("click", () => updates.dismiss());
     void updates.start();
   }

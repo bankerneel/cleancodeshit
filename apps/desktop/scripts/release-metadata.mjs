@@ -79,13 +79,18 @@ export function resolveDesktopRelease({
   };
 }
 
-/** Expected release assets in deterministic order for a desktop version. */
+/**
+ * Expected release assets in deterministic order for a desktop version. The app
+ * can update itself with the ones marked `update`, once they are signed.
+ */
 export function expectedAssets(version) {
   return [
-    { file: `Clean-Code-Shit_${version}_x64-setup.exe`, platform: "windows", arch: "x64", kind: "nsis" },
+    { file: `Clean-Code-Shit_${version}_x64-setup.exe`, platform: "windows", arch: "x64", kind: "nsis", update: true },
     { file: `Clean-Code-Shit_${version}_aarch64.dmg`, platform: "macos", arch: "arm64", kind: "dmg" },
     { file: `Clean-Code-Shit_${version}_x64.dmg`, platform: "macos", arch: "x64", kind: "dmg" },
-    { file: `Clean-Code-Shit_${version}_amd64.AppImage`, platform: "linux", arch: "x64", kind: "appimage" },
+    { file: `Clean-Code-Shit_${version}_aarch64.app.tar.gz`, platform: "macos", arch: "arm64", kind: "app-update", update: true },
+    { file: `Clean-Code-Shit_${version}_x64.app.tar.gz`, platform: "macos", arch: "x64", kind: "app-update", update: true },
+    { file: `Clean-Code-Shit_${version}_amd64.AppImage`, platform: "linux", arch: "x64", kind: "appimage", update: true },
     { file: `Clean-Code-Shit_${version}_amd64.deb`, platform: "linux", arch: "x64", kind: "deb" },
   ];
 }
