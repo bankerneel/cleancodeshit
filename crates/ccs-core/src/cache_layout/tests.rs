@@ -10,12 +10,14 @@ struct Cache {
     home: PathBuf,
 }
 
-const ALL: [Layout; 5] = [
+const ALL: [Layout; 7] = [
     Layout::Go,
+    Layout::GoModules,
     Layout::Pip,
     Layout::Pnpm,
     Layout::Uv,
     Layout::Yarn,
+    Layout::YarnBerry,
 ];
 
 impl Cache {
@@ -44,6 +46,20 @@ impl Cache {
                 cache.write(&format!("0a/{}-d", sha(64)), "x");
                 cache.write(&format!("ff/{}-d/tool", sha(64)), "x");
                 cache.write("fuzz/example.com/x", "x");
+            }
+            Layout::GoModules => {
+                cache.write("cache/lock", "");
+                cache.write("cache/download/example.com/a/@v/v1.0.0.zip", "x");
+                cache.write("cache/vcs/0a0a/HEAD", "x");
+                cache.write("github.com/!burnt!sushi/toml@v1.4.0/go.mod", "x");
+                cache.write("rsc.io@v0.0.1/x.go", "x");
+                cache.write("golang.org/toolchain@v0.0.1-go1.25.0/bin/go", "x");
+            }
+            Layout::YarnBerry => {
+                cache.write("left-pad-npm-1.3.0-0a0a0a0a0a-8.zip", "x");
+                cache.write("@babel-core-npm-7.0.0-0a0a0a0a0a-10c0.zip", "x");
+                cache.write("x-patch-0a0a0a0a0a-10c0.zip.flock", "{}");
+                cache.write("x-npm-1.0.0-0a0a0a0a0a-10c0.zip-0a0a0a0a0a0a0a0a.tmp", "x");
             }
             Layout::Pnpm => {
                 cache.write(&format!("v10/files/0a/{}", sha(126)), "x");
@@ -238,6 +254,18 @@ fn a_folder_without_the_mark_of_the_tool_is_refused() {
     let cache = Cache::of(Layout::Pnpm);
     cache.remove("v10/files");
     assert_eq!(cache.check(Layout::Pnpm), None);
+    // Without downloads, and a file with their name.
+    let cache = Cache::of(Layout::GoModules);
+    cache.remove("cache/download");
+    assert_eq!(cache.check(Layout::GoModules), None);
+    cache.write("cache/download", "x");
+    assert_eq!(cache.check(Layout::GoModules), None);
+    cache.remove("cache");
+    assert_eq!(cache.check(Layout::GoModules), None);
+    // What a stopped install left is no cache yet.
+    let cache = Cache::empty();
+    cache.write("x-npm-1.0.0-0a0a0a0a0a-10c0.zip.flock", "{}");
+    assert_eq!(cache.check(Layout::YarnBerry), None);
     // The tag of another tool, such as Cargo in `target`.
     let cache = Cache::empty();
     cache.write(
@@ -260,6 +288,19 @@ fn files_of_others_inside_a_known_folder_refuse_it() {
     for (layout, other) in [
         (Layout::Go, "0a/thesis.docx"),
         (Layout::Go, "0a/0a0a-d"),
+        (Layout::GoModules, "cache/notes.txt"),
+        (Layout::GoModules, "cache/photos/a.jpg"),
+        (Layout::GoModules, "go.mod"),
+        (Layout::GoModules, "github.com.txt"),
+        (Layout::GoModules, "My.App/x"),
+        (Layout::GoModules, ".config/x"),
+        (Layout::YarnBerry, "photos.zip"),
+        (Layout::YarnBerry, "my-photos-2025-10.zip"),
+        (Layout::YarnBerry, "a-npm-1.0.0-0a0a0a0a0a-8.zip/x"),
+        (Layout::YarnBerry, "a-npm-1.0.0-0a0a0a0a0a-8.zip.bak"),
+        (Layout::YarnBerry, "a-npm-1.0.0-0a0a0a0a0a-8.zip-0a.tmp"),
+        // Yarn puts this into the cache of one project, never into this one.
+        (Layout::YarnBerry, ".gitignore"),
         (Layout::Pnpm, "v10/notes.txt"),
         (Layout::Pnpm, "v10/files/readme.md"),
         (Layout::Pnpm, "v10/files/0a/thesis.docx"),

@@ -152,6 +152,7 @@ const WHOLE_ROOT_LINUX_BASE: &[&str] = &[
     "typescript",
     "vscode",
     "windsurf",
+    "yarn_berry",
 ];
 
 /// Linux direct-deletion items whose bound roots are removed whole-root,
@@ -195,6 +196,7 @@ const WHOLE_ROOT_MACOS_BASE: &[&str] = &[
     "vscode",
     "windsurf",
     "xcode",
+    "yarn_berry",
 ];
 
 /// macOS direct-deletion items whose bound roots are removed whole-root,
@@ -399,6 +401,7 @@ const fn is_tool_action(action: ActionId) -> bool {
             | ActionId::PnpmStorePrune
             | ActionId::UvCachePrune
             | ActionId::GoCacheClean
+            | ActionId::GoModCacheClean
             | ActionId::BrewCleanup
             | ActionId::NugetClearHttpCache
             | ActionId::NugetClearPluginsCache
@@ -439,6 +442,9 @@ pub(crate) fn skip_reason(
         | ActionId::PnpmStorePrune
         | ActionId::UvCachePrune
         | ActionId::GoCacheClean => None,
+        ActionId::GoModCacheClean => {
+            (platform == Platform::Windows).then(|| "no verified catalog action".to_owned())
+        }
         ActionId::BrewCleanup => {
             if platform == Platform::Windows {
                 Some("Homebrew is unavailable on Windows".to_owned())

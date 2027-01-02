@@ -118,6 +118,33 @@ label = "Yarn cache"
 url = "https://classic.yarnpkg.com/lang/en/docs/cli/cache/"
 
 [[items]]
+id = "yarn_berry"
+group = "Package managers"
+risk = "caution"
+label = "Yarn 2+ shared cache"
+action_id = "remove_entries"
+platforms = ["linux", "macos"]
+# Only the cache that all projects share. The `.yarn/cache` of a project can be
+# part of its repository.
+roots = [
+  { root = "home", path = ".yarn/berry/cache", overrides = ["YARN_GLOBAL_FOLDER", "XDG_DATA_HOME"] },
+]
+core_only = true
+
+[items.docs]
+section = "Package managers"
+path = "`~/.yarn/berry/cache`"
+action = "Remove the shared cache folder when it holds only Yarn's package archives"
+
+[[items.docs.sources]]
+label = "yarn cache clean"
+url = "https://yarnpkg.com/cli/cache/clean"
+
+[[items.docs.sources]]
+label = "globalFolder"
+url = "https://yarnpkg.com/configuration/yarnrc"
+
+[[items]]
 id = "bun"
 group = "Package managers"
 risk = "safe"
@@ -345,6 +372,31 @@ url = "https://pkg.go.dev/cmd/go#hdr-Build_and_test_caching"
 [[items.docs.sources]]
 label = "Go cache roots"
 url = "https://pkg.go.dev/os#UserCacheDir"
+
+[[items]]
+id = "go_modules"
+group = "Build and tool caches"
+risk = "caution"
+label = "Go module cache"
+action_id = "go_mod_cache_clean"
+platforms = ["linux", "macos"]
+roots = [
+  { root = "home", path = "go/pkg/mod", overrides = ["GOMODCACHE", "GOPATH"] },
+]
+core_only = true
+
+[items.docs]
+section = "Build and tool caches"
+path = "`GOMODCACHE`, or `pkg/mod` in `GOPATH`, default `~/go/pkg/mod`"
+action = "`go clean -modcache`"
+
+[[items.docs.sources]]
+label = "go clean"
+url = "https://pkg.go.dev/cmd/go#hdr-Remove_object_files_and_cached_files"
+
+[[items.docs.sources]]
+label = "Go module cache"
+url = "https://go.dev/ref/mod#module-cache"
 
 [[items]]
 id = "cargo"

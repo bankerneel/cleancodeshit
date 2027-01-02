@@ -98,6 +98,7 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
   ["pnpm through corepack is not supported yet", () => "pnpm from Corepack is not supported yet"],
   ["pnpm only cleans the store of its own version", () => "Made by another pnpm version, which yours does not clean"],
   ["npm was refused: before version 5 it removes everything in its cache folder", () => "This npm is older than version 5 and would remove too much"],
+  ["this folder is not clearly a cache and nothing else, and stays as it is", () => "This folder may hold other files too, so it stays"],
   ["unavailable", opts => platformGenericText(opts.platform)],
   ["scan cancelled", () => "Scan was stopped"],
 ]);
@@ -106,6 +107,7 @@ const exactReasons = new Map<string, (opts: ReasonOptions) => string>([
 const shortReasons = new Map<string, string>([
   ["pnpm through corepack is not supported yet", "Corepack's pnpm is not supported"],
   ["npm was refused: before version 5 it removes everything in its cache folder", "This npm is too old"],
+  ["this folder is not clearly a cache and nothing else, and stays as it is", "May hold other files, so it stays"],
 ]);
 
 // Every static raw reason listed above, plus the hidden ones. Tests check the

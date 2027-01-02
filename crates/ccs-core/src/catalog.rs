@@ -43,6 +43,10 @@ pub struct Item {
     pub roots: Vec<Target>,
     #[serde(default)]
     pub must_close: Vec<String>,
+    /// The 1.x Bash cleaner does not have this item. The public item reference
+    /// lists what that cleaner has too, so the generator leaves it out of both.
+    #[serde(default)]
+    pub core_only: bool,
     pub docs: Reference,
 }
 
@@ -239,6 +243,7 @@ pub enum ActionId {
     PnpmStorePrune,
     UvCachePrune,
     GoCacheClean,
+    GoModCacheClean,
     BrewCleanup,
     DockerRemoveAllContainers,
     DockerPruneStoppedContainers,
@@ -266,6 +271,7 @@ impl ActionId {
             Self::PnpmStorePrune => "pnpm_store_prune",
             Self::UvCachePrune => "uv_cache_prune",
             Self::GoCacheClean => "go_cache_clean",
+            Self::GoModCacheClean => "go_mod_cache_clean",
             Self::BrewCleanup => "brew_cleanup",
             Self::DockerRemoveAllContainers => "docker_remove_all_containers",
             Self::DockerPruneStoppedContainers => "docker_prune_stopped_containers",

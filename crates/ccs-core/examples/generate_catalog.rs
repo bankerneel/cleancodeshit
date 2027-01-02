@@ -62,7 +62,9 @@ fn generate(check: bool) -> Result<(), String> {
     let bash_path = root.join("cleancodeshit");
 
     let mut catalog = ccs_core::Catalog::builtin().map_err(|error| error.to_string())?;
-    catalog.items.retain(|item| !item.action_id.is_shown_only());
+    catalog
+        .items
+        .retain(|item| !item.core_only && !item.action_id.is_shown_only());
     catalog
         .windows
         .retain(|item| !item.action_id.is_shown_only());

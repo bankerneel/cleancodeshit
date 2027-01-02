@@ -19,10 +19,12 @@ use crate::unix_fs::{Directory, DirectoryEntry, EntryKind, FsError};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Layout {
     Go,
+    GoModules,
     Pip,
     Pnpm,
     Uv,
     Yarn,
+    YarnBerry,
 }
 
 #[derive(Debug)]
@@ -109,10 +111,12 @@ impl Layout {
     pub(crate) fn for_item(id: &str) -> Option<Self> {
         Some(match id {
             "go" => Self::Go,
+            "go_modules" => Self::GoModules,
             "pip" => Self::Pip,
             "pnpm" => Self::Pnpm,
             "uv" => Self::Uv,
             "yarn" => Self::Yarn,
+            "yarn_berry" => Self::YarnBerry,
             _ => return None,
         })
     }
@@ -166,6 +170,19 @@ impl Layout {
                 }
                 (Self::Go, Folder) => {
                     name == "fuzz" || is_hex(name, 2) && is_go_folder(&open()?, cancel)?
+                }
+                (Self::GoModules, Folder) => {
+                    if name == "cache" {
+                        is_marked = is_go_downloads(&open()?, cancel)?;
+                        is_marked
+                    } else {
+                        is_module_host(name)
+                    }
+                }
+                (Self::YarnBerry, File) => {
+                    let is_archive = is_yarn_archive(name);
+                    is_marked |= is_archive;
+                    is_archive || is_yarn_leftover(name)
                 }
                 (Self::Pnpm, Folder) => {
                     let is_store = is_version(name) && is_pnpm_store(&open()?, cancel)?;
@@ -231,6 +248,62 @@ fn is_go_folder(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Pro
             .split_once('-')
             .is_some_and(|(hash, _)| is_hex(hash, 64)))
     })
+}
+
+/// `cache` in Go's module cache: the downloads, Go's lock and its clones.
+fn is_go_downloads(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Problem> {
+    let mut has_downloads = false;
+    let is_used = each(dir, cancel, |entry, name| {
+        has_downloads |= entry.metadata.kind == Folder && name == "download";
+        Ok(match entry.metadata.kind {
+            Folder => matches!(name, "download" | "vcs"),
+            File => name == "lock",
+        })
+    })?;
+    Ok(is_used && has_downloads)
+}
+
+/// The first part of a module's path, such as `github.com`. Go downloads only
+/// modules where it has a dot and holds lower-case letters, digits, `-` and `.`.
+/// A module at the host itself has its version behind it: `rsc.io@v1.0.0`.
+fn is_module_host(name: &str) -> bool {
+    let host = name.split_once("@v").map_or(name, |(host, _)| host);
+    host.contains('.')
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'))
+}
+
+/// A package in the cache that all projects of Yarn 2 and later share:
+/// `lodash-npm-4.17.21-6382451519-10c0.zip`, with ten digits of a hash and the
+/// version of the cache.
+fn is_yarn_archive(name: &str) -> bool {
+    let Some((rest, version)) = name
+        .strip_suffix(".zip")
+        .and_then(|name| name.rsplit_once('-'))
+    else {
+        return false;
+    };
+    let is_version = (1..=10).contains(&version.len())
+        && version
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9'));
+    is_version
+        && rest
+            .rsplit_once('-')
+            .is_some_and(|(package, hash)| !package.is_empty() && is_hex(hash, 10))
+}
+
+/// What an install that was stopped leaves next to an archive.
+fn is_yarn_leftover(name: &str) -> bool {
+    if let Some(archive) = name.strip_suffix(".flock") {
+        return is_yarn_archive(archive);
+    }
+    name.strip_suffix(".tmp")
+        .and_then(|name| name.rsplit_once('-'))
+        .is_some_and(|(archive, random)| is_yarn_archive(archive) && is_hex(random, 16))
 }
 
 /// A store folder such as `v10`, with the files of packages by their hash.

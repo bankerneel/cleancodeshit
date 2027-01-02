@@ -926,3 +926,67 @@ fn the_older_folder_of_uv_is_handed_to_the_scan() {
     assert_eq!(folder.file, None);
     assert!(older.unproved().starts_with("uv's older folder moves"));
 }
+
+#[test]
+fn the_module_cache_of_go_is_named_by_either_variable_and_by_gos_own_file() {
+    let home = Home::new();
+    let file = "Library/Application Support/go/env";
+    let names = |variables: &[_]| home.names("go_modules", Platform::Macos, variables, &[]);
+    let usual = [("GOPATH", "HOME/go"), ("GOMODCACHE", "HOME/go/pkg/mod")];
+    for variable in usual {
+        let found = home.check("go_modules", Platform::Macos, &[variable]);
+        assert_eq!(found, None, "{variable:?}");
+    }
+    assert_eq!(names(&[("GOPATH", "HOME/big")]), Some("big/pkg/mod".into()));
+    assert_eq!(names(&[("GOMODCACHE", "HOME/big")]), Some("big".into()));
+    for list in ["HOME/big:HOME/go", "HOME/big:", "big", "$HOME/big"] {
+        assert_eq!(names(&[("GOPATH", list)]), None, "{list}");
+    }
+
+    let path = |below: &str| home.1.join(below).display().to_string();
+    home.write(file, &format!("GOPATH={}", path("big")));
+    assert_eq!(names(&[]), Some("big/pkg/mod".into()));
+    // The module cache itself goes before it, from either place.
+    home.write(
+        file,
+        &format!("GOPATH={}\nGOMODCACHE={}", path("big"), path("mods")),
+    );
+    assert_eq!(names(&[]), Some("mods".into()));
+    assert_eq!(names(&[("GOPATH", "HOME/x")]), Some("mods".into()));
+    assert_eq!(names(&[("GOMODCACHE", "HOME/x")]), Some("x".into()));
+    let found = home.check("go_modules", Platform::Macos, &[("GOENV", "off")]);
+    assert_eq!(found, None);
+    home.write(file, &format!("GOPATH={}:{}", path("big"), path("go")));
+    assert_eq!(names(&[]), None);
+    fs::remove_file(home.1.join(file)).unwrap();
+
+    // A value that only a profile sets is never followed.
+    home.write(".zshrc", "export GOPATH=~/big");
+    let found = home.moved("go_modules", Platform::Macos, &[], &read_profiles(&home.1));
+    let found = found.unwrap();
+    assert!(found.folder.is_none());
+    assert!(found.reason.starts_with("GOPATH in .zshrc moves this item"));
+    home.write(".zshrc", "export GOPATH=$HOME/go");
+    assert_eq!(home.check_from_finder("go_modules"), None);
+}
+
+#[test]
+fn no_setting_leads_to_a_shared_yarn_cache_elsewhere() {
+    let home = Home::new();
+    let yarn = |variables: &[_]| home.moved("yarn_berry", Platform::Macos, variables, &[]);
+    assert!(yarn(&[("YARN_GLOBAL_FOLDER", "HOME/.yarn/berry")]).is_none());
+    for name in ["YARN_GLOBAL_FOLDER", "XDG_DATA_HOME", "YARN_RC_FILENAME"] {
+        let found = yarn(&[(name, "HOME/x")]).unwrap();
+        assert_eq!(found.reason, moved_by(name));
+        assert!(found.folder.is_none(), "{name}");
+    }
+    home.write(".yarnrc.yml", "nodeLinker: pnp\nenableGlobalCache: true\n");
+    assert!(yarn(&[]).is_none());
+    home.write(
+        ".yarnrc.yml",
+        &format!("globalFolder: {}/x", home.1.display()),
+    );
+    let found = yarn(&[]).unwrap();
+    assert_eq!(found.reason, moved_by("globalFolder in .yarnrc.yml"));
+    assert!(found.folder.is_none());
+}

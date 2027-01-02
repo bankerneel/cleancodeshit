@@ -49,6 +49,7 @@ impl Followed {
             ("pip", _) => ".cache/pip",
             ("yarn", Platform::Macos) => "Library/Caches/Yarn",
             ("yarn", _) => ".cache/yarn",
+            ("yarn_berry", _) => moved::YARN_BERRY,
             _ => return None,
         };
         let moved: PathBuf = self.rel.iter().collect();
@@ -273,7 +274,9 @@ impl Backend {
         if candidate.action == ActionId::OtherPnpmStores {
             return self.probe_other_pnpm_stores(&settings, cancel, progress);
         }
-        let followed = match moved::check(&candidate.info.id, self.platform, &settings) {
+        let moved = moved::check(&candidate.info.id, self.platform, &settings)
+            .or_else(|| moved::usual_to_prove(&candidate.info.id, self.home.path()));
+        let followed = match moved {
             None => None,
             Some(moved) => match self.follow(&candidate.info.id, &moved, cancel) {
                 Ok(followed) => Some(followed),
@@ -412,6 +415,9 @@ impl Backend {
         let (dir, chain) = match resolve_chain(self.home.root(), &rel) {
             Ok(found) => found,
             Err(FsError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                if moved.setting.is_empty() {
+                    return Err(Box::new(Probe::missing()));
+                }
                 return Err(stop(&moved.absent()));
             }
             Err(_) => return Err(refuse()),
