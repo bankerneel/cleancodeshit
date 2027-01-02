@@ -92,7 +92,7 @@ export interface CleanCandidate { id: string; label: string; group: string; risk
 export const scopeNotes: Readonly<Record<string, string>> = {
   brew: "Also removes old versions of installed formulae from the Cellar. Only the download cache is measured, so the size shown leaves them out.",
   go_modules: "Go downloads modules again when a build needs them. Private modules, or ones removed from the internet, may not come back.",
-  yarn_berry: "Yarn downloads packages again. Projects that use Plug'n'Play need yarn install before they run again.",
+  yarn_berry: "Yarn downloads packages again. Private packages, or ones removed from the internet, may not come back. Projects that use Plug'n'Play need yarn install before they run again.",
 };
 
 export interface ConfirmPlan {

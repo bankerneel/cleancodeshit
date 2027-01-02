@@ -13,7 +13,7 @@
 use std::ffi::OsStr;
 
 use crate::run::CancellationToken;
-use crate::unix_fs::{Directory, DirectoryEntry, EntryKind, FsError};
+use crate::unix_fs::{Directory, DirectoryEntry, EntryKind, FsError, Seen};
 
 /// A tool whose cache folder can be recognized.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,7 +176,7 @@ impl Layout {
                         is_marked = is_go_downloads(&open()?, cancel)?;
                         is_marked
                     } else {
-                        is_module_host(name)
+                        is_module_host(name) && is_go_tree(name, &open()?, 0, cancel)?
                     }
                 }
                 (Self::YarnBerry, File) => {
@@ -254,11 +254,23 @@ fn is_go_folder(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Pro
 fn is_go_downloads(dir: &Directory, cancel: &CancellationToken) -> Result<bool, Problem> {
     let mut has_downloads = false;
     let is_used = each(dir, cancel, |entry, name| {
-        has_downloads |= entry.metadata.kind == Folder && name == "download";
-        Ok(match entry.metadata.kind {
-            Folder => matches!(name, "download" | "vcs"),
-            File => name == "lock",
-        })
+        if entry.metadata.kind == File {
+            return Ok(name == "lock");
+        }
+        let opened = open(dir, entry)?;
+        match name {
+            "vcs" => holds_no_way_out(&opened, 0, cancel),
+            "download" => {
+                has_downloads = true;
+                each(&opened, cancel, |entry, name| {
+                    let is_known = name == "sumdb" || is_module_host(name);
+                    Ok(entry.metadata.kind == Folder
+                        && is_known
+                        && is_go_tree(name, &open(&opened, entry)?, 0, cancel)?)
+                })
+            }
+            _ => Ok(false),
+        }
     })?;
     Ok(is_used && has_downloads)
 }
@@ -276,9 +288,66 @@ fn is_module_host(name: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'))
 }
 
+/// Folders deeper than this are not Go's.
+const GO_DEPTH: usize = 100;
+
+/// A folder in Go's module cache called `name`. On the way to a module there are
+/// only folders, which is what tells a project of the user from a module. The
+/// files are in a folder with a version (`toml@v1.4.0`), and below `download` in
+/// `@v` and in `sumdb`.
+fn is_go_tree(
+    name: &str,
+    dir: &Directory,
+    depth: usize,
+    cancel: &CancellationToken,
+) -> Result<bool, Problem> {
+    let has_version = name.split_once("@v").is_some_and(|(module, version)| {
+        module.is_empty() == version.is_empty()
+            && version
+                .bytes()
+                .next()
+                .is_none_or(|byte| byte.is_ascii_digit())
+    });
+    if has_version || depth == 0 && name == "sumdb" {
+        return holds_no_way_out(dir, depth, cancel);
+    }
+    each(dir, cancel, |entry, name| {
+        Ok(entry.metadata.kind == Folder
+            && depth < GO_DEPTH
+            && !name.starts_with('.')
+            && is_go_tree(name, &open(dir, entry)?, depth + 1, cancel)?)
+    })
+}
+
+/// Whether there are only files and folders in `dir`, however deep: no link, no
+/// other volume, no repository. Go removes what it finds, also on a volume that
+/// is mounted in the folder, and modules have none of these.
+fn holds_no_way_out(
+    dir: &Directory,
+    depth: usize,
+    cancel: &CancellationToken,
+) -> Result<bool, Problem> {
+    let mut is_plain = depth < GO_DEPTH;
+    let mut folders = Vec::new();
+    dir.survey(&|| cancel.is_cancelled(), &mut |seen| match seen {
+        Seen::Folder { name, .. } => folders.push(name.to_os_string()),
+        // The test data of a module can have a disk image.
+        Seen::File { .. } | Seen::DiskImage { .. } => {}
+        Seen::ClosedFolder | Seen::Git { .. } | Seen::Link | Seen::Special => is_plain = false,
+    })?;
+    for name in folders {
+        if !is_plain {
+            return Ok(false);
+        }
+        is_plain = holds_no_way_out(&dir.open_dir(&name)?, depth + 1, cancel)?;
+    }
+    Ok(is_plain)
+}
+
 /// A package in the cache that all projects of Yarn 2 and later share:
-/// `lodash-npm-4.17.21-6382451519-10c0.zip`, with ten digits of a hash and the
-/// version of the cache.
+/// `lodash-npm-4.17.21-6382451519-10c0.zip`, with ten digits of a hash, the
+/// version of the cache and how the archive is compressed. In the cache of one
+/// project the last part is a hash.
 fn is_yarn_archive(name: &str) -> bool {
     let Some((rest, version)) = name
         .strip_suffix(".zip")
@@ -286,10 +355,10 @@ fn is_yarn_archive(name: &str) -> bool {
     else {
         return false;
     };
-    let is_version = (1..=10).contains(&version.len())
-        && version
-            .bytes()
-            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9'));
+    let (number_of_cache, compression) = version.split_once('c').unwrap_or((version, "0"));
+    let is_version = !number_of_cache.is_empty()
+        && number(number_of_cache).is_some()
+        && (compression == "mixed" || compression.len() == 1 && number(compression).is_some());
     is_version
         && rest
             .rsplit_once('-')

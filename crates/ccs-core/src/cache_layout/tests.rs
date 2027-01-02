@@ -50,7 +50,12 @@ impl Cache {
             Layout::GoModules => {
                 cache.write("cache/lock", "");
                 cache.write("cache/download/example.com/a/@v/v1.0.0.zip", "x");
+                cache.write("cache/download/sumdb/sum.golang.org/lookup/a@v1", "x");
+                cache.write("cache/download/rsc.io/@v/list", "x");
                 cache.write("cache/vcs/0a0a/HEAD", "x");
+                cache.write("cache/vcs/0a0a.info", "x");
+                cache.write("github.com/a/b/v2@v2.0.0/testdata/disk.iso", "x");
+                cache.write("github.com/a/b@v1.0.0.tmp-123/a.go", "x");
                 cache.write("github.com/!burnt!sushi/toml@v1.4.0/go.mod", "x");
                 cache.write("rsc.io@v0.0.1/x.go", "x");
                 cache.write("golang.org/toolchain@v0.0.1-go1.25.0/bin/go", "x");
@@ -58,6 +63,7 @@ impl Cache {
             Layout::YarnBerry => {
                 cache.write("left-pad-npm-1.3.0-0a0a0a0a0a-8.zip", "x");
                 cache.write("@babel-core-npm-7.0.0-0a0a0a0a0a-10c0.zip", "x");
+                cache.write("b-npm-1.0.0-0a0a0a0a0a-8cmixed.zip", "x");
                 cache.write("x-patch-0a0a0a0a0a-10c0.zip.flock", "{}");
                 cache.write("x-npm-1.0.0-0a0a0a0a0a-10c0.zip-0a0a0a0a0a0a0a0a.tmp", "x");
             }
@@ -290,12 +296,29 @@ fn files_of_others_inside_a_known_folder_refuse_it() {
         (Layout::Go, "0a/0a0a-d"),
         (Layout::GoModules, "cache/notes.txt"),
         (Layout::GoModules, "cache/photos/a.jpg"),
+        (Layout::GoModules, "cache/download/mine.txt"),
+        (Layout::GoModules, "cache/download/photos/a.jpg"),
+        (Layout::GoModules, "cache/download/example.com/a/mine.txt"),
+        // Work of the user next to the modules.
+        (Layout::GoModules, "github.com/thesis.docx"),
+        (Layout::GoModules, "github.com/me/app/main.go"),
+        (Layout::GoModules, "github.com/me/app/.git/HEAD"),
+        (Layout::GoModules, "github.com/me/app/.idea/x"),
+        (Layout::GoModules, "github.com/me@vienna/app.go"),
+        (Layout::GoModules, "my.photos/2024/a.jpg"),
+        // Never in a module, and Go would remove it.
+        (Layout::GoModules, "github.com/a/b/v2@v2.0.0/.git/HEAD"),
+        (Layout::GoModules, "cache/vcs/0a0a/.git/HEAD"),
         (Layout::GoModules, "go.mod"),
         (Layout::GoModules, "github.com.txt"),
         (Layout::GoModules, "My.App/x"),
         (Layout::GoModules, ".config/x"),
         (Layout::YarnBerry, "photos.zip"),
         (Layout::YarnBerry, "my-photos-2025-10.zip"),
+        (Layout::YarnBerry, "my-holiday-2024010203-photos.zip"),
+        // The name of an archive in the cache of one project.
+        (Layout::YarnBerry, "a-npm-1.0.0-0a0a0a0a0a-0123456789.zip"),
+        (Layout::YarnBerry, "a-npm-1.0.0-0a0a0a0a0a-c0.zip"),
         (Layout::YarnBerry, "a-npm-1.0.0-0a0a0a0a0a-8.zip/x"),
         (Layout::YarnBerry, "a-npm-1.0.0-0a0a0a0a0a-8.zip.bak"),
         (Layout::YarnBerry, "a-npm-1.0.0-0a0a0a0a0a-8.zip-0a.tmp"),

@@ -9,7 +9,7 @@ All notable changes to the Clean Code Shit desktop app are recorded here. The fo
 - The app can tell you about a newer version. Once a day, when it starts, it asks GitHub for the list of releases and shows one line if there is a newer one, with a button that opens the release page in your browser. **Check for updates** under More asks at once.
 - The first start only says that later starts will ask. **Turn off** there, or **Look for updates daily** under More, stops it. The request says nothing about you, your computer or the version you have. The app still downloads and installs nothing by itself.
 - On macOS and Linux, the scan finds two more caches: Go's module cache, and the cache that all projects of Yarn 2 and later share. Both are marked "Caution" and are never picked for you. The app cleans them only when the folder holds nothing but that cache. Go's own command clears the module cache.
-- Before you flush one of these two, the list says what it costs. Go and Yarn download again what they need. Private Go modules, or ones that were removed from the internet, may not come back.
+- Before you flush one of these two, the list says what it costs. Go and Yarn download again what they need. Private ones, or ones that were removed from the internet, may not come back.
 
 ### Fixed
 

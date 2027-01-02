@@ -266,6 +266,10 @@ fn clear_target(cfg: &HashMap<String, String>) {
             let _ = fs::remove_dir_all(&p);
         }
     }
+    // As a tool that removes the folder that it was told to use.
+    if let Some(dir) = cfg.get("delete_env").and_then(env::var_os) {
+        fs::remove_dir_all(dir).unwrap();
+    }
     if let Some(dir) = cfg.get("empty_dir") {
         let p = PathBuf::from(dir);
         if let Ok(entries) = fs::read_dir(&p) {

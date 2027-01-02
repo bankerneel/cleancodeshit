@@ -33,7 +33,7 @@ impl Case {
             "pnpm" => case.install("pnpm", "big/cache/v10/files"),
             "uv" => case.install("uv", "big/cache/wheels-v5"),
             "go" => case.install("go", "big/cache/0a"),
-            "go_modules" => case.install_go("big/cache"),
+            "go_modules" => case.install_go(),
             _ => {}
         }
         case
@@ -45,10 +45,9 @@ impl Case {
         self.setup.install_fake(tool, &lines);
     }
 
-    /// `go clean -modcache` removes the folder itself.
-    fn install_go(&self, removed: &str) {
-        let removed = self.path(removed).display().to_string();
-        let lines = [("mode", "go"), ("delete_dir", &removed)];
+    /// `go clean -modcache` removes the folder that it is told to use.
+    fn install_go(&self) {
+        let lines = [("mode", "go"), ("delete_env", "GOMODCACHE")];
         self.setup.install_fake("go", &lines);
     }
 
@@ -143,7 +142,7 @@ impl Case {
         };
         case.fill(case.usual());
         if item == "go_modules" {
-            case.install_go(case.usual());
+            case.install_go();
         }
         case
     }
@@ -588,7 +587,6 @@ fn go_is_told_which_module_cache_and_reads_no_settings_of_its_own() {
     let env = case
         .setup
         .env()
-        .with_var("GOFLAGS", "-x")
         .with_var("GOTOOLCHAIN", "go1.99.0")
         .with_var("GOWORK", "/elsewhere/go.work");
     let (outcome, _) = case.clean_in(&case.scan_in(&env), &env);
@@ -618,7 +616,6 @@ fn the_variables_of_go_lead_to_the_module_cache_when_they_name_one_folder() {
         let case = usual();
         case.fill(cache);
         case.write("big/src/main.go", OTHER);
-        case.install_go(cache);
         let set = |value: String| case.setup.env().with_var(name, value);
         let env = set(case.path(value).display().to_string());
         let snapshot = case.scan_in(&env);
@@ -631,6 +628,11 @@ fn the_variables_of_go_lead_to_the_module_cache_when_they_name_one_folder() {
         );
         assert_eq!(case.clean_in(&snapshot, &env).0, CleanOutcome::Cleaned);
         assert!(!case.path(cache).exists(), "{name}");
+        // For a Go that does not know `GOMODCACHE`. It takes `pkg/mod` in this,
+        // so it finds the same folder or none.
+        let gopath = format!("ENV:GOPATH={}", case.path(value).display());
+        let log = fs::read_to_string(&case.setup.log).unwrap();
+        assert!(log.lines().any(|line| line == gopath), "{gopath}: {log}");
         assert_eq!(fs::read(case.path("big/src/main.go")).unwrap(), OTHER);
         assert_eq!(case.files("go/pkg/mod").len(), 2, "{name}");
 
@@ -657,7 +659,6 @@ fn the_variables_of_go_lead_to_the_module_cache_when_they_name_one_folder() {
     case.fill("big/pkg/mod");
     case.fill("mods");
     case.point_to(&case.path("mods").display().to_string());
-    case.install_go("mods");
     let env = case.setup.env().with_var("GOPATH", case.path("big"));
     assert_eq!(
         case.clean_in(&case.scan_in(&env), &env).0,

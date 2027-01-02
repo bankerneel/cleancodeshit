@@ -134,7 +134,7 @@ core_only = true
 [items.docs]
 section = "Package managers"
 path = "`~/.yarn/berry/cache`"
-action = "Remove the shared cache folder when it holds only Yarn's package archives"
+action = "Remove the shared cache folder when it holds only Yarn's package archives. They are downloaded again, private or removed ones may not come back, and Plug'n'Play projects need `yarn install`"
 
 [[items.docs.sources]]
 label = "yarn cache clean"
