@@ -77,7 +77,7 @@ pub(crate) fn public_key(config: &Config) -> Option<String> {
     (!key.trim().is_empty()).then(|| key.trim().to_owned())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum InstallError {
     /// A scan, a clean, an administrator removal or another install runs.
@@ -90,7 +90,19 @@ pub(crate) enum InstallError {
     /// This user may not replace the app where it is.
     CannotReplace,
     InstallFailed,
+    /// The same, and the old app could not go back to its place on this Mac.
+    /// It is kept here.
+    OldAppMoved(PathBuf),
     WorkerFailed,
+}
+
+impl From<tauri_plugin_updater::Error> for InstallError {
+    fn from(error: tauri_plugin_updater::Error) -> Self {
+        match error {
+            tauri_plugin_updater::Error::PreviousAppNotRestored(kept) => Self::OldAppMoved(kept),
+            _ => Self::InstallFailed,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -107,6 +119,20 @@ pub(crate) struct Replacing(Arc<AtomicBool>);
 impl Replacing {
     pub(crate) fn now(&self) -> bool {
         self.0.load(Ordering::Acquire)
+    }
+
+    fn start(&self) -> ReplacingNow<'_> {
+        self.0.store(true, Ordering::Release);
+        ReplacingNow(self)
+    }
+}
+
+/// Ends with the install, also when that panics.
+struct ReplacingNow<'a>(&'a Replacing);
+
+impl Drop for ReplacingNow<'_> {
+    fn drop(&mut self) {
+        self.0.0.store(false, Ordering::Release);
     }
 }
 
@@ -166,7 +192,8 @@ fn put_in_place<R: Runtime>(
         .updater_builder()
         .pubkey(key)
         .target("this")
-        // If Windows or the person refuses the installer, the app goes on.
+        // If Windows does not start the installer, the app goes on. Once it has
+        // started, the app ends, also if the installer is then not approved.
         .on_before_exit(|| {})
         .endpoints(vec![address])
         .map_err(|_| InstallError::InstallFailed)?;
@@ -180,10 +207,8 @@ fn put_in_place<R: Runtime>(
         .map_err(|_| InstallError::InstallFailed)?
         .ok_or(InstallError::NothingNewer)?;
     update.verify(bytes).map_err(|_| InstallError::Refused)?;
-    replacing.0.store(true, Ordering::Release);
-    let installed = update.install(bytes);
-    replacing.0.store(false, Ordering::Release);
-    installed.map_err(|_| InstallError::InstallFailed)
+    let _replacing = replacing.start();
+    Ok(update.install(bytes)?)
 }
 
 /// The signature first: without one there is nothing to download.
@@ -260,7 +285,8 @@ pub(crate) async fn install_update(
     let replacing = replacing.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _scan = scan;
-        if !replaceable(kind, app.env().appimage.map(PathBuf::from)) {
+        let here = || replaceable(kind, app.env().appimage.map(PathBuf::from));
+        if !here() {
             return Err(InstallError::CannotReplace);
         }
         let curl = system_curl().ok_or(InstallError::DownloadFailed)?;
@@ -270,6 +296,10 @@ pub(crate) async fn install_update(
         })?;
         if clean.cancel.is_cancelled() {
             return Err(InstallError::Cancelled);
+        }
+        // Again, because the download can take long.
+        if !here() {
+            return Err(InstallError::CannotReplace);
         }
         let _ = progress.send(Progress::Install);
         put_in_place(
@@ -341,6 +371,31 @@ mod tests {
             let name = format!("`Clean-Code-Shit_${{version}}_{end}`");
             assert!(marked.iter().any(|line| line.contains(&name)), "{name}");
         }
+    }
+
+    #[test]
+    fn the_window_may_close_again_after_an_install_that_panics() {
+        let replacing = Replacing::default();
+        let during = replacing.clone();
+        let ended = std::panic::catch_unwind(move || {
+            let _replacing = during.start();
+            assert!(during.now());
+            panic!("sample");
+        });
+        assert!(ended.is_err());
+        assert!(!replacing.now());
+    }
+
+    #[test]
+    fn an_old_app_that_was_moved_is_named() {
+        let kept = PathBuf::from("/sample/Old.app");
+        let error = tauri_plugin_updater::Error::PreviousAppNotRestored(kept);
+        assert_eq!(
+            serde_json::to_value(InstallError::from(error)).unwrap(),
+            serde_json::json!({ "old_app_moved": "/sample/Old.app" })
+        );
+        let error = tauri_plugin_updater::Error::BinaryNotFoundInArchive;
+        assert_eq!(InstallError::from(error), InstallError::InstallFailed);
     }
 
     #[test]

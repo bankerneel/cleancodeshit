@@ -11,7 +11,9 @@ Only these artifacts are submitted for signing:
 - The Windows terminal cleaner executables, `cleancodeshit.exe` for x86_64 and for aarch64. These files ship inside the Windows preview ZIP files from pre-release tags.
 - The Windows desktop installer, the NSIS setup executable produced by the Desktop release workflow for a `desktop-v*` tag.
 
-Nothing else is signed. The Bash command for macOS and Linux, the Homebrew bottle, the Arch package files, and the macOS and Linux desktop packages are not Authenticode signed. macOS desktop builds are ad-hoc signed only, because this project has no paid Apple Developer Program account.
+Nothing else is code signed. The Bash command for macOS and Linux, the Homebrew bottle, the Arch package files, and the macOS and Linux desktop packages are not Authenticode signed. macOS desktop builds are ad-hoc signed only, because this project has no paid Apple Developer Program account.
+
+Apart from code signing, a desktop release can hold `.sig` files. The app checks them before it updates itself. They are made with the project's own update key, which has nothing to do with the SignPath Foundation certificate. See [docs/updates.md](docs/updates.md#the-update-key-for-the-maintainer).
 
 ## Where signed artifacts come from
 

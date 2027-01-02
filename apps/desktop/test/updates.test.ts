@@ -312,6 +312,7 @@ test("each way to fail is told, and the release page stays at hand", async () =>
     ["busy", /still running/], ["nothing_newer", /nothing newer/], ["download_failed", /did not finish/],
     ["refused", /right signature/], ["cannot_replace", /cannot be replaced/], ["install_failed", /could not be put in place/],
     ["toString", /could not be put in place/], [{ kind: "odd" }, /could not be put in place/],
+    [{ old_app_moved: "/sample/Old.app" }, /could not be put in place.* at \/sample\/Old\.app\.$/],
   ] as const) {
     api.installs = async () => { throw error; };
     await updates.install();

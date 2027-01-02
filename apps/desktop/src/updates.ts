@@ -71,6 +71,12 @@ const installErrors: Record<string, string> = {
 };
 const installFailed = "The new version could not be put in place. You can download it from its release page instead.";
 
+function installError(error: unknown): string {
+  if (typeof error === "string") return (Object.hasOwn(installErrors, error) && installErrors[error]) || installFailed;
+  const kept = (error as { old_app_moved?: unknown } | null)?.old_app_moved;
+  return typeof kept === "string" ? `${installFailed} Your old app is now at ${kept}.` : installFailed;
+}
+
 const firstText = "This app now asks GitHub once a day if there is a newer version. It sends nothing about you and installs nothing by itself.";
 
 const stillRunning = "Another check is still running. Try again in a moment.";
@@ -216,7 +222,7 @@ export class Updates {
         if (progress?.stage === "download" && typeof progress.percent === "number") {
           this.show({ install: download(Math.min(100, Math.max(0, progress.percent))) });
         } else if (progress?.stage === "install") {
-          const text = "The signature is being checked and the new version put in place. The app then closes and opens again.";
+          const text = "The signature is being checked and the new version put in place. The app then closes and opens again. If it stays closed, open it yourself.";
           this.show({ install: { stage: "install", title, percent: null, page: false, text } });
           this.announce(text);
         }
@@ -229,7 +235,7 @@ export class Updates {
         this.announce("The update was stopped. Nothing has changed.");
         return;
       }
-      const text = (typeof error === "string" && Object.hasOwn(installErrors, error) && installErrors[error]) || installFailed;
+      const text = installError(error);
       this.show({ install: { stage: "failed", title: "The app was not updated", percent: null, page: error !== "refused" && error !== "busy", text } });
       this.announce(text);
     }
